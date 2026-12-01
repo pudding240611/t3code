@@ -7,6 +7,16 @@ const CLI_RELEASE_REPOSITORY = "pudding240611/t3code";
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
+const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "pingdotgg/t3code";
+const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+
+export function desktopReleasePageUrl(repository: string | undefined): string {
+  const segments = repository?.trim().split("/");
+  const valid =
+    segments?.length === 2 &&
+    segments.every((part) => part !== "." && part !== ".." && GITHUB_REPOSITORY_SEGMENT.test(part));
+  return `https://github.com/${valid ? segments.join("/") : DEFAULT_DESKTOP_RELEASE_REPOSITORY}/releases`;
+}
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
@@ -137,22 +147,33 @@ export function cliReleaseIndexPageUrl(page: number): string {
 }
 
 export const CliReleaseIndex = Schema.Array(
-  Schema.Struct({ tag_name: Schema.String, draft: Schema.optionalKey(Schema.Boolean) }),
+  Schema.Struct({
+    tag_name: Schema.String,
+    draft: Schema.optionalKey(Schema.Boolean),
+    assets: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String }))),
+  }),
 );
 
 /** Draft assets are not downloadable. */
 export function newestCliReleaseVersion(
-  releases: ReadonlyArray<{
-    readonly tag_name: string;
-    readonly draft?: boolean | undefined;
-  }>,
+  releases: typeof CliReleaseIndex.Type,
   channel: CliReleaseChannel,
+  platformKey?: CliArchivePlatformKey,
 ): string | undefined {
   let newest: string | undefined;
   for (const release of releases) {
     if (release.draft) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
     if (version === undefined) continue;
+    if (platformKey !== undefined && release.assets !== undefined) {
+      const archive = cliArchiveFileName(version, platformKey);
+      if (
+        !release.assets.some(({ name }) => name === archive) ||
+        !release.assets.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE)
+      ) {
+        continue;
+      }
+    }
     if (
       cliReleaseChannelOf(version) === channel &&
       (newest === undefined || compareSemverVersions(version, newest) > 0)
@@ -174,6 +195,7 @@ export async function fetchCliReleaseVersion(
   channel: CliReleaseChannel,
   signal: AbortSignal,
   request: typeof fetch,
+  platformKey?: CliArchivePlatformKey,
 ) {
   for (let page = 1; page <= 10; page++) {
     const response = await request(cliReleaseIndexPageUrl(page), {
@@ -182,7 +204,7 @@ export async function fetchCliReleaseVersion(
     });
     if (!response.ok) throw new CliReleaseIndexHttpError({ status: response.status });
     const releases = decodeCliReleaseIndex(await response.json());
-    const version = newestCliReleaseVersion(releases, channel);
+    const version = newestCliReleaseVersion(releases, channel, platformKey);
     if (version !== undefined) return version;
     if (releases.length < 100) break;
   }

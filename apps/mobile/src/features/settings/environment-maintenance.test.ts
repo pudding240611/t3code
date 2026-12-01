@@ -56,6 +56,11 @@ describe("environment maintenance access", () => {
 
 describe("environment release checks", () => {
   const signal = new AbortController().signal;
+  const latestUrl = "https://github.com/pudding240611/t3code/releases/latest";
+  const latest = (tag: string) =>
+    Object.defineProperty(new Response(null), "url", {
+      value: `https://github.com/pudding240611/t3code/releases/tag/${tag}`,
+    });
   const feed = (...tags: ReadonlyArray<string>) =>
     new Response(
       `<feed><id>tag:github.com,2008:https://github.com/pudding240611/t3code/releases</id>${tags
@@ -67,6 +72,7 @@ describe("environment release checks", () => {
     "finds a Stable fork update with GitHub prerelease=%s",
     async (prerelease) => {
       const fetchRelease = vi.fn(async (url: string) => {
+        if (url === latestUrl) return new Response(null, { status: 404 });
         expect(url).toBe(
           "https://api.github.com/repos/pudding240611/t3code/releases?per_page=100&page=1",
         );
@@ -78,10 +84,29 @@ describe("environment release checks", () => {
       vi.stubGlobal("fetch", fetchRelease);
       expect(await findEnvironmentUpdate("0.1.13-fork.5", signal)).toBe("0.1.13-fork.6");
       expect(await findEnvironmentUpdate("0.1.13-fork.gaa51d34f", signal)).toBeNull();
-      fetchRelease.mockResolvedValueOnce(
-        Response.json([{ tag_name: "v0.1.14-fork.1", prerelease }]),
-      );
+      fetchRelease
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(Response.json([{ tag_name: "v0.1.14-fork.1", prerelease }]));
       expect(await findEnvironmentUpdate("0.1.13-fork.gaa51d34f", signal)).toBe("0.1.14-fork.1");
+    },
+  );
+
+  it("uses the matching Stable tag from the public latest URL without an API call", async () => {
+    const fetchRelease = vi.fn(async () => latest("v1.2.4-fork.1"));
+    vi.stubGlobal("fetch", fetchRelease);
+    expect(await findEnvironmentUpdate("1.2.3-fork.5", signal)).toBe("1.2.4-fork.1");
+    expect(fetchRelease).toHaveBeenCalledExactlyOnceWith(latestUrl, { signal });
+  });
+
+  it.each(["desktop-only", "v1.2.5-nightly.20261126.1", "v1.2.2"])(
+    "falls back to the API when the latest tag is %s",
+    async (tag) => {
+      const fetchRelease = vi.fn(async (url: string) =>
+        url === latestUrl ? latest(tag) : Response.json([{ tag_name: "v1.2.4-fork.1" }]),
+      );
+      vi.stubGlobal("fetch", fetchRelease);
+      expect(await findEnvironmentUpdate("1.2.3-fork.5", signal)).toBe("1.2.4-fork.1");
+      expect(fetchRelease).toHaveBeenCalledTimes(2);
     },
   );
 

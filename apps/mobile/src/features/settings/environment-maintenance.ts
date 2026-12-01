@@ -51,12 +51,27 @@ export function canUpdateEnvironmentProvider(provider: ServerProvider) {
 
 const isReleaseIndexHttpError = Schema.is(CliReleaseIndexHttpError);
 
+async function findLatestStableRelease(signal: AbortSignal) {
+  const response = await fetch(`${CLI_RELEASES_PAGE_URL}/latest`, { signal }).catch((error) => {
+    if (signal.aborted) throw error;
+    return undefined;
+  });
+  const tagPrefix = `${CLI_RELEASES_PAGE_URL}/tag/`;
+  return response?.ok && response.url.startsWith(tagPrefix)
+    ? newestCliReleaseVersion([{ tag_name: response.url.slice(tagPrefix.length) }], "stable")
+    : undefined;
+}
+
 export async function findEnvironmentUpdate(currentVersion: string, signal: AbortSignal) {
   const channel = cliReleaseChannelOf(currentVersion);
   let version: string | undefined;
   try {
-    if (channel !== "stable") {
-      // The public feed avoids the API quota. Stable fork tags may be GitHub prereleases.
+    if (channel === "stable") {
+      const latest = await findLatestStableRelease(signal);
+      if (latest !== undefined && compareSemverVersions(latest, currentVersion) >= 0) {
+        version = latest;
+      }
+    } else {
       const response = await fetch(`${CLI_RELEASES_PAGE_URL}.atom`, {
         signal,
         headers: { Accept: "application/atom+xml" },

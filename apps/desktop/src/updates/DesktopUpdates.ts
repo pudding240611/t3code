@@ -9,6 +9,7 @@ import {
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
 } from "@t3tools/contracts";
+import { desktopReleasePageUrl } from "@t3tools/shared/cliRelease";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -195,6 +196,7 @@ export class DesktopUpdates extends Context.Service<
   DesktopUpdates,
   {
     readonly getState: Effect.Effect<DesktopUpdateState>;
+    readonly releasePageUrl: Effect.Effect<string>;
     readonly isActionActive: Effect.Effect<boolean>;
     readonly isInstallActive: Effect.Effect<boolean>;
     readonly subscribe: Effect.Effect<
@@ -1305,6 +1307,16 @@ export const make = Effect.gen(function* () {
 
   return DesktopUpdates.of({
     getState: Ref.get(updateStateRef),
+    releasePageUrl: readAppUpdateYml.pipe(
+      Effect.map((result) => {
+        const config = Option.getOrUndefined(result);
+        return desktopReleasePageUrl(
+          config?.provider === "github" && config.owner && config.repo
+            ? `${config.owner}/${config.repo}`
+            : undefined,
+        );
+      }),
+    ),
     isActionActive: activeUpdateAction.pipe(Effect.map(Option.isSome)),
     isInstallActive: activeUpdateAction.pipe(
       Effect.map((action) => Option.isSome(action) && action.value === "install"),

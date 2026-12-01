@@ -8,11 +8,19 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { isAppForeground, subscribeAppState } from "../lib/appState";
 import { remoteWorkspaceBinding } from "./remote-workspace.logic";
 import { useEnvironmentScope } from "./session";
 
-export const remoteWorkspaceEnvironment =
-  createRemoteWorkspaceEnvironmentAtoms(connectionAtomRuntime);
+const foreground = Atom.make((get) => {
+  get.addFinalizer(subscribeAppState(() => get.setSelf(isAppForeground())));
+  return isAppForeground();
+});
+
+export const remoteWorkspaceEnvironment = createRemoteWorkspaceEnvironmentAtoms(
+  connectionAtomRuntime,
+  foreground,
+);
 
 const emptyStatus = Atom.make(AsyncResult.initial<never, never>());
 

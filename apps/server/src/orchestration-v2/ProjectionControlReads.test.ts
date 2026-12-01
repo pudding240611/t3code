@@ -212,6 +212,17 @@ it.effect("reads current thread modes and only the calling provider's active att
       runtimeMode: "approval-required",
       interactionMode: "plan",
     });
+    assert.equal(
+      (yield* store.getActiveTurnAuthority(threadId, providerInstanceId, attemptId)).attemptId,
+      attemptId,
+    );
+    assert.isUndefined(
+      (yield* store.getActiveTurnAuthority(
+        threadId,
+        providerInstanceId,
+        RunAttemptId.make("older"),
+      )).attemptId,
+    );
     const otherProvider = yield* store.getActiveTurnAuthority(
       threadId,
       ProviderInstanceId.make("claude"),

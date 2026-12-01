@@ -189,7 +189,7 @@ const verify = Effect.fn("personal-development.verify")(function* (
 export default workflow(
   "personal-development",
   {
-    version: 2,
+    version: 3,
     payload: Schema.Union([
       Schema.Struct({
         ...InputFields,

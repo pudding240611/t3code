@@ -15,6 +15,7 @@ const call = Effect.fn("RemoteWorkspaceToolkit.call")(function* (
   return yield* workspace
     .call(thread.thread.threadId, tool, args, {
       providerInstanceId: thread.thread.providerInstanceId,
+      ...(thread.thread.attemptId === undefined ? {} : { attemptId: thread.thread.attemptId }),
       ...(scope.runtimeModeCeiling === undefined ? {} : { ceiling: scope.runtimeModeCeiling }),
     })
     .pipe(

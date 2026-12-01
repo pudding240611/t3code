@@ -261,15 +261,42 @@ const seedThread = Effect.fn("RemoteWorkspaceTest.seedThread")(function* (
         type: "run-attempt.updated",
         payload: { ...attempt, ...changes },
       }),
+    replaceAttempt: Effect.gen(function* () {
+      const nextId = RunAttemptId.make(`next-attempt-${threadId}`);
+      yield* projections.apply({
+        ...common,
+        id: EventId.make("next-attempt"),
+        type: "run-attempt.created",
+        payload: { ...attempt, id: nextId, attemptOrdinal: 2 },
+      });
+      yield* projections.apply({
+        ...common,
+        id: EventId.make("activate-next-attempt"),
+        type: "run.updated",
+        payload: { ...activeRun, activeAttemptId: nextId },
+      });
+    }),
   };
 });
 
 const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
   managedPolicy?: ManagedPolicySummary,
+  afterAuthorityRead?: (read: number) => Effect.Effect<void, unknown>,
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  let reads = 0;
+  const projectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+    ...projections,
+    getActiveTurnAuthority: (...args) =>
+      projections.getActiveTurnAuthority(...args).pipe(
+        Effect.tap(() => {
+          reads++;
+          return afterAuthorityRead?.(reads).pipe(Effect.orDie) ?? Effect.void;
+        }),
+      ),
+  });
   const workspace = yield* Layer.build(
-    RemoteWorkspace.layer.pipe(Layer.provide(FetchHttpClient.layer)),
+    RemoteWorkspace.layer.pipe(Layer.provide(Layer.merge(FetchHttpClient.layer, projectionLayer))),
   );
   const credentials = Layer.mock(McpSessionRegistry.McpSessionRegistry)({
     resolve: (token) =>
@@ -294,6 +321,7 @@ const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
     Layer.merge(McpHttpServer.layerRemoteWorkspaceToolkit, McpHttpServer.layerToolSearch),
   ).pipe(
     Layer.provide(Layer.succeedContext(workspace)),
+    Layer.provide(projectionLayer),
     Layer.provide(credentials),
     Layer.provide(ServerSettings.layerTest({}, managedPolicy)),
     Layer.provide(
@@ -566,6 +594,38 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     expect(denied.result?.content?.[0]?.text).toMatch(/no configured WebCodex project/i);
     expect(runner.requests).toHaveLength(0);
   }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.live.each(["before execution", "before dispatch", "during final authorization"] as const)(
+  "aborts a remote edit when authority changes %s",
+  (when) =>
+    Effect.gen(function* () {
+      const runner = yield* startRunner();
+      const { fs, patPath, writeBindings } = yield* files;
+      yield* fs.writeFileString(patPath, pat, { mode: 0o600 });
+      yield* writeBindings(runner.origin, { [first]: project });
+      const { updateAttempt, replaceAttempt } = yield* seedThread(first, runner.origin);
+      const mcp = yield* startMcp(undefined, (read) => {
+        if (when === "before execution" && read === 1) {
+          return updateAttempt({ status: "completed" }).pipe(Effect.andThen(replaceAttempt));
+        }
+        if (when === "before dispatch" && read === 2) {
+          return updateAttempt({ status: "completed" });
+        }
+        if (when === "during final authorization" && read === 3) {
+          return writeBindings(runner.origin, { [first]: "agent:runner:rebound" });
+        }
+        return Effect.void;
+      });
+      const reply = yield* mcp.call(first, "remote_edit_files", edit);
+      expect(reply.result?.isError).toBe(true);
+      expect(reply.result?.content?.[0]?.text).toMatch(
+        when === "during final authorization"
+          ? /not authorized for this turn/
+          : /Remote edits need/,
+      );
+      expect(runner.requests).toHaveLength(0);
+    }).pipe(Effect.provide(fixtureLayer)),
 );
 
 it.effect("rediscovers WebCodex tools immediately after binding changes and revocation", () =>

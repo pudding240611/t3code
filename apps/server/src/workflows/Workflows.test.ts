@@ -1450,6 +1450,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
       path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
     );
     assert.lengthOf(definitions, 1);
+    assert.equal(definitions[0]?.version, 3);
     const changed = path.join(project, "implementation.txt");
     yield* fs.writeFileString(changed, "");
     for (const args of [

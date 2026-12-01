@@ -44,6 +44,8 @@ export default workflow(
 
 Copy [`personal-development.ts`](../../apps/server/examples/workflows/personal-development.ts) from the source repository into the server's workflows directory after enabling Workflows. Register a regular project folder and configure at least two Provider instances in **Settings → Providers**. Avoid the **No project** folder because T3 gives each of its threads a separate workspace. Use the configured instance IDs and model IDs in the run input.
 
+If you have unfinished version 2 runs, keep the version 2 definition under a separate filename until those runs finish. New runs use version 3, which runs reviews, planning, and audits in Plan mode and requires plan approval for verification recipes that execute checkout code.
+
 Save this JSON as `development.json` and edit the project path, requirement, model choices, and verification recipe.
 
 ```json

@@ -1,5 +1,4 @@
 import type { DesktopUpdateState } from "@t3tools/contracts";
-import { CLI_RELEASES_PAGE_URL } from "@t3tools/shared/cliRelease";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -257,11 +256,12 @@ export const listen: Effect.Effect<
       }
       case "reinstall":
         if (current._tag === "Reinstall") {
-          yield* electronShell.openExternal(`${CLI_RELEASES_PAGE_URL}/tag/v${current.version}`);
+          const page = yield* updates.releasePageUrl;
+          yield* electronShell.openExternal(`${page}/tag/v${encodeURIComponent(current.version)}`);
         }
         return;
       case "releases":
-        yield* electronShell.openExternal(CLI_RELEASES_PAGE_URL);
+        yield* electronShell.openExternal(yield* updates.releasePageUrl);
         return;
       case "copy": {
         const failure = yield* Ref.get(failureRef);

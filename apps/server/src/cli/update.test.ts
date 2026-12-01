@@ -52,7 +52,7 @@ const unrelatedLsof = ProcessRunner.ProcessRunner.of({
 
 afterEach(() => vi.restoreAllMocks());
 
-it.effect("authenticates each release page until the requested channel is found", () =>
+it.effect("authenticates each release page until a compatible release is found", () =>
   Effect.gen(function* () {
     const pages: string[] = [];
     const httpClient = HttpClient.make((request) => {
@@ -65,14 +65,20 @@ it.effect("authenticates each release page until the requested channel is found"
       pages.push(page);
       const releases =
         page === "1"
-          ? [{ tag_name: "v0.1.14-preview.20260101.1" }]
+          ? [
+              { tag_name: "v0.1.14-preview.20260101.1" },
+              {
+                tag_name: "v0.1.14-fork.1",
+                assets: [{ name: "SHA256SUMS" }, { name: "t3-0.1.14-fork.1-linux-x64.tar.gz" }],
+              },
+            ]
           : [
               { tag_name: "v0.1.13-fork.5", prerelease: true },
               { tag_name: "v0.1.13-fork.6", prerelease: true },
             ];
       return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(releases)));
     });
-    const version = yield* resolveNewestVersion("stable").pipe(
+    const version = yield* resolveNewestVersion("stable", "linux-arm64").pipe(
       Effect.provideService(HostProcess.Environment, { GH_TOKEN: "gh-token" }),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );

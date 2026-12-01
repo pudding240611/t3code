@@ -186,7 +186,8 @@ describe("remote workspace state", () => {
             Stream.provideService(stream, EnvironmentSupervisor, supervisor),
         }),
       );
-      const atoms = createRemoteWorkspaceEnvironmentAtoms(runtime);
+      const foreground = Atom.make(true);
+      const atoms = createRemoteWorkspaceEnvironmentAtoms(runtime, foreground);
       const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
         Effect.sync(() => value.dispose()),
       );
@@ -254,6 +255,12 @@ describe("remote workspace state", () => {
         }),
       );
       expect(stale).toMatchObject({ reason: "origin_conflict" });
+      otherDevice.set(foreground, false);
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(60_000));
+      expect((yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).endpoint).toBe(
+        "https://example.test",
+      );
+      otherDevice.set(foreground, true);
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
       expect(yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).toMatchObject({
         endpoint: "https://changed.test",

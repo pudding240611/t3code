@@ -390,6 +390,24 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const asked = withModeLimit(withSenderThread(invocation, request), request);
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
+    const method = request.headers["mcp-method"];
+    const toolName = request.headers["mcp-name"];
+    const attemptId =
+      limited.thread !== undefined &&
+      Option.isSome(projections) &&
+      Option.isSome(remoteWorkspace) &&
+      request.method === "POST" &&
+      (method === undefined || method === "tools/call") &&
+      (toolName === undefined ||
+        toolName === McpToolExposure.TOOL_CALL ||
+        RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined)
+        ? yield* projections.value
+            .getActiveTurnAuthority(limited.thread.threadId, limited.thread.providerInstanceId)
+            .pipe(
+              Effect.map((turn) => turn.attemptId),
+              Effect.orElseSucceed(() => undefined),
+            )
+        : undefined;
     const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
@@ -409,6 +427,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         : undefined;
     return {
       ...limited,
+      ...(limited.thread === undefined || attemptId === undefined
+        ? {}
+        : { thread: { ...limited.thread, attemptId } }),
       linkedEnvironments,
       agentFeedback,
       workflows,

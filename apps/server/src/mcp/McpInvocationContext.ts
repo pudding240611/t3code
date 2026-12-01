@@ -9,6 +9,7 @@ import {
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
   type RuntimeMode,
+  type RunAttemptId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -34,6 +35,7 @@ export interface McpThreadCaller {
   readonly threadId: ThreadId;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;
+  readonly attemptId?: RunAttemptId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
 }
@@ -219,9 +221,12 @@ export const hiddenFromOutsideClients = (): boolean => {
 };
 
 export const hasRemoteWorkspace = Effect.serviceOption(McpInvocationContext).pipe(
-  Effect.flatMap(
-    (scope) => Option.getOrUndefined(scope)?.remoteWorkspaceBound ?? Effect.succeed(false),
-  ),
+  Effect.flatMap((scope) => {
+    const invocation = Option.getOrUndefined(scope);
+    return invocation?.thread === undefined
+      ? Effect.succeed(false)
+      : (invocation.remoteWorkspaceBound ?? Effect.succeed(false));
+  }),
 );
 
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */

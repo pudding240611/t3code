@@ -212,10 +212,22 @@ it.effect.each([
   ).pipe(Effect.provide(DesktopState.layer)),
 );
 
-it.effect("installs the build the update action downloaded, not the one it offered", () =>
+it.effect.each([
+  { action: "update", lastStarted: "0.1.3", expected: "0.1.5" },
+  {
+    action: "reinstall",
+    lastStarted: "0.1.2",
+    expected: "https://github.com/fork/desktop/releases/tag/v0.1.2",
+  },
+  {
+    action: "releases",
+    lastStarted: "0.1.3",
+    expected: "https://github.com/fork/desktop/releases",
+  },
+])("dispatches the $action recovery action", ({ action, lastStarted, expected }) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const installed = yield* Deferred.make<string>();
+      const outcome = yield* Deferred.make<string>();
       const shown = yield* Deferred.make<void>();
       let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
       const recovery = {
@@ -230,12 +242,15 @@ it.effect("installs the build the update action downloaded, not the one it offer
           },
         },
       } as unknown as Electron.BrowserWindow;
-      const offered = updateState({ status: "available", availableVersion: "0.1.4" });
+      const offered =
+        action === "update"
+          ? updateState({ status: "available", availableVersion: "0.1.4" })
+          : updateState({ status: "disabled" });
       const state = yield* DesktopState.DesktopState;
       yield* listen.pipe(
         Effect.provide(
           Layer.mergeAll(
-            FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.3") }),
+            FileSystem.layerNoop({ readFileString: () => Effect.succeed(lastStarted) }),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
               stateDir: "/task/state",
@@ -245,10 +260,9 @@ it.effect("installs the build the update action downloaded, not the one it offer
             Layer.succeed(ElectronApp.ElectronApp, {
               on: () => Effect.void,
             } as unknown as ElectronApp.ElectronApp["Service"]),
-            Layer.succeed(
-              ElectronShell.ElectronShell,
-              {} as ElectronShell.ElectronShell["Service"],
-            ),
+            Layer.mock(ElectronShell.ElectronShell)({
+              openExternal: (url) => Deferred.succeed(outcome, String(url)).pipe(Effect.as(true)),
+            }),
             Layer.succeed(ElectronTheme.ElectronTheme, {
               shouldUseDarkColors: Effect.succeed(false),
             } as ElectronTheme.ElectronTheme["Service"]),
@@ -260,13 +274,14 @@ it.effect("installs the build the update action downloaded, not the one it offer
               subscribe: Effect.succeed({ latest: offered, changes: Stream.empty }),
               check: () => Effect.void,
               getState: Effect.succeed(offered),
+              releasePageUrl: Effect.succeed("https://github.com/fork/desktop/releases"),
               // A release published since the offer: the download fetches it instead.
               download: Effect.succeed({
                 accepted: true,
                 completed: true,
                 state: updateState({ status: "downloaded", downloadedVersion: "0.1.5" }),
               }),
-              installPrepared: (version: string) => Deferred.succeed(installed, version),
+              installPrepared: (version: string) => Deferred.succeed(outcome, version),
             } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
           ),
         ),
@@ -278,8 +293,8 @@ it.effect("installs the build the update action downloaded, not the one it offer
         output: "Failure details",
       });
       yield* Deferred.await(shown);
-      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/update");
-      expect(yield* Deferred.await(installed)).toBe("0.1.5");
+      navigate!({ preventDefault: () => {} }, `https://startup-recovery.invalid/${action}`);
+      expect(yield* Deferred.await(outcome)).toBe(expected);
     }),
   ).pipe(Effect.provide(DesktopState.layer)),
 );

@@ -118,9 +118,9 @@ it.effect("offers remote workspace tools only to a bound thread caller", () => {
     client: undefined,
     capabilities: new Set(),
     issuedAt: 1,
-    remoteWorkspace: true,
+    remoteWorkspaceBound: Effect.succeed(true),
   };
-  const enabled = Effect.sync(McpInvocationContext.onlyWithRemoteWorkspace);
+  const enabled = McpInvocationContext.hasRemoteWorkspace;
   return Effect.gen(function* () {
     expect(yield* enabled).toBe(false);
     expect(
@@ -135,7 +135,7 @@ it.effect("offers remote workspace tools only to a bound thread caller", () => {
       yield* enabled.pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, {
           ...scope,
-          remoteWorkspace: false,
+          remoteWorkspaceBound: Effect.succeed(false),
         }),
       ),
     ).toBe(false);

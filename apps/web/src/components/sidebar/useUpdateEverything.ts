@@ -41,6 +41,7 @@ import {
 } from "./updateEverythingRun";
 
 const UPDATE_RESTART_DELAY_MS = 5_000;
+const FORK_RELEASE_REFRESH_MS = 15 * 60_000;
 
 const forkReleaseAtom = Atom.family((enabled: boolean) =>
   Atom.make(
@@ -49,7 +50,11 @@ const forkReleaseAtom = Atom.family((enabled: boolean) =>
           fetchCliReleaseVersion("stable", signal, fetch).catch(() => undefined),
         )
       : Effect.undefined,
-  ).pipe(Atom.setIdleTTL(60_000), Atom.withLabel("fork-release")),
+  ).pipe(
+    (atom) => (enabled ? Atom.withRefresh(atom, FORK_RELEASE_REFRESH_MS) : atom),
+    Atom.setIdleTTL(60_000),
+    Atom.withLabel("fork-release"),
+  ),
 );
 
 /** Servers this desktop app runs; they update with it. */

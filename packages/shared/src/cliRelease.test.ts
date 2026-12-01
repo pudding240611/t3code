@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   cliArchiveTarCommand,
   cliReleaseChannelOf,
+  fetchCliReleaseVersion,
   newestCliReleaseVersion,
   parseChecksums,
 } from "./cliRelease.ts";
@@ -48,5 +49,29 @@ describe("cliRelease", () => {
     expect(cliReleaseChannelOf("1.2.4-fork.10")).toBe("stable");
     expect(newestCliReleaseVersion(releases, "stable")).toBe("1.2.4-fork.10");
     expect(newestCliReleaseVersion([{ tag_name: "v1.2.3" }], "preview")).toBeUndefined();
+  });
+
+  it("requires both platform assets when the index includes asset metadata", async () => {
+    const assets = (...names: string[]) => names.map((name) => ({ name }));
+    const releases = [
+      { tag_name: "v1.2.7", assets: [] },
+      { tag_name: "v1.2.6", assets: assets("SHA256SUMS", "t3-1.2.6-linux-x64.tar.gz") },
+      { tag_name: "v1.2.5", assets: assets("t3-1.2.5-win32-arm64.zip") },
+      { tag_name: "v1.2.4", assets: assets("SHA256SUMS", "t3-1.2.4-win32-arm64.zip") },
+      { tag_name: "v1.2.3" },
+    ];
+    expect(newestCliReleaseVersion(releases, "stable")).toBe("1.2.7");
+    expect(newestCliReleaseVersion(releases, "stable", "linux-x64")).toBe("1.2.6");
+    expect(newestCliReleaseVersion(releases, "stable", "win32-arm64")).toBe("1.2.4");
+    expect(newestCliReleaseVersion(releases, "stable", "darwin-arm64")).toBe("1.2.3");
+    const fetchIndex = vi.fn(async () => Response.json(releases));
+    expect(
+      await fetchCliReleaseVersion(
+        "stable",
+        new AbortController().signal,
+        fetchIndex,
+        "win32-arm64",
+      ),
+    ).toBe("1.2.4");
   });
 });

@@ -26,14 +26,24 @@ export function formatRemoteWorkspaceTarget(target: string): string | null {
   return parsed === null ? null : `${parsed.runner} / ${parsed.project}`;
 }
 
+const documentForeground = Atom.make((get) => {
+  if (typeof document === "undefined") return true;
+  const update = () => get.setSelf(!document.hidden);
+  document.addEventListener("visibilitychange", update);
+  get.addFinalizer(() => document.removeEventListener("visibilitychange", update));
+  return !document.hidden;
+});
+
 export function createRemoteWorkspaceEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  foreground = documentForeground,
 ) {
   const scheduler = createAtomCommandScheduler();
   const statusQuery = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:remote-workspace:status",
     tag: WS_METHODS.remoteWorkspaceGetStatus,
     refreshIntervalMs: 30_000,
+    refreshWhile: foreground,
   });
   const status = (environmentId: EnvironmentId) => statusQuery({ environmentId, input: {} });
   const projectTargetAtom = Atom.family((key: string) => {

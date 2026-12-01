@@ -810,6 +810,7 @@ export interface ProjectionStoreV2Shape {
   readonly getActiveTurnAuthority: (
     threadId: ThreadId,
     providerInstanceId: ProviderInstanceId,
+    attemptId?: RunAttemptId,
   ) => Effect.Effect<
     {
       readonly thread: OrchestrationV2AppThread | null;
@@ -6287,7 +6288,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const getActiveTurnAuthority: ProjectionStoreV2Shape["getActiveTurnAuthority"] = Effect.fn(
       "ProjectionStore.getActiveTurnAuthority",
     )(
-      function* (threadId, providerInstanceId) {
+      function* (threadId, providerInstanceId, attemptId) {
         const thread = yield* selectThread(threadId);
         if (thread?.providerInstanceId !== providerInstanceId) {
           return { thread, startedModes: undefined };
@@ -6301,6 +6302,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND run.status = 'running'
             AND attempt.status = 'running'
             AND run.provider_instance_id = ${providerInstanceId}
+            ${attemptId === undefined ? sql`` : sql`AND attempt.attempt_id = ${attemptId}`}
           ORDER BY run.ordinal ASC
           LIMIT 1
         `;

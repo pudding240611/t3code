@@ -6,6 +6,7 @@ import {
   type OrchestrationV2AppThread,
   ProjectId,
   ProviderInstanceId,
+  RunAttemptId,
   ThreadId,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import { FetchHttpClient } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -24,7 +26,10 @@ import * as RemoteWorkspace from "./RemoteWorkspace.ts";
 const first = ThreadId.make("thread:first");
 const second = ThreadId.make("thread:second");
 const unbound = ThreadId.make("thread:unbound");
-const authority = { providerInstanceId: ProviderInstanceId.make("fixture") };
+const authority = {
+  providerInstanceId: ProviderInstanceId.make("fixture"),
+  attemptId: RunAttemptId.make("attempt:fixture"),
+};
 const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-workspace-" });
 const nodeLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 
@@ -35,19 +40,25 @@ const withWorkspace = <E>(
     RemoteWorkspace.RemoteWorkspace | ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
   >,
   fetch: typeof globalThis.fetch,
-  modes?: {
+  options?: {
     localOnly?: boolean;
     current?: RuntimeMode;
     started?: { runtimeMode: RuntimeMode; interactionMode: "plan" | "default" } | null;
+    symlink?: boolean;
+    legacyPat?: string;
+    beforeReadPat?: (
+      fs: FileSystem.FileSystem,
+      bindingFile: string,
+      patFile: string,
+    ) => Effect.Effect<void, PlatformError.PlatformError>;
   },
-  symlink = false,
 ) =>
   Effect.gen(function* () {
     const { stateDir, secretsDir } = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const bindingFile = path.join(stateDir, "remote-workspace.json");
-    const configFile = symlink ? path.join(stateDir, "fixture.json") : bindingFile;
+    const configFile = options?.symlink ? path.join(stateDir, "fixture.json") : bindingFile;
     yield* fs.writeFileString(
       configFile,
       JSON.stringify({
@@ -56,9 +67,10 @@ const withWorkspace = <E>(
       }),
       { mode: 0o600 },
     );
-    if (symlink) yield* fs.symlink(configFile, bindingFile);
+    if (options?.symlink) yield* fs.symlink(configFile, bindingFile);
     yield* fs.makeDirectory(secretsDir, { recursive: true });
-    yield* fs.writeFileString(path.join(secretsDir, "remote-workspace-pat.bin"), "fixture-value", {
+    const patFile = path.join(secretsDir, "remote-workspace-pat.bin");
+    yield* fs.writeFileString(patFile, options?.legacyPat ?? "fixture-value", {
       mode: 0o600,
     });
     const originFingerprint = yield* (yield* Digest.Digest).digestHex(
@@ -71,7 +83,7 @@ const withWorkspace = <E>(
         providerInstanceId: authority.providerInstanceId,
         deletedAt: null,
         interactionMode: "default",
-        runtimeMode: modes?.current ?? "full-access",
+        runtimeMode: options?.current ?? "full-access",
       }) as OrchestrationV2AppThread;
     yield* test.pipe(
       Effect.provide(
@@ -82,19 +94,20 @@ const withWorkspace = <E>(
               getActiveTurnAuthority: (id) =>
                 Effect.succeed({
                   thread: thread(id),
-                  authorizedRemoteWorkspace: modes?.localOnly
+                  authorizedRemoteWorkspace: options?.localOnly
                     ? "local-only"
                     : {
                         project: id === first ? "agent:runner:first" : "agent:runner:second",
                         originFingerprint,
                       },
                   startedModes:
-                    modes?.started === null
+                    options?.started === null
                       ? undefined
-                      : (modes?.started ?? {
+                      : (options?.started ?? {
                           runtimeMode: "full-access",
                           interactionMode: "default",
                         }),
+                  attemptId: authority.attemptId,
                 }),
             }),
           ),
@@ -103,6 +116,16 @@ const withWorkspace = <E>(
         ),
       ),
       Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        lstat: (file) =>
+          Effect.andThen(
+            file === patFile
+              ? (options?.beforeReadPat?.(fs, bindingFile, patFile) ?? Effect.void)
+              : Effect.void,
+            fs.lstat(file),
+          ),
+      }),
     );
   }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(nodeLayer))));
 
@@ -149,7 +172,10 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
       });
       assert.notInclude(JSON.stringify(updated), token);
       assert.notInclude(yield* fs.readFileString(bindingFile), token);
-      assert.equal(yield* fs.readFileString(patFile), token);
+      assert.deepEqual((yield* fs.readFileString(patFile)).split("\n"), [
+        "T3 WebCodex PAT v1",
+        JSON.stringify({ origin: endpoint, token }),
+      ]);
       if ((yield* HostProcess.Platform) !== "win32") {
         assert.equal((yield* fs.lstat(bindingFile)).mode & 0o777, 0o600);
         assert.equal((yield* fs.lstat(patFile)).mode & 0o777, 0o600);
@@ -221,11 +247,13 @@ it.effect("rejects unsafe update inputs and PAT links without disclosing their v
         assert.equal(error.reason, "invalid_endpoint");
         assert.notInclude(JSON.stringify(error), endpoint);
       }
-      const invalidPat = yield* Effect.flip(
-        workspace.configure({ action: "update", pat: Redacted.make("invalid secret") }),
-      );
-      assert.equal(invalidPat.reason, "invalid_pat");
-      assert.notInclude(JSON.stringify(invalidPat), "invalid secret");
+      for (const token of ["invalid secret", "short"]) {
+        const invalidPat = yield* Effect.flip(
+          workspace.configure({ action: "update", pat: Redacted.make(token) }),
+        );
+        assert.equal(invalidPat.reason, "invalid_pat");
+        assert.notInclude(JSON.stringify(invalidPat), token);
+      }
       assert.equal(
         (yield* Effect.flip(
           workspace.setProjectBinding({
@@ -259,6 +287,89 @@ it.effect("rejects unsafe update inputs and PAT links without disclosing their v
     async () => assert.fail("unexpected WebCodex request"),
   ),
 );
+
+it.effect("keeps an RPC-saved PAT on its canonical origin after a manual binding edit", () => {
+  const requests: string[] = [];
+  return withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const bindingFile = path.join(stateDir, "remote-workspace.json");
+      const writeOrigin = (url: string) =>
+        fs.writeFileString(
+          bindingFile,
+          JSON.stringify({ url, projects: { [first]: "agent:runner:first" } }),
+        );
+      yield* workspace.configure({
+        action: "update",
+        endpoint: "https://WEBCODEX.invalid:443/",
+        pat: Redacted.make("rpc-fixture-token"),
+      });
+      yield* writeOrigin("https://replacement.invalid");
+      assert.include(yield* workspace.getStatus(), {
+        configured: false,
+        endpoint: "https://replacement.invalid",
+        patConfigured: true,
+        configIssue: "The WebCodex personal access token was saved for a different origin.",
+      });
+      assert.equal((yield* Effect.flip(workspace.call(first, "read_files", {}))).reason, "unbound");
+      assert.deepEqual(requests, []);
+      yield* writeOrigin("https://webcodex.invalid");
+      yield* workspace.call(first, "read_files", {});
+      assert.deepEqual(requests, ["https://webcodex.invalid"]);
+    }),
+    async (url, init) => {
+      requests.push(new URL(String(url)).origin);
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer rpc-fixture-token");
+      return Response.json({ success: true, output: {} });
+    },
+  );
+});
+
+it.effect("rejects an unstable legacy PAT snapshot and adopts the stable replacement", () => {
+  const requests: string[] = [];
+  let rotate = false;
+  return withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const fs = yield* FileSystem.FileSystem;
+      const { secretsDir } = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      yield* workspace.call(first, "read_files", {});
+      yield* fs.writeFileString(path.join(secretsDir, "remote-workspace-pat.bin"), "next-legacy\n");
+      rotate = true;
+      assert.equal((yield* Effect.flip(workspace.call(first, "read_files", {}))).reason, "unbound");
+      yield* workspace.call(first, "read_files", {});
+      assert.deepEqual(requests, [
+        "https://webcodex.invalid Bearer first-legacy",
+        "https://replacement.invalid Bearer next-legacy",
+      ]);
+    }),
+    async (url, init) => {
+      requests.push(
+        `${new URL(String(url)).origin} ${new Headers(init?.headers).get("Authorization")}`,
+      );
+      return Response.json({ success: true, output: {} });
+    },
+    {
+      legacyPat: "first-legacy\n",
+      beforeReadPat: (fs, bindingFile) =>
+        Effect.suspend(() => {
+          if (!rotate) return Effect.void;
+          rotate = false;
+          return fs.writeFileString(
+            bindingFile,
+            JSON.stringify({
+              url: "https://replacement.invalid",
+              projects: { [first]: "agent:runner:first" },
+            }),
+          );
+        }),
+    },
+  );
+});
 
 it.effect("lists only project validation summaries and discards upstream secrets and handles", () =>
   withWorkspace(
@@ -328,7 +439,7 @@ it.effect("scopes and flattens remote reads and translates the continuation", ()
       });
       assert.deepEqual(result.output, {
         items: [{ path: "notes.txt", index: 0, success: true, text: "notes", read_revision: 42 }],
-        "key ⟦redacted⟧": [{ stdout: "before ⟦redacted⟧ after" }],
+        "key fixture-value": [{ stdout: "before ⟦redacted⟧ after" }],
         suggested_call: {
           tool: "remote_read_files",
           arguments: { items: [{ path: "notes.txt", start_line: 2, expected_read_revision: 42 }] },
@@ -405,6 +516,7 @@ it.effect("accepts a validation job handle only in the project that issued it", 
           wait_secs: 45,
         },
       });
+      assert.equal(Reflect.get(started.output as object, "text"), "see ⟦redacted⟧");
       for (const [thread, handle] of [
         [second, jobHandle],
         [first, jobId],
@@ -427,6 +539,7 @@ it.effect("accepts a validation job handle only in the project that issued it", 
           success: true,
           output: {
             execution_state: "pending",
+            text: "see remote_observe_job",
             continuation: {
               follow_up_kind: "fallback_recovery",
               tool: "observe_jobs",
@@ -447,6 +560,7 @@ it.effect("accepts a validation job handle only in the project that issued it", 
       );
       return Response.json({ success: true, output: {} });
     },
+    { legacyPat: "remote_observe_job" },
   );
 });
 
@@ -561,6 +675,7 @@ it.effect("distinguishes malformed replies from safe request rejections", () =>
       assert.equal(denied.reason, "rejected");
       assert.include(denied.message, "Tool permission denied");
       assert.notInclude(denied.message, "agent:runner:second");
+      assert.notInclude(denied.message, "fixture-value");
       const unauthorized = yield* fail;
       assert.equal(unauthorized.reason, "response");
       assert.notInclude(unauthorized.message, "opaque fixture");
@@ -573,7 +688,7 @@ it.effect("distinguishes malformed replies from safe request rejections", () =>
         new Response("not JSON"),
         Response.json({ status: 400, error: "path is required" }, { status: 400 }),
         Response.json(
-          { status: 403, error: "Tool permission denied for agent:runner:second" },
+          { status: 403, error: "Tool permission denied for agent:runner:second:fixture-value" },
           { status: 403 },
         ),
         Response.json({ status: 401, error: "opaque fixture" }, { status: 401 }),
@@ -604,8 +719,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         );
       }),
       () => Promise.reject(new Error("Unexpected WebCodex request")),
-      undefined,
-      true,
+      { symlink: true },
     ),
 );
 
