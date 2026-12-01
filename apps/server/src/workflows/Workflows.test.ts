@@ -633,6 +633,8 @@ const fakeAgents = () => {
   }> = [];
   let threads = 0;
   let refusals = 0;
+  const webCodexBindings = new Map<string, string>();
+  const bindingReads: string[] = [];
   const unreadable = new Set<string>();
   const unanswered = new Set<string>();
   const unstartable = new Set<string>();
@@ -648,6 +650,14 @@ const fakeAgents = () => {
   };
   return {
     service: WorkflowAgents.of({
+      isWebCodexBound: (project) =>
+        Effect.gen(function* () {
+          if (yield* SqlClient.SafeIntegers) {
+            return yield* new WorkflowAgentError({ reason: "SafeIntegers leaked into a step" });
+          }
+          bindingReads.push(project);
+          return webCodexBindings.has(project);
+        }),
       start: (input) =>
         Effect.gen(function* () {
           // The engine's own setting for reading integers must not reach what a step calls.
@@ -696,6 +706,8 @@ const fakeAgents = () => {
           return ended ? ("ended" as const) : ("stopped" as const);
         }),
     }),
+    webCodexBindings,
+    bindingReads,
     interrupted,
     /** The next read of a turn with this key fails. */
     unreadableResult: (key: string) => {
@@ -1105,6 +1117,160 @@ const decodeVerification = Schema.decodeUnknownSync(
   }),
 );
 
+it.effect("personal development refuses a WebCodex binding before using the local checkout", () =>
+  Effect.gen(function* () {
+    const { boot, agents } = yield* harness();
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fixture = yield* fs.makeTempDirectoryScoped({ prefix: "t3-personal-development-" });
+    const project = yield* fs.realPath(fixture);
+    const local = path.join(project, "local");
+    const remote = path.join(project, "remote");
+    agents.webCodexBindings.set(local, remote);
+    for (const [cwd, content, exitCode] of [
+      [local, "clean\n", 0],
+      [remote, "trailing whitespace \n", 2],
+    ] as const) {
+      yield* fs.makeDirectory(cwd);
+      yield* fs.writeFileString(path.join(cwd, "implementation.txt"), content);
+      for (const [args, expected] of [
+        [["init", "--quiet"], 0],
+        [["add", "--intent-to-add", "implementation.txt"], 0],
+        [["diff", "--check"], exitCode],
+      ] as const) {
+        assert.equal(
+          Number(yield* spawner.exitCode(ChildProcess.make("git", args, { cwd }))),
+          expected,
+        );
+      }
+    }
+    const definitions = yield* loadDefinitions(
+      path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
+    );
+    const input = {
+      project: local,
+      requirement: "Fix the remote file",
+      lead: { instanceId: "lead", model: "model" },
+      reviewers: [{ instanceId: "reviewer", model: "model" }],
+      verification: "git-diff-check",
+      requirePlanApproval: false,
+    };
+    const pendingRuns = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          "personal-development",
+          { ...input, mode: "develop" },
+          { idempotencyKey: "remote-development" },
+        );
+        const ended = yield* Effect.raceFirst(
+          workflows.waitFor(runId, status("stopped", "paused", "completed")),
+          agents.started(runId, "review-1/0").pipe(Effect.as(undefined)),
+        );
+        assert.equal(ended?.status, "stopped");
+        assert.include(ended?.detail ?? "", "local verification cannot validate WebCodex changes");
+        const { steps } = yield* workflows.get(runId);
+        assert.deepStrictEqual(
+          steps.filter(({ name }) => name !== "onEnd").map(({ name, result }) => [name, result]),
+          [["check-workspace-binding", true]],
+        );
+        assert.deepStrictEqual(yield* workflows.stored("personal-development/workspace/"), []);
+
+        const review = yield* workflows.start(
+          "personal-development",
+          { ...input, mode: "review" },
+          { idempotencyKey: "remote-review" },
+        );
+        yield* agents.started(review.runId, "review-1/0");
+        yield* agents.end(review.runId, "review-1/0", { output: { summary: "Whitespace issue" } });
+        yield* agents.started(review.runId, "plan/0");
+        const plan = {
+          summary: "Fix remote file",
+          steps: "Edit file",
+          acceptance: "Diff is clean",
+        };
+        yield* agents.end(review.runId, "plan/0", { output: plan });
+        const reviewed = yield* workflows.waitFor(
+          review.runId,
+          status("completed", "paused", "stopped"),
+        );
+        assert.deepStrictEqual(
+          [reviewed.status, reviewed.result],
+          ["completed", { lead: input.lead, plan }],
+        );
+        const reviewSteps = (yield* workflows.get(review.runId)).steps;
+        assert.deepStrictEqual(reviewSteps.map(({ name }) => name).sort(), [
+          "onEnd",
+          "plan",
+          "review-1",
+        ]);
+
+        if ((yield* HostProcess.Platform) === "win32") return;
+        agents.webCodexBindings.delete(local);
+        const planDevelopment = Effect.fnUntraced(function* (requirePlanApproval: boolean) {
+          const { runId } = yield* workflows.start(
+            "personal-development",
+            { ...input, mode: "develop", requirePlanApproval },
+            { idempotencyKey: requirePlanApproval ? "before-claim" : "before-verification" },
+          );
+          yield* agents.started(runId, "review-1/0");
+          yield* agents.end(runId, "review-1/0", { output: { summary: "Local checkout" } });
+          yield* agents.started(runId, "plan/0");
+          yield* agents.end(runId, "plan/0", { output: plan });
+          return runId;
+        });
+        const awaitingApproval = yield* planDevelopment(true);
+        yield* workflows.waitFor(awaitingApproval, (run) => run.detail === "approve-plan");
+        const implementing = yield* planDevelopment(false);
+        yield* agents.started(implementing, "implement/0");
+        return { awaitingApproval, implementing };
+      }),
+      definitions,
+    );
+    if (pendingRuns === undefined) return;
+    const { awaitingApproval, implementing } = pendingRuns;
+    agents.webCodexBindings.set(local, remote);
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.answer(awaitingApproval, "approve-plan", { choice: "proceed" });
+        const ended = yield* Effect.raceFirst(
+          workflows.waitFor(awaitingApproval, status("stopped", "paused", "completed")),
+          agents.started(awaitingApproval, "implement/0").pipe(Effect.as(undefined)),
+        );
+        assert.equal(ended?.status, "stopped");
+        assert.include(ended?.detail ?? "", "local verification cannot validate WebCodex changes");
+        const { steps } = yield* workflows.get(awaitingApproval);
+        assert.strictEqual(
+          steps.find(({ name }) => name === "check-workspace-binding")?.result,
+          false,
+        );
+        assert.strictEqual(steps.find(({ name }) => name === "claim-workspace")?.result, "remote");
+
+        yield* agents.end(implementing, "implement/0", {
+          output: { summary: "Implemented", verification: "Ready to verify" },
+        });
+        const afterImplementation = yield* Effect.raceFirst(
+          workflows.waitFor(implementing, status("stopped", "paused", "completed")),
+          agents.started(implementing, "audit-1/0").pipe(Effect.as(undefined)),
+        );
+        assert.equal(afterImplementation?.status, "stopped");
+        assert.include(
+          afterImplementation?.detail ?? "",
+          "local verification cannot validate WebCodex changes",
+        );
+        const verification = (yield* workflows.get(implementing)).steps.find(
+          ({ name }) => name === "verify-1",
+        );
+        assert.deepStrictEqual([verification?.status, verification?.result], ["completed", null]);
+        assert.deepStrictEqual(yield* workflows.stored("personal-development/workspace/"), []);
+      }),
+      definitions,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect("personal development hands off quota-limited work and rechecks after a revision", () =>
   Effect.gen(function* () {
     const { boot, agents } = yield* harness();
@@ -1402,6 +1568,7 @@ it.effect(
       yield* boot(
         Effect.gen(function* () {
           const workflows = yield* Workflows.Workflows;
+          assert.deepStrictEqual(agents.bindingReads, [project]);
           yield* workflows.answer(runId, "approve-plan", { choice: "proceed" });
           assert.deepStrictEqual((yield* agents.started(runId, "implement/0")).model, strong);
           assert.deepStrictEqual(reads, [
@@ -1417,6 +1584,7 @@ it.effect(
             model("second-audit"),
           );
           const { steps } = yield* workflows.get(runId);
+          assert.deepStrictEqual(agents.bindingReads, [project, project, project]);
           const verification = decodeVerification(
             steps.find(({ name }) => name === "verify-1")?.result,
           );

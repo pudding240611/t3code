@@ -31,6 +31,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
   isProjectPath,
@@ -80,6 +81,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const projects = yield* ProjectService.ProjectService;
+  const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
   const digest = yield* Digest.Digest;
@@ -170,11 +172,27 @@ const make = Effect.gen(function* () {
     return found.value.id;
   });
 
+  const isBound = (projectId: ProjectId) =>
+    remoteWorkspace.targetForProject(projectId) !== undefined;
+  const remoteWorkspaceUnsupported = new WorkflowAgentError({
+    reason:
+      "This agent step requires a local workspace. Use a WebCodex thread for remote changes and checks.",
+  });
   const agents = WorkflowAgents.of({
+    isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(function* (project) {
+      return isBound(yield* projectIdOf(project));
+    }),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
       const environment = elsewhere(input.environment);
-      if (environment !== undefined) return yield* linked.start(input, environment, id, here);
+      if (environment !== undefined) {
+        if (input.localWorkspaceOnly) {
+          return yield* new WorkflowAgentError({
+            reason: "This agent step must run on this server.",
+          });
+        }
+        return yield* linked.start(input, environment, id, here);
+      }
       const commandId = CommandId.make(id);
       const messageId = MessageId.make(id);
       const outputSchema =
@@ -190,6 +208,9 @@ const make = Effect.gen(function* () {
           return yield* new WorkflowAgentError({
             reason: `Thread ${input.thread} no longer exists, so it cannot be continued.`,
           });
+        }
+        if (input.localWorkspaceOnly && isBound(shell.projectId)) {
+          return yield* remoteWorkspaceUnsupported;
         }
         const sent = yield* threads
           .sendToThread({
@@ -215,6 +236,7 @@ const make = Effect.gen(function* () {
         });
       }
       const projectId = yield* projectIdOf(input.project);
+      if (input.localWorkspaceOnly && isBound(projectId)) return yield* remoteWorkspaceUnsupported;
       const defaults = yield* projectDefaults(projectId);
       const modelSelection: ModelSelection | undefined =
         input.model === undefined
@@ -365,6 +387,7 @@ const make = Effect.gen(function* () {
   });
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
+    isWebCodexBound: agents.isWebCodexBound,
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));
     }),

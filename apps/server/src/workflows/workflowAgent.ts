@@ -47,6 +47,8 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   readonly model?: AgentModel;
   readonly project?: string;
   readonly environment?: string;
+  /** Only run in a project on this server that has no WebCodex binding. */
+  readonly localWorkspaceOnly?: boolean;
   readonly thread?: AgentThread;
   /**
    * The issue this job is about. Its thread shows the issue, and the issue's page lists the
@@ -87,6 +89,7 @@ const AGENT_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "localWorkspaceOnly",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -252,6 +255,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         outputSchema,
         model: options.model,
         project: options.project,
+        localWorkspaceOnly: options.localWorkspaceOnly,
         environment: thread === undefined ? options.environment : thread.environment,
         thread: thread?.threadId,
         issue: options.issue,

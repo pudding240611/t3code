@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeTimers from "node:timers";
 
-const { workflow, agent, ask, quota, step, stop, store, title } = T3;
+const { workflow, agent, ask, project, quota, step, stop, store, title } = T3;
 
 // Agent output schemas reject JSON Schema patterns, so this cannot check for trimmed text.
 const Text = Schema.NonEmptyString.check(Schema.isMaxLength(12_000));
@@ -82,6 +82,8 @@ const chooseModel = Effect.fn("personal-development.chooseModel")(function* (
 
 const writingRun = (project: string) =>
   store.entry(`personal-development/workspace/${NodePath.resolve(project)}`, Schema.String);
+const remoteWorkspaceUnsupported =
+  "Development stopped because local verification cannot validate WebCodex changes. Use review mode for a plan, then make and verify changes in a WebCodex thread.";
 
 const logTail = async (logPath: string) => {
   await using file = await NodeFSP.open(logPath, "r");
@@ -179,7 +181,7 @@ const verify = Effect.fn("personal-development.verify")(function* (
 export default workflow(
   "personal-development",
   {
-    version: 1,
+    version: 2,
     payload: Schema.Union([
       Schema.Struct({
         ...InputFields,
@@ -219,6 +221,12 @@ export default workflow(
       if (!NodePath.isAbsolute(input.project)) {
         return yield* stop("Development requires a registered absolute project path.");
       }
+      const bound = yield* step(
+        "check-workspace-binding",
+        { returns: Schema.Boolean },
+        project.isWebCodexBound(input.project),
+      );
+      if (bound) return yield* stop(remoteWorkspaceUnsupported);
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Installed workflow files can only import Node built-ins for host information.
       if (NodeOS.platform() === "win32") {
         return yield* stop("Development verification requires a server with POSIX process groups.");
@@ -234,9 +242,13 @@ export default workflow(
     }
 
     yield* title(input.requirement);
-    const local = { project: input.project, workspace: { type: "root" } } as const;
+    const target = {
+      project: input.project,
+      workspace: { type: "root" },
+      ...(input.mode === "develop" ? { localWorkspaceOnly: true } : {}),
+    } as const;
     const review = {
-      ...local,
+      ...target,
       runtimeMode: input.reviewMode ?? "approval-required",
       timeout: "30 minutes",
     } as const;
@@ -353,16 +365,19 @@ export default workflow(
       );
     }
 
-    const mayWrite = yield* step(
+    const claim = yield* step(
       "claim-workspace",
-      { returns: Schema.Boolean },
+      { returns: Schema.Literals(["remote", "claimed", "busy"]) },
       Effect.gen(function* () {
+        // Approval can span a server restart with a different binding.
+        if (yield* project.isWebCodexBound(input.project)) return "remote" as const;
         const lease = writingRun(input.project);
         const owner = yield* lease.update((current) => Option.getOrElse(current, () => run.id));
-        return Option.contains(owner, run.id);
+        return Option.contains(owner, run.id) ? ("claimed" as const) : ("busy" as const);
       }),
     );
-    if (!mayWrite)
+    if (claim === "remote") return yield* stop(remoteWorkspaceUnsupported);
+    if (claim === "busy")
       return yield* stop(
         "Another development run owns this workspace. Finish or cancel it before starting again.",
       );
@@ -386,7 +401,7 @@ export default workflow(
           );
     let implementer = primary;
     const buildOptions = {
-      ...local,
+      ...target,
       model: implementer,
       runtimeMode: input.implementationMode ?? "approval-required",
       brief: buildBrief,
@@ -434,9 +449,13 @@ export default workflow(
     for (let pass = 1; pass <= 2; pass++) {
       const verification = yield* step(
         `verify-${pass}`,
-        { returns: Verification },
-        verify(input.project, tempRoot, input.verification),
+        { returns: Schema.NullOr(Verification) },
+        Effect.gen(function* () {
+          if (yield* project.isWebCodexBound(input.project)) return null;
+          return yield* verify(input.project, tempRoot, input.verification);
+        }),
       );
+      if (verification === null) return yield* stop(remoteWorkspaceUnsupported);
       if (auditor === undefined) {
         if (auditorCandidates === undefined) {
           return yield* stop("Choose a separate auditor instance.");
@@ -473,6 +492,7 @@ export default workflow(
         );
       built = yield* agent("revise", {
         thread: built.thread,
+        localWorkspaceOnly: true,
         brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification })}`,
         returns: Implementation,
         timeout: "2 hours",

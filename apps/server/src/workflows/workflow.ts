@@ -30,7 +30,7 @@ import {
   type Trigger,
   type WebhookTrigger,
 } from "./triggers.ts";
-import type { WorkflowAgents } from "./WorkflowAgents.ts";
+import { WorkflowAgents } from "./WorkflowAgents.ts";
 import {
   type SubjectInput,
   subjectReference,
@@ -1092,6 +1092,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
       const store = yield* WorkflowStore.WorkflowStore;
       const keyValues = yield* KeyValues;
       const link = yield* EngineLink;
+      const agents = yield* WorkflowAgents;
       const forge = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
       const quota = Option.getOrElse(
         yield* Effect.serviceOption(WorkflowQuota.WorkflowQuota),
@@ -1169,7 +1170,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
             workflow: definition.name,
             store,
             names: new Set(),
-            forStep: (name) => forStep(store, keyValues, link, forge, quota, runId, name),
+            forStep: (name) => forStep(store, keyValues, link, forge, quota, agents, runId, name),
             inFlight: link.inFlight,
             watchTurn: Effect.fn("RunContext.watchTurn")(function* (wait: string) {
               if (link.current !== undefined) yield* link.current.watchTurn(runId, wait);
