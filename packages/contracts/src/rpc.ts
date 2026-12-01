@@ -230,6 +230,14 @@ import {
 } from "./guestShare.ts";
 import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
 import {
+  RemoteWorkspaceConfigureInput,
+  RemoteWorkspaceListProjectJobsInput,
+  RemoteWorkspaceProjectJobs,
+  RemoteWorkspaceRpcError,
+  RemoteWorkspaceSetProjectBindingInput,
+  RemoteWorkspaceStatus,
+} from "./remoteWorkspace.ts";
+import {
   PullRequestActionInput,
   PullRequestActivity,
   PullRequestChangeBreakdown,
@@ -720,6 +728,10 @@ export const WS_METHODS = {
   issueTrackersList: "issueTrackers.list",
   issueTrackersConnect: "issueTrackers.connect",
   issueTrackersBindProject: "issueTrackers.bindProject",
+  remoteWorkspaceGetStatus: "remoteWorkspace.getStatus",
+  remoteWorkspaceConfigure: "remoteWorkspace.configure",
+  remoteWorkspaceSetProjectBinding: "remoteWorkspace.setProjectBinding",
+  remoteWorkspaceListProjectJobs: "remoteWorkspace.listProjectJobs",
 
   sourceControlLookupRepository: "sourceControl.lookupRepository",
   sourceControlCloneRepository: "sourceControl.cloneRepository",
@@ -1552,6 +1564,35 @@ const WsIssueTrackersBindProjectRpc = Rpc.make(WS_METHODS.issueTrackersBindProje
   payload: IssueTrackerBindProjectInput,
   success: Schema.Void,
   error: IssueTrackerRpcError,
+});
+
+const RemoteWorkspaceError = Schema.Union([RemoteWorkspaceRpcError, EnvironmentAuthorizationError]);
+
+const WsRemoteWorkspaceGetStatusRpc = Rpc.make(WS_METHODS.remoteWorkspaceGetStatus, {
+  payload: Schema.Struct({}),
+  success: RemoteWorkspaceStatus,
+  error: RemoteWorkspaceError,
+});
+
+const WsRemoteWorkspaceConfigureRpc = Rpc.make(WS_METHODS.remoteWorkspaceConfigure, {
+  payload: RemoteWorkspaceConfigureInput,
+  success: RemoteWorkspaceStatus,
+  error: RemoteWorkspaceError,
+});
+
+const WsRemoteWorkspaceSetProjectBindingRpc = Rpc.make(
+  WS_METHODS.remoteWorkspaceSetProjectBinding,
+  {
+    payload: RemoteWorkspaceSetProjectBindingInput,
+    success: RemoteWorkspaceStatus,
+    error: RemoteWorkspaceError,
+  },
+);
+
+const WsRemoteWorkspaceListProjectJobsRpc = Rpc.make(WS_METHODS.remoteWorkspaceListProjectJobs, {
+  payload: RemoteWorkspaceListProjectJobsInput,
+  success: RemoteWorkspaceProjectJobs,
+  error: RemoteWorkspaceError,
 });
 
 const WsSourceControlLookupRepositoryRpc = Rpc.make(WS_METHODS.sourceControlLookupRepository, {
@@ -2511,6 +2552,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersListRpc,
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
+  WsRemoteWorkspaceGetStatusRpc,
+  WsRemoteWorkspaceConfigureRpc,
+  WsRemoteWorkspaceSetProjectBindingRpc,
+  WsRemoteWorkspaceListProjectJobsRpc,
   WsGuestShareCreateRpc,
   WsServerProbeRpc,
   WsServerGetConfigRpc,

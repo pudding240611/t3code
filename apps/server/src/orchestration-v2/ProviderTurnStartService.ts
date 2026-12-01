@@ -1084,8 +1084,9 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const remoteTarget = Option.getOrUndefined(remoteWorkspace)?.targetForProject(
-        projection.thread.projectId,
+      const remoteTarget = yield* (
+        Option.getOrUndefined(remoteWorkspace)?.targetForProject(projection.thread.projectId) ??
+        Effect.undefined
       );
       const resolvedRuntimePolicy =
         remoteTarget === undefined

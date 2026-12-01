@@ -360,14 +360,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             Effect.orElseSucceed(() => undefined),
           ),
   });
-  const remoteWorkspaceOfThread = yield* Cache.make({
-    capacity: 1_000,
-    timeToLive: Duration.minutes(1),
-    lookup: (threadId: ThreadId) =>
-      Option.isSome(remoteWorkspace)
-        ? remoteWorkspace.value.isThreadBound(threadId)
-        : Effect.succeed(false),
-  });
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -408,7 +400,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     const bound =
       limited.thread !== undefined && Option.isSome(remoteWorkspace)
-        ? yield* Cache.get(remoteWorkspaceOfThread, limited.thread.threadId)
+        ? yield* remoteWorkspace.value.isThreadBound(limited.thread.threadId)
         : false;
     return {
       ...limited,

@@ -22,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -331,6 +332,7 @@ const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
     return yield* Effect.promise(() => response.json()).pipe(Effect.flatMap(decodeMcpResponse));
   });
   return {
+    workspace: Context.get(workspace, RemoteWorkspace.RemoteWorkspace),
     list: (threadId: ThreadId) => request(threadId, "tools/list", {}),
     call: (threadId: ThreadId, name: string, args: object) =>
       request(threadId, "tools/call", { name, arguments: args }),
@@ -482,12 +484,31 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     );
 
     yield* writeBindings(runner.origin, { [second]: "agent:runner:second" });
-    const restarted = yield* startMcp();
-    expect((yield* restarted.list(first)).result?.tools).toEqual([]);
-    expect((yield* restarted.list(second)).result?.tools).toHaveLength(8);
-    const denied = yield* restarted.call(first, "remote_read_files", { items });
+    expect((yield* mcp.list(first)).result?.tools).toEqual([]);
+    expect((yield* mcp.list(second)).result?.tools).toHaveLength(8);
+    const denied = yield* mcp.call(first, "remote_read_files", { items });
     expect(denied.error?.message).toMatch(/not found|unavailable/i);
     expect(runner.requests).toHaveLength(0);
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.effect("rediscovers WebCodex tools immediately after binding changes and revocation", () =>
+  Effect.gen(function* () {
+    const { fs, patPath, writeBindings } = yield* files;
+    yield* fs.writeFileString(patPath, pat, { mode: 0o600 });
+    yield* writeBindings("https://webcodex.invalid", {});
+    yield* seedThread(first);
+    const mcp = yield* startMcp();
+    const projectId = ProjectId.make(first);
+    expect((yield* mcp.list(first)).result?.tools).toEqual([]);
+    yield* mcp.workspace.setProjectBinding({ projectId, target: project });
+    expect((yield* mcp.list(first)).result?.tools).toHaveLength(8);
+    yield* mcp.workspace.setProjectBinding({ projectId, target: null });
+    expect((yield* mcp.list(first)).result?.tools).toEqual([]);
+    yield* mcp.workspace.setProjectBinding({ projectId, target: project });
+    expect((yield* mcp.list(first)).result?.tools).toHaveLength(8);
+    yield* mcp.workspace.configure({ action: "revoke" });
+    expect((yield* mcp.list(first)).result?.tools).toEqual([]);
   }).pipe(Effect.provide(fixtureLayer)),
 );
 

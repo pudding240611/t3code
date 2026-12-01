@@ -83,7 +83,7 @@ In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `ur
 }
 ```
 
-Restart the T3 server after adding, replacing, or removing a binding. Start or continue a conversation in the project to give the agent the current workspace instructions, including any change to the target or server or a return to the local workspace. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
+Binding changes take effect while the server is running. Start or continue a conversation in the project to give the agent the current workspace instructions, including any change to the target or server or a return to the local workspace. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
 
 The provider needs access to T3 Code's built-in MCP server to discover and use the remote file and check tools.
 

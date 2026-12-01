@@ -173,14 +173,14 @@ const make = Effect.gen(function* () {
   });
 
   const isBound = (projectId: ProjectId) =>
-    remoteWorkspace.targetForProject(projectId) !== undefined;
+    remoteWorkspace.targetForProject(projectId).pipe(Effect.map((target) => target !== undefined));
   const remoteWorkspaceUnsupported = new WorkflowAgentError({
     reason:
       "This agent step requires a local workspace. Use a WebCodex thread for remote changes and checks.",
   });
   const agents = WorkflowAgents.of({
     isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(function* (project) {
-      return isBound(yield* projectIdOf(project));
+      return yield* isBound(yield* projectIdOf(project));
     }),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
@@ -209,7 +209,7 @@ const make = Effect.gen(function* () {
             reason: `Thread ${input.thread} no longer exists, so it cannot be continued.`,
           });
         }
-        if (input.localWorkspaceOnly && isBound(shell.projectId)) {
+        if (input.localWorkspaceOnly && (yield* isBound(shell.projectId))) {
           return yield* remoteWorkspaceUnsupported;
         }
         const sent = yield* threads
@@ -236,7 +236,8 @@ const make = Effect.gen(function* () {
         });
       }
       const projectId = yield* projectIdOf(input.project);
-      if (input.localWorkspaceOnly && isBound(projectId)) return yield* remoteWorkspaceUnsupported;
+      if (input.localWorkspaceOnly && (yield* isBound(projectId)))
+        return yield* remoteWorkspaceUnsupported;
       const defaults = yield* projectDefaults(projectId);
       const modelSelection: ModelSelection | undefined =
         input.model === undefined
