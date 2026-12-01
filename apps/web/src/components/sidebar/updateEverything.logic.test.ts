@@ -62,6 +62,36 @@ function withoutDesktopControl(base: UpdateEverythingMachine): UpdateEverythingM
 }
 
 describe("collectServerUpdateTargets", () => {
+  it("offers the published fork build to fork services even when the web client matches the server", () => {
+    const managed = machine("managed", "0.1.13-fork.5", "boot-service");
+    const { targets } = collectServerUpdateTargets(
+      [
+        machine("fork", "0.1.13-fork.5", "boot-service"),
+        machine("fork-current", "0.1.13-fork.6", "boot-service"),
+        machine("legacy-fork", "0.1.13-fork.gaa51d34f", "boot-service"),
+        machine("desktop", "0.1.13-fork.5", "desktop-managed"),
+        machine("upstream", "0.1.13", "boot-service"),
+        {
+          ...managed,
+          serverConfig: {
+            ...managed.serverConfig!,
+            managedPolicy: {
+              organization: "Example Corp",
+              lockedSettings: [],
+              limits: { updates: { mode: "auto" } },
+            },
+          },
+        },
+      ],
+      "0.1.13-fork.5",
+      undefined,
+      "0.1.13-fork.6",
+    );
+    expect(targets.map(({ serverLabel, targetVersion }) => [serverLabel, targetVersion])).toEqual([
+      ["fork", "0.1.13-fork.6"],
+    ]);
+  });
+
   it("updates remote servers that can move to the target and names every skipped one", () => {
     const { targets, skipped } = collectServerUpdateTargets(
       [

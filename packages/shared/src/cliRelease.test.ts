@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cliArchiveTarCommand, newestCliReleaseVersion, parseChecksums } from "./cliRelease.ts";
+import {
+  cliArchiveTarCommand,
+  cliReleaseChannelOf,
+  newestCliReleaseVersion,
+  parseChecksums,
+} from "./cliRelease.ts";
 
 describe("cliRelease", () => {
   it("parses sha256sum output including binary-mode markers", () => {
@@ -27,16 +32,21 @@ describe("cliRelease", () => {
 
   it("picks the newest non-draft release on the requested channel", () => {
     const releases = [
+      { tag_name: "nas-dev-10" },
       { tag_name: "v1.2.4-preview.20260912.9", draft: true },
       { tag_name: "v1.2.4-preview.20260912.8" },
       { tag_name: "v1.2.4-nightly.20260912.7" },
       { tag_name: "desktop-preview" },
       { tag_name: "v1.2.3" },
+      { tag_name: "v1.2.4-fork.5" },
+      { tag_name: "v1.2.4-fork.10" },
+      { tag_name: "v1.2.4-fork.11", draft: true },
       { tag_name: "v1.2.3-nightly.20260911.2" },
     ];
     expect(newestCliReleaseVersion(releases, "preview")).toBe("1.2.4-preview.20260912.8");
     expect(newestCliReleaseVersion(releases, "nightly")).toBe("1.2.4-nightly.20260912.7");
-    expect(newestCliReleaseVersion(releases, "stable")).toBe("1.2.3");
+    expect(cliReleaseChannelOf("1.2.4-fork.10")).toBe("stable");
+    expect(newestCliReleaseVersion(releases, "stable")).toBe("1.2.4-fork.10");
     expect(newestCliReleaseVersion([{ tag_name: "v1.2.3" }], "preview")).toBeUndefined();
   });
 });

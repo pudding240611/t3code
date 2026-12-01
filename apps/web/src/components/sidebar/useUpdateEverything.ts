@@ -2,6 +2,10 @@ import { msg, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText } from "@t3tools/client-runtime/connection";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
+import { fetchCliReleaseVersion } from "@t3tools/shared/cliRelease";
+import * as Effect from "effect/Effect";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { Atom } from "effect/reactivity";
 
 import { APP_VERSION } from "~/branding";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
@@ -23,6 +27,7 @@ import {
   collectUpdateEverythingResult,
   describeUpdateEverything,
   runUpdateEverything,
+  usesPublicForkReleases,
   type UpdateRunMachine,
 } from "./updateEverything.logic";
 import {
@@ -36,6 +41,16 @@ import {
 } from "./updateEverythingRun";
 
 const UPDATE_RESTART_DELAY_MS = 5_000;
+
+const forkReleaseAtom = Atom.family((enabled: boolean) =>
+  Atom.make(
+    enabled
+      ? Effect.promise((signal) =>
+          fetchCliReleaseVersion("stable", signal, fetch).catch(() => undefined),
+        )
+      : Effect.undefined,
+  ).pipe(Atom.setIdleTTL(60_000), Atom.withLabel("fork-release")),
+);
 
 /** Servers this desktop app runs; they update with it. */
 export function isHostedByThisApp(
@@ -72,9 +87,21 @@ export function useUpdateEverything(
     canMaintain: canUpdateServer(sessionStates[index]!),
     updateState: updateStates[index]!,
   }));
+  const checkForkRelease =
+    channelSwitch === undefined &&
+    machines.some(
+      ({ connected, canMaintain, serverConfig }) =>
+        connected && canMaintain && usesPublicForkReleases(serverConfig),
+    );
+  const forkRelease = useAtomValue(forkReleaseAtom(checkForkRelease));
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(machines, targetVersion, resolve);
+    : collectServerUpdateTargets(
+        machines,
+        targetVersion,
+        resolve,
+        AsyncResult.getOrElse(forkRelease, () => undefined),
+      );
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
   const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);

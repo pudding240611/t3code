@@ -13007,17 +13007,5 @@
   "5f5e96bf212cd984": "생성 시간",
   "8376206f8e457266": "시작 시간",
   "a2046b509d219cc3": "종료 시간",
-  "c6904e8e00267157": "WebCodex가 일부 작업만 반환했습니다.",
-  "d831ce734e25390c": "Server update available",
-  "727b75d8af43649e": "Update this server from {current} to {version}? Installing will restart the server and interrupt active agents.",
-  "03b25d0c992763f6": "Install update",
-  "93fb347e0b7ca48c": "Update to {version} failed.",
-  "d832eaaee9d37393": "Installing {version}…",
-  "ec3471165ca38ed1": "Installation requested for {version}.",
-  "45bbc625e4e38e8b": "Version {version} is available. Installing will restart this server.",
-  "b2de6d8b78126858": "This server is up to date.",
-  "e22770ce28512784": "Server updates",
-  "2aed913af6d32749": "Install server updates automatically",
-  "fd75c81b60fb52c4": "When enabled, this server installs new builds when agents are idle, even if your browser is closed. When disabled, you’ll be asked before installing.",
-  "c4cc07230d9e0a7d": "Installed version: {version}"
+  "c6904e8e00267157": "WebCodex가 일부 작업만 반환했습니다."
 }

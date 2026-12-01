@@ -150,23 +150,6 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
-  it.effect("persists fork update choices at the top level for the host updater", () =>
-    Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const config = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      yield* service.updateSettings({ forkAutomaticUpdates: true, forkRequestedBuildId: 123 });
-      yield* service.updateSettings({ responseStreamingMode: "turn" });
-      const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath));
-      assert.equal(persisted.forkAutomaticUpdates, true);
-      assert.equal(persisted.forkRequestedBuildId, 123);
-      yield* service.updateSettings({ forkAutomaticUpdates: false, forkRequestedBuildId: 0 });
-      const cleared = JSON.parse(yield* fs.readFileString(config.settingsPath));
-      assert.notProperty(cleared, "forkAutomaticUpdates");
-      assert.notProperty(cleared, "forkRequestedBuildId");
-    }).pipe(Effect.provide(layerServerSettings())),
-  );
-
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -259,6 +242,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         `{
           "responseStreamingMode": "token",
           "enableAgentBrowserAccess": false,
+          "forkAutomaticUpdates": true,
+          "forkRequestedBuildId": 123,
           "projectSettingsOverrides": {
             "legacy": { "responseStreamingMode": "token", "defaultAutoPull": true },
             "buffered": { "responseStreamingMode": "turn" },
@@ -277,9 +262,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       });
 
       yield* service.updateSettings({ responseStreamingMode: "turn" });
-      const persisted = yield* decodeServerSettingsJson(
-        yield* fs.readFileString(config.settingsPath),
-      );
+      const raw = yield* fs.readFileString(config.settingsPath);
+      assert.notProperty(JSON.parse(raw), "forkAutomaticUpdates");
+      assert.notProperty(JSON.parse(raw), "forkRequestedBuildId");
+      const persisted = yield* decodeServerSettingsJson(raw);
       assert.equal(persisted.responseStreamingMode, "turn");
       assert.deepEqual(persisted.projectSettingsOverrides, settings.projectSettingsOverrides);
     }).pipe(Effect.provide(layerServerSettings())),

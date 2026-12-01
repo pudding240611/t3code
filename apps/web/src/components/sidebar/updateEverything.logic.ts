@@ -10,7 +10,7 @@ import {
   type ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
 import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
@@ -78,22 +78,39 @@ export interface SkippedMachine {
 // fds) cannot be updated from here, and their desktop app is not necessarily the stale part.
 const UPDATE_ON_THAT_MACHINE = msg("update T3 Code on that machine");
 
+export function usesPublicForkReleases(config: UpdateEverythingMachine["serverConfig"]): boolean {
+  return (
+    config?.environment.capabilities.serverSelfUpdate === "boot-service" &&
+    parseSemver(config.environment.serverVersion)?.prerelease[0] === "fork" &&
+    config.managedPolicy?.limits?.updates === undefined
+  );
+}
+
 /** Skip current and app-hosted servers; the latter update with the app and would relaunch mid-run.
  * Desktop-managed servers use their own feed. Each server's updater checks that it can install the
  * release before it restarts, so no registry precheck runs here. */
 export function collectServerUpdateTargets(
   machines: ReadonlyArray<UpdateEverythingMachine>,
-  targetVersion: string,
+  appTargetVersion: string,
   resolve: MessageResolver = m,
+  forkTargetVersion?: string,
 ): {
   readonly targets: ServerUpdateTarget[];
   readonly skipped: SkippedMachine[];
 } {
   const targets: ServerUpdateTarget[] = [];
   const skipped: SkippedMachine[] = [];
+  const publishedForkVersion =
+    forkTargetVersion !== undefined && parseSemver(forkTargetVersion)?.prerelease[0] === "fork"
+      ? forkTargetVersion
+      : undefined;
   for (const machine of machines) {
     const config = machine.serverConfig;
     if (machine.hostedByThisApp) continue;
+    const targetVersion =
+      publishedForkVersion !== undefined && usesPublicForkReleases(config)
+        ? publishedForkVersion
+        : appTargetVersion;
     if (
       config !== null &&
       resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null

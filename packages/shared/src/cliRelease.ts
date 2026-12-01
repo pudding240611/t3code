@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { compareSemverVersions } from "./semver.ts";
 
-const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
+const CLI_RELEASE_REPOSITORY = "pudding240611/t3code";
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
@@ -136,6 +136,10 @@ export function cliReleaseIndexPageUrl(page: number): string {
   return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=100&page=${page}`;
 }
 
+export const CliReleaseIndex = Schema.Array(
+  Schema.Struct({ tag_name: Schema.String, draft: Schema.optionalKey(Schema.Boolean) }),
+);
+
 /** Draft assets are not downloadable. */
 export function newestCliReleaseVersion(
   releases: ReadonlyArray<{
@@ -144,11 +148,43 @@ export function newestCliReleaseVersion(
   }>,
   channel: CliReleaseChannel,
 ): string | undefined {
+  let newest: string | undefined;
   for (const release of releases) {
     if (release.draft) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
     if (version === undefined) continue;
-    if (cliReleaseChannelOf(version) === channel) return version;
+    if (
+      cliReleaseChannelOf(version) === channel &&
+      (newest === undefined || compareSemverVersions(version, newest) > 0)
+    ) {
+      newest = version;
+    }
+  }
+  return newest;
+}
+
+const decodeCliReleaseIndex = Schema.decodeUnknownSync(CliReleaseIndex);
+
+export class CliReleaseIndexHttpError extends Schema.TaggedError<CliReleaseIndexHttpError>()(
+  "CliReleaseIndexHttpError",
+  { status: Schema.Number },
+) {}
+
+export async function fetchCliReleaseVersion(
+  channel: CliReleaseChannel,
+  signal: AbortSignal,
+  request: typeof fetch,
+) {
+  for (let page = 1; page <= 10; page++) {
+    const response = await request(cliReleaseIndexPageUrl(page), {
+      signal,
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!response.ok) throw new CliReleaseIndexHttpError({ status: response.status });
+    const releases = decodeCliReleaseIndex(await response.json());
+    const version = newestCliReleaseVersion(releases, channel);
+    if (version !== undefined) return version;
+    if (releases.length < 100) break;
   }
   return undefined;
 }

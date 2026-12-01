@@ -17,7 +17,6 @@ import {
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
-  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -43,36 +42,6 @@ const decodeClientServerSettingsPatch = Schema.decodeUnknownSync(ClientServerSet
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
-
-describe("fork updates", () => {
-  it("asks before installing by default and accepts only a specific nonnegative build ID", () => {
-    expect(decodeServerSettings({})).toMatchObject({
-      forkAutomaticUpdates: false,
-      forkRequestedBuildId: 0,
-    });
-    for (const id of [-1, 1.5, "latest"]) {
-      expect(() => decodeClientServerSettingsPatch({ forkRequestedBuildId: id })).toThrow();
-    }
-    const request = { forkRequestedBuildId: 123 };
-    expect(decodeClientServerSettingsPatch(request)).toEqual(request);
-    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).not.toContain("forkAutomaticUpdates");
-    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).not.toContain("forkRequestedBuildId");
-  });
-
-  it("requires settings and maintenance authority for both enabling and clearing requests", () => {
-    for (const patch of [
-      { forkAutomaticUpdates: true },
-      { forkAutomaticUpdates: false },
-      { forkRequestedBuildId: 123 },
-      { forkRequestedBuildId: 0 },
-    ]) {
-      expect(requiredScopesForServerSettingsPatch(patch)).toEqual([
-        "settings:write",
-        "environment:maintain",
-      ]);
-    }
-  });
-});
 
 it("drops theme defaults from a client's settings patch", () => {
   expect(

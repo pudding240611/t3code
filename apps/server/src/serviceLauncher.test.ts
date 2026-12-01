@@ -92,7 +92,15 @@ const writeSparseFile = (filePath: string, size: number) =>
   });
 
 it("accepts only exact semantic versions", () => {
-  for (const version of ["0.0.0", "1.2.3", "1.2.3-alpha.1", "1.2.3-0", "1.2.3+001"]) {
+  for (const version of [
+    "0.0.0",
+    "1.2.3",
+    "1.2.3-alpha.1",
+    "1.2.3-0",
+    "1.2.3+001",
+    "0.1.13-fork.6",
+    "0.1.13-fork.gaa51d34f",
+  ]) {
     assert.isTrue(isExactServiceVersion(version), version);
   }
   for (const version of ["latest", "01.2.3", "1.2.3-01", "1.2.3-alpha..1", "1.2.3+."]) {
@@ -108,6 +116,9 @@ it("orders exact semantic versions without treating build metadata as precedence
   assert.equal(compareExactServiceVersions("2.0.0-alpha-beta", "2.0.0-alpha-alpha"), 1);
   assert.equal(compareExactServiceVersions("2.0.0", "2.0.0-rc.1"), 1);
   assert.equal(compareExactServiceVersions("2.0.0+one", "2.0.0+two"), 0);
+  assert.equal(compareExactServiceVersions("0.1.13-fork.6", "0.1.13-fork.5"), 1);
+  assert.equal(compareExactServiceVersions("0.1.13-fork.6", "0.1.13-fork.gaa51d34f"), -1);
+  assert.equal(compareExactServiceVersions("0.1.14-fork.6", "0.1.13-fork.gaa51d34f"), 1);
 });
 
 it("rejects contradictory service state", () => {

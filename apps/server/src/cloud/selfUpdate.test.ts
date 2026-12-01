@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -31,6 +32,7 @@ interface HarnessOptions {
   readonly preflightDuration?: Duration.Input;
   readonly preflightStarted?: Deferred.Deferred<void>;
   readonly beforeDownload?: Effect.Effect<void>;
+  readonly targetVersion?: string;
   readonly httpClient?: HttpClient.HttpClient;
   readonly requestUpdate?: ServiceLauncherClient.ServiceLauncherClient["Service"]["requestUpdate"];
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
@@ -38,7 +40,12 @@ interface HarnessOptions {
 }
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
-const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Effect.Effect<void>) =>
+const releaseHttpClient = (
+  order: string[],
+  urls: string[],
+  beforeDownload?: Effect.Effect<void>,
+  version = "1.1.0",
+) =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
       urls.push(request.url);
@@ -49,7 +56,7 @@ const releaseHttpClient = (order: string[], urls: string[], beforeDownload?: Eff
         ).join("");
         return HttpClientResponse.fromWeb(
           request,
-          new Response(`${hex}  t3-1.1.0-linux-x64.tar.gz\n`),
+          new Response(`${hex}  t3-${version}-linux-x64.tar.gz\n`),
         );
       }
       if (beforeDownload) yield* beforeDownload;
@@ -67,6 +74,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const order: string[] = [];
   const urls: string[] = [];
   const preflightProtocols: Array<string | undefined> = [];
+  const version = options.targetVersion ?? "1.1.0";
   const runner = ProcessRunner.ProcessRunner.of({
     run: (input) =>
       Effect.gen(function* () {
@@ -120,8 +128,8 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
         preflightProtocols.push(named);
         const result =
           options.preflight === "blocked"
-            ? { status: "blocked", version: "1.1.0", reason: "local update required" }
-            : { status: "ready", version: "1.1.0", launcherProtocol: Number(named) };
+            ? { status: "blocked", version, reason: "local update required" }
+            : { status: "ready", version, launcherProtocol: Number(named) };
         return {
           stdout: JSON.stringify(result),
           stderr: "",
@@ -162,7 +170,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     ),
     Effect.provideService(
       HttpClient.HttpClient,
-      options.httpClient ?? releaseHttpClient(order, urls, options.beforeDownload),
+      options.httpClient ?? releaseHttpClient(order, urls, options.beforeDownload, version),
     ),
     Effect.provideService(HostProcess.Platform, "linux"),
     Effect.provideService(HostProcess.Architecture, "x64"),
@@ -177,19 +185,30 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
-  it.effect("rejects official installs, staging, and desktop commits on a fork-managed host", () =>
-    Effect.gen(function* () {
-      const { selfUpdate, order, urls } = yield* makeHarness();
-      for (const operation of [
-        selfUpdate.update({ targetVersion: "1.1.0" }),
-        selfUpdate.update({ targetVersion: "1.1.0", stageOnly: true }),
-        selfUpdate.commitDesktopUpdate("request"),
-      ]) {
-        expect((yield* operation.pipe(Effect.flip)).reason).toContain("fork update channel");
-      }
-      expect(urls).toEqual([]);
-      expect(order).toEqual([]);
-    }).pipe(Effect.provideService(HostProcess.Environment, { T3_FORK_MANAGED_UPDATES: "1" })),
+  it.effect.each([
+    [undefined, "https://github.com/pudding240611/t3code/releases/download"],
+    ["https://mirror.example/t3/", "https://mirror.example/t3"],
+  ] as const)(
+    "checks and installs a fork archive with T3CODE_RELEASE_BASE_URL=%s",
+    ([override, baseUrl]) =>
+      Effect.gen(function* () {
+        const targetVersion = "0.1.14-fork.6";
+        const { selfUpdate, urls, order } = yield* makeHarness({ targetVersion });
+        expect((yield* selfUpdate.update({ targetVersion })).updateId).toBe("launcher-id");
+        expect(urls).toEqual([
+          `${baseUrl}/v${targetVersion}/SHA256SUMS`,
+          `${baseUrl}/v${targetVersion}/t3-${targetVersion}-linux-x64.tar.gz`,
+        ]);
+        expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+      }).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: override === undefined ? {} : { T3CODE_RELEASE_BASE_URL: override },
+            }),
+          ),
+        ),
+      ),
   );
 
   it.effect.each([
