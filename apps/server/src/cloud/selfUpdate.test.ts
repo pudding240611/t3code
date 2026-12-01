@@ -177,6 +177,21 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
+  it.effect("rejects official installs, staging, and desktop commits on a fork-managed host", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, order, urls } = yield* makeHarness();
+      for (const operation of [
+        selfUpdate.update({ targetVersion: "1.1.0" }),
+        selfUpdate.update({ targetVersion: "1.1.0", stageOnly: true }),
+        selfUpdate.commitDesktopUpdate("request"),
+      ]) {
+        expect((yield* operation.pipe(Effect.flip)).reason).toContain("fork update channel");
+      }
+      expect(urls).toEqual([]);
+      expect(order).toEqual([]);
+    }).pipe(Effect.provideService(HostProcess.Environment, { T3_FORK_MANAGED_UPDATES: "1" })),
+  );
+
   it.effect.each([
     { asset: "checksums", status: 504 },
     { asset: "archive", status: 503 },

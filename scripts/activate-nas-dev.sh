@@ -13,7 +13,8 @@ cli="$HOME/.local/bin/t3"
 base="http://127.0.0.1:3773"
 descriptor="$base/.well-known/t3/environment"
 history="$HOME/.local/state/t3-deploy"
-install -d -m 700 "$history"
+snapshots=${T3_DEPLOY_SNAPSHOT_ROOT:-$history}
+install -d -m 700 "$history" "$snapshots"
 exec 9>"$history/deploy.lock"
 flock -n 9 || { echo 'Another deployment is in progress.' >&2; exit 1; }
 
@@ -31,13 +32,19 @@ if [[ $(jq -r .serverVersion <<<"$old") == "$version" ]]; then
   echo "Already serving $version."
   exit 0
 fi
+if [[ -n ${T3_EXPECT_PREVIOUS_VERSION:-} ]]; then
+  test "$(jq -er .serverVersion <<<"$old")" = "$T3_EXPECT_PREVIOUS_VERSION"
+fi
 jq -e --arg v "$(jq -r .serverVersion <<<"$old")" \
   '.activeVersion == $v and (.update.status != "pending")' "$runtime/service-state.json" >/dev/null
 
-backup=$(mktemp -d "$history/$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
+previous=$(jq -er .activeVersion "$runtime/service-state.json")
+backup=$(mktemp -d "$snapshots/$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
 echo "Rollback snapshot: $backup"
 jq '{serverVersion,environmentId,databaseMigration}' <<<"$old" >"$backup/before.json"
 cp -a "$unit" "$cli" "$runtime/service-state.json" "$T3CODE_HOME/service.env" "$backup/"
+# The launcher's startup cleanup may later remove the old immutable runtime.
+cp -al "$runtime/versions/$previous" "$backup/previous-runtime"
 snapshot_ready=false
 recover() {
   status=$?
@@ -49,6 +56,9 @@ recover() {
     cp -a "$backup/userdata" "$T3CODE_HOME/"
     cp -aT "$backup/t3code.service" "$unit"
     cp -aT "$backup/t3" "$cli"
+    if [[ ! -e "$runtime/versions/$previous" ]]; then
+      cp -al "$backup/previous-runtime" "$runtime/versions/$previous"
+    fi
     cp -aT "$backup/service-state.json" "$runtime/service-state.json"
     cp -aT "$backup/service.env" "$T3CODE_HOME/service.env"
     systemctl --user daemon-reload
@@ -86,4 +96,5 @@ printf '#!/bin/sh\nexec "$HOME/.t3/runtime/versions/%s/t3" "$@"\n' "$version" >"
 chmod 755 "$shim"
 mv -fT "$shim" "$cli"
 test "$("$cli" --version | awk '{print $NF}')" = "v$version"
+touch "$backup/.activation-success"
 echo "Serving $version. Rollback snapshot: $backup"

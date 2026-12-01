@@ -636,6 +636,13 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
+  if (targetKey === "linux-x64" && input.version.includes("-fork.")) {
+    const helperDir = path.join(contentDir, "libexec/fork-update");
+    yield* fs.makeDirectory(helperDir, { recursive: true });
+    for (const helper of ["fork-update.py", "activate-nas-dev.sh"]) {
+      yield* fs.copyFile(path.join(repoRoot, "scripts", helper), path.join(helperDir, helper));
+    }
+  }
   yield* stageRuntimeExternals({
     repoRoot,
     stageDir: contentDir,
