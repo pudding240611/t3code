@@ -1,12 +1,12 @@
 # Remote Workspace
 
-An unofficial fork based on the [T3 Code source code](https://github.com/pingdotgg/t3code). This project is independently maintained and has no affiliation with or endorsement from T3 Tools, Inc.
+Remote Workspace is a self-hosted development environment for running multiple coding agents on a VPS or other remote Linux host. Your Git repositories and agent CLIs, such as Codex and Claude Code, live on the host. Access the same workspace from your computer or phone browser.
 
-Remote Workspace focuses on self-hosted development with multiple coding agents. Run the agents next to your Git repositories on a workstation or server, then access the same workspace from a laptop or a phone browser. Codex and Claude Code are examples of agent CLIs you can configure on the host.
+An unofficial fork based on the [T3 Code source code](https://github.com/pingdotgg/t3code). This project is independently maintained and has no affiliation with or endorsement from T3 Tools, Inc.
 
 ## Run from source
 
-Install [Vite+](https://vite.plus/), then run:
+On your remote development host, install [Vite+](https://vite.plus/), then run:
 
 ```sh
 git clone https://github.com/pudding240611/t3code.git
@@ -33,4 +33,4 @@ The source is available under the [MIT License](./LICENSE). Upstream brand asset
 
 ## 中文简介
 
-这是一个面向 NAS、VPS 和远程工作站的非官方 fork。Agent CLI 和 Git 仓库运行在开发机上，电脑和手机可通过浏览器使用同一工作区。当前可以从源码运行。维护者可以在 GitHub Actions 中手动选择版本，验证 Linux x64、Linux arm64 和 macOS arm64 的 CLI 打包。
+Remote Workspace 是一个可部署在 VPS 或其他远程 Linux 主机上的自托管开发环境。把 Git 仓库放在远程主机上，在那里运行 Codex、Claude Code 等 Agent CLI，再用电脑或手机的浏览器访问同一个工作区。本项目是 T3 Code 的非官方 fork，目前可以从源码运行。维护者可以在 GitHub Actions 中手动选择版本，验证 Linux x64、Linux arm64 和 macOS arm64 的 CLI 打包。
