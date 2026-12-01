@@ -820,6 +820,9 @@ export const layer: Layer.Layer<
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
       const providerMessage = unsentResumeMessage ?? message;
+      const compactCommand =
+        providerMessage.attachments.length === 0 &&
+        providerMessage.text.trim().toLowerCase() === "/compact";
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -878,8 +881,7 @@ export const layer: Layer.Layer<
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")
       ) {
-        const isEmptyCompaction =
-          providerMessage.text.trim().toLowerCase() === "/compact" && !projection.hasConversation;
+        const isEmptyCompaction = compactCommand && !projection.hasConversation;
         // Preparation may select a new provider; account commands still target the last native session.
         const nativeThreads = new Map(
           projection.providerThreads
@@ -2192,7 +2194,8 @@ export const layer: Layer.Layer<
         sideChatHandoff !== undefined ||
         restartNote !== "" ||
         noteContinuation;
-      const previousRemoteTarget = slashCommand ? undefined : lastDeliveredRemoteTarget(projection);
+      const previousRemoteTarget =
+        slashCommand && !compactCommand ? undefined : lastDeliveredRemoteTarget(projection);
       const previousProject = previousRemoteTarget?.remoteWorkspaceTarget;
       const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
       let remoteTargetChange: string | undefined;
@@ -2207,9 +2210,11 @@ export const layer: Layer.Layer<
           remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
         }
       }
-      // An unprompted native resume cannot deliver a binding change.
-      const resume =
-        manualResume && unsentResumeMessage === undefined && remoteTargetChange === undefined;
+      const needsWorkspacePrompt =
+        remoteTargetChange !== undefined ||
+        (previousProject === undefined && remoteTarget !== undefined);
+      // An unprompted native resume cannot deliver a new binding or a binding change.
+      const resume = manualResume && unsentResumeMessage === undefined && !needsWorkspacePrompt;
       if (resume && session.resumeTurn === undefined && !carriesPendingContext) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
@@ -2261,9 +2266,7 @@ export const layer: Layer.Layer<
       // Native commands and unprompted resumes can start a provider turn without delivering context.
       const promptedRemoteTarget = slashCommand || resume ? undefined : remoteTarget;
       const turnUserText =
-        manualResume && remoteTargetChange !== undefined && userText === ""
-          ? RESUME_PROMPT
-          : userText;
+        manualResume && needsWorkspacePrompt && userText === "" ? RESUME_PROMPT : userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2280,7 +2283,7 @@ export const layer: Layer.Layer<
               remoteWorkspaceTarget: promptedRemoteTarget.project,
               remoteWorkspaceOriginFingerprint: promptedRemoteTarget.originFingerprint,
             }
-          : remoteTargetChange === undefined
+          : slashCommand || remoteTargetChange === undefined
             ? {}
             : { remoteWorkspaceOriginFingerprint: null }),
       };

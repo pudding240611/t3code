@@ -588,6 +588,40 @@ describe("MuseAdapterV2", () => {
     ),
   );
 
+  it.effect("uses local folder guidance only after the remote workspace is removed", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake, INSTANCE_ID, "saved-session");
+      const workspace = {
+        folders: [{ name: "local api", path: "/workspace/api", isGitRepository: true }],
+        extraRoots: [],
+      };
+      for (const [index, workspaceInstructions] of [
+        "Use remote target A",
+        "Use remote target A",
+        "Use remote target B",
+        "Stop using the old target. Use the local workspace.",
+        undefined,
+      ].entries()) {
+        yield* harness.runtime.startTurn(
+          yield* turnInput(harness.providerThread, index + 1, {
+            ...runtimePolicy,
+            workspace,
+            workspaceInstructions,
+          }),
+        );
+        const sent = yield* fake.takeCall("turn/start");
+        const prompt = JSON.stringify(sent.params.input);
+        if (index !== 1 && workspaceInstructions !== undefined)
+          assert.include(prompt, workspaceInstructions);
+        else assert.notInclude(prompt, "Use remote target");
+        assert.equal(prompt.includes("<workspace_folders>"), workspaceInstructions === undefined);
+        yield* fake.emit("turn/completed", { turnId: sent.commandId, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("pins sessions and turns to native canonical case", () =>
     Effect.gen(function* () {
       using _realpath = vi.spyOn(NodeFSP, "realpath").mockResolvedValue("/workspace/eevee");

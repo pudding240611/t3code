@@ -2835,20 +2835,22 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
     const initialTarget = "agent:fixture:initial";
     const nextTarget = "agent:fixture:next";
     const delivered: Array<OrchestrationV2ThreadProjection> = [];
-    for (const [binding, expectedNotice, promptDropped, manualContinuation] of [
-      [{ project: initialTarget, originFingerprint: "old-origin" }, undefined, false],
+    for (const [binding, expectedNotice, promptDropped, manualContinuation, compact] of [
+      [{ project: initialTarget, originFingerprint: "old-origin" }, undefined, false, true],
       [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", true],
       [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", false],
       [{ project: nextTarget, originFingerprint: "old-origin" }, undefined, false],
       [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
       [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
+      [undefined, "Remote binding removed", false, false, true],
       [undefined, "Remote binding removed", true],
       [undefined, "Remote binding removed", false, true],
       [undefined, undefined, false],
       [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
     ] as const) {
       const harness = makeLocalCommandHarness({
-        text: manualContinuation ? "" : "Read the project file",
+        text: manualContinuation ? "" : compact ? "/compact" : "Read the project file",
+        ...(compact ? { previousMessages: ["Read the project file"] } : {}),
         ...(manualContinuation ? { manualContinuation } : {}),
         sideChat: { contextRun: "delivered" },
       });
@@ -2867,7 +2869,11 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       );
       const sent = harness.startTurn.mock.calls[0]?.[0];
       expect(sent?.message.text).toBe(
-        manualContinuation ? "Continue where you left off." : "Read the project file",
+        manualContinuation
+          ? "Continue where you left off."
+          : compact
+            ? "/compact"
+            : "Read the project file",
       );
       const instructions = sent?.runtimePolicy.workspaceInstructions ?? "";
       if (binding !== undefined) expect(instructions).toContain(binding.project);
@@ -2881,7 +2887,7 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       const started = harness.startRootRun.mock.calls[0]![0];
       expect(started.attempt.remoteWorkspaceTarget).toBe(binding?.project);
       expect(started.attempt.remoteWorkspaceOriginFingerprint).toBe(
-        binding?.originFingerprint ?? (expectedNotice === undefined ? undefined : null),
+        binding?.originFingerprint ?? (expectedNotice === undefined || compact ? undefined : null),
       );
       const ordinal = delivered.length + 1;
       const runId = RunId.make(`remote-run-${ordinal}`);

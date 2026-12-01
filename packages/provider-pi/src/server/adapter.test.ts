@@ -658,6 +658,7 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  policy = runtimePolicy,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -678,11 +679,75 @@ const startTurn = Effect.fnUntraced(function* (
       creationSource: continuation ? "provider" : "web",
     },
     modelSelection: selection ?? modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: policy,
   });
 });
 
 describe("PiAdapterV2", () => {
+  it.effect("supplies the current workspace guidance on resumed and reused Pi sessions", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      let providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const instructionPath = fake.lastSpawn().env.T3_PI_WORKSPACE_INSTRUCTIONS_PATH;
+      if (typeof instructionPath !== "string")
+        throw new Error("Missing Pi workspace instructions path");
+      for (const [index, workspaceInstructions] of [
+        undefined,
+        "Use target A",
+        "Use target B",
+        "Use the new server for B",
+        "Use the local workspace after removal",
+        undefined,
+      ].entries()) {
+        const policy = { ...runtimePolicy, workspaceInstructions };
+        if (index === 3)
+          providerThread = yield* runtime.resumeThread({ providerThread, runtimePolicy: policy });
+        yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "/skill:fixture",
+          undefined,
+          index + 1,
+          THREAD_ID,
+          false,
+          policy,
+        );
+        assert.equal((yield* fake.takeRequest("prompt"))["message"], "/skill:fixture");
+        assert.equal(yield* fs.readFileString(instructionPath), workspaceInstructions ?? "");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+      }
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "/compact Keep open tasks",
+        undefined,
+        7,
+        THREAD_ID,
+        false,
+        {
+          ...runtimePolicy,
+          workspaceInstructions: "Use target C",
+        },
+      );
+      assert.equal(
+        (yield* fake.takeRequest("compact"))["customInstructions"],
+        "Use target C\n\nKeep open tasks",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "replaces keyed extension statuses while idle without producing conversation items",
     () =>

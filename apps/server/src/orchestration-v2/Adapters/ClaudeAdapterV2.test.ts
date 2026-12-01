@@ -776,7 +776,7 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.isFalse(overrides.allowedTools?.includes(ClaudeAdapterV2.CLAUDE_T3_MCP_TOOL_WILDCARD));
   });
 
-  it("invalidates live-query reuse when MCP credentials rotate or tracked folders change", () => {
+  it("invalidates live-query reuse when MCP credentials, tracked folders or workspace guidance change", () => {
     const threadId = ThreadId.make("thread-claude-mcp-credential-rotation");
     const mcpSession = mcpSessionFor(threadId);
     const queryPolicy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
@@ -808,16 +808,19 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       folders: [{ name: "api", path, isGitRepository: true }],
       extraRoots: [path],
     });
-    const keyFor = (path?: string) =>
+    const keyFor = (path?: string, instructions?: string) =>
       ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(
         queryPolicy,
         overrides,
         path === undefined ? undefined : workspace(path),
+        instructions,
       );
     assert.equal(keyFor(), initialKey);
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+    assert.notEqual(keyFor(undefined, "Use target A"), keyFor(undefined, "Use target B"));
+    assert.notEqual(keyFor(undefined, "Use target B"), keyFor());
   });
 
   it("matches the read-only allowlist to the orchestrator toolkit annotations", () => {

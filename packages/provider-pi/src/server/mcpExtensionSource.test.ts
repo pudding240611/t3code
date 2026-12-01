@@ -54,6 +54,38 @@ async function loadHooks(
 }
 
 describe("Pi orchestration prompt section", () => {
+  it("uses only the current workspace guidance across turns and extension reloads", async () => {
+    let guidance = "";
+    const options = {
+      workspaceInstructionsPath: "/fixture/workspace-instructions",
+      readWorkspaceInstructions: async () => guidance,
+    };
+    const makeHook = async (mcpAvailable: boolean) =>
+      (await loadMcpBridge({ ...options, mcpAvailable })).handlers.get("before_agent_start")!;
+    let hook = await makeHook(true);
+    let sections: Record<string, string> = {};
+    const ctx = { ui: { notify: assert.fail } };
+    for (const next of [
+      "",
+      "Use remote target A",
+      "Target changed to B",
+      "Use B on the new server",
+      "Remote binding removed. Use the local workspace.",
+      "",
+    ]) {
+      guidance = next;
+      if (next === "Use B on the new server") {
+        hook = await makeHook(false);
+        sections = {};
+      }
+      await hook({ systemPrompt: "base", systemPromptOptions: { sections } }, ctx);
+      assert.equal(sections.t3_code_workspace, next || undefined);
+      const plain = await hook({ systemPrompt: "base" }, ctx);
+      const expected = [sections.t3_code_orchestration, next].filter(Boolean).join("\n\n");
+      assert.equal(plain?.systemPrompt, expected === "" ? undefined : `base\n\n${expected}`);
+    }
+  });
+
   it.each([
     {
       name: "on Pi builds without prompt sections",

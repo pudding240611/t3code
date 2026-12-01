@@ -3335,12 +3335,14 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const requestLog = path.join(logs, "requests.ndjson");
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         const promptReceived = yield* Deferred.make<Parameters<RuntimeService["prompt"]>[0]>();
+        let configuredAppend: string | undefined;
         const instanceId = ProviderInstanceId.make("antigravity-system-prompt-test");
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
-          makeRuntime: (input) =>
-            makeAntigravityAcpRuntime({
+          makeRuntime: (input) => {
+            configuredAppend = input.sessionSystemPromptAppend;
+            return makeAntigravityAcpRuntime({
               ...input,
               childProcessSpawner,
               spawn: {
@@ -3363,7 +3365,8 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                     Effect.andThen(runtime.prompt(request)),
                   ),
               })),
-            ),
+            );
+          },
           withProcess: (_stop, task) => task,
           defaultModel: Effect.undefined,
         });
@@ -3372,6 +3375,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
+          workspaceInstructions: "Use the initial remote target.",
         });
         const threadId = ThreadId.make("thread-antigravity-system-prompt");
         const modelSelection = { instanceId, model: "gemini-test-low" } as const;
@@ -3427,7 +3431,10 @@ describe("AntigravityAdapterV2 session system prompt", () => {
               attachments: [],
             },
             modelSelection,
-            runtimePolicy,
+            runtimePolicy: {
+              ...runtimePolicy,
+              workspaceInstructions: "Use the current remote target.",
+            },
           })
           .pipe(Effect.forkScoped);
         const sent = JSON.stringify((yield* Deferred.await(promptReceived)).prompt);
@@ -3441,6 +3448,10 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.notInclude(append, "systemPrompt");
         assert.include(sent, "<pull_request_linking>");
+        assert.include(configuredAppend, "<pull_request_linking>");
+        assert.notInclude(configuredAppend, "Use the initial remote target.");
+        assert.include(sent, "Use the current remote target.");
+        assert.notInclude(sent, "Use the initial remote target.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

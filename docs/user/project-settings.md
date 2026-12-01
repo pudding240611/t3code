@@ -83,7 +83,18 @@ In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `ur
 }
 ```
 
-Restart the T3 server after adding, replacing, or removing a binding. Start or continue a thread in the project to work with the current binding. T3 tells the agent which WebCodex target it is using and when the target or server changes or the binding is removed. T3 starts the chosen provider locally and gives it the project's remote file and validation tools through the built-in MCP server. Remote edits require an active turn with Auto-accept edits, Auto, or Full access. Starting or stopping a check requires Full access. T3 applies the mode the provider actually started in, the current thread mode, and any administrator limit. Plan mode allows inspection.
+Restart the T3 server after adding, replacing, or removing a binding. Start or continue a conversation in the project to give the agent the current workspace instructions, including any change to the target or server or a return to the local workspace. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
+
+The provider needs access to T3 Code's built-in MCP server to discover and use the remote file and check tools.
+
+| Provider                                          | Workspace instructions | WebCodex tool discovery                                                  |
+| ------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------ |
+| Codex, Claude Code, Cursor, Antigravity, Pi       | Supported              | Through T3's built-in MCP connection                                     |
+| OpenCode 1.x and 2.x                              | Supported              | Available with an OpenCode server started by T3                          |
+| Muse Code                                         | Supported              | Requires a Muse version that supports session MCP servers                |
+| ACP agents, including Registry and local commands | Supported              | Requires an agent that accepts and exposes the MCP server supplied by T3 |
+
+Remote edits require an active turn with Auto-accept edits, Auto, or Full access. Starting or stopping a check requires Full access. T3 applies the mode the provider actually started in, the current thread mode, and any administrator limit. Plan mode allows inspection.
 
 Threads bound to the same remote project share its checkout. Review remote changes in the agent's tool output. T3's built-in Git, terminal, worktree, and checkpoint features use the local folder.
 

@@ -62,6 +62,9 @@ export async function loadMcpBridge(
     readonly activatesOnRegistration?: boolean;
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
+    readonly workspaceInstructionsPath?: string;
+    readonly readWorkspaceInstructions?: () => Promise<string>;
+    readonly mcpAvailable?: boolean;
     readonly inputSchema?: Record<string, unknown>;
   } = {},
 ) {
@@ -103,15 +106,17 @@ export async function loadMcpBridge(
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: {
       env: {
-        T3_MCP_URL: "http://fixture.invalid/mcp",
-        T3_MCP_BEARER_TOKEN: "fixture-token",
+        T3_MCP_URL: options.mcpAvailable === false ? undefined : "http://fixture.invalid/mcp",
+        T3_MCP_BEARER_TOKEN: options.mcpAvailable === false ? undefined : "fixture-token",
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
+        T3_PI_WORKSPACE_INSTRUCTIONS_PATH: options.workspaceInstructionsPath,
       },
     },
     AbortSignal,
     NodeCrypto,
     NodePath,
+    NodeFSP: { readFile: options.readWorkspaceInstructions },
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,
