@@ -45,6 +45,10 @@ import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
 
+export const forkManagesUpdates = HostProcess.Environment.pipe(
+  Effect.map((env) => env.T3_FORK_MANAGED_UPDATES === "1"),
+);
+
 export function resolveServerSelfUpdateCapability(input: {
   readonly desktopManaged: boolean;
   readonly launcherManaged: boolean;
@@ -154,8 +158,22 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     Effect.forkScoped,
   );
 
-  const capability: ServerSelfUpdateCapability | null =
-    serverConfig.mode === "desktop" ? "desktop-managed" : launcher.managed ? "boot-service" : null;
+  if (yield* forkManagesUpdates) {
+    const refuseOfficialUpdate = () =>
+      Effect.fail(
+        new ServerSelfUpdateError({
+          reason: "This host uses the fork update channel. Open Settings → General to update it.",
+        }),
+      );
+    return ServerSelfUpdate.of({
+      update: refuseOfficialUpdate,
+      commitDesktopUpdate: refuseOfficialUpdate,
+    });
+  }
+  const capability = resolveServerSelfUpdateCapability({
+    desktopManaged: serverConfig.mode === "desktop",
+    launcherManaged: launcher.managed,
+  });
   const failWith = (reason: string, cause?: unknown) =>
     cause === undefined
       ? new ServerSelfUpdateError({ reason })

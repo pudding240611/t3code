@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for and install approved T3 fork updates
+After=network-online.target t3code.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/bin/sh %h/.local/lib/t3-fork-update/fork-update-launch.sh
+TimeoutStartSec=infinity
