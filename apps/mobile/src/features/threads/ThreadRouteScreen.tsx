@@ -103,6 +103,7 @@ import {
   threadErrorText,
 } from "@t3tools/client-runtime/state/threads";
 import { useProjects } from "../../state/entities";
+import { useRemoteWorkspaceLabel } from "../../state/remoteWorkspace";
 import {
   projectThreadContentPresentation,
   THREAD_CONTENT_READY,
@@ -547,7 +548,13 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useThreadShell(delegatedFromRef);
+  const remoteWorkspaceLabel = useRemoteWorkspaceLabel(
+    selectedThread === null
+      ? null
+      : { environmentId: selectedThread.environmentId, projectId: selectedThread.projectId },
+  );
   const headerSubtitle = [
+    remoteWorkspaceLabel,
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
     // A linked environment's delegated task names its parent; other linked work its origin.
@@ -1015,7 +1022,7 @@ function ThreadRouteContent(
   const inspectorHeader = props.inspectorPresentation ? (
     <ThreadInspectorHeader
       title={selectedThread?.title ?? gt("Thread")}
-      subtitle={threadStatusLabel ?? undefined}
+      subtitle={threadStatusLabel ?? remoteWorkspaceLabel ?? undefined}
       {...props.inspectorPresentation}
     />
   ) : null;

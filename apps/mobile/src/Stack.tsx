@@ -110,6 +110,7 @@ import {
 } from "./features/settings/SettingsSourceControlDetailRouteScreens";
 import { SettingsEnvironmentsRouteScreen } from "./features/settings/SettingsEnvironmentsRouteScreen";
 import { SettingsFollowUpRouteScreen } from "./features/settings/SettingsFollowUpRouteScreen";
+import { SettingsRemoteWorkspaceRouteScreen } from "./features/settings/SettingsRemoteWorkspaceRouteScreen";
 import { SettingsLanguageRouteScreen } from "./features/settings/SettingsLanguageRouteScreen";
 import {
   SettingsEnvironmentMaintenanceRouteScreen,
@@ -177,6 +178,7 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   SettingsIssueTracker: msg("Issue tracker"),
   SettingsEnvironmentAgentBehavior: msg("Threads"),
   SettingsWorktrees: msg("Worktrees"),
+  SettingsRemoteWorkspace: msg("WebCodex remote workspaces"),
   SettingsLabs: msg("Labs"),
   SettingsProviderAccounts: msg("Providers"),
   SettingsEnvironmentMaintenance: msg("Maintenance"),
@@ -278,6 +280,11 @@ const SETTINGS_SCREENS = {
   SettingsWorktrees: createNativeStackScreen({
     screen: SettingsWorktreesRouteScreen,
     linking: "settings/worktrees",
+    options: settingsPage(),
+  }),
+  SettingsRemoteWorkspace: createNativeStackScreen({
+    screen: SettingsRemoteWorkspaceRouteScreen,
+    linking: "settings/remote-workspaces",
     options: settingsPage(),
   }),
   SettingsLabs: createNativeStackScreen({
