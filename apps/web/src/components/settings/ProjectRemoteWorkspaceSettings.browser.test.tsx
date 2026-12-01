@@ -5,10 +5,12 @@ import {
   EnvironmentId,
   ProjectId,
   type RemoteWorkspaceConfigureInput,
+  RemoteWorkspaceRpcError,
   type RemoteWorkspaceProjectJobs,
   type RemoteWorkspaceSetProjectBindingInput,
   type RemoteWorkspaceStatus,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Redacted from "effect/Redacted";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -121,7 +123,9 @@ function setup(status = emptyStatus, canWrite = true) {
       const savedEndpoint = input.action === "update" ? (input.endpoint ?? current.endpoint) : null;
       const patConfigured =
         input.action === "update" &&
-        (input.pat === undefined ? current.patConfigured : input.pat !== null);
+        (input.pat === undefined
+          ? savedEndpoint === current.endpoint && current.patConfigured
+          : input.pat !== null);
       const next =
         input.action === "revoke"
           ? emptyStatus
@@ -136,6 +140,7 @@ function setup(status = emptyStatus, canWrite = true) {
     });
   return {
     registry,
+    readStatus,
     permission,
     loadJobs,
     [Symbol.dispose]: () => registry.dispose(),
@@ -165,7 +170,7 @@ it("configures, binds, refreshes jobs, and returns the checkout to local executi
   await screen.getByRole("button", { name: "Save WebCodex configuration" }).click();
   expect(bridge.configure).toHaveBeenCalledWith({
     environmentId,
-    input: { action: "update", endpoint, pat: Redacted.make("test-secret") },
+    input: { action: "update", endpoint, expectedOrigin: null, pat: Redacted.make("test-secret") },
   });
   await expect.element(pat).toHaveValue("");
   await expect.element(screen.getByText("Configured", { exact: true })).toBeVisible();
@@ -236,4 +241,33 @@ it("keeps job inspection available when write permission is lost", async () => {
   await expect.element(screen.getByRole("table")).toBeVisible();
   expect(bridge.bind).not.toHaveBeenCalled();
   expect(bridge.configure).not.toHaveBeenCalled();
+});
+
+it("clears a stale token draft and keeps the origin conflict visible", async () => {
+  using fixture = setup({ ...emptyStatus, endpoint, configured: true, patConfigured: true });
+  await using screen = await render(
+    <RegistryContext.Provider value={fixture.registry}>
+      <ProjectRemoteWorkspaceSettings members={[member]} />
+    </RegistryContext.Provider>,
+  );
+  const error = new RemoteWorkspaceRpcError({ reason: "origin_conflict" });
+  const nextEndpoint = "https://replacement.example.test";
+  bridge.configure.mockImplementationOnce(async () => {
+    fixture.registry.set(
+      fixture.readStatus,
+      AsyncResult.success({
+        ...emptyStatus,
+        endpoint: nextEndpoint,
+      }),
+    );
+    return AsyncResult.failure(Cause.fail(error));
+  });
+  const pat = screen.getByLabelText("New WebCodex personal access token");
+  await pat.fill("old-origin-token");
+  await screen.getByRole("button", { name: "Save WebCodex configuration" }).click();
+  await expect.element(pat).toHaveValue("");
+  await expect.element(screen.getByRole("alert")).toHaveTextContent(error.message);
+  await expect
+    .element(screen.getByRole("textbox", { name: "WebCodex endpoint URL" }))
+    .toHaveValue(nextEndpoint);
 });

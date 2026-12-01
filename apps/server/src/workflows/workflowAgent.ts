@@ -28,6 +28,7 @@ import {
   AgentTurn,
   WorkflowAgents,
 } from "./WorkflowAgents.ts";
+import { isAgentStepSettled } from "./stepServices.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
 
 /** A thread an agent step ran in, to hand to a later step that should continue it. */
@@ -371,10 +372,17 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       name,
       `agent/${name}/${round}/start`,
       AgentTurn,
-      Effect.andThen(
-        run.store.stepStarted(run.runId, name, "agent"),
-        start(`${round}`, options.brief, options.thread),
-      ),
+      Effect.gen(function* () {
+        if (round > 0 && options.localWorkspaceOnly) {
+          const settled = yield* isAgentStepSettled(name).pipe(
+            Effect.provideContext(run.forStep(name)),
+          );
+          if (!settled)
+            return yield* Effect.fail("The previous local workspace turn is still active.");
+        }
+        yield* run.store.stepStarted(run.runId, name, "agent");
+        return yield* start(`${round}`, options.brief, options.thread);
+      }),
     );
     // Counted from the step's first turn, so corrections do not buy more time.
     const startedAt = turn.startedAt;
@@ -505,6 +513,8 @@ const orPause = <A = string, I = string>(
  * that dies is tried once more, then the run pauses at this step.
  */
 export const agent = Object.assign(orPause, {
+  /** Inside a step or onEnd, confirm the named agent step has no live writer. */
+  isSettled: isAgentStepSettled,
   /**
    * For a workflow that decides for itself what a failed agent means: another model, another
    * machine, or stop. An agent that could not be started, died twice, ran out of time or never

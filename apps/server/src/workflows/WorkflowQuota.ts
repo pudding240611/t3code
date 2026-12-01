@@ -128,21 +128,24 @@ function instanceView(
 const make = Effect.gen(function* () {
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const sources = yield* UsageLimitSources.UsageLimitSources;
-  const lastSources = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([]);
+  const lastSuccessfulSources = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([]);
   const cachedSources = Effect.flatMap(sources.current, (current) =>
-    Ref.updateAndGet(lastSources, (previous) =>
-      current.map((source) => {
-        if (source.error === undefined) return source;
-        return (
-          previous.find(
-            (prior) =>
-              prior.id === source.id &&
-              prior.endpoint === source.endpoint &&
-              prior.error === undefined,
-          ) ?? source
-        );
-      }),
-    ),
+    Ref.modify(lastSuccessfulSources, (previous) => {
+      const next: UsageLimitSourceSnapshot[] = [];
+      const views = current.map((source) => {
+        const successful =
+          source.error === undefined
+            ? source
+            : previous.find(
+                (prior) => prior.id === source.id && prior.endpoint === source.endpoint,
+              );
+        if (successful !== undefined) next.push(successful);
+        return source.error === undefined || successful === undefined
+          ? source
+          : { ...source, accounts: successful.accounts };
+      });
+      return [views, next];
+    }),
   );
 
   const read = Effect.fn("WorkflowQuota.read")(function* (options?: QuotaReadOptions) {

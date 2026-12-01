@@ -30,6 +30,6 @@ export function remoteWorkspaceConfigUpdate(
   return {
     action: "update",
     ...(endpoint === savedEndpoint ? {} : { endpoint }),
-    ...(pat === "" ? {} : { pat: Redacted.make(pat) }),
+    ...(pat === "" ? {} : { expectedOrigin: savedEndpoint, pat: Redacted.make(pat) }),
   };
 }

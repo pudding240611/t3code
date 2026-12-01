@@ -10,6 +10,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Digest from "effect/crypto/Digest";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -35,6 +36,7 @@ const withWorkspace = <E>(
   >,
   fetch: typeof globalThis.fetch,
   modes?: {
+    localOnly?: boolean;
     current?: RuntimeMode;
     started?: { runtimeMode: RuntimeMode; interactionMode: "plan" | "default" } | null;
   },
@@ -59,9 +61,14 @@ const withWorkspace = <E>(
     yield* fs.writeFileString(path.join(secretsDir, "remote-workspace-pat.bin"), "fixture-value", {
       mode: 0o600,
     });
+    const originFingerprint = yield* (yield* Digest.Digest).digestHex(
+      Digest.sha256,
+      new TextEncoder().encode("https://webcodex.invalid"),
+    );
     const thread = (id: ThreadId) =>
       ({
         projectId: ProjectId.make(id),
+        providerInstanceId: authority.providerInstanceId,
         deletedAt: null,
         interactionMode: "default",
         runtimeMode: modes?.current ?? "full-access",
@@ -75,6 +82,12 @@ const withWorkspace = <E>(
               getActiveTurnAuthority: (id) =>
                 Effect.succeed({
                   thread: thread(id),
+                  authorizedRemoteWorkspace: modes?.localOnly
+                    ? "local-only"
+                    : {
+                        project: id === first ? "agent:runner:first" : "agent:runner:second",
+                        originFingerprint,
+                      },
                   startedModes:
                     modes?.started === null
                       ? undefined
@@ -106,8 +119,23 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
       const endpoint = "https://replacement.invalid";
       const token = "replacement-value";
       assert.isTrue((yield* workspace.getStatus()).configured);
-      const refused = yield* Effect.flip(workspace.configure({ action: "update", endpoint }));
-      assert.equal(refused.reason, "pat_required_for_origin_change");
+      const originalOrigin = (yield* workspace.getStatus()).endpoint;
+      const switched = yield* workspace.configure({ action: "update", endpoint });
+      assert.include(switched, { endpoint, configured: false, patConfigured: false });
+      assert.isFalse(yield* fs.exists(patFile));
+      const stale = yield* Effect.flip(
+        workspace.configure({
+          action: "update",
+          expectedOrigin: originalOrigin,
+          pat: Redacted.make("stale-token"),
+        }),
+      );
+      assert.equal(stale.reason, "origin_conflict");
+      assert.isFalse(yield* fs.exists(patFile));
+      const legacy = yield* Effect.flip(
+        workspace.configure({ action: "update", pat: Redacted.make("stale-token") }),
+      );
+      assert.equal(legacy.reason, "origin_conflict");
       const updated = yield* workspace.configure({
         action: "update",
         endpoint,
@@ -137,11 +165,19 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
       assert.deepEqual((yield* workspace.getStatus()).bindings, { [projectId]: target });
       assert.equal((yield* workspace.targetForProject(projectId))?.project, target);
       yield* workspace.call(first, "read_files", {});
-      const cleared = yield* workspace.configure({ action: "update", pat: null });
+      const cleared = yield* workspace.configure({
+        action: "update",
+        expectedOrigin: endpoint,
+        pat: null,
+      });
       assert.include(cleared, { endpoint, configured: false, patConfigured: false });
       assert.deepEqual(cleared.bindings, { [projectId]: target });
       assert.isFalse(yield* workspace.isThreadBound(first));
-      yield* workspace.configure({ action: "update", pat: Redacted.make(token) });
+      yield* workspace.configure({
+        action: "update",
+        expectedOrigin: endpoint,
+        pat: Redacted.make(token),
+      });
       assert.isTrue(yield* workspace.isThreadBound(first));
       assert.deepEqual(yield* workspace.configure({ action: "revoke" }), {
         configured: false,
@@ -292,6 +328,7 @@ it.effect("scopes and flattens remote reads and translates the continuation", ()
       });
       assert.deepEqual(result.output, {
         items: [{ path: "notes.txt", index: 0, success: true, text: "notes", read_revision: 42 }],
+        "key ⟦redacted⟧": [{ stdout: "before ⟦redacted⟧ after" }],
         suggested_call: {
           tool: "remote_read_files",
           arguments: { items: [{ path: "notes.txt", start_line: 2, expected_read_revision: 42 }] },
@@ -317,6 +354,7 @@ it.effect("scopes and flattens remote reads and translates the continuation", ()
           project: "agent:runner:first",
           job_project: "agent:runner:second",
           candidates: [{ name: "another checkout" }],
+          "key fixture-value": [{ stdout: "before fixture-value after" }],
           items: [
             {
               path: "notes.txt",
@@ -569,4 +607,49 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       undefined,
       true,
     ),
+);
+
+it.effect(
+  "rejects oversized decoded WebCodex bodies for MCP and jobs and cancels their streams",
+  () => {
+    let cancelled = 0;
+    return withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const read = yield* Effect.flip(workspace.call(first, "read_files", {}));
+        assert.equal(read.reason, "response");
+        const jobs = yield* Effect.flip(
+          workspace.listProjectJobs({ projectId: ProjectId.make(first) }),
+        );
+        assert.equal(jobs.reason, "jobs_unavailable");
+        assert.equal(cancelled, 2);
+      }),
+      async () =>
+        new Response(
+          new ReadableStream({
+            pull: (controller) => controller.enqueue(new Uint8Array(1024 * 1024)),
+            cancel: () => {
+              cancelled++;
+            },
+          }),
+        ),
+    );
+  },
+);
+
+it.effect("refuses remote reads and mutations on a local-only workflow turn", () =>
+  withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      assert.isFalse(yield* workspace.isThreadBound(first, authority.providerInstanceId));
+      const read = yield* Effect.flip(workspace.call(first, "read_files", {}, authority));
+      assert.equal(read.reason, "local_only");
+      const edit = yield* Effect.flip(
+        workspace.checkMutationAccess(first, "edit_project_files", authority),
+      );
+      assert.equal(edit.reason, "local_only");
+    }),
+    async () => assert.fail("unexpected WebCodex request"),
+    { localOnly: true },
+  ),
 );

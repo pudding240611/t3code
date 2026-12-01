@@ -398,10 +398,15 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
-    const bound =
+    const remoteWorkspaceBound =
       limited.thread !== undefined && Option.isSome(remoteWorkspace)
-        ? yield* remoteWorkspace.value.isThreadBound(limited.thread.threadId)
-        : false;
+        ? yield* Effect.cached(
+            remoteWorkspace.value.isThreadBound(
+              limited.thread.threadId,
+              limited.thread.providerInstanceId,
+            ),
+          )
+        : undefined;
     return {
       ...limited,
       linkedEnvironments,
@@ -409,7 +414,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows,
       origin,
       ...(forge === undefined ? {} : { forge }),
-      ...(bound ? { remoteWorkspace: true } : {}),
+      ...(remoteWorkspaceBound === undefined ? {} : { remoteWorkspaceBound }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1591,6 +1596,17 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
+export const layerRemoteWorkspaceToolkit = toolkitRegistration(
+  RemoteWorkspaceToolkit,
+  RemoteWorkspaceHandlers.layer,
+).pipe(
+  Layer.provide(
+    McpServer.visibility(({ method }) =>
+      method === "tools/list" ? McpInvocationContext.hasRemoteWorkspace : Effect.succeed(true),
+    ).layer,
+  ),
+);
+
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "T3 Code",
@@ -1619,7 +1635,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
-  toolkitRegistration(RemoteWorkspaceToolkit, RemoteWorkspaceHandlers.layer),
+  layerRemoteWorkspaceToolkit,
 );
 
 const enabledWhenFallbackClient = {
@@ -1653,6 +1669,7 @@ const layerToolExposure = Layer.effect(
           description: tool.description ?? "",
           inputSchema: tool.inputSchema,
           isEnabled: () => isToolRegistrationEnabled(annotations),
+          requiresRemoteWorkspace: Object.hasOwn(RemoteWorkspaceToolkit.tools, tool.name),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );

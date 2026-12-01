@@ -101,6 +101,7 @@ export function RemoteWorkspaceSection(props: {
       ) : (
         <>
           <RemoteWorkspaceConfig
+            key={state.endpoint ?? ""}
             status={state}
             canEdit={canConfigure}
             busy={writing}
@@ -222,9 +223,11 @@ function RemoteWorkspaceConfig(props: {
                 disabled={!editable}
                 onPress={() => {
                   if (!editable) return;
-                  void props.onConfigure({ action: "update", pat: null }).then((saved) => {
-                    if (saved) setPatDraft("");
-                  });
+                  void props
+                    .onConfigure({ action: "update", expectedOrigin: endpoint, pat: null })
+                    .then((saved) => {
+                      if (saved) setPatDraft("");
+                    });
                 }}
               />
             ) : null}

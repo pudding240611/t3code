@@ -858,6 +858,7 @@ export const OrchestrationV2Run = Schema.Struct({
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
+  localWorkspaceOnly: Schema.optional(Schema.Literal(true)),
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**
@@ -905,6 +906,14 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   /** The provider's effective modes when this attempt's turn started. */
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
+  ),
+  /** The WebCodex binding authorized at turn start, independent of what the prompt delivered. */
+  authorizedRemoteWorkspace: Schema.optional(
+    Schema.Union([
+      Schema.Null,
+      Schema.Literal("local-only"),
+      Schema.Struct({ project: TrimmedNonEmptyString, originFingerprint: TrimmedNonEmptyString }),
+    ]),
   ),
   /** Configured WebCodex project ID sent with this attempt's prompt. */
   remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
@@ -3372,6 +3381,7 @@ export const OrchestrationV2Command = Schema.Union([
         scheduledTaskId: Schema.optional(ScheduledTaskId),
         senderThreadId: Schema.optional(ThreadId),
         outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
+        localWorkspaceOnly: Schema.optional(Schema.Literal(true)),
         workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
       }),
     ),
@@ -3627,6 +3637,7 @@ export const OrchestrationV2Command = Schema.Union([
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
+    localWorkspaceOnly: Schema.optional(Schema.Literal(true)),
     /** Asks the run for a result as data matching this JSON Schema. Never steers. */
     outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     commandId: CommandId,

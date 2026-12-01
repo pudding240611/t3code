@@ -4,7 +4,7 @@ import { expect, it } from "vite-plus/test";
 
 import { remoteWorkspaceBinding, remoteWorkspaceUpdate } from "./remote-workspace.logic";
 
-it("omits an unchanged endpoint and preserves the saved token when the draft is blank", () => {
+it("omits a blank token when updating the endpoint", () => {
   const endpoint = "https://webcodex.example.test";
   expect(remoteWorkspaceUpdate(endpoint, undefined, " ")).toBeNull();
   expect(remoteWorkspaceUpdate(endpoint, ` ${endpoint} `, "")).toBeNull();
@@ -19,11 +19,16 @@ it("requires an endpoint and wraps a replacement token before building the comma
   expect(remoteWorkspaceUpdate(null, undefined, "test-token")).toBeNull();
   expect(remoteWorkspaceUpdate(endpoint, " ", "test-token")).toBeNull();
   const input = remoteWorkspaceUpdate(endpoint, undefined, " test-token ");
-  expect(input).toEqual({ action: "update", pat: Redacted.make("test-token") });
+  expect(input).toEqual({
+    action: "update",
+    expectedOrigin: endpoint,
+    pat: Redacted.make("test-token"),
+  });
   expect(JSON.stringify(input)).not.toContain("test-token");
   expect(remoteWorkspaceUpdate(null, endpoint, "test-token")).toEqual({
     action: "update",
     endpoint,
+    expectedOrigin: null,
     pat: Redacted.make("test-token"),
   });
 });

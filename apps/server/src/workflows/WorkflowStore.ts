@@ -72,6 +72,7 @@ export interface RunRow extends RunSummaryRow {
   readonly input_json: string | null;
 }
 export interface StepRow {
+  readonly turn_id: string | null;
   readonly name: string;
   readonly kind: WorkflowStep["kind"];
   readonly status: WorkflowStep["status"];
@@ -1533,7 +1534,7 @@ export const make = Effect.gen(function* () {
       return yield* sql<StepRow>`
         SELECT s.name, s.kind,
                CASE WHEN back.seq IS NULL THEN s.status ELSE 'running' END AS status,
-               s.attempts, s.detail, s.thread_id, s.environment_id, s.result_json, s.said,
+               s.attempts, s.detail, s.thread_id, s.environment_id, s.turn_id, s.result_json, s.said,
                s.started_at, CASE WHEN back.seq IS NULL THEN s.ended_at END AS ended_at,
                CASE WHEN s.kind = 'queue' AND (s.status = 'running' OR back.seq IS NOT NULL) THEN (
                  SELECT COUNT(*) FROM workflow_pool_places me

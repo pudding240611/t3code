@@ -722,9 +722,12 @@ describe("PiAdapterV2", () => {
         );
         assert.equal((yield* fake.takeRequest("prompt"))["message"], "/skill:fixture");
         assert.equal(yield* fs.readFileString(instructionPath), workspaceInstructions ?? "");
-        yield* fake.emit({ type: "agent_start" });
-        yield* fake.emit({ type: "agent_settled" });
-        yield* takeEvent((event) => event.type === "turn.terminal");
+        yield* takeEvent(
+          (event) =>
+            event.type === "turn.terminal" &&
+            event.runOrdinal === index + 1 &&
+            event.status === "completed",
+        );
       }
       yield* startTurn(
         runtime,

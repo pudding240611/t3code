@@ -82,6 +82,7 @@ function RemoteWorkspaceEnvironmentSettings({
   const statusQuery = useEnvironmentQuery(
     canRead ? remoteWorkspaceEnvironment.status(environmentId) : null,
   );
+  const [configurationFailure, setConfigurationFailure] = useState<string | null>(null);
   const status = statusQuery.data;
   return (
     <div className="space-y-4 px-3 py-4 sm:px-4">
@@ -126,10 +127,17 @@ function RemoteWorkspaceEnvironmentSettings({
             );
           })}
           <WorkspaceConfiguration
+            key={status.endpoint ?? ""}
             environmentId={environmentId}
             status={status}
             refreshing={statusQuery.isPending}
+            onFailure={setConfigurationFailure}
           />
+          {configurationFailure === null ? null : (
+            <p role="alert" className="text-sm text-destructive-foreground">
+              {configurationFailure}
+            </p>
+          )}
         </>
       )}
     </div>
@@ -276,10 +284,12 @@ function WorkspaceConfiguration({
   environmentId,
   status,
   refreshing,
+  onFailure,
 }: {
   environmentId: EnvironmentId;
   status: RemoteWorkspaceStatus;
   refreshing: boolean;
+  onFailure: (message: string | null) => void;
 }) {
   const gt = useGT();
   const canEdit = useAtomValue(remoteWorkspaceEnvironment.configure.permissionAtom(environmentId));
@@ -292,7 +302,6 @@ function WorkspaceConfiguration({
   const [endpointDraft, setEndpointDraft] = useState<string | null>(null);
   const [patDraft, setPatDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const endpoint = endpointDraft ?? status.endpoint ?? "";
   const trimmedEndpoint = endpoint.trim();
@@ -304,7 +313,7 @@ function WorkspaceConfiguration({
   async function save(input: RemoteWorkspaceConfigureInput) {
     if (!canRun) return;
     setBusy(true);
-    setFailure(null);
+    onFailure(null);
     setPatDraft("");
     const result = await configure({ environmentId, input });
     setBusy(false);
@@ -312,7 +321,7 @@ function WorkspaceConfiguration({
       setEndpointDraft(null);
     } else {
       const error = squashAtomCommandFailure(result);
-      setFailure(
+      onFailure(
         isRemoteWorkspaceRpcError(error)
           ? error.message
           : gt("Could not update the WebCodex server configuration."),
@@ -390,7 +399,9 @@ function WorkspaceConfiguration({
                 type="button"
                 variant="outline"
                 disabled={!canRun}
-                onClick={() => void save({ action: "update", pat: null })}
+                onClick={() =>
+                  void save({ action: "update", expectedOrigin: status.endpoint, pat: null })
+                }
               >
                 <T>Clear token</T>
               </Button>
@@ -408,11 +419,6 @@ function WorkspaceConfiguration({
             ) : null}
           </div>
         </form>
-      ) : null}
-      {failure ? (
-        <p role="alert" className="text-sm text-destructive-foreground">
-          {failure}
-        </p>
       ) : null}
       <AlertDialog open={confirmRevoke && canEdit} onOpenChange={setConfirmRevoke}>
         <AlertDialogPopup>

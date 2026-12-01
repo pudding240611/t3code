@@ -72,9 +72,9 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 
 In Web or Desktop, add a T3 project with a local folder, then open **Settings → Projects → WebCodex remote workspace**. Save the WebCodex server origin and a personal access token, then bind the project to its `agent:<runner ID>:<WebCodex project ID>` target. Each remote workspace needs its own T3 project. The settings show the active target and a read-only list of remote validation jobs. The WebCodex badge in chat opens the settings for that checkout.
 
-Unbind the target to return a single checkout to its local folder. Clearing the token pauses remote access while retaining the bindings. Revoking the configuration removes the origin, token, and all bindings on that T3 server.
+Unbind the target to return a single checkout to its local folder. Clearing the token pauses remote access while retaining the bindings. Changing the endpoint clears the saved token unless you supply a replacement. Revoking the configuration removes the origin, token, and all bindings on that T3 server.
 
-For manual server setup, find the T3 project ID in the result of `t3 project add`. In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to the WebCodex server origin. In `projects`, map each T3 project ID to its WebCodex project ID. Save the WebCodex personal access token in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
+For manual server setup, find the T3 project ID in the result of `t3 project add`. In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to the WebCodex server origin. In `projects`, map each T3 project ID to its WebCodex project ID. Save the WebCodex personal access token in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. For a manual origin change, remove the old token before editing the binding file, then save the replacement token. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
 
 ```json
 {
@@ -85,7 +85,7 @@ For manual server setup, find the T3 project ID in the result of `t3 project add
 }
 ```
 
-Binding changes take effect while the server is running. Start or continue a conversation in the project to give the agent the current workspace instructions, including any change to the target or server or a return to the local workspace. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
+Binding changes take effect while the server is running. If the binding changes during a turn, send a new message in the project before making edits or starting or stopping a check. The next turn also gives the agent the updated workspace instructions. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
 
 The provider needs access to T3 Code's built-in MCP server to discover and use the remote file and check tools.
 

@@ -10,6 +10,8 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
   type RemoteWorkspaceStatus,
+  RemoteWorkspaceRpcError,
+  type RemoteWorkspaceConfigureInput,
   type RemoteWorkspaceSetProjectBindingInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -17,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as Redacted from "effect/Redacted";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { RpcClient, type RpcGroup, RpcTest } from "effect/rpc";
 import { vi } from "vite-plus/test";
@@ -71,6 +74,8 @@ describe("remote workspace state", () => {
 
   it.effect("guards both writes and refreshes status, bindings, and jobs after mutations", () =>
     Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
       let status: RemoteWorkspaceStatus = {
         configured: false,
         endpoint: null,
@@ -97,8 +102,14 @@ describe("remote workspace state", () => {
                   ],
             truncated: false,
           })),
-        [WS_METHODS.remoteWorkspaceConfigure]: vi.fn(() =>
-          Effect.sync(() => {
+        [WS_METHODS.remoteWorkspaceConfigure]: vi.fn((input: RemoteWorkspaceConfigureInput) =>
+          Effect.gen(function* () {
+            if (
+              input.action === "update" &&
+              input.expectedOrigin !== undefined &&
+              input.expectedOrigin !== status.endpoint
+            )
+              return yield* new RemoteWorkspaceRpcError({ reason: "origin_conflict" });
             status = {
               ...status,
               configured: true,
@@ -219,6 +230,36 @@ describe("remote workspace state", () => {
       ).toBe(target);
       expect(registry.get(projectTarget)).toEqual({ kind: "webcodex", target });
       expect((yield* AtomRegistry.getResult(registry, jobsAtom, settled)).jobs).toHaveLength(1);
+      const otherDevice = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+        Effect.sync(() => value.dispose()),
+      );
+      yield* AtomRegistry.mount(otherDevice, statusAtom);
+      expect((yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).endpoint).toBe(
+        "https://example.test",
+      );
+      status = {
+        ...status,
+        endpoint: "https://changed.test",
+        configured: false,
+        patConfigured: false,
+      };
+      const stale = yield* Effect.flip(
+        configure.run(registry, {
+          environmentId,
+          input: {
+            action: "update",
+            expectedOrigin: "https://example.test",
+            pat: Redacted.make("fixture"),
+          },
+        }),
+      );
+      expect(stale).toMatchObject({ reason: "origin_conflict" });
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).toMatchObject({
+        endpoint: "https://changed.test",
+        configured: false,
+        patConfigured: false,
+      });
       yield* bind.run(registry, { environmentId, input: { projectId, target: null } });
       expect((yield* AtomRegistry.getResult(registry, statusAtom, settled)).bindings).toEqual({});
       expect(registry.get(projectTarget)).toEqual({ kind: "local" });

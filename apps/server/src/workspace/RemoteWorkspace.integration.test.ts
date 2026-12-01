@@ -24,6 +24,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Digest from "effect/crypto/Digest";
+import * as Redacted from "effect/Redacted";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -35,7 +37,6 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
-import * as RemoteWorkspaceHandlers from "../mcp/toolkits/remoteWorkspace/handlers.ts";
 import { RemoteWorkspaceToolkit } from "../mcp/toolkits/remoteWorkspace/tools.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -100,7 +101,10 @@ const decodeMcpResponse = Schema.decodeUnknownEffect(
         isError: Schema.optionalKey(Schema.Boolean),
         content: Schema.optionalKey(Schema.Array(Schema.Struct({ text: Schema.String }))),
         structuredContent: Schema.optionalKey(
-          Schema.Struct({ success: Schema.Boolean, output: Schema.Json }),
+          Schema.Union([
+            Schema.Struct({ success: Schema.Boolean, output: Schema.Json }),
+            Schema.Struct({ tools: Schema.Array(Schema.Struct({ name: Schema.String })) }),
+          ]),
         ),
         tools: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String }))),
       }),
@@ -147,7 +151,10 @@ const startRunner = Effect.fn("RemoteWorkspaceTest.startRunner")(function* () {
   return { requests, origin: `http://127.0.0.1:${server.address.port}` };
 });
 
-const seedThread = Effect.fn("RemoteWorkspaceTest.seedThread")(function* (threadId: ThreadId) {
+const seedThread = Effect.fn("RemoteWorkspaceTest.seedThread")(function* (
+  threadId: ThreadId,
+  origin?: string,
+) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const now = yield* DateTime.now;
   const modelSelection = { instanceId: providerInstanceId, model: "fixture-model" };
@@ -208,6 +215,17 @@ const seedThread = Effect.fn("RemoteWorkspaceTest.seedThread")(function* (thread
     startedAt: now,
     completedAt: null,
     startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+    ...(origin === undefined
+      ? {}
+      : {
+          authorizedRemoteWorkspace: {
+            project: threadId === first ? project : "agent:runner:second",
+            originFingerprint: yield* (yield* Digest.Digest).digestHex(
+              Digest.sha256,
+              new TextEncoder().encode(origin),
+            ),
+          },
+        }),
   });
   const common = { threadId, occurredAt: now };
   yield* projections.apply({
@@ -273,7 +291,7 @@ const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
       ),
   });
   const routes = McpHttpServer.layerMcpTransport(
-    McpHttpServer.toolkitRegistration(RemoteWorkspaceToolkit, RemoteWorkspaceHandlers.layer),
+    Layer.merge(McpHttpServer.layerRemoteWorkspaceToolkit, McpHttpServer.layerToolSearch),
   ).pipe(
     Layer.provide(Layer.succeedContext(workspace)),
     Layer.provide(credentials),
@@ -303,6 +321,7 @@ const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
             "content-type": "application/json",
             authorization: `Bearer ${threadId}`,
             "mcp-method": method,
+            ...(params.name === "tool_search" ? { "t3-tool-exposure": "deferred" } : {}),
             ...(params.name === undefined ? {} : { "mcp-name": params.name }),
             "mcp-protocol-version": "2026-07-28",
           },
@@ -373,9 +392,13 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     const { fs, patPath, writeBindings } = yield* files;
     yield* fs.writeFileString(patPath, pat, { mode: 0o600 });
     yield* writeBindings(runner.origin, { [first]: project, [second]: "agent:runner:second" });
-    const { updateThread, updateAttempt } = yield* seedThread(first);
-    yield* seedThread(second);
+    const { updateThread, updateAttempt } = yield* seedThread(first, runner.origin);
+    yield* seedThread(second, runner.origin);
     const mcp = yield* startMcp();
+    const search = () => mcp.call(first, "tool_search", { query: "remote_read_files" });
+    expect((yield* search()).result?.structuredContent).toMatchObject({
+      tools: expect.arrayContaining([{ name: "remote_read_files" }]),
+    });
     const discovered = yield* mcp.list(first);
     expect(discovered.result?.tools?.map(({ name }) => name).sort()).toEqual(
       Object.keys(RemoteWorkspaceToolkit.tools).sort(),
@@ -384,7 +407,8 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
       const reply = yield* mcp.call(first, name, args);
       expect(reply.error).toBeUndefined();
       expect(reply.result).toMatchObject({ isError: false, structuredContent: { success: true } });
-      return reply.result?.structuredContent?.output;
+      const content = reply.result?.structuredContent;
+      return content !== undefined && "output" in content ? content.output : undefined;
     });
     expect(yield* call("remote_read_files", { items })).toEqual({
       items: [{ success: true, text: "before", read_revision: 42 }],
@@ -483,11 +507,63 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
       }),
     );
 
+    yield* updateAttempt({
+      authorizedRemoteWorkspace: { project, originFingerprint: "previous-origin" },
+    });
+    yield* rejects(mcp, first, "remote_edit_files", edit, /not authorized for this turn/);
+    yield* updateAttempt({ authorizedRemoteWorkspace: "local-only" });
+    yield* rejects(mcp, first, "remote_read_files", { items }, /restricted to its local workspace/);
+    expect((yield* search()).result?.structuredContent).toEqual({ tools: [] });
+    yield* updateAttempt({});
+
+    yield* mcp.workspace.setProjectBinding({
+      projectId: ProjectId.make(first),
+      target: "agent:runner:rebound",
+    });
+    yield* rejects(mcp, first, "remote_edit_files", edit, /not authorized for this turn/);
+    yield* rejects(mcp, first, "remote_run", run, /not authorized for this turn/);
+    yield* rejects(
+      mcp,
+      first,
+      "remote_stop_job",
+      { job_handle: handle },
+      /not authorized for this turn/,
+    );
+
+    yield* mcp.workspace.configure({ action: "update", endpoint: "https://replacement.invalid" });
+    const stale = yield* Effect.flip(
+      mcp.workspace.configure({
+        action: "update",
+        expectedOrigin: runner.origin,
+        pat: Redacted.make("old-origin-token"),
+      }),
+    );
+    expect(stale.reason).toBe("origin_conflict");
+    expect((yield* mcp.workspace.getStatus()).patConfigured).toBe(false);
+    yield* mcp.workspace.configure({
+      action: "update",
+      endpoint: runner.origin,
+      pat: Redacted.make(pat),
+    });
+    yield* mcp.workspace.setProjectBinding({ projectId: ProjectId.make(first), target: null });
+    yield* rejects(
+      mcp,
+      first,
+      "remote_read_files",
+      { items },
+      /Check its project binding in Settings/,
+    );
+    expect((yield* search()).result?.structuredContent).toEqual({ tools: [] });
+    yield* mcp.workspace.setProjectBinding({ projectId: ProjectId.make(first), target: project });
+    expect(yield* call("remote_read_files", { items })).toBeDefined();
+    runner.requests.length = 0;
+
     yield* writeBindings(runner.origin, { [second]: "agent:runner:second" });
     expect((yield* mcp.list(first)).result?.tools).toEqual([]);
     expect((yield* mcp.list(second)).result?.tools).toHaveLength(8);
     const denied = yield* mcp.call(first, "remote_read_files", { items });
-    expect(denied.error?.message).toMatch(/not found|unavailable/i);
+    expect(denied.result?.isError).toBe(true);
+    expect(denied.result?.content?.[0]?.text).toMatch(/no configured WebCodex project/i);
     expect(runner.requests).toHaveLength(0);
   }).pipe(Effect.provide(fixtureLayer)),
 );
@@ -535,7 +611,8 @@ it.live.each(["directory", "symlink", "0640", "0644"] as const)(
       const mcp = yield* startMcp();
       expect((yield* mcp.list(first)).result?.tools).toEqual([]);
       const denied = yield* mcp.call(first, "remote_read_files", { items });
-      expect(denied.error?.message).toMatch(/not found|unavailable/i);
+      expect(denied.result?.isError).toBe(true);
+      expect(denied.result?.content?.[0]?.text).toMatch(/no configured WebCodex project/i);
       expect(JSON.stringify(denied)).not.toContain(pat);
       expect(runner.requests).toHaveLength(0);
     }).pipe(Effect.provide(fixtureLayer)),

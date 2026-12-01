@@ -88,7 +88,9 @@ function assessReading(
   { maxAgeMs, sessionThresholdPercent, aheadMarginPercent }: Required<QuotaSelectionOptions>,
 ): Assessment {
   const checkedAt = Date.parse(reading.checkedAt ?? "");
-  if (!Number.isFinite(checkedAt) || checkedAt < now - maxAgeMs) return unknown;
+  if (!Number.isFinite(checkedAt) || checkedAt < now - maxAgeMs || checkedAt > now + 60_000) {
+    return unknown;
+  }
 
   const hasCodexPlan =
     driver === "codex" && reading.windows.some(({ id }) => id === "primary" || id === "secondary");

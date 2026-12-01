@@ -33,7 +33,15 @@ const Audit = Schema.Struct({
 });
 const Recipe = Schema.Literals(["git-diff-check", "workflow-tests", "server-typecheck"]);
 const recipes = {
-  "git-diff-check": ["git", "diff", "--check"],
+  "git-diff-check": [
+    "git",
+    "-c",
+    "core.fsmonitor=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--check",
+  ],
   "workflow-tests": ["vp", "test", "run", "apps/server/src/workflows/Workflows.test.ts"],
   "server-typecheck": ["vp", "run", "--filter", "t3", "typecheck"],
 } satisfies Record<typeof Recipe.Type, readonly [string, ...Array<string>]>;
@@ -54,7 +62,7 @@ const InputFields = {
   auditor: Schema.optional(ModelInput),
   requirePlanApproval: Schema.optional(Schema.Boolean),
   implementationMode: Schema.optional(
-    Schema.Literals(["approval-required", "auto", "auto-accept-edits"]),
+    Schema.Literals(["approval-required", "auto", "auto-accept-edits", "full-access"]),
   ),
   reviewMode: Schema.optional(Schema.Literals(["approval-required", "auto"])),
 };
@@ -192,11 +200,21 @@ export default workflow(
     ]),
     asks: { plan: "Approve development plan", handoff: "Continue with a backup agent" },
     onEnd: (input, run) =>
-      input.mode === "develop"
-        ? writingRun(input.project).update((owner) =>
-            Option.isSome(owner) && owner.value !== run.id ? owner.value : undefined,
-          )
-        : Effect.void,
+      Effect.gen(function* () {
+        if (input.mode !== "develop") return;
+        const lease = writingRun(input.project);
+        if (!Option.contains(yield* lease.get, run.id)) return;
+        for (const step of ["implement", "implement-fallback", "revise"]) {
+          if (!(yield* agent.isSettled(step))) {
+            return yield* Effect.fail(
+              `The ${step} agent may still be writing. The workspace remains reserved.`,
+            );
+          }
+        }
+        yield* lease.update((owner) =>
+          Option.isSome(owner) && owner.value !== run.id ? owner.value : undefined,
+        );
+      }),
   },
   Effect.fn("personal-development.run")(function* (input, run) {
     const reviewIds = new Set(input.reviewers.map((model) => model.instanceId));
@@ -218,6 +236,11 @@ export default workflow(
     }
 
     if (input.mode === "develop") {
+      if (input.verification !== "git-diff-check" && input.implementationMode !== "full-access") {
+        return yield* stop(
+          "Running checkout code for verification requires Full access for implementation.",
+        );
+      }
       if (!NodePath.isAbsolute(input.project)) {
         return yield* stop("Development requires a registered absolute project path.");
       }
@@ -334,14 +357,21 @@ export default workflow(
       return yield* stop("Choose a different instance for the implementation fallback.");
     }
 
-    if (input.requirePlanApproval !== false) {
+    if (input.requirePlanApproval !== false || input.verification !== "git-diff-check") {
       const approval = yield* ask("approve-plan", {
         kind: "plan",
         title: "Start implementation?",
         choices: ["proceed", "stop"],
         data: {
           ...plan,
-          body: `**Summary**\n\n${plan.summary}\n\n**Steps**\n\n${plan.steps}\n\n**Acceptance criteria**\n\n${plan.acceptance}`,
+          body: [
+            `**Summary**\n\n${plan.summary}\n\n**Steps**\n\n${plan.steps}\n\n**Acceptance criteria**\n\n${plan.acceptance}`,
+            ...(input.verification === "git-diff-check"
+              ? []
+              : [
+                  `The ${input.verification} recipe runs checkout code on the server after Full access implementation.`,
+                ]),
+          ].join("\n\n"),
         },
       });
       if (Option.isNone(approval) || approval.value.choice !== "proceed") {

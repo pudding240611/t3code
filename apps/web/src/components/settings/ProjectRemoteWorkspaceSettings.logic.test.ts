@@ -31,6 +31,16 @@ it("omits a blank credential from endpoint updates and redacts replacements", ()
     endpoint: "https://new.example.test",
   });
   const replacement = remoteWorkspaceConfigUpdate(saved, saved, " replacement ");
-  expect(replacement).toEqual({ action: "update", pat: Redacted.make("replacement") });
+  expect(replacement).toEqual({
+    action: "update",
+    expectedOrigin: saved,
+    pat: Redacted.make("replacement"),
+  });
+  expect(remoteWorkspaceConfigUpdate(saved, "https://new.example.test", "replacement")).toEqual({
+    action: "update",
+    endpoint: "https://new.example.test",
+    expectedOrigin: saved,
+    pat: Redacted.make("replacement"),
+  });
   expect(JSON.stringify(replacement)).not.toContain("replacement");
 });

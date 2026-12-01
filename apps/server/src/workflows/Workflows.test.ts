@@ -3,7 +3,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { ProjectId, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  UsageLimitSourceId,
+  type ServerProvider,
+  type UsageLimitSourceSnapshot,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -49,6 +56,8 @@ import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunT
 import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
 import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
 import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import {
   Issue,
@@ -664,6 +673,7 @@ const fakeAgents = () => {
   };
   return {
     service: WorkflowAgents.of({
+      isSettled: ({ turnId }) => Deferred.isDone(turn(turnId).ended),
       isWebCodexBound: (project) =>
         Effect.gen(function* () {
           if (yield* SqlClient.SafeIntegers) {
@@ -1133,6 +1143,76 @@ const decodeVerification = Schema.decodeUnknownSync(
   }),
 );
 
+it.effect("keeps cached quota readings and marks a failed hub incomplete until recovery", () => {
+  const checkedAt = "2026-11-29T12:00:00.000Z";
+  const origin = "https://quota-gateway.example.test";
+  const driver = ProviderDriverKind.make("codex");
+  const provider = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", endpoint: origin },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+  } satisfies ServerProvider;
+  const hub = {
+    id: UsageLimitSourceId.make("fixture-hub"),
+    kind: "cliproxy",
+    label: "Fixture",
+    origin,
+    endpoint: origin,
+    checkedAt,
+    accounts: [
+      {
+        id: "fixture",
+        driver,
+        usageLimits: {
+          checkedAt,
+          windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 30 }],
+        },
+      },
+    ],
+  } satisfies UsageLimitSourceSnapshot;
+  return Effect.gen(function* () {
+    const current = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([hub]);
+    yield* Effect.gen(function* () {
+      const quota = yield* WorkflowQuota.WorkflowQuota;
+      const read = quota.read({ refresh: false });
+      const [initial] = yield* read;
+      assert.isDefined(initial?.pool);
+      assert.isFalse(initial.pool.incomplete);
+      for (const error of ["Hub unreachable", "Hub timed out"]) {
+        yield* Ref.set(current, [
+          { ...hub, checkedAt: "2026-11-29T12:01:00.000Z", accounts: [], error },
+        ]);
+        const [snapshot] = yield* read;
+        assert.equal(snapshot?.checkedAt, checkedAt);
+        assert.deepStrictEqual(snapshot?.pool, { ...initial.pool, incomplete: true });
+      }
+      yield* Ref.set(current, [hub]);
+      assert.deepStrictEqual(yield* read, [initial]);
+    }).pipe(
+      Effect.provide(
+        WorkflowQuota.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Ref.get(current) }),
+            ),
+          ),
+        ),
+      ),
+    );
+  });
+});
+
 it.effect("personal development refuses a WebCodex binding before using the local checkout", () =>
   Effect.gen(function* () {
     const { boot, agents } = yield* harness();
@@ -1281,6 +1361,31 @@ it.effect("personal development refuses a WebCodex binding before using the loca
         );
         assert.deepStrictEqual([verification?.status, verification?.result], ["completed", null]);
         assert.deepStrictEqual(yield* workflows.stored("personal-development/workspace/"), []);
+        agents.webCodexBindings.delete(local);
+        const cancelled = yield* workflows.start(
+          "personal-development",
+          { ...input, mode: "develop" },
+          { idempotencyKey: "cancelled-writer" },
+        );
+        yield* agents.started(cancelled.runId, "review-1/0");
+        yield* agents.end(cancelled.runId, "review-1/0", { output: { summary: "Local checkout" } });
+        yield* agents.started(cancelled.runId, "plan/0");
+        yield* agents.end(cancelled.runId, "plan/0", {
+          output: { summary: "Plan", steps: "Edit file", acceptance: "Diff is clean" },
+        });
+        yield* agents.started(cancelled.runId, "implement/0");
+        yield* workflows.waitFor(cancelled.runId, (run) => run.detail === "agent implement");
+        yield* workflows.cancel(cancelled.runId);
+        const cleanup = (yield* workflows.get(cancelled.runId)).steps.find(
+          ({ name }) => name === "onEnd",
+        );
+        assert.equal(cleanup?.status, "failed");
+        assert.include(cleanup?.detail ?? "", "may still be writing");
+        assert.lengthOf(yield* workflows.stored("personal-development/workspace/"), 1);
+        yield* agents.end(cancelled.runId, "implement/0", { ending: "stopped" });
+        yield* TestClock.adjust("5 minutes");
+        yield* workflows.sweep;
+        assert.deepStrictEqual(yield* workflows.stored("personal-development/workspace/"), []);
       }),
       definitions,
     );
@@ -1337,6 +1442,16 @@ it.effect("personal development hands off quota-limited work and rechecks after 
           ),
         );
         assert.equal(invalidRecipe._tag, "WorkflowInputError");
+        for (const verification of ["workflow-tests", "server-typecheck"]) {
+          const guarded = yield* workflows.start(
+            "personal-development",
+            { ...input, verification, implementationMode: "auto-accept-edits" },
+            { idempotencyKey: verification },
+          );
+          const stopped = yield* workflows.waitFor(guarded.runId, status("stopped", "paused"));
+          assert.equal(stopped.status, "stopped");
+          assert.include(stopped.detail ?? "", "requires Full access");
+        }
         const invalidLead = yield* workflows.start(
           "personal-development",
           { ...input, leadFallback: model("reviewer") },

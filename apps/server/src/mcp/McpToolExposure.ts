@@ -32,6 +32,7 @@ export interface SearchableTool {
   readonly description: string;
   readonly inputSchema: unknown;
   readonly isEnabled?: () => boolean;
+  readonly requiresRemoteWorkspace?: boolean;
 }
 
 export class McpToolExposure extends Context.Service<
@@ -41,7 +42,10 @@ export class McpToolExposure extends Context.Service<
     readonly search: (
       providerSessionId: string,
       query: string,
-      options?: { readonly mode?: McpToolExposureMode | undefined },
+      options?: {
+        readonly mode?: McpToolExposureMode | undefined;
+        readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
+      },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
     readonly isListed: (
       providerSessionId: string,
@@ -101,7 +105,7 @@ export const make = (
       ) {
         terms.push("schedule_task");
       }
-      const found = tools()
+      const matches = tools()
         .filter(
           (tool) =>
             tool.name !== TOOL_SEARCH &&
@@ -110,9 +114,17 @@ export const make = (
         )
         .map((tool) => ({ tool, score: score(tool, terms) }))
         .filter((match) => match.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, MAX_RESULTS)
-        .map((match) => match.tool);
+        .sort((a, b) => b.score - a.score);
+      const found: SearchableTool[] = [];
+      let remoteWorkspaceBound: boolean | undefined;
+      for (const { tool } of matches) {
+        if (tool.requiresRemoteWorkspace) {
+          remoteWorkspaceBound ??= yield* options?.remoteWorkspaceBound ?? Effect.succeed(false);
+          if (!remoteWorkspaceBound) continue;
+        }
+        found.push(tool);
+        if (found.length >= MAX_RESULTS) break;
+      }
       if (options?.mode === "deferred-proxy") {
         const results: Array<ListedTool> = [];
         for (const tool of found) {

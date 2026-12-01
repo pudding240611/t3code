@@ -814,6 +814,8 @@ export interface ProjectionStoreV2Shape {
     {
       readonly thread: OrchestrationV2AppThread | null;
       readonly startedModes: OrchestrationV2ThreadProjection["attempts"][number]["startedModes"];
+      readonly authorizedRemoteWorkspace?: OrchestrationV2ThreadProjection["attempts"][number]["authorizedRemoteWorkspace"];
+      readonly attemptId?: RunAttemptId;
     },
     ProjectionStoreV2Error
   >;
@@ -6304,7 +6306,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         `;
         const attempt =
           rows[0] === undefined ? undefined : yield* decodeRunAttemptPayload(rows[0].payload_json);
-        return { thread, startedModes: attempt?.startedModes };
+        return {
+          thread,
+          startedModes: attempt?.startedModes,
+          authorizedRemoteWorkspace: attempt?.authorizedRemoteWorkspace,
+          ...(attempt === undefined ? {} : { attemptId: attempt.id }),
+        };
       },
       (effect, threadId) =>
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),

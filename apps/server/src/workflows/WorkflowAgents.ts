@@ -77,6 +77,7 @@ export const isProjectPath = (project: string) =>
 export class WorkflowAgents extends Context.Service<
   WorkflowAgents,
   {
+    readonly isSettled: (turn: AgentTurn) => Effect.Effect<boolean, WorkflowAgentError>;
     readonly isWebCodexBound: (project: string) => Effect.Effect<boolean, WorkflowAgentError>;
     /** Start a turn. The same `key` is the same turn, however often it is asked for. */
     readonly start: (input: {

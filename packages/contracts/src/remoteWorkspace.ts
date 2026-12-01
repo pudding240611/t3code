@@ -18,6 +18,7 @@ export const RemoteWorkspaceConfigureInput = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("update"),
     endpoint: Schema.optionalKey(Schema.String),
+    expectedOrigin: Schema.optionalKey(Schema.NullOr(Schema.String)),
     pat: Schema.optionalKey(Schema.NullOr(Schema.RedactedFromValue(Schema.String))),
   }),
   Schema.Struct({ action: Schema.Literal("revoke") }),
@@ -58,7 +59,7 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
     "invalid_pat",
     "invalid_target",
     "endpoint_required",
-    "pat_required_for_origin_change",
+    "origin_conflict",
     "binding_file",
     "pat_file",
     "unbound",
@@ -75,8 +76,8 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
         return "Enter a WebCodex target in the form agent:<runner>:<project>.";
       case "endpoint_required":
         return "Configure the WebCodex endpoint first.";
-      case "pat_required_for_origin_change":
-        return "Replace or clear the saved token when changing the WebCodex origin.";
+      case "origin_conflict":
+        return "The WebCodex origin changed. Review the current endpoint and enter the token again.";
       case "binding_file":
         return "The WebCodex binding file could not be saved safely.";
       case "pat_file":

@@ -11,6 +11,7 @@ import {
   type RemoteWorkspaceProjectJobs,
   type RemoteWorkspaceSetProjectBindingInput,
   type RemoteWorkspaceStatus,
+  type RunAttemptId,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -27,6 +28,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
@@ -48,6 +50,7 @@ const ToolResult = Schema.Struct({
 const decodeConfig = Schema.decodeEffect(Config);
 const encodeConfig = Schema.encodeEffect(Config);
 const decodeToolResult = Schema.decodeUnknownEffect(ToolResult);
+const decodeResponseBody = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 type ToolResult = typeof ToolResult.Type;
 type JsonObject = { readonly [key: string]: Schema.Json };
 
@@ -62,6 +65,25 @@ const toolNames = {
   stop_job: "remote_stop_job",
 } as const;
 type Tool = keyof typeof toolNames;
+const mutationTools = {
+  remote_edit_files: "edit_project_files",
+  remote_run: "project_validate",
+  remote_stop_job: "stop_job",
+} as const;
+type MutationTool = (typeof mutationTools)[keyof typeof mutationTools];
+const isMutation = (tool: Tool): tool is MutationTool =>
+  tool === "edit_project_files" || tool === "project_validate" || tool === "stop_job";
+export const mutationToolForMcpName = (name: unknown): MutationTool | undefined =>
+  typeof name === "string" && Object.hasOwn(mutationTools, name)
+    ? mutationTools[name as keyof typeof mutationTools]
+    : undefined;
+
+type Authority = {
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly ceiling?: RuntimeMode;
+  readonly attemptId?: RunAttemptId;
+};
+const maxResponseBytes = 4 * 1024 * 1024;
 const jobIdPattern = /^[\w-]{1,128}$/;
 const tokenPattern = /^[!-~]+$/;
 const tokenSecretName = "remote-workspace-pat";
@@ -93,6 +115,8 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
 >()("RemoteWorkspaceError", {
   reason: Schema.Literals([
     "unbound",
+    "target_changed",
+    "local_only",
     "read_only",
     "full_access_required",
     "job",
@@ -106,7 +130,11 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
   override get message(): string {
     switch (this.reason) {
       case "unbound":
-        return "This thread has no configured WebCodex project.";
+        return "This thread has no configured WebCodex project. Check its project binding in Settings.";
+      case "target_changed":
+        return "The current WebCodex binding was not authorized for this turn. Start a new turn to use it.";
+      case "local_only":
+        return "This workflow turn is restricted to its local workspace.";
       case "read_only":
         return "Remote edits need Auto-accept edits, Auto, or Full access in the default interaction mode.";
       case "full_access_required":
@@ -146,15 +174,20 @@ export class RemoteWorkspace extends Context.Service<
     ) => Effect.Effect<
       { readonly project: string; readonly originFingerprint: string } | undefined
     >;
-    readonly isThreadBound: (threadId: ThreadId) => Effect.Effect<boolean>;
+    readonly isThreadBound: (
+      threadId: ThreadId,
+      providerInstanceId?: ProviderInstanceId,
+    ) => Effect.Effect<boolean>;
+    readonly checkMutationAccess: (
+      threadId: ThreadId,
+      tool: MutationTool,
+      authority: Authority,
+    ) => Effect.Effect<void, RemoteWorkspaceError>;
     readonly call: (
       threadId: ThreadId,
       tool: Tool,
       args: JsonObject,
-      authority?: {
-        readonly providerInstanceId: ProviderInstanceId;
-        readonly ceiling?: RuntimeMode;
-      },
+      authority?: Authority,
     ) => Effect.Effect<ToolResult, RemoteWorkspaceError>;
   }
 >()("t3/workspace/RemoteWorkspace") {}
@@ -259,6 +292,23 @@ const translateOutput = (value: Schema.Json, job?: { id: string; handle: string 
       return [[key, translateOutput(child, job)]];
     }),
   );
+};
+
+const redactTokenText = (text: string, token: string) =>
+  text.replaceAll(token, "redacted".includes(token) ? "…" : "⟦redacted⟧");
+
+const redactToken = (value: Schema.Json, token: string): Schema.Json => {
+  if (typeof value === "string") return redactTokenText(value, token);
+  if (Array.isArray(value)) return value.map((item) => redactToken(item, token));
+  const object = asObject(value);
+  return object === undefined
+    ? value
+    : Object.fromEntries(
+        Object.entries(object).map(([key, child]) => [
+          redactTokenText(key, token),
+          redactToken(child, token),
+        ]),
+      );
 };
 
 const make = Effect.gen(function* () {
@@ -379,16 +429,59 @@ const make = Effect.gen(function* () {
       configIssue,
       bindings: saved?.projects ?? {},
     };
-    return { binding, pat, active, status };
+    return { binding, active, status };
   });
+  const fileStamp = (file: string) =>
+    Effect.tryPromise({
+      try: async () => {
+        const info = await NodeFSP.lstat(file, { bigint: true });
+        return [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+      },
+      catch: (error) =>
+        error instanceof Error && "code" in error && error.code === "ENOENT"
+          ? "missing"
+          : undefined,
+    }).pipe(Effect.catch(Effect.succeed));
+  const readStamp = Effect.all([fileStamp(bindingFile), fileStamp(patFile)], {
+    concurrency: 2,
+  }).pipe(
+    Effect.map(([binding, pat]) =>
+      binding === undefined || pat === undefined ? undefined : `${binding}/${pat}`,
+    ),
+  );
+  let stamp = yield* readStamp;
   let state = yield* loadState();
   if (state.status.configIssue !== null) yield* Effect.logWarning(state.status.configIssue);
 
-  const refresh = Effect.fn("RemoteWorkspace.refresh")(function* () {
-    state = yield* loadState();
+  const refresh = Effect.fn("RemoteWorkspace.refresh")(function* (force = false) {
+    const next = yield* readStamp;
+    if (force || next === undefined || next !== stamp) {
+      state = yield* loadState();
+      stamp = next;
+    }
     return state;
   });
-  const current = stateLock.withPermits(1)(refresh());
+  let mutating = false;
+  const current = Effect.gen(function* () {
+    const observed = yield* readStamp;
+    if (!mutating && observed !== undefined && observed === stamp) return state;
+    return yield* stateLock.withPermits(1)(refresh());
+  });
+  const mutate = <E, R>(effect: Effect.Effect<void, E, R>) =>
+    stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        mutating = true;
+        yield* effect.pipe(
+          Effect.onExit(() => refresh(true)),
+          Effect.ensuring(
+            Effect.sync(() => {
+              mutating = false;
+            }),
+          ),
+        );
+        return state.status;
+      }).pipe(Effect.uninterruptible),
+    );
   const getStatus = Effect.fn("RemoteWorkspace.getStatus")(function* () {
     return (yield* current).status;
   });
@@ -435,81 +528,68 @@ const make = Effect.gen(function* () {
     Effect.mapError(() => patError),
   );
 
-  const configure = Effect.fn("RemoteWorkspace.configure")(
-    function* (input: RemoteWorkspaceConfigureInput) {
-      yield* requireRegularFile(bindingFile, bindingError);
-      yield* requireRegularFile(patFile, patError);
-      if (input.action === "revoke") {
-        yield* removePat;
-        yield* fs.remove(bindingFile).pipe(
-          Effect.catchIf(isMissing, () => Effect.void),
-          Effect.andThen(syncDirectory(stateDir)),
-          Effect.mapError(() => bindingError),
-        );
-        return;
-      }
-      const { status, pat } = yield* refresh();
-      const endpoint = input.endpoint === undefined ? undefined : parseOrigin(input.endpoint);
-      if (input.endpoint !== undefined && endpoint === undefined) {
-        return yield* new RemoteWorkspaceRpcError({ reason: "invalid_endpoint" });
-      }
-      const token = input.pat == null ? input.pat : Redacted.value(input.pat).trim();
-      if (typeof token === "string" && !tokenPattern.test(token)) {
-        return yield* new RemoteWorkspaceRpcError({ reason: "invalid_pat" });
-      }
-      if (typeof token === "string" && endpoint === undefined && status.endpoint === null) {
-        return yield* new RemoteWorkspaceRpcError({ reason: "endpoint_required" });
-      }
-      const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
-      // A replacement origin must never receive a credential saved for the previous one.
-      if (changeOrigin && token === undefined && (status.patConfigured || pat._tag === "Failure")) {
-        return yield* new RemoteWorkspaceRpcError({ reason: "pat_required_for_origin_change" });
-      }
-      if (token === null || changeOrigin) yield* removePat;
-      if (endpoint !== undefined) yield* writeBinding(endpoint, status.bindings);
-      if (typeof token === "string") {
-        yield* secrets.set(tokenSecretName, encoder.encode(token)).pipe(
-          Effect.andThen(syncDirectory(secretsDir)),
-          Effect.mapError(() => patError),
-        );
-      }
-    },
-    (effect) =>
-      stateLock.withPermits(1)(
-        effect.pipe(
-          Effect.onExit(() => refresh()),
-          Effect.map(() => state.status),
-          Effect.uninterruptible,
-        ),
-      ),
-  );
+  const configure = Effect.fn("RemoteWorkspace.configure")(function* (
+    input: RemoteWorkspaceConfigureInput,
+  ) {
+    yield* requireRegularFile(bindingFile, bindingError);
+    yield* requireRegularFile(patFile, patError);
+    if (input.action === "revoke") {
+      yield* removePat;
+      yield* fs.remove(bindingFile).pipe(
+        Effect.catchIf(isMissing, () => Effect.void),
+        Effect.andThen(syncDirectory(stateDir)),
+        Effect.mapError(() => bindingError),
+      );
+      return;
+    }
+    const { status } = yield* refresh(true);
+    const endpoint = input.endpoint === undefined ? undefined : parseOrigin(input.endpoint);
+    if (input.endpoint !== undefined && endpoint === undefined) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_endpoint" });
+    }
+    const token = input.pat == null ? input.pat : Redacted.value(input.pat).trim();
+    if (typeof token === "string" && !tokenPattern.test(token)) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_pat" });
+    }
+    if (typeof token === "string" && endpoint === undefined && status.endpoint === null) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "endpoint_required" });
+    }
+    if (
+      (input.expectedOrigin !== undefined && input.expectedOrigin !== status.endpoint) ||
+      (token !== undefined && endpoint === undefined && input.expectedOrigin === undefined)
+    ) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "origin_conflict" });
+    }
+    const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
+    if (token === null || changeOrigin) yield* removePat;
+    if (endpoint !== undefined) yield* writeBinding(endpoint, status.bindings);
+    if (typeof token === "string") {
+      yield* secrets.set(tokenSecretName, encoder.encode(token)).pipe(
+        Effect.andThen(syncDirectory(secretsDir)),
+        Effect.mapError(() => patError),
+      );
+    }
+  }, mutate);
 
-  const setProjectBinding = Effect.fn("RemoteWorkspace.setProjectBinding")(
-    function* ({ projectId, target }: RemoteWorkspaceSetProjectBindingInput) {
-      if (target !== null && !isTarget(target)) {
-        return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
-      }
-      yield* requireRegularFile(bindingFile, bindingError);
-      const { binding, status } = yield* refresh();
-      if (binding._tag === "Failure") return yield* binding.failure;
-      if (binding.success === undefined) {
-        if (target === null) return;
-        return yield* new RemoteWorkspaceRpcError({ reason: "endpoint_required" });
-      }
-      const projects: Record<ProjectId, string> = { ...status.bindings };
-      const updated = target === null ? projects : { ...projects, [projectId]: target };
-      if (target === null) delete projects[projectId];
-      yield* writeBinding(binding.success.origin, updated);
-    },
-    (effect) =>
-      stateLock.withPermits(1)(
-        effect.pipe(
-          Effect.onExit(() => refresh()),
-          Effect.map(() => state.status),
-          Effect.uninterruptible,
-        ),
-      ),
-  );
+  const setProjectBinding = Effect.fn("RemoteWorkspace.setProjectBinding")(function* ({
+    projectId,
+    target,
+  }: RemoteWorkspaceSetProjectBindingInput) {
+    if (target !== null && !isTarget(target)) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
+    }
+    yield* requireRegularFile(bindingFile, bindingError);
+    const { binding, status } = yield* refresh();
+    if (binding._tag === "Failure") return yield* binding.failure;
+    if (binding.success === undefined) {
+      if (target === null) return;
+      return yield* new RemoteWorkspaceRpcError({ reason: "endpoint_required" });
+    }
+    const projects: Record<ProjectId, string> = { ...status.bindings };
+    const updated = target === null ? projects : { ...projects, [projectId]: target };
+    if (target === null) delete projects[projectId];
+    yield* writeBinding(binding.success.origin, updated);
+  }, mutate);
 
   type ActiveConfig = NonNullable<typeof state.active>;
   const projectTarget = (config: ActiveConfig | undefined, projectId: ProjectId) =>
@@ -523,11 +603,12 @@ const make = Effect.gen(function* () {
     params: JsonObject,
   ) {
     const safeError = (message: string) =>
-      message
-        .replaceAll(config.token, "[redacted]")
-        .replaceAll(config.origin, "[redacted]")
-        .replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]")
-        .slice(0, 600);
+      redactTokenText(
+        message
+          .replaceAll(config.origin, "[redacted]")
+          .replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]"),
+        config.token,
+      ).slice(0, 600);
     const { body, status } = yield* Effect.gen(function* () {
       const response = yield* client
         .execute(
@@ -540,7 +621,20 @@ const make = Effect.gen(function* () {
       const { status } = response;
       const invalid = new RemoteWorkspaceError({ reason: "response", status });
       if (status !== 200 && status !== 400 && status !== 403) return yield* invalid;
-      const body = yield* response.json.pipe(Effect.mapError(() => invalid));
+      let bytes = 0;
+      const text = yield* response.stream.pipe(
+        Stream.mapEffect((chunk) => {
+          bytes += chunk.byteLength;
+          return bytes > maxResponseBytes ? Effect.fail(invalid) : Effect.succeed(chunk);
+        }),
+        Stream.decodeText(),
+        Stream.runFold(
+          () => "",
+          (text, chunk) => text + chunk,
+        ),
+        Effect.mapError(() => invalid),
+      );
+      const body = yield* decodeResponseBody(text).pipe(Effect.mapError(() => invalid));
       return { body, status };
     }).pipe(
       Effect.scoped,
@@ -579,36 +673,44 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const call = Effect.fn("RemoteWorkspace.call")(function* (
+  const resolveAccess = Effect.fn("RemoteWorkspace.resolveAccess")(function* (
     threadId: ThreadId,
     tool: Tool,
-    args: JsonObject,
-    authority?: { readonly providerInstanceId: ProviderInstanceId; readonly ceiling?: RuntimeMode },
+    authority?: Authority,
   ) {
-    const mutates =
-      tool === "edit_project_files" || tool === "project_validate" || tool === "stop_job";
-    const { thread, startedModes } = yield* (
-      mutates && authority !== undefined
-        ? projections.getActiveTurnAuthority(threadId, authority.providerInstanceId)
-        : projections
-            .findThread(threadId)
-            .pipe(Effect.map((thread) => ({ thread, startedModes: undefined })))
-    ).pipe(Effect.mapError(() => new RemoteWorkspaceError({ reason: "unbound" })));
+    const unbound = new RemoteWorkspaceError({ reason: "unbound" });
+    const turn =
+      authority === undefined
+        ? undefined
+        : yield* projections
+            .getActiveTurnAuthority(threadId, authority.providerInstanceId)
+            .pipe(Effect.mapError(() => unbound));
+    const thread =
+      turn === undefined
+        ? yield* projections.findThread(threadId).pipe(Effect.mapError(() => unbound))
+        : turn.thread;
+    const pin = turn?.authorizedRemoteWorkspace;
+    if (pin === "local-only") return yield* new RemoteWorkspaceError({ reason: "local_only" });
     const { active: config } = yield* current;
     const project =
       thread?.deletedAt === null ? projectTarget(config, thread.projectId) : undefined;
-    if (thread === null || config === undefined || project === undefined) {
-      return yield* new RemoteWorkspaceError({ reason: "unbound" });
-    }
-    if (mutates) {
+    if (
+      thread === null ||
+      config === undefined ||
+      project === undefined ||
+      (authority !== undefined && thread.providerInstanceId !== authority.providerInstanceId)
+    )
+      return yield* unbound;
+    if (isMutation(tool)) {
       const modes = [
-        startedModes?.runtimeMode,
+        turn?.startedModes?.runtimeMode,
         thread.runtimeMode,
         authority?.ceiling ?? "full-access",
       ];
       const edit = tool === "edit_project_files";
       if (
-        startedModes?.interactionMode !== "default" ||
+        (authority?.attemptId !== undefined && authority.attemptId !== turn?.attemptId) ||
+        turn?.startedModes?.interactionMode !== "default" ||
         thread.interactionMode !== "default" ||
         (edit ? modes.includes("approval-required") : modes.some((mode) => mode !== "full-access"))
       ) {
@@ -616,7 +718,20 @@ const make = Effect.gen(function* () {
           reason: edit ? "read_only" : "full_access_required",
         });
       }
+      if (pin?.project !== project || pin.originFingerprint !== config.originFingerprint) {
+        return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+      }
     }
+    return { thread, config, project };
+  });
+
+  const call = Effect.fn("RemoteWorkspace.call")(function* (
+    threadId: ThreadId,
+    tool: Tool,
+    args: JsonObject,
+    authority?: Authority,
+  ) {
+    const { thread, config, project } = yield* resolveAccess(threadId, tool, authority);
 
     // WebCodex observes by job ID alone. Bind signed IDs to this configured project.
     const jobScope = (jobId: string) =>
@@ -658,6 +773,16 @@ const make = Effect.gen(function* () {
               ...(args.wait_secs === undefined ? {} : { wait_secs: args.wait_secs }),
               ...(args.tail_lines === undefined ? {} : { tail_lines: args.tail_lines }),
             };
+    }
+    if (tool === "stop_job") {
+      const checked = yield* resolveAccess(threadId, tool, authority);
+      if (
+        checked.config.origin !== config.origin ||
+        checked.config.token !== config.token ||
+        checked.project !== project
+      ) {
+        return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+      }
     }
     const { result, status } = yield* requestTool(config, tool, params);
     const payload = asObject(result.output);
@@ -703,7 +828,7 @@ const make = Effect.gen(function* () {
     }
     return {
       success: result.success,
-      output: translateOutput(output, job),
+      output: redactToken(translateOutput(output, job), config.token),
       ...(result.error === undefined ? {} : { error: result.error }),
     };
   });
@@ -765,13 +890,16 @@ const make = Effect.gen(function* () {
         ? undefined
         : { project, originFingerprint: active.originFingerprint };
     }),
-    isThreadBound: Effect.fn("RemoteWorkspace.isThreadBound")(function* (threadId) {
-      if (!(yield* current).active) return false;
-      const thread = yield* projections.findThread(threadId).pipe(Effect.orElseSucceed(() => null));
-      return (
-        thread?.deletedAt === null && projectTarget(state.active, thread.projectId) !== undefined
-      );
-    }),
+    isThreadBound: Effect.fn("RemoteWorkspace.isThreadBound")((threadId, providerInstanceId) =>
+      resolveAccess(
+        threadId,
+        "read_files",
+        providerInstanceId === undefined ? undefined : { providerInstanceId },
+      ).pipe(Effect.isSuccess),
+    ),
+    checkMutationAccess: Effect.fn("RemoteWorkspace.checkMutationAccess")(
+      (threadId, tool, authority) => resolveAccess(threadId, tool, authority).pipe(Effect.asVoid),
+    ),
     call,
   });
 });

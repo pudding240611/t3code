@@ -1084,10 +1084,12 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const remoteTarget = yield* (
-        Option.getOrUndefined(remoteWorkspace)?.targetForProject(projection.thread.projectId) ??
-        Effect.undefined
-      );
+      const remoteTarget = run.localWorkspaceOnly
+        ? undefined
+        : yield* (
+            Option.getOrUndefined(remoteWorkspace)?.targetForProject(projection.thread.projectId) ??
+            Effect.undefined
+          );
       const resolvedRuntimePolicy =
         remoteTarget === undefined
           ? resolvedPolicy.success
@@ -2279,6 +2281,7 @@ export const layer: Layer.Layer<
           runtimeMode: turnRuntimePolicy.runtimeMode,
           interactionMode: turnRuntimePolicy.interactionMode,
         },
+        authorizedRemoteWorkspace: run.localWorkspaceOnly ? "local-only" : (remoteTarget ?? null),
         ...(promptedRemoteTarget !== undefined
           ? {
               remoteWorkspaceTarget: promptedRemoteTarget.project,

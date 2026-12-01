@@ -33,6 +33,7 @@ export function createRemoteWorkspaceEnvironmentAtoms<R, E>(
   const statusQuery = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:remote-workspace:status",
     tag: WS_METHODS.remoteWorkspaceGetStatus,
+    refreshIntervalMs: 30_000,
   });
   const status = (environmentId: EnvironmentId) => statusQuery({ environmentId, input: {} });
   const projectTargetAtom = Atom.family((key: string) => {

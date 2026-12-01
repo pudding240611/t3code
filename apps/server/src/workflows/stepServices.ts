@@ -130,8 +130,17 @@ class ProjectBindings extends Context.Service<
   Pick<WorkflowAgents["Service"], "isWebCodexBound">
 >()("t3/workflows/stepServices/ProjectBindings") {}
 
+class AgentSteps extends Context.Service<
+  AgentSteps,
+  { readonly isSettled: (step: string) => ReturnType<WorkflowAgents["Service"]["isSettled"]> }
+>()("t3/workflows/stepServices/AgentSteps") {}
+
+export const isAgentStepSettled = (step: string) =>
+  Effect.flatMap(AgentSteps, (agents) => agents.isSettled(step));
+
 export type InStep =
   | KeyValues
+  | AgentSteps
   | Signals
   | Runs
   | ProjectBindings
@@ -236,7 +245,7 @@ export const forStep = (
   link: EngineLink["Service"],
   forge: WorkflowForge["Service"],
   quota: WorkflowQuota.WorkflowQuota["Service"],
-  projects: ProjectBindings["Service"],
+  agents: WorkflowAgents["Service"],
   runId: string,
   name: string,
 ): Context.Context<InStep> => {
@@ -245,7 +254,19 @@ export const forStep = (
   return Context.make(KeyValues, keyValues).pipe(
     Context.add(WorkflowForge, forge),
     Context.add(WorkflowQuota.WorkflowQuota, quota),
-    Context.add(ProjectBindings, { isWebCodexBound: projects.isWebCodexBound }),
+    Context.add(ProjectBindings, { isWebCodexBound: agents.isWebCodexBound }),
+    Context.add(AgentSteps, {
+      isSettled: Effect.fn("AgentSteps.isSettled")(function* (step) {
+        const row = (yield* store.steps(runId)).find((entry) => entry.name === step);
+        if (row === undefined || row.thread_id === null) return true;
+        if (row.turn_id === null) return false;
+        return yield* agents.isSettled({
+          threadId: row.thread_id,
+          turnId: row.turn_id,
+          ...(row.environment_id === null ? {} : { environment: row.environment_id }),
+        });
+      }),
+    }),
     Context.merge(stepReferences(store, runId, name)),
     Context.add(
       Signals,

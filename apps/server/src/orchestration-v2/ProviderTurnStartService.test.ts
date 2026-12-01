@@ -2831,6 +2831,34 @@ effectIt.effect("records the provider's effective modes on the active attempt", 
   }),
 );
 
+effectIt.effect("pins a local-only workflow turn even when its project is bound before start", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Work locally",
+      sideChat: { contextRun: "delivered" },
+    });
+    const projection = harness.projection();
+    harness.setProjection({
+      ...projection,
+      runs: projection.runs.map((run) => ({ ...run, localWorkspaceOnly: true })),
+    });
+    harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+    const targetForProject = vi.fn(() =>
+      Effect.succeed({ project: "agent:fixture:remote", originFingerprint: "remote-origin" }),
+    );
+    yield* harness.start.pipe(
+      Effect.provide(Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject })),
+    );
+    expect(targetForProject).not.toHaveBeenCalled();
+    expect(harness.startRootRun.mock.calls[0]?.[0].attempt.authorizedRemoteWorkspace).toBe(
+      "local-only",
+    );
+    expect(
+      harness.startTurn.mock.calls[0]?.[0].runtimePolicy.workspaceInstructions,
+    ).toBeUndefined();
+  }),
+);
+
 effectIt.effect("announces a new remote target only on its first delivered turn", () =>
   Effect.gen(function* () {
     const initialTarget = "agent:fixture:initial";
@@ -2888,6 +2916,7 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
         expect(instructions).toContain(expectedNotice);
       }
       const started = harness.startRootRun.mock.calls[0]![0];
+      expect(started.attempt.authorizedRemoteWorkspace).toEqual(binding ?? null);
       expect(started.attempt.remoteWorkspaceTarget).toBe(binding?.project);
       expect(started.attempt.remoteWorkspaceOriginFingerprint).toBe(
         binding?.originFingerprint ?? (expectedNotice === undefined || compact ? undefined : null),

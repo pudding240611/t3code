@@ -22,7 +22,10 @@ const call = Effect.fn("RemoteWorkspaceToolkit.call")(function* (
         (error) =>
           new OrchestratorMcpFailure({
             code:
-              error.reason === "read_only" || error.reason === "full_access_required"
+              error.reason === "read_only" ||
+              error.reason === "full_access_required" ||
+              error.reason === "local_only" ||
+              error.reason === "target_changed"
                 ? "capability_denied"
                 : "invalid_request",
             message: error.message,

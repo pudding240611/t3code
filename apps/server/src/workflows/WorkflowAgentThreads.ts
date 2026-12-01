@@ -179,6 +179,22 @@ const make = Effect.gen(function* () {
       "This agent step requires a local workspace. Use a WebCodex thread for remote changes and checks.",
   });
   const agents = WorkflowAgents.of({
+    isSettled: Effect.fn("WorkflowAgentThreads.isSettled")(function* (turn) {
+      if (elsewhere(turn.environment) !== undefined) {
+        return yield* new WorkflowAgentError({
+          reason: "Cannot confirm a linked workspace writer settled.",
+        });
+      }
+      const records = yield* threads
+        .getThreadRecords(ThreadId.make(turn.threadId), ["runs", "attempts", "providerTurns"])
+        .pipe(Effect.mapError(failed("Could not confirm the writer settled")));
+      return (
+        records.runs.some((run) => run.id === turn.turnId) &&
+        records.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)) &&
+        records.attempts.every(({ status }) => status !== "running") &&
+        records.providerTurns.every(({ status }) => status !== "pending" && status !== "running")
+      );
+    }),
     isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(function* (project) {
       return yield* isBound(yield* projectIdOf(project));
     }),
@@ -197,6 +213,8 @@ const make = Effect.gen(function* () {
       const messageId = MessageId.make(id);
       const outputSchema =
         input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema };
+
+      const localWorkspace = input.localWorkspaceOnly ? { localWorkspaceOnly: true as const } : {};
 
       if (input.thread !== undefined) {
         if (input.launch !== undefined) return yield* launchOnContinue;
@@ -222,6 +240,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             mode: "queue",
             ...outputSchema,
+            ...localWorkspace,
             createdBy: "system",
             creationSource: "server",
           })
@@ -270,7 +289,13 @@ const make = Effect.gen(function* () {
           runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
           interactionMode: input.launch?.interactionMode ?? "default",
           workspaceStrategy: input.launch?.workspace ?? { type: "root" },
-          initialMessage: { messageId, text: input.prompt, attachments: [], ...outputSchema },
+          initialMessage: {
+            messageId,
+            text: input.prompt,
+            attachments: [],
+            ...outputSchema,
+            ...localWorkspace,
+          },
           createdBy: "system",
           creationSource: "server",
           workflowRun: { environmentId: here, ...input.origin },
@@ -389,6 +414,7 @@ const make = Effect.gen(function* () {
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
     isWebCodexBound: agents.isWebCodexBound,
+    isSettled: agents.isSettled,
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));
     }),

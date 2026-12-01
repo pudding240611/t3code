@@ -168,12 +168,12 @@ const stop = Tool.make("remote_stop_job", {
 }).annotate(Tool.Destructive, true);
 
 export const RemoteWorkspaceToolkit = Toolkit.make(
-  read.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  search.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  edit.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  review.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  run.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  list.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  observe.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
-  stop.annotate(McpSchema.EnabledWhen, McpInvocationContext.onlyWithRemoteWorkspace),
+  read.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  search.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  edit.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  review.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  run.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  list.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  observe.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  stop.annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
 );

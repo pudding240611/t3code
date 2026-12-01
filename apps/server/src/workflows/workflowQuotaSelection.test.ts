@@ -373,3 +373,20 @@ it("spends surplus near the weekly reset on high effort", () => {
     reason: expect.stringContaining("weekly 30% remaining (resets in 3h)"),
   });
 });
+
+it("ignores quota readings ahead of a rolled-back clock", () => {
+  for (const when of ["paced", "surplus"] as const) {
+    const candidate = { ...first, when };
+    for (const future of [
+      native("first", [session, weekly], at(2)),
+      pool({ windows: [session, weekly], checkedAt: at(2) }),
+    ]) {
+      expect(selectQuotaCandidate([candidate], [future], now)).toMatchObject({
+        outcome: "unavailable",
+      });
+    }
+    expect(
+      selectQuotaCandidate([candidate], [native("first", [session, weekly], at(1))], now),
+    ).toMatchObject({ outcome: "selected", candidate });
+  }
+});
