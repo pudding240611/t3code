@@ -273,6 +273,7 @@ export default workflow(
     const review = {
       ...target,
       runtimeMode: input.reviewMode ?? "approval-required",
+      interactionMode: "plan",
       timeout: "30 minutes",
     } as const;
     const requirement = `Review this project requirement.\n${input.requirement}`;

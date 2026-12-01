@@ -10,7 +10,6 @@ import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
@@ -282,7 +281,7 @@ const CODEX_HUB: HubProvider = {
 
 const GROK_CLI_VERSION = "1.0.77";
 
-// Keyed by the auth-files `provider`; accounts of any other provider are skipped.
+// Keyed by the auth-files `provider`. Other providers only have their model routes read.
 const HUB_PROVIDERS = new Map<string, HubProvider>([
   ["codex", CODEX_HUB],
   [
@@ -388,19 +387,23 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return (yield* decodeAuthFiles(response)).files;
   });
 
-  // Older hubs lack this endpoint; the account then counts for every model of its driver.
-  const routedModels = Effect.fn("CliproxyApi.routedModels")(function* (
-    hub: CliproxyHub,
-    account: AuthFile,
-  ) {
-    const response = yield* management(
-      hub,
-      `auth-files/models?name=${encodeURIComponent(account.id)}`,
-    );
-    return (yield* decodeAuthFileModels(response)).models.flatMap(({ id }) =>
-      id.trim() ? [id.trim()] : [],
-    );
-  });
+  const routedModels = Effect.fn("CliproxyApi.routedModels")(
+    function* (hub: CliproxyHub, account: AuthFile) {
+      const response = yield* management(
+        hub,
+        `auth-files/models?name=${encodeURIComponent(account.id)}`,
+      );
+      return (yield* decodeAuthFileModels(response)).models.flatMap(({ id }) =>
+        id.trim() ? [id.trim()] : [],
+      );
+    },
+    // Older hubs lack this endpoint. An unknown list is distinct from an empty one.
+    (effect) =>
+      effect.pipe(
+        Effect.timeout("2 seconds"),
+        Effect.orElseSucceed(() => null),
+      ),
+  );
 
   const apiCall = Effect.fn("CliproxyApi.apiCall")(function* (
     hub: CliproxyHub,
@@ -456,6 +459,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
       readonly unreadProviders: ReadonlyArray<string>;
+      readonly unreadModels?: readonly string[] | null;
     },
     UsageLimitSourceError
   > {
@@ -466,44 +470,43 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
-    const readable = accounts.flatMap((account) => {
+    const readable: Array<{ account: AuthFile; provider: HubProvider }> = [];
+    const unread: AuthFile[] = [];
+    for (const account of accounts) {
+      if (account.disabled) continue;
       const provider = HUB_PROVIDERS.get(account.provider);
-      return provider && !account.disabled ? [{ account, provider }] : [];
-    });
+      if (provider) readable.push({ account, provider });
+      else unread.push(account);
+    }
     const unreadProviders = [
-      ...new Set(
-        accounts.flatMap((account) =>
-          account.disabled || HUB_PROVIDERS.has(account.provider) || !account.provider.trim()
-            ? []
-            : [account.provider.trim()],
-        ),
-      ),
+      ...new Set(unread.map(({ provider }) => provider.trim()).filter(Boolean)),
     ].toSorted();
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
     // short deadline; a slow lookup must not push a refresh past its budget.
-    const [readings, models] = yield* Effect.all(
+    const [readings, models, unreadRoutes] = yield* Effect.all(
       [
         Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
           concurrency: 4,
         }),
-        Effect.forEach(
-          readable,
-          ({ account }) =>
-            routedModels(hub, account).pipe(
-              Effect.timeoutOption("2 seconds"),
-              Effect.orElseSucceed(() => Option.none()),
-            ),
-          { concurrency: "unbounded" },
-        ),
+        Effect.forEach(readable, ({ account }) => routedModels(hub, account), {
+          concurrency: "unbounded",
+        }),
+        Effect.forEach(unread, (account) => routedModels(hub, account), {
+          concurrency: "unbounded",
+        }),
       ],
-      { concurrency: 2 },
+      { concurrency: 3 },
     );
+    const unreadModels = unreadRoutes.includes(null)
+      ? null
+      : [...new Set(unreadRoutes.flatMap((models) => models ?? []))].toSorted();
     return {
       accounts: readings.map((reading, index) => {
         const listed = models[index];
-        return listed && Option.isSome(listed) ? { ...reading, models: listed.value } : reading;
+        return listed == null ? reading : { ...reading, models: listed };
       }),
       unreadProviders,
+      ...(unread.length > 0 ? { unreadModels } : {}),
     };
   });
 

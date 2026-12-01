@@ -259,6 +259,27 @@ it("uses the hub model routes and only requires one account that can run the mod
   ).toBe("unavailable");
 });
 
+it.each([
+  { unreadModels: [], expected: "selected" },
+  { unreadModels: ["devin/claude-opus"], expected: "selected" },
+  { unreadModels: ["gpt-6.2-sol"], expected: "unavailable" },
+  { unreadModels: ["gpt-6.2-sol(high)"], expected: "unavailable" },
+])("checks surplus against unread hub models $unreadModels", ({ unreadModels, expected }) => {
+  const codex = ProviderDriverKind.make("codex");
+  const candidate = { ...high, model: "gpt-6.2-sol(high)[1m]" };
+  const snapshot = pool({ windows: [weekly], models: ["gpt-6.2-sol"] });
+  const gateway = {
+    ...snapshot,
+    driver: codex,
+    pool: {
+      ...snapshot.pool,
+      unreadModels,
+      readings: snapshot.pool.readings.map((reading) => ({ ...reading, driver: codex })),
+    },
+  };
+  expect(selectQuotaCandidate([candidate], [gateway], now).outcome).toBe(expected);
+});
+
 it("computes the earliest usable account across candidates after each account's last blocker resets", () => {
   const spentSession = { ...session, usedPercent: 100 };
   const spentWeek = { ...weekly, usedPercent: 100 };

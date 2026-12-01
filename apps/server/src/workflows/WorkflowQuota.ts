@@ -111,6 +111,7 @@ function instanceView(
       if (Number.isFinite(checkedAt)) latest = Math.max(latest, checkedAt);
     }
   }
+  const unreadModels = [...new Set(hubs.flatMap((hub) => hub.unreadModels ?? []))].sort();
   return {
     instanceId,
     driver,
@@ -119,7 +120,13 @@ function instanceView(
     windows: [],
     ...resetCredits(limits),
     pool: {
-      incomplete: hubs.some((hub) => hub.error !== undefined || !!hub.unreadProviders?.length),
+      incomplete: hubs.some(
+        (hub) =>
+          hub.error !== undefined ||
+          hub.unreadModels === null ||
+          (hub.unreadModels === undefined && !!hub.unreadProviders?.length),
+      ),
+      ...(unreadModels.length > 0 ? { unreadModels } : {}),
       readings: [...readings.values()],
     },
   };

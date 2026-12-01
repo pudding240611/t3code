@@ -82,6 +82,10 @@ import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as ThreadHandlers from "../mcp/toolkits/thread/handlers.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
@@ -674,7 +678,7 @@ it.effect("retains automation and sender attribution while a message waits in th
   }).pipe(Effect.provide(harness.layer));
 });
 
-it.effect("a run asked for a result stores what its agent submits once it fits the schema", () => {
+it.effect("a Plan-mode run stores a valid structured MCP result", () => {
   const harness = makeHarness({ runSetup: () => Effect.never });
   const outputSchema = {
     type: "object",
@@ -692,8 +696,11 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
     });
     const launched = yield* launches.launch({
       ...input,
+      runtimeMode: "auto",
+      interactionMode: "plan",
       initialMessage: { ...input.initialMessage!, outputSchema },
     });
+    assert.equal(launched.projection.thread.interactionMode, "plan");
     const submit = (command: string, json: string) =>
       threads.submitRunOutput({
         threadId: launched.threadId,
@@ -712,9 +719,32 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
     const unparsed = yield* submit("command:output:text", "merge").pipe(Effect.flip);
     assert.include(unparsed.message, "not valid JSON");
 
-    const accepted = yield* submit("command:output:good", '{"verdict":"merge","note":"kept"}');
+    const toolkit = yield* ThreadToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ThreadHandlers.layer)),
+    );
+    const submission = yield* toolkit
+      .handle("t3_submit_output", { json: '{"verdict":"merge","note":"kept"}' })
+      .pipe(
+        Stream.unwrap,
+        Stream.runLast,
+        Effect.provide(NodeCrypto.layer),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId: EnvironmentId.make("environment:launch-test"),
+          requestNamespace: "provider:launch-test",
+          thread: {
+            threadId: launched.threadId,
+            providerInstanceId: input.modelSelection.instanceId,
+            providerSessionId: "provider:launch-test",
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"] as const),
+          issuedAt: 0,
+        }),
+      );
+    const runId = launched.projection.runs[0]!.id;
+    assert.deepStrictEqual(Option.getOrThrow(submission).result, { runId });
     const stored = (yield* threads.getThreadProjection(launched.threadId)).runs.find(
-      (run) => run.id === accepted.runId,
+      (run) => run.id === runId,
     );
     assert.deepStrictEqual(stored?.outputSchema, outputSchema);
     // Kept as submitted, including what the schema does not name.

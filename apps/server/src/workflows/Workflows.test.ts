@@ -68,6 +68,7 @@ import {
   WorkflowForgeError,
 } from "./WorkflowForge.ts";
 import * as WorkflowQuota from "./WorkflowQuota.ts";
+import { QuotaSnapshot, selectQuotaCandidate } from "./workflowQuotaSelection.ts";
 import { issueReference, noteReference } from "./runReferences.ts";
 import { agent, ask } from "./workflowAgent.ts";
 import * as Workflows from "./Workflows.ts";
@@ -1142,11 +1143,15 @@ const decodeVerification = Schema.decodeUnknownSync(
     logPath: Schema.String,
   }),
 );
+const QuotaSnapshotJson = Schema.fromJsonString(QuotaSnapshot);
+const encodeQuotaSnapshot = Schema.encodeEffect(QuotaSnapshotJson);
+const decodeQuotaSnapshot = Schema.decodeEffect(QuotaSnapshotJson);
 
-it.effect("keeps cached quota readings and marks a failed hub incomplete until recovery", () => {
+it.effect("keeps cached hub quotas and limits unread routes to the models they serve", () => {
   const checkedAt = "2026-11-29T12:00:00.000Z";
   const origin = "https://quota-gateway.example.test";
   const driver = ProviderDriverKind.make("codex");
+  const candidate = { instanceId: "codex", model: "gpt-6.2-sol", when: "surplus" } as const;
   const provider = {
     instanceId: ProviderInstanceId.make("codex"),
     driver,
@@ -1169,11 +1174,22 @@ it.effect("keeps cached quota readings and marks a failed hub incomplete until r
     checkedAt,
     accounts: [
       {
-        id: "fixture",
+        id: "private-account.json",
+        email: "subscriber@example.test",
         driver,
+        models: [candidate.model],
         usageLimits: {
           checkedAt,
-          windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 30 }],
+          windows: [
+            {
+              id: "secondary",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 30,
+              windowDurationMins: 10_080,
+              resetsAt: "2026-12-02T12:00:00.000Z",
+            },
+          ],
         },
       },
     ],
@@ -1183,16 +1199,41 @@ it.effect("keeps cached quota readings and marks a failed hub incomplete until r
     yield* Effect.gen(function* () {
       const quota = yield* WorkflowQuota.WorkflowQuota;
       const read = quota.read({ refresh: false });
+      const now = Date.parse(checkedAt);
+      const select = (snapshot: QuotaSnapshot) => selectQuotaCandidate([candidate], snapshot, now);
       const [initial] = yield* read;
       assert.isDefined(initial?.pool);
       assert.isFalse(initial.pool.incomplete);
+      for (const [unreadModels, expected] of [
+        [["devin/claude-opus"], "selected"],
+        [[candidate.model], "unavailable"],
+        [null, "unavailable"],
+        [undefined, "unavailable"],
+      ] as const) {
+        yield* Ref.set(current, [
+          {
+            ...hub,
+            unreadProviders: ["devin"],
+            ...(unreadModels === undefined ? {} : { unreadModels }),
+          },
+        ]);
+        const snapshot = yield* read;
+        const encoded = yield* encodeQuotaSnapshot(snapshot);
+        assert.notInclude(encoded, "private-account.json");
+        assert.notInclude(encoded, "subscriber@example.test");
+        assert.equal(select(yield* decodeQuotaSnapshot(encoded)).outcome, expected);
+      }
+      yield* Ref.set(current, [hub]);
+      yield* read;
       for (const error of ["Hub unreachable", "Hub timed out"]) {
         yield* Ref.set(current, [
           { ...hub, checkedAt: "2026-11-29T12:01:00.000Z", accounts: [], error },
         ]);
-        const [snapshot] = yield* read;
+        const failed = yield* read;
+        const [snapshot] = failed;
         assert.equal(snapshot?.checkedAt, checkedAt);
         assert.deepStrictEqual(snapshot?.pool, { ...initial.pool, incomplete: true });
+        assert.equal(select(failed).outcome, "unavailable");
       }
       yield* Ref.set(current, [hub]);
       assert.deepStrictEqual(yield* read, [initial]);
@@ -1275,12 +1316,17 @@ it.effect("personal development refuses a WebCodex binding before using the loca
 
         const review = yield* workflows.start(
           "personal-development",
-          { ...input, mode: "review" },
+          { ...input, mode: "review", reviewMode: "auto" },
           { idempotencyKey: "remote-review" },
         );
-        yield* agents.started(review.runId, "review-1/0");
+        const reviewer = yield* agents.started(review.runId, "review-1/0");
+        assert.equal(reviewer.launch?.runtimeMode, "auto");
+        assert.equal(reviewer.launch?.interactionMode, "plan");
+        assert.deepStrictEqual(reviewer.outputSchema?.required, ["summary"]);
         yield* agents.end(review.runId, "review-1/0", { output: { summary: "Whitespace issue" } });
-        yield* agents.started(review.runId, "plan/0");
+        const planner = yield* agents.started(review.runId, "plan/0");
+        assert.equal(planner.launch?.runtimeMode, "auto");
+        assert.equal(planner.launch?.interactionMode, "plan");
         const plan = {
           summary: "Fix remote file",
           steps: "Edit file",
@@ -1499,6 +1545,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
         });
         const fallback = yield* agents.started(runId, "plan-fallback/0");
         assert.deepStrictEqual(fallback.model, model("backup"));
+        assert.equal(fallback.launch?.interactionMode, "plan");
         assert.include(fallback.prompt, "Preserve existing work");
         assert.include(fallback.prompt, "Test the final content");
         yield* agents.end(runId, "plan-fallback/0", { output: plan });
@@ -1552,6 +1599,8 @@ it.effect("personal development hands off quota-limited work and rechecks after 
 
         const audit = yield* agents.started(runId, "audit-1/0");
         assert.deepStrictEqual(audit.model, model("auditor"));
+        assert.equal(audit.launch?.interactionMode, "plan");
+        assert.deepStrictEqual(audit.outputSchema?.required, ["verdict", "findings"]);
         assert.include(audit.prompt, '"passed":false');
         const failedCheck = yield* verificationOf(1);
         assert.isFalse(failedCheck.passed);

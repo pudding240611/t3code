@@ -596,23 +596,42 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
-  it.effect("names the providers of enabled accounts it cannot read", () =>
-    Effect.gen(function* () {
-      const test = fixture({
-        accounts: [
-          { id: "kimi.json", auth_index: "k", provider: "kimi-ai" },
-          { id: "gemini.json", auth_index: "g", provider: "antigravity" },
-          { id: "other.json", auth_index: "o", provider: "kimi-ai" },
-          { id: "off.json", auth_index: "x", provider: "qwen", disabled: true },
-        ],
-      });
-      const api = yield* test.api;
-      expect(yield* api.readAccounts(config)).toEqual({
-        accounts: [],
-        unreadProviders: ["antigravity", "kimi-ai"],
-      });
-      expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
-    }),
+  it.effect.each([
+    { missing: false, unreadModels: ["devin/claude-opus", "gemini"] },
+    { missing: true, unreadModels: null },
+  ])(
+    "reads model routes for unsupported providers (missing=$missing)",
+    ({ missing, unreadModels }) =>
+      Effect.gen(function* () {
+        const test = fixture({
+          accounts: [
+            { id: "devin.json", auth_index: "d", provider: "devin" },
+            { id: "gemini.json", auth_index: "g", provider: "antigravity" },
+            { id: "other.json", auth_index: "o", provider: "devin" },
+            { id: "off.json", auth_index: "x", provider: "qwen", disabled: true },
+          ],
+          models: (name) => {
+            if (name === "other.json") {
+              return missing ? Response.json({}, { status: 404 }) : Response.json({ models: [] });
+            }
+            if (name === "devin.json") {
+              return Response.json({ models: [{ id: "devin/claude-opus" }] });
+            }
+            expect(name).toBe("gemini.json");
+            return Response.json({ models: [{ id: "gemini" }, { id: "gemini" }] });
+          },
+        });
+        const api = yield* test.api;
+        expect(yield* api.readAccounts(config)).toEqual({
+          accounts: [],
+          unreadProviders: ["antigravity", "devin"],
+          unreadModels,
+        });
+        expect(test.requests.map(({ path }) => path)).toEqual([
+          "/v0/management/auth-files",
+          ...Array.from({ length: 3 }, () => "/v0/management/auth-files/models"),
+        ]);
+      }),
   );
 
   it.effect("keeps the same redemption id after an uncertain upstream failure", () =>

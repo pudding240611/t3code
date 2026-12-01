@@ -4,7 +4,7 @@ import {
   UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
-import { elapsedShare, hubRoutes } from "@t3tools/shared/usageLimits";
+import { elapsedShare, hubModelIds, hubRoutes } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -43,6 +43,7 @@ export const QuotaSnapshot = Schema.Array(
     pool: Schema.optionalKey(
       Schema.Struct({
         incomplete: Schema.Boolean,
+        unreadModels: Schema.optionalKey(Schema.Array(Schema.String)),
         readings: Schema.Array(
           Schema.Struct({
             driver: ProviderDriverKind,
@@ -201,7 +202,10 @@ function assessPool(
   ];
   const routes = hubRoutes(sources, driver, model);
   const assessments = accounts.filter(routes).map(({ reading }) => assess(reading, reading.driver));
-  if (pool.incomplete) assessments.push(unknown);
+  const { full, base } = hubModelIds(model);
+  if (pool.incomplete || pool.unreadModels?.some((id) => id === full || id === base)) {
+    assessments.push(unknown);
+  }
 
   const statusOrder = ["available", "unknown", "ahead", "near-limit"] as const;
   const usable = assessments.filter((assessment) => assessment.status !== "exhausted");

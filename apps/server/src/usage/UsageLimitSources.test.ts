@@ -259,18 +259,27 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
   let refused = true;
   let workspace = "account-a";
   let listsIdentity = true;
-  const readAccount = Effect.gen(function* () {
+  const readSource = Effect.gen(function* () {
     const sources = yield* UsageLimitSources.make;
     return Effect.gen(function* () {
       yield* sources.refresh;
       const [source] = yield* sources.current;
-      return source?.accounts[0]?.usageLimits;
+      return source;
     });
   });
   return Effect.gen(function* () {
-    const read = yield* readAccount;
+    const source = yield* readSource;
+    const read = Effect.map(source, (snapshot) => snapshot?.accounts[0]?.usageLimits);
     // Nothing to keep yet: the account stays listed as unreadable.
-    expect(yield* read).toMatchObject({ windows: [], unavailable: { reason: "probeFailed" } });
+    const initial = yield* source;
+    expect(initial?.accounts[0]?.usageLimits).toMatchObject({
+      windows: [],
+      unavailable: { reason: "probeFailed" },
+    });
+    expect(initial).toMatchObject({
+      unreadProviders: ["devin"],
+      unreadModels: ["devin/claude-opus"],
+    });
     refused = false;
     const good = yield* read;
     expect(good?.windows.map((window) => window.usedPercent)).toEqual([78]);
@@ -310,7 +319,8 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
         HttpClient.HttpClient,
         HttpClient.make((request) =>
           Effect.sync(() => {
-            if (new URL(request.url).pathname.endsWith("/auth-files")) {
+            const url = new URL(request.url);
+            if (url.pathname.endsWith("/auth-files")) {
               return HttpClientResponse.fromWeb(
                 request,
                 Response.json({
@@ -326,8 +336,17 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
                           }
                         : {}),
                     },
+                    { id: "devin.json", auth_index: "d", provider: "devin" },
                   ],
                 }),
+              );
+            }
+            if (url.pathname.endsWith("/auth-files/models")) {
+              return HttpClientResponse.fromWeb(
+                request,
+                url.searchParams.get("name") === "devin.json"
+                  ? Response.json({ models: [{ id: "devin/claude-opus" }] })
+                  : Response.json({}, { status: 404 }),
               );
             }
             const usage = {
@@ -601,7 +620,7 @@ it.effect(
             windows: [],
             resetCredits: { availableCount: 4, nextExpiresAt: at(12) },
             pool: {
-              incomplete: false,
+              incomplete: true,
               readings: [at(24), at(12)].map((nextExpiresAt) => ({
                 driver: "claudeAgent",
                 models: ["opus"],

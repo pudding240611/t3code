@@ -1610,6 +1610,7 @@ describe("/usage-limits", () => {
         model,
       )?.accounts.map((account) => account.id);
     expect(ids(proxy, "gpt-5.6-sol[1m]")).toEqual(["codex", "hub:oss"]);
+    expect(ids(proxy, "gpt-5.6-sol(high)[1m]")).toEqual(["codex", "hub:oss"]);
     // regression: #30778 another hub's model list does not decide this hub's routing
     const other = {
       ...routed[0]!,
