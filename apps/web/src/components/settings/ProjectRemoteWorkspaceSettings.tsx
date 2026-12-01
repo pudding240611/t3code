@@ -352,7 +352,7 @@ function WorkspaceConfiguration({
             if (update !== null) void save(update);
           }}
         >
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid items-end gap-2 sm:grid-cols-2">
             <div className="min-w-0 space-y-1">
               <label htmlFor={endpointId} className="block text-xs font-medium">
                 <T>WebCodex endpoint URL</T>
