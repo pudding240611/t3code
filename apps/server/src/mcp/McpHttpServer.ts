@@ -42,6 +42,7 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -87,6 +88,8 @@ import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
+import * as RemoteWorkspaceHandlers from "./toolkits/remoteWorkspace/handlers.ts";
+import { RemoteWorkspaceToolkit } from "./toolkits/remoteWorkspace/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
@@ -316,6 +319,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
@@ -356,6 +360,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             Effect.orElseSucceed(() => undefined),
           ),
   });
+  const remoteWorkspaceOfThread = yield* Cache.make({
+    capacity: 1_000,
+    timeToLive: Duration.minutes(1),
+    lookup: (threadId: ThreadId) =>
+      Option.isSome(remoteWorkspace)
+        ? remoteWorkspace.value.isThreadBound(threadId)
+        : Effect.succeed(false),
+  });
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -394,6 +406,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
+    const bound =
+      limited.thread !== undefined && Option.isSome(remoteWorkspace)
+        ? yield* Cache.get(remoteWorkspaceOfThread, limited.thread.threadId)
+        : false;
     return {
       ...limited,
       linkedEnvironments,
@@ -401,6 +417,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(bound ? { remoteWorkspace: true } : {}),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1610,6 +1627,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  toolkitRegistration(RemoteWorkspaceToolkit, RemoteWorkspaceHandlers.layer),
 );
 
 const enabledWhenFallbackClient = {

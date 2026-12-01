@@ -7,6 +7,8 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 
+export const remoteWorkspaceBindingFile = "remote-workspace.json";
+
 /** Builds a check for the server's own state files, which client file reads do not serve. */
 export const makeIsServerInternalPath = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -21,7 +23,9 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
     );
     return (
       isWithinRoot(path, file, secretsDir) ||
-      (path.dirname(file) === stateDir && path.basename(file).includes(".sqlite")) ||
+      (path.dirname(file) === stateDir &&
+        (path.basename(file).includes(".sqlite") ||
+          path.basename(file) === remoteWorkspaceBindingFile)) ||
       // macOS does not resolve `/dev/fd/N` to the open file's path.
       isWithinRoot(path, file, "/dev/fd")
     );

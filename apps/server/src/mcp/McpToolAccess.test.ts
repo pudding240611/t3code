@@ -123,6 +123,10 @@ const ProbeToolkit = Toolkit.make(
     McpSchema.EnabledWhen,
     McpInvocationContext.hiddenFromOutsideClients,
   ),
+  Tool.make("acts_on_shared_state", probe).annotate(
+    McpSchema.EnabledWhen,
+    McpInvocationContext.hiddenFromOutsideClients,
+  ),
   Tool.make("writes", probe),
   Tool.make("writes_with_capability", probe),
   Tool.make("writes_threads", {
@@ -144,6 +148,7 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   reads: McpToolAccess.reads(() => ran),
   reads_as_caller: McpToolAccess.readsAsCaller(() => ran),
   acts_as_caller: McpToolAccess.actsAsCaller(() => ran),
+  acts_on_shared_state: McpToolAccess.actsAsCaller(() => ran, "edit the shared remote workspace"),
   writes: McpToolAccess.writes(() => ran),
   writes_with_capability: McpToolAccess.writesWithCapability(() => ran),
   writes_threads: McpToolAccess.writesThreads(
@@ -191,6 +196,7 @@ export const refusedAtCompileTime = () => {
       reads: unchecked,
       reads_as_caller: unchecked,
       acts_as_caller: unchecked,
+      acts_on_shared_state: unchecked,
       writes: unchecked,
       writes_with_capability: unchecked,
       writes_threads: unchecked,
@@ -262,6 +268,26 @@ const atCeilingClient: McpInvocationContext.McpInvocationScope = {
   },
 };
 const previewOnly = { ...fullAccess, capabilities: new Set(["preview"] as const) };
+
+it.effect("applies the inherited link fence to caller-scoped changes of shared state", () =>
+  Effect.gen(function* () {
+    expect(yield* call("reads_as_caller", fullAccess)).toBe("ran");
+    expect(yield* call("acts_as_caller", fullAccess)).toBe("ran");
+    expect(yield* call("acts_on_shared_state", fullAccess)).toBe("capability_denied");
+  }).pipe(
+    Effect.provide(
+      probeServer(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) =>
+            Effect.succeed({
+              ...liveThreadShell(threadId),
+              linkOrigin: { sessionId: "peer", label: "Fixture peer", access: "auto" },
+            }),
+        }),
+      ),
+    ),
+  ),
+);
 
 it.effect.each([
   ["reads", ended, {}, "ran"],

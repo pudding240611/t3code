@@ -164,7 +164,12 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: [
+              PULL_REQUEST_LINKING_INSTRUCTIONS,
+              ...(input.runtimePolicy.workspaceInstructions === undefined
+                ? []
+                : [input.runtimePolicy.workspaceInstructions]),
+            ].join("\n\n"),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -236,7 +241,7 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpOverHttp: true,
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
-    sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesRuntimeInstructions: antigravityAppendsSystemPrompt,
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({

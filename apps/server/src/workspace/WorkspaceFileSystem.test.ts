@@ -382,10 +382,12 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         const cwd = yield* makeTempDir;
         yield* writeTextFile(config.secretsDir, "example.bin", "example\n");
         yield* writeTextFile(config.stateDir, "statev2.sqlite", "example\n");
+        yield* writeTextFile(config.stateDir, "remote-workspace.json", "{}");
 
         for (const input of [
           { cwd, relativePath: path.join(config.secretsDir, "example.bin") },
           { cwd: config.stateDir, relativePath: "statev2.sqlite" },
+          { cwd: config.stateDir, relativePath: "remote-workspace.json" },
         ]) {
           const error = yield* workspaceFileSystem.readFile(input).pipe(Effect.flip);
           expect(error).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
@@ -394,10 +396,11 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           paths: [
             path.join(config.secretsDir, "example.bin"),
             path.join(config.stateDir, "statev2.sqlite"),
+            path.join(config.stateDir, "remote-workspace.json"),
             config.stateDir,
           ],
         });
-        expect(metadata.entries).toEqual([null, null, { kind: "directory" }]);
+        expect(metadata.entries).toEqual([null, null, null, { kind: "directory" }]);
       }),
     );
 

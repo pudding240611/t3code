@@ -52,6 +52,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -339,6 +340,32 @@ export const isProviderTurnStartRunStateMissingError = Schema.is(
 
 const RESUME_PROMPT = "Continue where you left off.";
 
+function lastDeliveredRemoteTarget(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
+): string | undefined {
+  const attempts = new Map(projection.attempts.map((attempt) => [attempt.id, attempt]));
+  const runOrdinals = new Map(projection.runs.map((run) => [run.id, run.ordinal]));
+  let latest: { target: string; runOrdinal: number; attemptOrdinal: number } | undefined;
+  for (const turn of projection.providerTurns) {
+    if (turn.runAttemptId === null || !isDeliveredProviderTurn(turn)) continue;
+    const attempt = attempts.get(turn.runAttemptId);
+    if (attempt?.remoteWorkspaceTarget === undefined) continue;
+    const runOrdinal = runOrdinals.get(attempt.runId) ?? 0;
+    if (
+      latest === undefined ||
+      runOrdinal > latest.runOrdinal ||
+      (runOrdinal === latest.runOrdinal && attempt.attemptOrdinal > latest.attemptOrdinal)
+    ) {
+      latest = {
+        target: attempt.remoteWorkspaceTarget,
+        runOrdinal,
+        attemptOrdinal: attempt.attemptOrdinal,
+      };
+    }
+  }
+  return latest?.target;
+}
+
 const START_GAVE_UP_MESSAGE =
   "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
 
@@ -411,6 +438,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -1048,7 +1076,16 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const remoteTarget = Option.getOrUndefined(remoteWorkspace)?.targetForProject(
+        projection.thread.projectId,
+      );
+      const resolvedRuntimePolicy =
+        remoteTarget === undefined
+          ? resolvedPolicy.success
+          : {
+              ...resolvedPolicy.success,
+              workspaceInstructions: RemoteWorkspace.instructions(remoteTarget),
+            };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -2191,6 +2228,20 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: run.startedAt ?? now,
       };
+      const resume = manualResume && unsentResumeMessage === undefined;
+      // Native commands and unprompted resumes can start a provider turn without delivering context.
+      const promptedRemoteTarget = slashCommand || resume ? undefined : remoteTarget;
+      const previousRemoteTarget =
+        promptedRemoteTarget === undefined ? undefined : lastDeliveredRemoteTarget(projection);
+      const turnRuntimePolicy =
+        previousRemoteTarget !== undefined &&
+        promptedRemoteTarget !== undefined &&
+        previousRemoteTarget !== promptedRemoteTarget
+          ? {
+              ...resolvedRuntimePolicy,
+              workspaceInstructions: `${resolvedRuntimePolicy.workspaceInstructions}\n\nRemote target changed from "${previousRemoteTarget}" to "${promptedRemoteTarget}".`,
+            }
+          : resolvedRuntimePolicy;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2202,6 +2253,9 @@ export const layer: Layer.Layer<
           runtimeMode: projection.thread.runtimeMode,
           interactionMode: projection.thread.interactionMode,
         },
+        ...(promptedRemoteTarget === undefined
+          ? {}
+          : { remoteWorkspaceTarget: promptedRemoteTarget }),
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,
@@ -2510,7 +2564,7 @@ export const layer: Layer.Layer<
               .filter((turn) => turn.providerThreadId === providerThread.id)
               .map((turn) => turn.ordinal),
           ) + 1,
-        resume: manualResume && unsentResumeMessage === undefined,
+        resume,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||
           (legacyInputRunIds.size > 0 &&
@@ -2543,7 +2597,7 @@ export const layer: Layer.Layer<
             : { senderThreadId: message.senderThreadId }),
         },
         modelSelection: run.modelSelection,
-        runtimePolicy: resolvedRuntimePolicy,
+        runtimePolicy: turnRuntimePolicy,
       });
     });
 
