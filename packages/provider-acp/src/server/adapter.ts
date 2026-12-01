@@ -793,10 +793,9 @@ export interface AcpAdapterV2Flavor {
    */
   readonly supportsImagePrompts?: boolean;
   /**
-   * True when this session's native system prompt carries T3's PR-linking instructions, so
-   * turns omit them. Must use the same negotiated check that sent them on session setup.
+   * True when session setup sends T3's PR-linking and remote workspace instructions.
    */
-  readonly sessionCarriesPullRequestLinking?: (
+  readonly sessionCarriesRuntimeInstructions?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
 }
@@ -10082,14 +10081,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : { previousState: previousInstructionState }),
           });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
+          const sessionCarriesRuntimeInstructions =
+            sessionSetup !== null &&
+            flavor.sessionCarriesRuntimeInstructions?.(sessionSetup.initializeResult) === true;
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
-            runtimePolicy: turnInput.runtimePolicy,
-            pullRequestLinking:
-              sessionSetup === null ||
-              flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
+            runtimePolicy:
+              sessionCarriesRuntimeInstructions &&
+              turnInput.runtimePolicy.workspaceInstructions ===
+                input.runtimePolicy.workspaceInstructions
+                ? { ...turnInput.runtimePolicy, workspaceInstructions: undefined }
+                : turnInput.runtimePolicy,
+            pullRequestLinking: !sessionCarriesRuntimeInstructions,
           });
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =

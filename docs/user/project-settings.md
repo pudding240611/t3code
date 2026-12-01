@@ -67,3 +67,24 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 - **Deduplication & coalescing**: Set a **Duplicate request key** (e.g. `{{headers.delivery-id}}`; ignores repeats for 7 days) or a **Coalesce key** with a 10–3600s window (default 120s; runs once with the latest payload when the window closes). Coalesced updates are rate-limited to 60/min (`HTTP 429`).
 - **Offline delivery**: By default, offline environments return an error. Enable **Settings → Sharing & access → Hold webhooks while offline** to buffer T3 Connect webhooks for up to 24 hours, and optionally set **Skip requests older than** on the task.
 - **Debugging**: Open **Deliveries** from a task's menu (web/desktop) to inspect recent payloads and rendered prompts.
+
+## WebCodex workspaces
+
+On a T3 Code server built with WebCodex support, add a T3 project with a local folder to start agent sessions. Each remote workspace needs its own T3 project. Find the T3 project ID in the result of `t3 project add`.
+
+In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to the WebCodex server origin. In `projects`, map each T3 project ID to its WebCodex project ID. Save the WebCodex personal access token as plain text in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. Set both files to `0600` on Unix or restrict them to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
+
+```json
+{
+  "url": "<WebCodex server origin>",
+  "projects": {
+    "<T3 project ID>": "agent:<runner ID>:<WebCodex project ID>"
+  }
+}
+```
+
+Restart the T3 server after adding, replacing, or removing a binding. Start or continue a thread in the project to work with the current binding. T3 tells the agent which WebCodex target it is using and tells it when that target differs from the one it last received. T3 starts the chosen provider locally and gives it the project's remote file and validation tools through the built-in MCP server. Remote edits require Auto-accept edits, Auto, or Full access. Running or stopping a check requires Full access. Plan mode allows inspection.
+
+Threads bound to the same remote project share its checkout. Review remote changes in the agent's tool output. T3's built-in Git, terminal, worktree, and checkpoint features use the local folder.
+
+Remote checks run with the WebCodex Runner account's permissions. Projects that share one Runner account can access each other's files and are not isolated. Use one Runner account per project for isolation.

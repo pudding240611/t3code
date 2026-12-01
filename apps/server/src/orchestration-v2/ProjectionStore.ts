@@ -807,6 +807,16 @@ export interface ProjectionStoreV2Shape {
     Pick<ProjectionProviderControlContext, "run" | "providerThread" | "providerTurn">,
     ProjectionStoreV2Error
   >;
+  readonly getActiveTurnAuthority: (
+    threadId: ThreadId,
+    providerInstanceId: ProviderInstanceId,
+  ) => Effect.Effect<
+    {
+      readonly thread: OrchestrationV2AppThread | null;
+      readonly startedModes: OrchestrationV2ThreadProjection["attempts"][number]["startedModes"];
+    },
+    ProjectionStoreV2Error
+  >;
   readonly getThreadProviderContext: (
     threadId: ThreadId,
     targetInstanceId?: ProviderInstanceId,
@@ -6272,6 +6282,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getActiveTurnAuthority: ProjectionStoreV2Shape["getActiveTurnAuthority"] = Effect.fn(
+      "ProjectionStore.getActiveTurnAuthority",
+    )(
+      function* (threadId, providerInstanceId) {
+        const thread = yield* selectThread(threadId);
+        if (thread?.providerInstanceId !== providerInstanceId) {
+          return { thread, startedModes: undefined };
+        }
+        const rows = yield* sql<PayloadRow>`
+          SELECT attempt.payload_json
+          FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_run_attempts AS attempt
+            ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+          WHERE run.thread_id = ${threadId}
+            AND run.status = 'running'
+            AND attempt.status = 'running'
+            AND run.provider_instance_id = ${providerInstanceId}
+          ORDER BY run.ordinal ASC
+          LIMIT 1
+        `;
+        const attempt =
+          rows[0] === undefined ? undefined : yield* decodeRunAttemptPayload(rows[0].payload_json);
+        return { thread, startedModes: attempt?.startedModes };
+      },
+      (effect, threadId) =>
+        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getRunningTurnContext: ProjectionStoreV2Shape["getRunningTurnContext"] = (threadId) =>
       sql
         .withTransaction(
@@ -10037,6 +10075,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnStartHistory: readOnReader(getTurnStartHistory),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getRunningTurnContext: readOnReader(getRunningTurnContext),
+      getActiveTurnAuthority: readOnReader(getActiveTurnAuthority),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),

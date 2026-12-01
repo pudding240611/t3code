@@ -906,6 +906,8 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
+  /** Configured WebCodex project ID sent with this attempt's prompt. */
+  remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

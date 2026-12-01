@@ -355,6 +355,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       // Only idle host failures can be retried on this runtime.
       let relaunchable = false;
       let nativeSessionId: string | undefined;
+      let deliveredWorkspaceInstructions: string | undefined;
+      let compactionGeneration = 0;
       let thread: OrchestrationV2ProviderThread | undefined;
       let hasT3Mcp = false;
       let active: ActiveTurn | undefined;
@@ -1512,6 +1514,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             turn.items.set(item.itemId, item);
             turn.dirty.delete(item.itemId);
             yield* publishItem(turn, item);
+            if (
+              item.kind === "compaction" &&
+              item.status === "completed" &&
+              (!item.outcome || item.outcome === "compacted")
+            ) {
+              deliveredWorkspaceInstructions = undefined;
+              compactionGeneration++;
+            }
             if (turn.compact && item.kind === "compaction" && item.status !== "inProgress") {
               yield* finish(
                 turn,
@@ -1925,6 +1935,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           relaunchable = false;
           thread = undefined;
           nativeSessionId = undefined;
+          deliveredWorkspaceInstructions = undefined;
           yield* updateSession("ready", null);
         }
         if (active)
@@ -2200,6 +2211,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (declined !== undefined)
               yield* eventPermit.withPermits(1)(finish(turn, "failed", declined));
           } else {
+            const { workspaceInstructions } = turnInput.runtimePolicy;
+            const previousInstructions = deliveredWorkspaceInstructions;
+            const generation = compactionGeneration;
             const extraWorkspaceRoots = yield* Effect.forEach(
               turnInput.runtimePolicy.workspace?.extraRoots ?? [],
               (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
@@ -2215,7 +2229,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       harness: "Muse Code",
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
-                      runtimePolicy: turnInput.runtimePolicy,
+                      runtimePolicy: {
+                        ...turnInput.runtimePolicy,
+                        workspaceInstructions:
+                          workspaceInstructions === previousInstructions
+                            ? undefined
+                            : workspaceInstructions,
+                      },
                     }),
                   },
                   ...parts,
@@ -2234,6 +2254,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 failHost(new Error("Muse admitted an unowned turn")),
               );
               return yield* protocolError("Muse admitted the turn under an unexpected identity");
+            }
+            if (compactionGeneration === generation) {
+              deliveredWorkspaceInstructions = workspaceInstructions;
             }
           }
         }).pipe(

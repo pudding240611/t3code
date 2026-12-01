@@ -16,7 +16,9 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
+import { RemoteWorkspace } from "../workspace/RemoteWorkspace.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { RemoteWorkspaceToolkit } from "../mcp/toolkits/remoteWorkspace/tools.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
@@ -86,6 +88,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
+  Layer.mock(RemoteWorkspace)({ targetForProject: () => undefined }),
   Layer.mock(ScheduledTaskService)({}),
   Layer.mock(SecretRequests)({}),
   Layer.mock(FeedbackStore)({}),
@@ -152,19 +155,20 @@ it.effect("only request_secret and send_to_user ask Claude Code to load them up 
 it.effect("agent context matches the committed budget", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
+    const modelTools = mcp.tools.map(({ tool }) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    }));
+    const remoteWorkspaceNames = new Set(Object.keys(RemoteWorkspaceToolkit.tools));
     const measured = {
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
       codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
       // The model sees these fields. outputSchema and annotations are protocol metadata.
       mcpToolListJsonBytes: utf8Bytes(
-        JSON.stringify(
-          mcp.tools.map(({ tool }) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          })),
-        ),
+        JSON.stringify(modelTools.filter((tool) => !remoteWorkspaceNames.has(tool.name))),
       ),
+      boundWorkspaceMcpToolListJsonBytes: utf8Bytes(JSON.stringify(modelTools)),
     };
 
     expect(

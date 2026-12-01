@@ -136,6 +136,7 @@ function fixtureEvents(now: DateTime.Utc): ReadonlyArray<OrchestrationV2DomainEv
         status: "running",
         startedAt: now,
         completedAt: null,
+        startedModes: { runtimeMode: "approval-required", interactionMode: "plan" },
       },
     },
     {
@@ -198,6 +199,35 @@ const storageCases = [
     storeLayer: ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
   },
 ];
+
+it.effect("reads current thread modes and only the calling provider's active attempt modes", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const events = fixtureEvents(now);
+    yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+    const active = yield* store.getActiveTurnAuthority(threadId, providerInstanceId);
+    assert.equal(active.thread?.runtimeMode, "full-access");
+    assert.deepEqual(active.startedModes, {
+      runtimeMode: "approval-required",
+      interactionMode: "plan",
+    });
+    const otherProvider = yield* store.getActiveTurnAuthority(
+      threadId,
+      ProviderInstanceId.make("claude"),
+    );
+    assert.isUndefined(otherProvider.startedModes);
+    const run = events.find((event) => event.type === "run.created")!;
+    yield* store.apply({
+      ...run,
+      type: "run.updated",
+      payload: { ...run.payload, status: "completed", completedAt: now },
+    });
+    assert.isUndefined(
+      (yield* store.getActiveTurnAuthority(threadId, providerInstanceId)).startedModes,
+    );
+  }).pipe(Effect.provide(storageCases[0]!.storeLayer)),
+);
 
 it.effect.each(storageCases)(
   "$storage: finds the active root turn without an attempt reverse link",

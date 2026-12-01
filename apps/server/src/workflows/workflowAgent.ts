@@ -66,7 +66,12 @@ export interface AgentOptions<A, I> extends AgentLaunch {
 
 type Attempt<A> =
   | { readonly outcome: "done"; readonly value: A; readonly thread: AgentThread }
-  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: AgentThread };
+  | {
+      readonly outcome: "failed";
+      readonly reason: string;
+      readonly thread?: AgentThread;
+      readonly usageLimitResetAt?: string | null;
+    };
 
 const AGENT_OPTIONS = [
   "brief",
@@ -370,14 +375,14 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // Counted from the step's first turn, so corrections do not buy more time.
     const startedAt = turn.startedAt;
     let problem = turn.failed === undefined ? "" : `the agent could not be started: ${turn.failed}`;
-    let stopped = false;
     let died = false;
+    let usageLimitResetAt: string | null | undefined;
     for (let correction = 0; turn.failed === undefined; correction++) {
       const result = yield* ended(turn, startedAt, round, correction);
       if (result.ending !== "completed") {
-        stopped = result.ending === "stopped";
-        died = result.ending === "failed";
-        problem = `the agent's turn was ${stopped ? "stopped" : "cut short"}: ${result.detail}`;
+        usageLimitResetAt = result.usageLimitResetAt;
+        died = result.ending === "failed" && usageLimitResetAt === undefined;
+        problem = `the agent's turn was ${result.ending === "stopped" ? "stopped" : "cut short"}: ${result.detail}`;
         break;
       }
       if (decodeOutput === undefined) {
@@ -459,6 +464,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         outcome: "failed",
         reason: problem,
         ...(turn.failed === undefined ? { thread: threadOf(turn) } : {}),
+        ...(usageLimitResetAt === undefined ? {} : { usageLimitResetAt }),
       };
     }
     // Fails the first time it is reached, which pauses the run here. Resuming the run reaches it

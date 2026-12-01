@@ -154,6 +154,10 @@ Call these directly in the workflow body with `yield*`. Every named primitive st
 
 ## Agents (`agent` and `agent.try`)
 
+To choose a model using quota on this server, `yield* T3.quota.choose(name, candidates, options?)` in the body before `agent`. Give it a unique step name. Pass an ordered array of `{ instanceId, model, options?, when? }`. The result is journaled as `{ outcome: "selected", candidate, reason }` or `{ outcome: "unavailable", reason, earliestRecoveryAt }`, with a nullable ISO timestamp. Pass `decision.candidate` as the agent's `model` after checking the outcome. `when: "paced"` requires a fresh reading without known pace or short-window pressure. Follow it with an ordinary, cheaper candidate to conserve when usage runs ahead. `when: "surplus"` requires short-window headroom and applicable weekly or monthly budgets all below elapsed pace. Eligible reset cards add to the budget of the account that holds them and are redeemed manually. Ordinary candidates can use instances with unknown quota.
+
+For custom routing, use `T3.quota.read({ instanceIds?, refresh? })` inside `step` or `onEnd` (`refresh` defaults to true). Use `T3.quota.Snapshot` to journal the readings and `T3.quota.select(candidates, snapshot, now, options?)` to evaluate them with an epoch timestamp in milliseconds. Selection options are `sessionThresholdPercent`, `aheadMarginPercent`, and `maxAgeMs`.
+
 | Option            | Applies to | Meaning                                                                                                                                             |
 | ----------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `brief`           | All        | Full task instructions. The agent sees only this brief and its project.                                                                             |

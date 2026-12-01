@@ -50,6 +50,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
@@ -2790,9 +2791,86 @@ effectIt.effect.each(
         });
       }
       harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-      yield* harness.start;
+      const target = "agent:fixture:project";
+      yield* harness.start.pipe(
+        Effect.provide(
+          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => target }),
+        ),
+      );
       expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("/goal all tests pass");
+      expect(harness.startTurn.mock.calls[0]?.[0].runtimePolicy.workspaceInstructions).toBe(
+        RemoteWorkspace.instructions(target),
+      );
     }),
+);
+
+effectIt.effect("announces a new remote target only on its first delivered turn", () =>
+  Effect.gen(function* () {
+    const initialTarget = "agent:fixture:initial";
+    const nextTarget = "agent:fixture:next";
+    const delivered: Array<OrchestrationV2ThreadProjection> = [];
+    for (const [target, expectedChange, promptDropped] of [
+      [initialTarget, undefined, false],
+      [nextTarget, initialTarget, true],
+      [nextTarget, initialTarget, false],
+      [nextTarget, undefined, false],
+    ] as const) {
+      const harness = makeLocalCommandHarness({
+        text: "Read the project file",
+        sideChat: { contextRun: "delivered" },
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        runs: [...delivered.flatMap((prior) => prior.runs), ...projection.runs],
+        attempts: [...delivered.flatMap((prior) => prior.attempts), ...projection.attempts],
+        providerTurns: delivered.flatMap((prior) => prior.providerTurns),
+      });
+      harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      yield* harness.start.pipe(
+        Effect.provide(
+          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => target }),
+        ),
+      );
+      const sent = harness.startTurn.mock.calls[0]?.[0];
+      expect(sent?.message.text).toBe("Read the project file");
+      expect(sent?.runtimePolicy.workspaceInstructions).toContain(target);
+      if (expectedChange === undefined) {
+        expect(sent?.runtimePolicy.workspaceInstructions).not.toContain("Remote target changed");
+      } else {
+        expect(sent?.runtimePolicy.workspaceInstructions).toContain(
+          `Remote target changed from "${expectedChange}" to "${target}"`,
+        );
+      }
+      const started = harness.startRootRun.mock.calls[0]![0];
+      expect(started.attempt.remoteWorkspaceTarget).toBe(target);
+      const ordinal = delivered.length + 1;
+      const runId = RunId.make(`remote-run-${ordinal}`);
+      const attemptId = RunAttemptId.make(`remote-attempt-${ordinal}`);
+      const providerTurnId = ProviderTurnId.make(`remote-turn-${ordinal}`);
+      delivered.push({
+        ...projection,
+        runs: [{ ...started.run, id: runId, ordinal, status: "completed" }],
+        attempts: [
+          { ...started.attempt, id: attemptId, runId, providerTurnId, status: "completed" },
+        ],
+        providerTurns: [
+          {
+            id: providerTurnId,
+            providerThreadId: started.providerThread.id,
+            nodeId: started.rootNode.id,
+            runAttemptId: attemptId,
+            nativeTurnRef: null,
+            ordinal,
+            status: "completed",
+            startedAt: started.attempt.startedAt,
+            completedAt: started.attempt.startedAt,
+            ...(promptDropped ? { promptDropped: true } : {}),
+          },
+        ],
+      });
+    }
+  }),
 );
 
 effectIt.effect.each(["before-start", "during-fork"] as const)(

@@ -833,6 +833,7 @@ describe("AssetAccess", () => {
       yield* fs.makeDirectory(config.secretsDir, { recursive: true });
       yield* fs.writeFile(stateFile, new Uint8Array(32).fill(7));
       yield* fs.writeFileString(config.dbPath, "SQLite format 3");
+      yield* fs.writeFileString(path.join(config.stateDir, "remote-workspace.json"), "{}");
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-media-state-" });
       const alias = path.join(root, "alias");
       yield* fs.symlink(stateFile, alias);
@@ -847,6 +848,12 @@ describe("AssetAccess", () => {
           disposition: "attachment",
         },
         { _tag: "media-file", threadId, path: config.dbPath },
+        {
+          _tag: "draft-workspace-file",
+          cwd: config.stateDir,
+          path: "remote-workspace.json",
+          disposition: "attachment",
+        },
         { _tag: "draft-workspace-file", cwd: config.stateDir, path: "statev2.sqlite" },
         {
           _tag: "draft-workspace-file",
