@@ -1,0 +1,100 @@
+name: Build fork CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Fork package version, for example 0.1.13-fork.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: CLI (${{ matrix.platform }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            arch: x64
+            runner: ubuntu-24.04
+            resource_key: linux-x64
+            rust_target: x86_64-unknown-linux-gnu
+          - platform: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            resource_key: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+          - platform: mac
+            arch: arm64
+            runner: macos-15
+            resource_key: darwin-arm64
+            rust_target: aarch64-apple-darwin
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      RESOURCE_KEY: ${{ matrix.resource_key }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      T3CODE_TELEMETRY_ENABLED: "false"
+
+    steps:
+      - name: Validate fork version
+        shell: bash
+        run: |
+          if [[ ! "$PACKAGE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.13-fork.1."
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/setup-ci-deps
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libatomic1 patchelf
+
+      - name: Build CLI and web bundle
+        run: |
+          node scripts/update-release-package-versions.ts "$PACKAGE_VERSION"
+          vp run --filter t3 build
+          node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Build resource monitor
+        shell: bash
+        run: |
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
+          monitor_dir="$RUNNER_TEMP/cli-resource-monitor/$RESOURCE_KEY"
+          mkdir -p "$monitor_dir"
+          cp "native/resource-monitor/target/$RUST_TARGET/release/t3-resource-monitor" "$monitor_dir/"
+
+      - name: Package and smoke-test
+        shell: bash
+        run: |
+          node scripts/build-cli-archive.ts \
+            --platform "$PLATFORM" \
+            --arch "$ARCH" \
+            --version "$PACKAGE_VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$PACKAGE_VERSION-$RESOURCE_KEY.tar.gz" --expect-version "$PACKAGE_VERSION"
