@@ -71,6 +71,7 @@ import {
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
+  CloudIcon,
   FolderPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
@@ -263,6 +264,7 @@ import {
   useCommandPaletteThreadItems,
 } from "./CommandPaletteThreadItems";
 import { useCommandPaletteSettingsItems } from "./CommandPaletteSettingsItems";
+import { projectRemoteWorkspaceLocation } from "./settings/ProjectRemoteWorkspaceSettings.logic";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
   PORT_FORWARD_GROUP_PREFIX,
@@ -1867,6 +1869,27 @@ function OpenCommandPaletteDialog(props: {
     });
   }
   const contextualProjectGroup = currentProjectGroup ?? projectGroups[0] ?? null;
+  const remoteWorkspaceCheckout = currentProjectGroup?.memberProjects.find(
+    (member) =>
+      !member.isScratch &&
+      member.environmentId === currentProjectEnvironmentId &&
+      member.id === currentProjectId,
+  );
+  if (currentProjectGroup && remoteWorkspaceCheckout) {
+    actionItems.push({
+      kind: "action",
+      value: "action:project-remote-workspace",
+      searchTerms: ["WebCodex", "remote workspace", "runner", "target"],
+      title: gt("WebCodex remote workspace"),
+      description: currentProjectGroup.displayName,
+      icon: <CloudIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate(
+          projectRemoteWorkspaceLocation(currentProjectGroup.projectKey, remoteWorkspaceCheckout),
+        );
+      },
+    });
+  }
   if (contextualProjectGroup) {
     actionItems.push({
       kind: "action",
