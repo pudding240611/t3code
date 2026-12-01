@@ -73,6 +73,7 @@ exit 7
   assert.equal(tar.exitCode, 0, tar.stderr);
   const archive = yield* fs.readFile(path.join(root, "release", archiveName));
   let checksum = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+  let checksumArchive = archiveName;
   const requests: Array<string> = [];
   const failures: Array<number> = [];
   const server = NodeHttp.createServer((request, response) => {
@@ -81,7 +82,7 @@ exit 7
     if (failure !== undefined) {
       response.writeHead(failure).end("upstream timed out");
     } else if (request.url === `/v${VERSION}/SHA256SUMS`) {
-      response.end(`${checksum}  ${archiveName}\n`);
+      response.end(`${checksum}  ${checksumArchive}\n`);
     } else if (request.url === `/v${VERSION}/${archiveName}`) {
       response.writeHead(200, { "Content-Length": archive.length }).end(archive);
     } else {
@@ -104,6 +105,9 @@ exit 7
     requests,
     corruptChecksum: () => {
       checksum = "0".repeat(64);
+    },
+    setChecksumArchive: (name: string) => {
+      checksumArchive = name;
     },
     failNextRequests: (...statuses: Array<number>) => {
       failures.push(...statuses);
@@ -353,6 +357,20 @@ fs.readFileSync = (file, ...rest) => {
           yield* fs.readDirectory(path.join(root, "other-home/runtime/versions")),
           [],
         );
+
+        const otherPlatform =
+          (yield* HostProcess.Platform) === "linux" ? "darwin-arm64" : "linux-x64";
+        release.setChecksumArchive(`t3-${VERSION}-${otherPlatform}.tar.gz`);
+        const requestsBeforeMissing = release.requests.length;
+        const missing = yield* run(process.execPath, [launcher, "--version"], {
+          cwd: root,
+          env: { ...env, T3CODE_HOME: path.join(root, "other-home") },
+        });
+        assert.equal(missing.exitCode, 1, missing.stderr);
+        assert.include(missing.stderr, "is not listed in the release's SHA256SUMS");
+        assert.deepStrictEqual(release.requests.slice(requestsBeforeMissing), [
+          `/v${VERSION}/SHA256SUMS`,
+        ]);
       }),
   );
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the T3 Code CLI from a GitHub Release archive. Needs only sh, tar,
+# Installs the T3 Code CLI from a GitHub Release archive. Needs only sh, awk, tar,
 # sha256sum or shasum, and curl or wget; no Node, npm, or compiler.
 #
 #   curl -fsSL https://t3.codes/install.sh | sh
@@ -182,34 +182,159 @@ else
   fail "sha256sum or shasum is required"
 fi
 
+select_release() {
+  LC_ALL=C awk -v channel="$channel" -v platform="$platform-$arch" '
+    function next_token(    chunk) {
+      do {
+        while (offset > length(line)) {
+          if ((getline line) <= 0) return token = ""
+          offset = 1
+        }
+        chunk = substr(line, offset, 4096)
+        # Read further if a token is incomplete or a number may end in a partial exponent.
+        if ((!match(chunk, token_pattern) || RLENGTH + 2 >= length(chunk)) && offset + length(chunk) <= length(line)) {
+          chunk = substr(line, offset)
+          match(chunk, token_pattern)
+        }
+        if (RLENGTH <= 0) exit 2
+        token = substr(chunk, 1, RLENGTH)
+        offset += RLENGTH
+      } while (token ~ /^[[:space:]]/)
+      return token
+    }
+    function json_string(quoted,    raw, decoded, hex, code, digits) {
+      if (quoted !~ /^"/) return ""
+      raw = substr(quoted, 2, length(quoted) - 2)
+      digits = "0123456789abcdef"
+      while (match(raw, /\\(u00[0-9A-Fa-f][0-9A-Fa-f]|.)/)) {
+        # Only printable ASCII can occur in the keys, versions and asset names we compare.
+        if (RLENGTH != 6) return ""
+        hex = tolower(substr(raw, RSTART + 4, 2))
+        code = 16 * (index(digits, substr(hex, 1, 1)) - 1) + index(digits, substr(hex, 2, 1)) - 1
+        if (code < 32 || code > 126) return ""
+        decoded = decoded substr(raw, 1, RSTART - 1) sprintf("%c", code)
+        raw = substr(raw, RSTART + RLENGTH)
+      }
+      return decoded raw
+    }
+    function compare_identifier(left, right,    left_numeric, right_numeric) {
+      left_numeric = left ~ /^[0-9]+$/
+      right_numeric = right ~ /^[0-9]+$/
+      if (left_numeric && right_numeric) {
+        sub(/^0+/, "", left)
+        sub(/^0+/, "", right)
+        if (length(left) != length(right)) return length(left) - length(right)
+      } else if (left_numeric != right_numeric) {
+        return right_numeric - left_numeric
+      }
+      return ("s" left > "s" right) - ("s" left < "s" right)
+    }
+    function version_parts(version, parts) {
+      sub(/-/, ".", version)
+      gsub(/\.\.+/, ".", version)
+      sub(/\.$/, "", version)
+      return split(version, parts, /\./)
+    }
+    function compare_version(left, right,    l, r, n, m, i, comparison) {
+      n = version_parts(left, l)
+      m = version_parts(right, r)
+      for (i = 1; i <= n && i <= m; i++) {
+        comparison = compare_identifier(l[i], r[i])
+        if (comparison != 0) return comparison
+      }
+      if (n == 3 || m == 3) return m - n
+      return n - m
+    }
+    function consider_release(    version, prerelease, parts, count, track, archive) {
+      releases++
+      if (draft || tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/) return
+      version = substr(tag, 2)
+      track = "stable"
+      prerelease = version
+      if (sub(/^[^-]+-/, "", prerelease)) {
+        count = split(prerelease, parts, /\./)
+        if (count == 3 && parts[1] ~ /^(nightly|preview)$/ &&
+            parts[2] ~ /^[0-9]+$/ && length(parts[2]) == 8 && parts[3] ~ /^[0-9]+$/) track = parts[1]
+      }
+      archive = "t3-" version "-" platform ".tar.gz"
+      if (track != channel || (has_assets && (!(archive in assets) || !("SHA256SUMS" in assets)))) return
+      if (newest == "" || compare_version(version, newest) > 0) newest = version
+    }
+    # Walk only the release fields and direct asset names. Other values can contain arbitrary JSON.
+    function read_value(scope,    object, closing, child, asset) {
+      if (scope == "release") {
+        tag = ""; draft = has_assets = 0
+        for (asset in assets) delete assets[asset]
+      }
+      if (scope == "release.tag_name") tag = json_string(token)
+      if (scope == "release.draft") draft = token == "true"
+      if (scope == "release.assets") has_assets = token == "["
+      if (scope == "asset.name" && token ~ /^"/) assets[json_string(token)] = 1
+      if (token == "{" || token == "[") {
+        object = token == "{"
+        closing = object ? "}" : "]"
+        while (next_token() != closing) {
+          child = ""
+          if (object) {
+            if (token !~ /^"/) exit 2
+            if (scope == "release" || scope == "asset") child = scope "." json_string(token)
+            if (next_token() != ":") exit 2
+            next_token()
+          } else if (scope == "index") child = "release"
+          else if (scope == "release.assets") child = "asset"
+          read_value(child)
+          if (token == closing) break
+          if (token != ",") exit 2
+        }
+      } else if (token !~ /^("|-?[0-9]|true$|false$|null$)/) exit 2
+      next_token()
+      if (scope == "release") consider_release()
+    }
+    BEGIN {
+      token_pattern = "^([[:space:]]+|\"(\\\\.|[^\"\\\\])*\"|[][{}:,]|true|false|null|-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)"
+      offset = 1
+      next_token()
+      if (token != "[" && token != "{") exit 2
+      read_value(token == "[" ? "index" : "release")
+      if (token != "") exit 2
+      if (newest != "") print newest
+      # Only a full page can have a continuation.
+      else if (releases >= 100) print "-"
+    }
+  ' "$1"
+}
+
 channel="${T3CODE_CHANNEL:-stable}"
 version="${T3CODE_VERSION:-}"
 if [ -z "$version" ]; then
   case "$channel" in
-    stable) tag_pattern='v([0-9]+\.[0-9]+\.[0-9]+(-fork\.(0|[1-9][0-9]*))?)' ;;
-    nightly | preview) tag_pattern="v([0-9]+\.[0-9]+\.[0-9]+-${channel}\.[0-9]{8}\.[0-9]+)" ;;
+    stable | nightly | preview) ;;
     *) fail "T3CODE_CHANNEL must be stable, nightly, or preview" ;;
   esac
   tmp_index="$(mktemp)"
+  trap 'rm -f "$tmp_index"' EXIT
   page=1
-  while [ -z "$version" ] && [ "$page" -le 10 ]; do
-    fetch "https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}" "$tmp_index"
-    version="$(sed -nE "s/.*\"tag_name\": *\"${tag_pattern}\".*/\1/p" "$tmp_index" | head -n 1)"
-    grep -q '"tag_name"' "$tmp_index" || break
+  while [ "$page" -le 10 ]; do
+    fetch "https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}" "$tmp_index" application/vnd.github+json
+    selection="$(select_release "$tmp_index")" || fail "could not read the GitHub release index"
+    if [ "$selection" != "-" ]; then
+      version="$selection"
+      break
+    fi
     page=$((page + 1))
   done
   rm -f "$tmp_index"
+  trap - EXIT
   [ -n "$version" ] || fail "could not find a ${channel} release; set T3CODE_VERSION"
 fi
 case "$version" in
   *-preview.*)
-    printf '%s\n' \
-      "t3 ${version} is a preview build." \
-      "  Preview builds are cut by maintainers from unreleased branches to exercise the release" \
-      "  pipeline. They can be broken, receive no fixes, and are never offered as updates." \
-      "  Set T3CODE_CHANNEL=stable (the default) for a supported build." >&2
-    if [ "$channel" != "preview" ] && [ -z "${T3CODE_VERSION:-}" ]; then
-      fail "refusing a preview build that was not explicitly requested"
+    if [ "$channel" = preview ] || [ -n "${T3CODE_VERSION:-}" ]; then
+      printf '%s\n' \
+        "t3 ${version} is a preview build." \
+        "  Preview builds are cut by maintainers from unreleased branches to exercise the release" \
+        "  pipeline. They can be broken, receive no fixes, and are never offered as updates." \
+        "  Set T3CODE_CHANNEL=stable (the default) for a supported build." >&2
     fi
     ;;
 esac

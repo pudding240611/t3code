@@ -16,6 +16,39 @@ const nightlies = Array.from({ length: 100 }, (_, index) => ({
   tag_name: `v1.2.4-nightly.20261020.${200 - index}`,
 }));
 
+async function installFromIndex(root: string, server: NodeHttp.Server, channel: string) {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const windows = HostProcess.Platform.defaultValue() === "win32";
+  const script = windows ? "install.ps1" : "install.sh";
+  const source = await NodeFSP.readFile(NodePath.join(import.meta.dirname, script), "utf8");
+  const installer = NodePath.join(root, script);
+  await NodeFSP.writeFile(installer, source.replace(/https:\/\/(api\.)?github\.com/g, origin));
+  const [command, args] = windows
+    ? ["powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installer]]
+    : ["sh", [installer]];
+  return new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+    const child = NodeChildProcess.spawn(command, args, {
+      env: {
+        ...process.env,
+        T3CODE_VERSION: "",
+        T3CODE_CHANNEL: channel,
+        T3CODE_HOME: NodePath.join(root, "home"),
+        T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
+        T3CODE_RELEASE_BASE_URL: origin,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, output }));
+  });
+}
+
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home", () => {
   it("installs a relative home from a directory ending in a newline", async () => {
     const temporaryRoot = await NodeFSP.realpath(
@@ -68,72 +101,148 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home
 });
 
 // regression: #22490
-describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer channel lookup", () => {
-  it.each([
-    // regression: #32897
-    ["stable", "1.2.3-fork.6", 1],
-    ["preview", "1.2.4-preview.20261019.50", 0],
-  ])("finds %s %s behind nightlies and %i HTTP 504s", async (channel, version, failures) => {
-    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-index-"));
-    const target = NodePath.join(root, "home/runtime/versions", version);
+describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()))(
+  "installer channel lookup",
+  () => {
+    it.each([
+      // regression: #32897
+      ["stable", "1.2.3-fork.6", 1, "1.2.2"],
+      ["stable", "1.2.3", 0, "1.2.3-fork.10"],
+      ["preview", "1.2.4-preview.20261019.50", 0, "1.2.4-preview.20261019.9"],
+    ])(
+      "finds %s %s behind nightlies and %i HTTP 504s",
+      async (channel, version, failures, older) => {
+        const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-index-"));
+        const target = NodePath.join(root, "home/runtime/versions", version);
+        const server = NodeHttp.createServer((request, response) => {
+          if (failures-- > 0) return response.writeHead(504).end();
+          const url = new URL(request.url ?? "/", "http://fixture");
+          const body =
+            url.pathname === "/repos/pudding240611/t3code/releases"
+              ? {
+                  "1": nightlies,
+                  "2": [{ tag_name: `v${older}` }, { tag_name: `v${version}`, prerelease: true }],
+                }[url.searchParams.get("page") ?? ""]
+              : undefined;
+          if (body === undefined) response.statusCode = 404;
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify(body ?? [], null, 2));
+        });
+        try {
+          // An existing completed install isolates release resolution from archive downloads.
+          await NodeFSP.mkdir(target, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), `${version}\n`);
+          const { code, output } = await installFromIndex(root, server, channel);
+          expect(code, output).toBe(0);
+          expect(output).toContain(`Installed T3 Code ${version}`);
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await NodeFSP.rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);
+
+it.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()))(
+  "selects the highest version on the page with a host archive and checksums",
+  async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-platform-"));
+    const platform = HostProcess.Platform.defaultValue();
+    const arch = HostProcess.Architecture.defaultValue();
+    const archiveStem = (version: string) => `t3-${version}-${platform}-${arch}`;
+    const archiveName = (version: string) =>
+      `${archiveStem(version)}.${platform === "win32" ? "zip" : "tar.gz"}`;
+    const assets = (...names: string[]) => names.map((name) => ({ name }));
+    const version = "0.1.14-fork.8";
+    const darwinArchive = "t3-0.1.14-fork.9-darwin-arm64.tar.gz";
+    const index = [
+      { tag_name: "v0.1.14-fork.7", assets: assets(archiveName("0.1.14-fork.7"), "SHA256SUMS") },
+      {
+        tag_name: "v0.1.14-fork.10",
+        assets: [{ name: archiveName("0.1.14-fork.10"), uploader: { name: "SHA256SUMS" } }],
+        body: 'Example JSON: {"assets":[{"name":"SHA256SUMS"}]}\n' + "Release notes.\n".repeat(300),
+      },
+      {
+        tag_name: "v0.1.14-fork.11",
+        draft: true,
+        assets: assets(archiveName("0.1.14-fork.11"), "SHA256SUMS"),
+      },
+      { tag_name: "v0.1.14", assets: [] },
+      {
+        assets: assets("SHA256SUMS", archiveName(version)),
+        tag_name: `v${version}`,
+        prerelease: true,
+      },
+      { tag_name: "v0.1.13-fork.99", assets: assets(archiveName("0.1.13-fork.99"), "SHA256SUMS") },
+      {
+        tag_name: "v0.1.14-fork.9",
+        assets: assets(darwinArchive, "SHA256SUMS"),
+      },
+    ];
+    const requests: string[] = [];
+    const releaseIndex = "/repos/pudding240611/t3code/releases?per_page=100&page=1";
+    const checksumPath = `/v${version}/SHA256SUMS`;
+    const archivePath = `/v${version}/${archiveName(version)}`;
+    let archive: Buffer | undefined;
+    let digest: string | undefined;
     const server = NodeHttp.createServer((request, response) => {
-      if (failures-- > 0) return response.writeHead(504).end();
-      const url = new URL(request.url ?? "/", "http://fixture");
-      const body =
-        url.pathname === "/repos/pudding240611/t3code/releases"
-          ? {
-              "1": nightlies,
-              "2": [{ tag_name: `v${version}`, prerelease: true }, { tag_name: "v1.2.3" }],
-            }[url.searchParams.get("page") ?? ""]
-          : undefined;
-      if (body === undefined) response.statusCode = 404;
-      // The API pretty-prints and the installer reads it line by line.
-      response.end(JSON.stringify(body ?? [], null, 2));
+      requests.push(request.url ?? "");
+      if (request.url === releaseIndex) {
+        return response
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(JSON.stringify(index));
+      }
+      if (request.url === checksumPath && digest)
+        return response.end(`${digest}  ${archiveName(version)}\n`);
+      if (request.url === "/v0.1.14-fork.9/SHA256SUMS")
+        return response.end(`${"0".repeat(64)}  ${darwinArchive}\n`);
+      if (request.url === archivePath && archive) return response.end(archive);
+      response.writeHead(404).end();
     });
     try {
-      // An existing completed install isolates release resolution from archive downloads.
-      await NodeFSP.mkdir(target, { recursive: true });
-      await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), `${version}\n`);
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const address = server.address();
-      if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
-      const origin = `http://127.0.0.1:${address.port}`;
-      const source = await NodeFSP.readFile(
-        NodePath.resolve(import.meta.dirname, "install.sh"),
-        "utf8",
-      );
-      const installer = NodePath.join(root, "install.sh");
-      await NodeFSP.writeFile(installer, source.replace(/https:\/\/(api\.)?github\.com/g, origin));
-      const { code, output } = await new Promise<{ code: number | null; output: string }>(
-        (resolve, reject) => {
-          const child = NodeChildProcess.spawn("sh", [installer], {
-            env: {
-              ...process.env,
-              T3CODE_VERSION: "",
-              T3CODE_CHANNEL: channel,
-              T3CODE_HOME: NodePath.join(root, "home"),
-              T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
-              // A wrong version must fail here instead of downloading a real release.
-              T3CODE_RELEASE_BASE_URL: origin,
-            },
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-          let output = "";
-          child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
-          child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
-          child.on("error", reject);
-          child.on("close", (code) => resolve({ code, output }));
-        },
-      );
+      const marker = NodePath.join(root, "home/runtime/versions", version, ".install-complete");
+      if (platform === "win32") {
+        await NodeFSP.mkdir(NodePath.dirname(marker), { recursive: true });
+        await NodeFSP.writeFile(marker, version);
+      } else {
+        const stem = archiveStem(version);
+        await NodeFSP.mkdir(NodePath.join(root, stem));
+        await NodeFSP.writeFile(
+          NodePath.join(root, stem, "t3"),
+          `#!/bin/sh\necho 't3 v${version}'\n`,
+          {
+            mode: 0o755,
+          },
+        );
+        const file = NodePath.join(root, archiveName(version));
+        NodeChildProcess.execFileSync("tar", ["-czf", file, "-C", root, stem]);
+        archive = await NodeFSP.readFile(file);
+        digest = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+      }
+
+      const { code, output } = await installFromIndex(root, server, "stable");
       expect(code, output).toBe(0);
       expect(output).toContain(`Installed T3 Code ${version}`);
+      expect((await NodeFSP.readFile(marker, "utf8")).trim()).toBe(version);
+      if (platform === "win32") {
+        expect(requests).toEqual([releaseIndex]);
+      } else {
+        expect(requests).toEqual([releaseIndex, checksumPath, archivePath]);
+        expect(
+          NodeChildProcess.execFileSync(NodePath.join(root, "bin/t3"), ["--version"], {
+            encoding: "utf8",
+          }).trim(),
+        ).toBe(`t3 v${version}`);
+      }
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
-  });
-});
+  },
+);
 
 // regression: #35834
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(

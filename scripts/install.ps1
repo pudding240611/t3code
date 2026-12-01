@@ -144,29 +144,57 @@ $arch = switch ($rawArch) {
   default { Fail "unsupported architecture $rawArch" }
 }
 
+function Compare-VersionIdentifier([string] $left, [string] $right) {
+  $leftNumeric = $left -cmatch '\A[0-9]+\z'
+  $rightNumeric = $right -cmatch '\A[0-9]+\z'
+  if ($leftNumeric -and $rightNumeric) {
+    $left = $left.TrimStart('0')
+    $right = $right.TrimStart('0')
+    if ($left.Length -ne $right.Length) { return $left.Length - $right.Length }
+  } elseif ($leftNumeric -ne $rightNumeric) {
+    return [int]$rightNumeric - [int]$leftNumeric
+  }
+  return [string]::CompareOrdinal($left, $right)
+}
+
+function Test-NewerVersion([string] $candidate, [string] $current) {
+  $left = ($candidate -creplace '^([0-9.]+)-', '$1.').Split('.', [StringSplitOptions]::RemoveEmptyEntries)
+  $right = ($current -creplace '^([0-9.]+)-', '$1.').Split('.', [StringSplitOptions]::RemoveEmptyEntries)
+  for ($i = 0; $i -lt [Math]::Min($left.Length, $right.Length); $i++) {
+    $comparison = Compare-VersionIdentifier $left[$i] $right[$i]
+    if ($comparison -ne 0) { return $comparison -gt 0 }
+  }
+  if ($left.Length -eq 3 -or $right.Length -eq 3) { return $left.Length -lt $right.Length }
+  return $left.Length -gt $right.Length
+}
+
 $channel = if ($env:T3CODE_CHANNEL) { $env:T3CODE_CHANNEL } else { "stable" }
 $version = $env:T3CODE_VERSION
 if (-not $version) {
-  $tagPattern = switch ($channel) {
-    "stable" { '^v\d+\.\d+\.\d+(-fork\.(0|[1-9]\d*))?$' }
-    "nightly" { '^v\d+\.\d+\.\d+-nightly\.\d{8}\.\d+$' }
-    "preview" { '^v\d+\.\d+\.\d+-preview\.\d{8}\.\d+$' }
-    default { Fail "T3CODE_CHANNEL must be stable, nightly, or preview" }
+  if (@("stable", "nightly", "preview") -notcontains $channel) {
+    Fail "T3CODE_CHANNEL must be stable, nightly, or preview"
   }
-  $tag = $null
-  for ($page = 1; -not $tag -and $page -le 10; $page++) {
-    $releases = Invoke-Retrying { Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=100&page=$page" -Headers @{ "User-Agent" = "t3-install" } }
-    $tag = ($releases | Where-Object { -not $_.draft -and $_.tag_name -match $tagPattern } | Select-Object -First 1).tag_name
-    if (-not $releases) { break }
+  for ($page = 1; $page -le 10; $page++) {
+    $releases = Invoke-Retrying {
+      Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=100&page=$page" -Headers @{ "User-Agent" = "t3-install"; "Accept" = "application/vnd.github+json" }
+    }
+    foreach ($release in $releases) {
+      if ($release.draft -or $release.tag_name -cnotmatch '\Av([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\z') { continue }
+      $candidate = $Matches[1]
+      $track = if ($candidate -cmatch '\A[^-]+-(nightly|preview)\.[0-9]{8}\.[0-9]+\z') { $Matches[1] } else { "stable" }
+      if ($track -ne $channel) { continue }
+      if ($release.assets -is [array]) {
+        $assetNames = $release.assets.name
+        if ($assetNames -cnotcontains "t3-$candidate-win32-$arch.zip" -or $assetNames -cnotcontains "SHA256SUMS") { continue }
+      }
+      if (-not $version -or (Test-NewerVersion $candidate $version)) { $version = $candidate }
+    }
+    if ($version -or @($releases).Count -lt 100) { break }
   }
-  if (-not $tag) { Fail "could not find a $channel release; set T3CODE_VERSION" }
-  $version = $tag.Substring(1)
+  if (-not $version) { Fail "could not find a $channel release; set T3CODE_VERSION" }
 }
-if ($version -match '-preview\.') {
+if ($version -match '-preview\.' -and ($channel -eq "preview" -or $env:T3CODE_VERSION)) {
   Write-Warning "t3 $version is a preview build. Preview builds are cut by maintainers from unreleased branches to exercise the release pipeline. They can be broken, receive no fixes, and are never offered as updates. Set T3CODE_CHANNEL=stable (the default) for a supported build."
-  if ($channel -ne "preview" -and -not $env:T3CODE_VERSION) {
-    Fail "refusing a preview build that was not explicitly requested"
-  }
 }
 
 $stem = "t3-$version-win32-$arch"
