@@ -2180,14 +2180,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
-        // Codex 0.171 began keeping additionalContext in the compacted history; restoring it there duplicates it.
+        // Codex 0.171 began keeping additionalContext in the compacted history.
         let compactionKeepsAdditionalContext = false;
         // Older Codex drops client developer messages during compaction but only resends additionalContext
         // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
-          function* (threadId: string) {
-            const context = (yield* Ref.get(additionalContextByThread)).get(threadId);
-            if (!context) return;
+          function* (
+            threadId: string,
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
+          ) {
+            const cached = (yield* Ref.get(additionalContextByThread)).get(threadId);
+            const workspaceInstructions =
+              runtimePolicy === undefined ? undefined : buildWorkspaceInstructions(runtimePolicy);
+            const context = compactionKeepsAdditionalContext ? {} : { ...cached };
+            if (workspaceInstructions === "") delete context.t3_code_workspace;
+            else if (
+              workspaceInstructions !== undefined &&
+              (!compactionKeepsAdditionalContext ||
+                workspaceInstructions !== cached?.t3_code_workspace?.value)
+            ) {
+              context.t3_code_workspace = { kind: "application", value: workspaceInstructions };
+            }
+            if (Object.keys(context).length === 0) return;
             yield* client.request("thread/inject_items", {
               threadId,
               items: Object.entries(context).map(([key, entry]) =>
@@ -7854,12 +7868,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               next.delete(payload.threadId);
               return [true, next] as const;
             });
-            if (compacted && !compactionKeepsAdditionalContext)
-              // Fork requests off the notification reader so it can read their responses.
-              yield* restoreAdditionalContext(payload.threadId).pipe(
-                Effect.forkIn(scope, { startImmediately: true }),
-              );
             const context = (yield* Ref.get(activeTurns)).get(payload.turn.id);
+            if (compacted)
+              // Fork requests off the notification reader so it can read their responses.
+              yield* restoreAdditionalContext(
+                payload.threadId,
+                context?.subagent === null ? context.input.runtimePolicy : undefined,
+              ).pipe(Effect.forkIn(scope, { startImmediately: true }));
             if (context === undefined) {
               return;
             }

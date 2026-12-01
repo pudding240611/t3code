@@ -2232,8 +2232,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       runtimePolicy: {
                         ...turnInput.runtimePolicy,
                         workspaceInstructions:
+                          workspaceInstructions !== undefined &&
                           workspaceInstructions === previousInstructions
-                            ? undefined
+                            ? ""
                             : workspaceInstructions,
                       },
                     }),

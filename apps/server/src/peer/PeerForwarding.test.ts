@@ -4,24 +4,33 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
+  MessageId,
+  NodeId,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
   type SourceControlCloneRepositoryInput,
   ProjectId,
   OrchestratorMcpFailure,
   ProviderInstanceId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as ServerConfig from "../config.ts";
 import type { ProjectionTimelinePageOptions } from "../orchestration-v2/ProjectionStore.ts";
@@ -45,7 +54,9 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import * as WorkflowAgentLinks from "../workflows/WorkflowAgentLinks.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -79,32 +90,74 @@ const usersThread = ThreadId.make("thread:box-users-own");
 
 /**
  * B's threads: one `auto` thread in `boxProject` that the laptop's link
- * started, whose run finishes on the third wait, and the box user's own.
+ * started, with an ended run, and the box user's own.
  * Every send and wait is recorded.
  */
-const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
+const boxThreads = (
+  seen: Ref.Ref<Seen>,
+  linkSession: Ref.Ref<string>,
+  failure?: OrchestrationV2ProviderFailure,
+) => {
   const base = { ...liveThreadShell(boxThread, { runtimeMode: "auto" }), projectId: boxProject };
   const linked = Ref.get(linkSession).pipe(
     Effect.map((sessionId) => ({ ...base, linkOrigin: { sessionId, label: "T3 Code · Laptop" } })),
   );
   const users = { ...liveThreadShell(usersThread, { runtimeMode: "auto" }), projectId: boxProject };
-  const run = (status: OrchestrationV2Run["status"]) =>
-    ({
-      id: boxRun,
-      ordinal: 1,
-      status,
-      modelSelection: base.modelSelection,
-      requestedAt: base.createdAt,
-      startedAt: null,
-      completedAt: null,
-    }) as unknown as OrchestrationV2Run;
+  const rootNodeId = NodeId.make("node:box-root");
+  const run = (status: OrchestrationV2Run["status"]): OrchestrationV2Run => ({
+    id: boxRun,
+    threadId: boxThread,
+    ordinal: 1,
+    status,
+    providerInstanceId: base.providerInstanceId,
+    modelSelection: base.modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make("message:box"),
+    rootNodeId,
+    activeAttemptId: null,
+    requestedAt: base.createdAt,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  });
+  const terminal = run(failure === undefined ? "completed" : "failed");
+  const turnItems: ReadonlyArray<OrchestrationV2TurnItem> =
+    failure === undefined
+      ? []
+      : [
+          {
+            type: "error",
+            id: TurnItemId.make("item:box-error"),
+            threadId: boxThread,
+            runId: boxRun,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: null,
+            completedAt: null,
+            updatedAt: base.updatedAt,
+            failure,
+          },
+        ];
   const shellOf = (threadId: ThreadId): Effect.Effect<OrchestrationV2ThreadShell | null> =>
     threadId === boxThread ? linked : Effect.succeed(threadId === usersThread ? users : null);
   const projectionOf = (threadId: ThreadId) =>
     shellOf(threadId).pipe(
       Effect.map(
         (thread) =>
-          ({ thread, runs: [run("running")], runtimeRequests: [], providerTurns: [] }) as never,
+          ({
+            thread,
+            runs: [failure === undefined ? run("running") : terminal],
+            runtimeRequests: [],
+            providerTurns: [],
+            turnItems,
+          }) as never,
       ),
     );
   return Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -156,7 +209,7 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       })),
     waitForThread: (input) =>
       Ref.update(seen, (current) => ({ ...current, waits: [...current.waits, input] })).pipe(
-        Effect.as({ threadId: input.threadId, run: run("completed"), timedOut: false }),
+        Effect.as({ threadId: input.threadId, run: terminal, timedOut: false }),
       ),
   });
 };
@@ -230,49 +283,49 @@ const boxProjects = (seen: Ref.Ref<Seen>) =>
     }),
   );
 
-/**
- * The orchestrator and project toolkits on B's real `/mcp`, behind its real
- * OAuth. `linkSession` is filled in once A links, so B's fixture thread reads
- * as one that link started.
- */
-const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
-  servePeer(
-    box,
-    Layer.mergeAll(
-      McpHttpServer.layerOrchestratorToolkit,
-      McpHttpServer.layerProjectRegistration,
-      McpHttpServer.layerThreadToolkit,
-    ).pipe(
-      Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-      Layer.provide(NodeCrypto.layer),
-      Layer.provide(boxThreads(seen, linkSession)),
-      Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
-      Layer.provide(boxLaunches(seen)),
-      Layer.provide(
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
-      ),
-      Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-      Layer.provide(boxProjects(seen)),
-      Layer.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-forwarding-box-" }).pipe(
-          Layer.provide(NodeServices.layer),
-        ),
-      ),
-      Layer.provide(NodeServices.layer),
-      Layer.provide(
-        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
-      ),
-      Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
-      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
-      Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-      Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
-      Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+const boxTools = (
+  seen: Ref.Ref<Seen>,
+  linkSession: Ref.Ref<string>,
+  failure?: OrchestrationV2ProviderFailure,
+) =>
+  Layer.mergeAll(
+    McpHttpServer.layerOrchestratorToolkit,
+    McpHttpServer.layerProjectRegistration,
+    McpHttpServer.layerThreadToolkit,
+  ).pipe(
+    Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(boxThreads(seen, linkSession, failure)),
+    Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+    Layer.provide(boxLaunches(seen)),
+    Layer.provide(
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
     ),
+    Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+    Layer.provide(boxProjects(seen)),
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-forwarding-box-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Layer.provide(NodeServices.layer),
+    Layer.provide(
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+    ),
+    Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+    Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
+    Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+    Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+    Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
   );
+
+/** `linkSession` is filled in once A links through B's OAuth endpoint. */
+const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
+  servePeer(box, boxTools(seen, linkSession));
 
 const mcpClient = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -481,6 +534,116 @@ it.effect("an agent here works on a linked environment's threads within its own 
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  {
+    failureClass: "usage_limit",
+    resetAt: "2030-01-01T00:00:00Z",
+    expected: "2030-01-01T00:00:00Z",
+  },
+  { failureClass: "usage_limit", resetAt: undefined, expected: null },
+  { failureClass: "provider_error", resetAt: "2030-01-01T00:00:00Z", expected: undefined },
+] as const)(
+  "carries $failureClass with reset time $resetAt to a linked workflow agent",
+  ({ failureClass, resetAt, expected }) =>
+    Effect.gen(function* () {
+      const seen = yield* Ref.make<Seen>(nothingSeen);
+      const sessionId = "workflow-link";
+      const linkSession = yield* Ref.make(sessionId);
+      const remote = yield* boxTools(seen, linkSession, {
+        class: failureClass,
+        message: "The turn ended.",
+        code: null,
+        retryable: null,
+        ...(resetAt === undefined ? {} : { resetAt }),
+      }).pipe(Layer.provideMerge(McpHttpServer.layerInProcessMcpServer), Layer.build);
+      const server = Context.get(remote, McpServer.McpServer);
+      const scope: McpInvocationContext.McpInvocationScope = {
+        environmentId: box.environmentId,
+        requestNamespace: `client:${sessionId}`,
+        thread: undefined,
+        client: { sessionId, label: "T3 Code · Laptop", access: "auto" },
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const decodeRequest = Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            method: Schema.String,
+            params: Schema.optional(Schema.Unknown),
+          }),
+        ),
+      );
+      const decodeTool = Schema.decodeUnknownEffect(
+        Schema.Struct({
+          name: Schema.String,
+          arguments: Schema.Record(Schema.String, Schema.Unknown),
+        }),
+      );
+      const http = HttpClient.make(
+        Effect.fn("PeerForwarding.testTransport")(function* (request) {
+          if (request.body._tag !== "Uint8Array") return yield* Effect.die("Expected a JSON body");
+          const { method, params } = yield* decodeRequest(
+            new TextDecoder().decode(request.body.body),
+          ).pipe(Effect.orDie);
+          if (method === "initialize") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, {
+                headers: { "mcp-session-id": sessionId },
+              }),
+            );
+          }
+          if (method === "notifications/initialized") {
+            return HttpClientResponse.fromWeb(request, new Response(null, { status: 202 }));
+          }
+          if (method !== "tools/call" || params === undefined)
+            return yield* Effect.die("Expected a tool call");
+          const tool = yield* decodeTool(params).pipe(Effect.orDie);
+          const result = yield* server
+            .callTool(tool)
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.orDie,
+            );
+          return HttpClientResponse.fromWeb(request, Response.json({ result }));
+        }),
+      );
+      const links = Layer.mock(PeerLinks.PeerLinks)({
+        resolve: () =>
+          Effect.succeed({
+            link: {
+              environmentId: box.environmentId,
+              label: box.label,
+              urls: ["https://peer.example"],
+              access: "auto",
+              linkedAt: DateTime.makeUnsafe(0),
+              expiresAt: DateTime.makeUnsafe(1),
+              lastReachedAt: null,
+              lastError: null,
+            },
+            url: "https://peer.example",
+            token: "fixture",
+            capabilities: box.capabilities,
+          }),
+        recordOutcome: () => Effect.void,
+      });
+      const agents = yield* WorkflowAgentLinks.make.pipe(
+        Effect.provide(
+          PeerMcpClient.layer.pipe(
+            Layer.provideMerge(links),
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+          ),
+        ),
+      );
+      const turn = { threadId: boxThread, turnId: boxRun, environment: box.environmentId };
+      const result = yield* agents.result(turn, box.environmentId);
+      expect(result.ending).toBe("failed");
+      expect(result.usageLimitResetAt).toBe(expected);
+      expect(Object.hasOwn(result, "usageLimitResetAt")).toBe(expected !== undefined);
+    }).pipe(Effect.scoped),
 );
 
 it.effect("keeps a forwarded wait short and its retries scoped to the caller", () =>

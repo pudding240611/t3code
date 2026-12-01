@@ -8,6 +8,7 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV = "T3_PI_WORKSPACE_INSTRUCTIONS_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
@@ -24,6 +25,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const WORKSPACE_INSTRUCTIONS_PATH_ENV = ${JSON.stringify(T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -383,6 +385,30 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
+  const workspaceInstructionsPath = env(WORKSPACE_INSTRUCTIONS_PATH_ENV);
+  const orchestrationInstructions = endpoint !== undefined && token !== undefined
+    ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS
+    : "";
+  let reconcileDiscovery: ((ctx: Pick<ExtensionContext, "model">) => void) | undefined;
+  if (workspaceInstructionsPath !== undefined || orchestrationInstructions !== "") {
+    // Keep guidance in the system prompt so leading slash commands still expand.
+    pi.on("before_agent_start", async (event, ctx) => {
+      reconcileDiscovery?.(ctx);
+      const workspaceInstructions = workspaceInstructionsPath === undefined
+        ? ""
+        : await NodeFSP.readFile(workspaceInstructionsPath, "utf8");
+      const sections = event.systemPromptOptions?.sections;
+      if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
+        // A full prompt override bypasses Pi's later section rendering.
+        if (orchestrationInstructions !== "") sections.t3_code_orchestration = orchestrationInstructions;
+        if (workspaceInstructions === "") delete sections.t3_code_workspace;
+        else sections.t3_code_workspace = workspaceInstructions;
+        return undefined;
+      }
+      const instructions = [orchestrationInstructions, workspaceInstructions].filter(Boolean).join("\\n\\n");
+      return instructions === "" ? undefined : { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
+    });
+  }
   if (endpoint === undefined || token === undefined) {
     pi.on("session_start", async (_event, ctx) => {
       ctx.ui.notify(
@@ -487,7 +513,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // mcp.json configures it; retry a failed connection at session_start.
   await ensureStarted().catch(() => undefined);
 
-  const reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
+  reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
     if (!supportsExposure) return;
     // A disabled or replaced search builtin cannot discover deferred tools.
     const hasToolSearch = hasBuiltinToolSearch();
@@ -549,17 +575,5 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   });
 
-  // Keep guidance in the system prompt so leading slash commands still expand.
-  pi.on("before_agent_start", (event, ctx) => {
-    reconcileDiscovery(ctx);
-    const instructions = ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
-    const sections = event.systemPromptOptions?.sections;
-    if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
-      // A full prompt override bypasses Pi's later section rendering.
-      sections.t3_code_orchestration = instructions;
-      return undefined;
-    }
-    return { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
-  });
 }
 `;

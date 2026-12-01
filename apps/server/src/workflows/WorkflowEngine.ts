@@ -775,7 +775,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }),
         ),
       ),
-      Effect.provideContext(forStep(store, keyValues, link, forge, quota, row.run_id, END_STEP)),
+      Effect.provideContext(
+        forStep(store, keyValues, link, forge, quota, agents, row.run_id, END_STEP),
+      ),
       // The sweep that runs it reads the engine's BigInts; the cleanup's own code must not.
       Effect.provideService(SqlClient.SafeIntegers, false),
       Effect.matchCauseEffect({

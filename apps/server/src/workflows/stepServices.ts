@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { checkOptions } from "./options.ts";
 import { type StepReferences, stepReferences } from "./runReferences.ts";
 import type { WorkflowDefinition } from "./workflow.ts";
+import type { WorkflowAgents } from "./WorkflowAgents.ts";
 import { type SubjectInput, subjectReference, WorkflowForge } from "./WorkflowForge.ts";
 import * as WorkflowQuota from "./WorkflowQuota.ts";
 import type { WorkflowError, WorkflowInputError } from "./Workflows.ts";
@@ -124,10 +125,16 @@ export class Runs extends Context.Service<
   }
 >()("t3/workflows/stepServices/Runs") {}
 
+class ProjectBindings extends Context.Service<
+  ProjectBindings,
+  Pick<WorkflowAgents["Service"], "isWebCodexBound">
+>()("t3/workflows/stepServices/ProjectBindings") {}
+
 export type InStep =
   | KeyValues
   | Signals
   | Runs
+  | ProjectBindings
   | WorkflowForge
   | WorkflowQuota.WorkflowQuota
   | StepReferences;
@@ -229,6 +236,7 @@ export const forStep = (
   link: EngineLink["Service"],
   forge: WorkflowForge["Service"],
   quota: WorkflowQuota.WorkflowQuota["Service"],
+  projects: ProjectBindings["Service"],
   runId: string,
   name: string,
 ): Context.Context<InStep> => {
@@ -237,6 +245,7 @@ export const forStep = (
   return Context.make(KeyValues, keyValues).pipe(
     Context.add(WorkflowForge, forge),
     Context.add(WorkflowQuota.WorkflowQuota, quota),
+    Context.add(ProjectBindings, { isWebCodexBound: projects.isWebCodexBound }),
     Context.merge(stepReferences(store, runId, name)),
     Context.add(
       Signals,
@@ -411,6 +420,12 @@ const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
  * or `onEnd`: what it returns changes over time, so the body itself must not read it.
  */
 export const store = { entry, entries, transaction };
+
+/** Read the current server's project binding inside a step, which records its result for replay. */
+export const project = {
+  isWebCodexBound: (reference: string) =>
+    Effect.flatMap(ProjectBindings, (bindings) => bindings.isWebCodexBound(reference)),
+};
 
 /** A workflow by its name or its definition, wherever one is named. */
 export type WorkflowName = string | Pick<WorkflowDefinition, "name">;

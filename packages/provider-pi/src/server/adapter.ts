@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
@@ -63,6 +64,7 @@ import {
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   findReportedPiModel,
   makePiRpcConnection,
@@ -471,6 +473,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
   const agentScope = yield* AgentScope;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -498,7 +501,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
+      const provideCacheFs = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.mapError(
@@ -514,6 +517,29 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializePiT3McpExtension(host.paths.providerStatusCacheDir),
       );
+      const workspaceInstructionsPath = yield* provideCacheFs(
+        fileSystem.makeTempFileScoped({ prefix: "t3-pi-workspace-" }),
+      );
+      let workspaceInstructions = "";
+      const updateWorkspaceInstructions = Effect.fn("PiAdapter.updateWorkspaceInstructions")(
+        function* (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) {
+          const next = buildWorkspaceInstructions(policy);
+          if (next === workspaceInstructions) return;
+          yield* writeFileStringAtomically({
+            filePath: workspaceInstructionsPath,
+            contents: next,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.mapError((cause) =>
+              protocolError("Failed to update Pi workspace instructions", cause),
+            ),
+          );
+          workspaceInstructions = next;
+        },
+      );
+      yield* updateWorkspaceInstructions(input.runtimePolicy);
       const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
@@ -548,6 +574,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
             mcpSession,
             extensionPath,
+            workspaceInstructionsPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
           });
@@ -736,10 +763,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // racing it would see Pi idle. Its ack re-arms the probe instead.
       let releasedPromptTurnId: OrchestrationV2ProviderTurn["id"] | null = null;
 
-      const compactRpcRecord = (command: PiCompactCommand): PiRpcRecord =>
-        command.customInstructions === undefined
+      const compactRpcRecord = (command: PiCompactCommand): PiRpcRecord => {
+        const customInstructions = [workspaceInstructions, command.customInstructions]
+          .filter(Boolean)
+          .join("\n\n");
+        return customInstructions === ""
           ? { type: "compact" }
-          : { type: "compact", customInstructions: command.customInstructions };
+          : { type: "compact", customInstructions };
+      };
 
       const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
         Queue.offer(events, event).pipe(Effect.asVoid);
@@ -3165,6 +3196,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               "Cannot switch Pi threads while native work is awaiting a turn",
             );
           }
+          yield* updateWorkspaceInstructions(threadInput.runtimePolicy);
           const existing = threadInput.existingProviderThread;
           const resumeId = existing?.nativeThreadRef?.nativeId;
           const needsNewSession = resumeId == null && registrationAttempted;
@@ -3615,6 +3647,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 if (wake !== null && wake.state.providerThread.appThreadId !== turnInput.threadId) {
                   return yield* protocolError("Pi native wake belongs to a different app thread");
                 }
+                yield* updateWorkspaceInstructions(turnInput.runtimePolicy);
                 pendingWake = null;
                 state.providerThread = {
                   ...turnInput.providerThread,

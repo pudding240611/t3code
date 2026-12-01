@@ -793,9 +793,9 @@ export interface AcpAdapterV2Flavor {
    */
   readonly supportsImagePrompts?: boolean;
   /**
-   * True when session setup sends T3's PR-linking and remote workspace instructions.
+   * True when session setup sends T3's PR-linking instructions.
    */
-  readonly sessionCarriesRuntimeInstructions?: (
+  readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
 }
@@ -10081,20 +10081,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : { previousState: previousInstructionState }),
           });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
-          const sessionCarriesRuntimeInstructions =
+          const sessionCarriesPullRequestLinking =
             sessionSetup !== null &&
-            flavor.sessionCarriesRuntimeInstructions?.(sessionSetup.initializeResult) === true;
+            flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) === true;
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
-            runtimePolicy:
-              sessionCarriesRuntimeInstructions &&
-              turnInput.runtimePolicy.workspaceInstructions ===
-                input.runtimePolicy.workspaceInstructions
-                ? { ...turnInput.runtimePolicy, workspaceInstructions: undefined }
-                : turnInput.runtimePolicy,
-            pullRequestLinking: !sessionCarriesRuntimeInstructions,
+            runtimePolicy: turnInput.runtimePolicy,
+            pullRequestLinking: !sessionCarriesPullRequestLinking,
           });
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
