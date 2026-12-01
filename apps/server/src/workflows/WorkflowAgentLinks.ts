@@ -285,6 +285,16 @@ export const make = Effect.gen(function* () {
         timeoutMs: Duration.toMillis(WAIT_PIECE),
       });
       if (waited.timedOut) continue;
+      const { usageLimitResetAt } = waited;
+      if (waited.status === "failed" && usageLimitResetAt !== undefined) {
+        return {
+          ending: "failed",
+          detail:
+            usageLimitResetAt === null ? "usage limit" : `usage limit until ${usageLimitResetAt}`,
+          reply: "",
+          usageLimitResetAt,
+        };
+      }
       const read = yield* call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {
         threadId: turn.threadId,
         limit: 1,

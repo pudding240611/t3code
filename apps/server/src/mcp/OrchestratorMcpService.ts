@@ -69,7 +69,7 @@ import {
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
@@ -3861,6 +3861,16 @@ const make = Effect.gen(function* () {
         !childRequests.some(
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
+      let usageLimitResetAt: string | null | undefined;
+      if (!result.timedOut && result.run?.status === "failed") {
+        const { turnItems } = yield* loadThreadRecords(input.threadId, ["turnItems"], {
+          turnItemRunId: result.run.id,
+          turnItemTypes: ["error"],
+          turnItemStatuses: ["failed"],
+        });
+        const failure = latestRootProviderFailure(result.run, turnItems);
+        if (failure?.class === "usage_limit") usageLimitResetAt = failure.resetAt ?? null;
+      }
       return {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
@@ -3873,6 +3883,7 @@ const make = Effect.gen(function* () {
               resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
             }),
         ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
+        ...(usageLimitResetAt === undefined ? {} : { usageLimitResetAt }),
       } satisfies OrchestratorMcpThreadWaitResult;
     }),
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {

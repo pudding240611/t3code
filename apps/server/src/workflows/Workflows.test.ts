@@ -450,6 +450,7 @@ const control = [
       version: 1,
       payload: Schema.Struct({
         project: Schema.String,
+        environment: Schema.optional(Schema.String),
         timeout: Schema.optional(Schema.Literal("1 minute")),
         /** Says which thread the first agent's failure came back with. */
         thread: Schema.optional(Schema.Boolean),
@@ -462,13 +463,25 @@ const control = [
         const first = yield* agent.try("first", {
           brief: "Fix it.",
           project: payload.project,
+          ...(payload.environment === undefined ? {} : { environment: payload.environment }),
           returns: output,
           ...(payload.timeout === undefined ? {} : { timeout: payload.timeout }),
         });
         if (first.outcome === "done") return first.value.head;
+        if (first.usageLimitResetAt !== undefined) {
+          const answer = yield* ask("approve-handoff", {
+            title: "Continue with the backup?",
+            choices: ["continue", "stop"],
+            data: { resetAt: first.usageLimitResetAt },
+          });
+          if (Option.isNone(answer) || answer.value.choice !== "continue") {
+            return yield* stop("Handoff declined.");
+          }
+        }
         const second = yield* agent.try("second", {
           brief: "Fix it.",
           project: "p1",
+          model: { instanceId: "backup", model: "backup-model" },
           returns: output,
         });
         if (second.outcome === "failed") return yield* stop(second.reason);
@@ -631,6 +644,7 @@ const fakeAgents = () => {
     readonly environment?: string | undefined;
     readonly turnId?: string | undefined;
   }> = [];
+  const starts: string[] = [];
   let threads = 0;
   let refusals = 0;
   const webCodexBindings = new Map<string, string>();
@@ -667,6 +681,7 @@ const fakeAgents = () => {
           if (input.project === "nowhere" || unstartable.delete(input.key)) {
             return yield* new WorkflowAgentError({ reason: "No project is registered there." });
           }
+          starts.push(input.key);
           yield* Deferred.succeed(turn(input.key).started, input);
           // As the threads do: the issue a thread is linked to is what its step touched.
           if (input.issue !== undefined && "url" in input.issue) {
@@ -708,6 +723,7 @@ const fakeAgents = () => {
     }),
     webCodexBindings,
     bindingReads,
+    starts,
     interrupted,
     /** The next read of a turn with this key fails. */
     unreadableResult: (key: string) => {
@@ -3961,6 +3977,63 @@ it.effect("an item finds its runs past the newest 500 runs of every subject", ()
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it.effect.each(["2030-01-01T00:00:00Z", null])(
+  "a linked quota handoff with reset time %s survives engine restarts",
+  (usageLimitResetAt) =>
+    Effect.gen(function* () {
+      const { boot, agents } = yield* harness();
+      const handoff = "approve-handoff";
+      const runId = yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            "fallback",
+            { project: "p1", environment: "env-b" },
+            { idempotencyKey: "linked-quota" },
+          );
+          assert.equal((yield* agents.started(runId, "first/0")).environment, "env-b");
+          yield* agents.end(runId, "first/0", {
+            ending: "failed",
+            detail: "usage limit",
+            usageLimitResetAt,
+          });
+          yield* workflows.waitFor(runId, (run) => run.detail === handoff);
+          return runId;
+        }),
+      );
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const questions = (yield* workflows.questions).filter(
+            (question) => question.runId === runId,
+          );
+          assert.lengthOf(questions, 1);
+          assert.equal(questions[0]?.name, handoff);
+          assert.deepInclude(questions[0]?.request, { data: { resetAt: usageLimitResetAt } });
+          assert.deepEqual(agents.starts, [`${runId}/first/0`]);
+          yield* workflows.answer(runId, handoff, { choice: "continue" });
+          const backup = yield* agents.started(runId, "second/0");
+          assert.deepEqual(backup.model, { instanceId: "backup", model: "backup-model" });
+          yield* workflows.waitFor(runId, (run) => run.detail === "agent second");
+        }),
+      );
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          yield* agents.end(runId, "second/0", { output: { head: "abc" } });
+          const done = yield* workflows.waitFor(runId, status("completed", "paused"));
+          assert.deepEqual(
+            [done.status, done.pauses, done.result],
+            ["completed", 0, "abc after: the agent's turn was cut short: usage limit"],
+          );
+          assert.deepEqual(yield* workflows.questions, []);
+        }),
+      );
+      assert.deepEqual(agents.starts, [`${runId}/first/0`, `${runId}/second/0`]);
+      assert.deepEqual(agents.interrupted, []);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect("a workflow can take an agent's failure as an answer and go on", () =>
   Effect.gen(function* () {
     const { boot, agents } = yield* harness();
@@ -3968,10 +4041,14 @@ it.effect("a workflow can take an agent's failure as an answer and go on", () =>
       Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         // The first agent's turn dies, and so does the one more try it gets.
-        const died = yield* workflows.start("fallback", { project: "p1" }, { idempotencyKey: "d" });
+        const died = yield* workflows.start(
+          "fallback",
+          { project: "p1", environment: "env-b" },
+          { idempotencyKey: "d" },
+        );
         yield* agents.started(died.runId, "first/0");
         yield* agents.end(died.runId, "first/0", { ending: "failed", detail: "failed" });
-        yield* agents.started(died.runId, "first/1");
+        assert.equal((yield* agents.started(died.runId, "first/1")).environment, "env-b");
         yield* agents.end(died.runId, "first/1", { ending: "failed", detail: "failed" });
         yield* agents.started(died.runId, "second/0");
         yield* agents.end(died.runId, "second/0", { output: { head: "abc" } });
