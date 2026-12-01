@@ -143,3 +143,53 @@ jobs:
             --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
             --output-dir release-cli
           node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$PACKAGE_VERSION-$RESOURCE_KEY.tar.gz" --expect-version "$PACKAGE_VERSION"
+
+      - name: Encrypt the tested Linux package for the managed host
+        if: github.event_name == 'push' && matrix.key == 'linux-x64' && vars.NAS_DEV_UPDATE_CERT != ''
+        env:
+          RECIPIENT_CERT: ${{ vars.NAS_DEV_UPDATE_CERT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-update"
+          printf '%s\n' "$RECIPIENT_CERT" > "$RUNNER_TEMP/recipient.pem"
+          openssl cms -encrypt -binary -outform DER -aes-256-gcm \
+            -in "release-cli/t3-$PACKAGE_VERSION-linux-x64.tar.gz" \
+            -out "$RUNNER_TEMP/fork-update/t3-linux-x64.cms" "$RUNNER_TEMP/recipient.pem"
+          printf '%s\n' "$PACKAGE_VERSION" > "$RUNNER_TEMP/fork-update/version"
+
+      - name: Pass encrypted package to the publisher
+        if: github.event_name == 'push' && matrix.key == 'linux-x64' && vars.NAS_DEV_UPDATE_CERT != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: managed-linux-x64
+          path: ${{ runner.temp }}/fork-update/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-managed-update:
+    needs: [select-platforms, build]
+    if: github.event_name == 'push' && vars.NAS_DEV_UPDATE_CERT != '' && contains(fromJSON(needs.select-platforms.outputs.matrix).include.*.key, 'linux-x64')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: managed-linux-x64
+          path: package
+
+      - name: Publish the versioned update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="nas-dev-$GITHUB_RUN_NUMBER"
+          version=$(cat package/version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.$GITHUB_RUN_NUMBER$ ]]
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json name,targetCommitish,assets \
+              --jq '[.name,.targetCommitish,.assets[0].name] | @tsv' > release.tsv; then
+            [[ "$(cat release.tsv)" == "$version"$'\t'"$GITHUB_SHA"$'\t't3-linux-x64.cms ]]
+            exit
+          fi
+          gh release create "$tag" package/t3-linux-x64.cms --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$version" --prerelease --latest=false \
+            --notes "Managed Linux x64 update from build/cli at $GITHUB_SHA."

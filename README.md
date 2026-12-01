@@ -34,6 +34,8 @@ The [Build fork CLI] workflow builds and smoke-tests the CLI archive with its we
 
 To run a build without a push, choose **Run workflow** in the Actions tab, select `build/cli` and a platform, and enter a version such as `0.1.13-fork.1`.
 
+Managed Linux x64 hosts can prompt before installation or install successful builds automatically when agents are idle. See the [host update guide](./docs/operations/06_nas-dev-deployment.md). The published package is encrypted for its configured recipient.
+
 Public binary downloads are planned after the fork adopts its own branding.
 
 ## Contributing
@@ -51,7 +53,7 @@ Remote Workspace 是 T3 Code 的非官方 Fork，可通过电脑或手机浏览�
 - **方式 A：VPS 共址部署。** Git 仓库、T3 Server 和 Codex、Claude Code 等 Agent CLI 都在同一台 Linux VPS 或其他远程 Linux 主机上。`vp run dev` 默认绑定回环地址。从另一台电脑或手机访问时，可让主机和客户端加入同一 Tailscale 网络，在主机运行 `vp run dev --share`，再用浏览器打开该命令打印的配对链接。其他接入方式见[远程访问指南][remote access guide]。
 - **方式 B：WebCodex 远程工作区。** 将 T3 Server 项目绑定到独立运行的 WebCodex Runner 上的工作区。Agent 在 T3 Server 所在主机运行，通过 `remote_*` MCP 工具读写远端项目。配置见 [WebCodex 工作区][WebCodex workspaces]。工作流文档介绍了[按配额选择 Agent][quota-aware agent selection]和 [`personal-development` 示例][personal-development]。
 
-推送 `build/cli` 会触发 [Build fork CLI] 打包和冒烟验证，默认平台为 `linux-x64`。也可以在 Actions 中选择 `build/cli`，指定平台和版本后手动运行。
+推送 `build/cli` 会触发 [Build fork CLI] 打包和冒烟验证，默认平台为 `linux-x64`。也可以在 Actions 中选择 `build/cli`，指定平台和版本后手动运行。托管环境支持网页弹窗提醒或空闲时自动安装，详见[部署指南](./docs/operations/06_nas-dev-deployment.md)。
 
 [development runbook]: ./docs/operations/00_development.md
 [remote access guide]: ./docs/user/remote-access.md
