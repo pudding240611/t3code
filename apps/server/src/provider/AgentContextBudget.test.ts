@@ -88,7 +88,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
-  Layer.mock(RemoteWorkspace)({ targetForProject: () => undefined }),
+  Layer.mock(RemoteWorkspace)({ targetForProject: () => Effect.undefined }),
   Layer.mock(ScheduledTaskService)({}),
   Layer.mock(SecretRequests)({}),
   Layer.mock(FeedbackStore)({}),

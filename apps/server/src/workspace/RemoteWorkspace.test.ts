@@ -13,8 +13,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import { FetchHttpClient } from "effect/http";
-import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as RemoteWorkspace from "./RemoteWorkspace.ts";
@@ -27,7 +28,11 @@ const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-remote-w
 const nodeLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 
 const withWorkspace = <E>(
-  test: Effect.Effect<void, E, RemoteWorkspace.RemoteWorkspace>,
+  test: Effect.Effect<
+    void,
+    E,
+    RemoteWorkspace.RemoteWorkspace | ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
+  >,
   fetch: typeof globalThis.fetch,
   modes?: {
     current?: RuntimeMode;
@@ -80,18 +85,198 @@ const withWorkspace = <E>(
                 }),
             }),
           ),
-          Layer.provide(
-            Layer.mock(ServerSecretStore)({
-              get: () => Effect.succeedSome(new TextEncoder().encode("fixture-value")),
-              getOrCreateRandom: () => Effect.succeed(new Uint8Array(32).fill(7)),
-            }),
-          ),
+          Layer.provide(ServerSecretStore.layer),
           Layer.provide(FetchHttpClient.layer),
         ),
       ),
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(nodeLayer))));
+
+it.effect("persists configuration, rotates and clears the PAT, and switches targets live", () =>
+  withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir, secretsDir } = yield* ServerConfig.ServerConfig;
+      const bindingFile = path.join(stateDir, "remote-workspace.json");
+      const patFile = path.join(secretsDir, "remote-workspace-pat.bin");
+      const projectId = ProjectId.make(first);
+      const endpoint = "https://replacement.invalid";
+      const token = "replacement-value";
+      assert.isTrue((yield* workspace.getStatus()).configured);
+      const refused = yield* Effect.flip(workspace.configure({ action: "update", endpoint }));
+      assert.equal(refused.reason, "pat_required_for_origin_change");
+      const updated = yield* workspace.configure({
+        action: "update",
+        endpoint,
+        pat: Redacted.make(token),
+      });
+      assert.include(updated, {
+        endpoint,
+        configured: true,
+        patConfigured: true,
+        configIssue: null,
+      });
+      assert.notInclude(JSON.stringify(updated), token);
+      assert.notInclude(yield* fs.readFileString(bindingFile), token);
+      assert.equal(yield* fs.readFileString(patFile), token);
+      if ((yield* HostProcess.Platform) !== "win32") {
+        assert.equal((yield* fs.lstat(bindingFile)).mode & 0o777, 0o600);
+        assert.equal((yield* fs.lstat(patFile)).mode & 0o777, 0o600);
+      }
+      const target = "agent:runner:replacement";
+      yield* Effect.all(
+        [
+          workspace.setProjectBinding({ projectId, target }),
+          workspace.setProjectBinding({ projectId: ProjectId.make(second), target: null }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.deepEqual((yield* workspace.getStatus()).bindings, { [projectId]: target });
+      assert.equal((yield* workspace.targetForProject(projectId))?.project, target);
+      yield* workspace.call(first, "read_files", {});
+      const cleared = yield* workspace.configure({ action: "update", pat: null });
+      assert.include(cleared, { endpoint, configured: false, patConfigured: false });
+      assert.deepEqual(cleared.bindings, { [projectId]: target });
+      assert.isFalse(yield* workspace.isThreadBound(first));
+      yield* workspace.configure({ action: "update", pat: Redacted.make(token) });
+      assert.isTrue(yield* workspace.isThreadBound(first));
+      assert.deepEqual(yield* workspace.configure({ action: "revoke" }), {
+        configured: false,
+        endpoint: null,
+        patConfigured: false,
+        configIssue: null,
+        bindings: {},
+      });
+      assert.isFalse(yield* fs.exists(bindingFile));
+      assert.isFalse(yield* fs.exists(patFile));
+      assert.isFalse(yield* workspace.isThreadBound(first));
+      assert.isTrue(
+        (yield* workspace.configure({ action: "update", endpoint, pat: Redacted.make(token) }))
+          .configured,
+      );
+    }),
+    async (url, init) => {
+      assert.equal(new URL(String(url)).origin, "https://replacement.invalid");
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer replacement-value");
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        tool: "read_files",
+        params: { project: "agent:runner:replacement" },
+      });
+      return Response.json({ success: true, output: {} });
+    },
+  ),
+);
+
+it.effect("rejects unsafe update inputs and PAT links without disclosing their values", () =>
+  withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      for (const endpoint of [
+        "http://webcodex.invalid",
+        "https://user:secret@webcodex.invalid",
+        "https://webcodex.invalid/private/..",
+        "https://webcodex.invalid/?",
+        "https://webcodex.invalid/#",
+      ]) {
+        const error = yield* Effect.flip(workspace.configure({ action: "update", endpoint }));
+        assert.equal(error.reason, "invalid_endpoint");
+        assert.notInclude(JSON.stringify(error), endpoint);
+      }
+      const invalidPat = yield* Effect.flip(
+        workspace.configure({ action: "update", pat: Redacted.make("invalid secret") }),
+      );
+      assert.equal(invalidPat.reason, "invalid_pat");
+      assert.notInclude(JSON.stringify(invalidPat), "invalid secret");
+      assert.equal(
+        (yield* Effect.flip(
+          workspace.setProjectBinding({
+            projectId: ProjectId.make(first),
+            target: "agent:runner:../project",
+          }),
+        )).reason,
+        "invalid_target",
+      );
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const { secretsDir } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const patFile = path.join(secretsDir, "remote-workspace-pat.bin");
+      const original = path.join(secretsDir, "original.bin");
+      yield* fs.rename(patFile, original);
+      yield* fs.symlink(original, patFile);
+      assert.include(yield* workspace.getStatus(), { configured: false, patConfigured: false });
+      assert.equal(
+        (yield* Effect.flip(
+          workspace.configure({ action: "update", pat: Redacted.make("new-token") }),
+        )).reason,
+        "pat_file",
+      );
+      assert.equal(
+        (yield* Effect.flip(workspace.configure({ action: "revoke" }))).reason,
+        "pat_file",
+      );
+      assert.equal(yield* fs.readFileString(original), "fixture-value");
+    }),
+    async () => assert.fail("unexpected WebCodex request"),
+  ),
+);
+
+it.effect("lists only project validation summaries and discards upstream secrets and handles", () =>
+  withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const jobs = yield* workspace.listProjectJobs({ projectId: ProjectId.make(first) });
+      assert.deepEqual(jobs, {
+        jobs: [
+          {
+            jobId: "job_1",
+            status: "running",
+            action: "test",
+            createdAt: 123,
+            startedAt: 124,
+            endedAt: null,
+          },
+        ],
+        truncated: true,
+      });
+      const missing = yield* Effect.flip(
+        workspace.listProjectJobs({ projectId: ProjectId.make(unbound) }),
+      );
+      assert.equal(missing.reason, "unbound");
+    }),
+    async (_url, init) => {
+      const project = "agent:runner:first";
+      assert.deepEqual(JSON.parse(String(init?.body)), { tool: "list_jobs", params: { project } });
+      const row = {
+        project,
+        job_id: "job_1",
+        status: "running",
+        validation: { action: "test", output: "fixture-value" },
+        created_at: 123,
+        started_at: 124,
+        job_handle: "signed-value",
+        log_path: "/private/logs",
+        stdout: "fixture-value",
+      };
+      return Response.json({
+        success: true,
+        output: {
+          truncated: true,
+          jobs: [
+            row,
+            { ...row, project: "agent:runner:second" },
+            { ...row, session_id: "session" },
+            { ...row, validation: null },
+            { ...row, job_id: "fixture-value" },
+          ],
+        },
+      });
+    },
+  ),
+);
 
 it.effect("scopes and flattens remote reads and translates the continuation", () =>
   withWorkspace(
@@ -367,7 +552,18 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     withWorkspace(
       Effect.gen(function* () {
         const workspace = yield* RemoteWorkspace.RemoteWorkspace;
-        assert.isUndefined(workspace.targetForProject(ProjectId.make(first)));
+        assert.isUndefined(yield* workspace.targetForProject(ProjectId.make(first)));
+        assert.isNotNull((yield* workspace.getStatus()).configIssue);
+        assert.equal(
+          (yield* Effect.flip(workspace.configure({ action: "revoke" }))).reason,
+          "binding_file",
+        );
+        assert.equal(
+          (yield* Effect.flip(
+            workspace.setProjectBinding({ projectId: ProjectId.make(first), target: null }),
+          )).reason,
+          "binding_file",
+        );
       }),
       () => Promise.reject(new Error("Unexpected WebCodex request")),
       undefined,

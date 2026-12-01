@@ -2796,7 +2796,8 @@ effectIt.effect.each(
       yield* harness.start.pipe(
         Effect.provide(
           Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            targetForProject: () => ({ project: target, originFingerprint: "origin" }),
+            targetForProject: () =>
+              Effect.succeed({ project: target, originFingerprint: "origin" }),
           }),
         ),
       );
@@ -2864,7 +2865,9 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
       yield* harness.start.pipe(
         Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => binding }),
+          Layer.mock(RemoteWorkspace.RemoteWorkspace)({
+            targetForProject: () => Effect.succeed(binding),
+          }),
         ),
       );
       const sent = harness.startTurn.mock.calls[0]?.[0];
