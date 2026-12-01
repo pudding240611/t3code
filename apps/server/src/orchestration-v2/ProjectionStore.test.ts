@@ -47,6 +47,7 @@ import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { readFailedTurn } from "../workflows/WorkflowAgentThreads.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -9415,6 +9416,51 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
       yield* applyRun("failed", NodeId.make("new-attempt-root"));
       yield* assertSummary(null, null);
+
+      const queued = queuedProjection.runs.find((run) => run.id === queuedRunId)!;
+      const current = { ...queued, status: "failed" as const, completedAt: now };
+      const providerError = {
+        ...limitItem,
+        id: TurnItemId.make("limit-shell:other-run-error"),
+        runId: current.id,
+        nodeId: current.rootNodeId,
+        failure: {
+          class: "provider_error" as const,
+          message: "Provider failed.",
+          code: null,
+          retryable: null,
+        },
+      };
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:other-run-error"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: providerError,
+      });
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:other-run-failed"),
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: current,
+      });
+      const result = yield* readFailedTurn(
+        (id, fields, filter) =>
+          store.getThreadRecords(id, fields, filter).pipe(
+            Effect.tap(({ turnItems }) =>
+              Effect.sync(() =>
+                assert.deepEqual(
+                  turnItems.map((item) => item.id),
+                  [providerError.id],
+                ),
+              ),
+            ),
+          ),
+        threadId,
+        current,
+      );
+      assert.deepEqual(result, { ending: "failed", detail: "failed", reply: "" });
     }),
   );
 

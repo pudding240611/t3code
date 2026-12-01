@@ -56,6 +56,8 @@ export const AgentResult = Schema.Struct({
   ending: Schema.Literals(["completed", "failed", "stopped"]),
   detail: Schema.String,
   reply: Schema.String,
+  /** Null when the provider confirmed a usage limit without giving a reset time. */
+  usageLimitResetAt: Schema.optional(Schema.NullOr(Schema.String)),
   /** What the agent submitted against the output schema, when it did. */
   output: Schema.optional(Schema.Json),
 });

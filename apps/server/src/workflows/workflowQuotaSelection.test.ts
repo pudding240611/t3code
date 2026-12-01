@@ -1,0 +1,375 @@
+import { ProviderDriverKind } from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+
+import {
+  selectQuotaCandidate,
+  type QuotaCandidate,
+  type QuotaReading,
+  type QuotaSnapshot,
+} from "./workflowQuotaSelection.ts";
+
+const now = Date.parse("2026-11-29T12:00:00.000Z");
+const at = (minutes: number) => DateTime.formatIso(DateTime.makeUnsafe(now + minutes * 60_000));
+const claude = ProviderDriverKind.make("claudeAgent");
+const first = { instanceId: "first", model: "claude-opus" };
+const second = { instanceId: "second", model: "claude-opus" };
+const high = {
+  ...first,
+  options: [{ id: "effort", value: "high" }],
+  when: "surplus",
+} as const;
+const session = { id: "five_hour", kind: "session", usedPercent: 10 } as const;
+const weekly = {
+  id: "seven_day",
+  kind: "weekly",
+  usedPercent: 40,
+  windowDurationMins: 10_080,
+  resetsAt: at(5_040),
+} as const;
+const monthly = {
+  id: "monthly",
+  kind: "monthly",
+  usedPercent: 45,
+  windowDurationMins: 43_200,
+  resetsAt: at(21_600),
+} as const;
+const native = (
+  instanceId: string,
+  windows: QuotaReading["windows"],
+  checkedAt: string | null = at(0),
+): QuotaSnapshot[number] => ({
+  instanceId,
+  driver: claude,
+  status: windows.length > 0 ? "known" : "unknown",
+  checkedAt,
+  windows,
+});
+const pool = (
+  ...readings: readonly {
+    readonly windows: QuotaReading["windows"];
+    readonly models?: readonly string[];
+    readonly checkedAt?: string;
+  }[]
+) => ({
+  ...native("first", []),
+  status: "known" as const,
+  pool: {
+    incomplete: false,
+    readings: readings.map((reading) => ({
+      driver: claude,
+      count: 1,
+      checkedAt: at(0),
+      ...reading,
+    })),
+  },
+});
+
+it.each([
+  {
+    name: "honors order when both candidates qualify",
+    windows: [session, weekly],
+    expected: first,
+  },
+  {
+    name: "skips exhausted windows with no reset",
+    windows: [{ ...weekly, usedPercent: 100, resetsAt: undefined }],
+    expected: second,
+  },
+  {
+    name: "ignores a spent window once it has reset",
+    windows: [{ ...session, usedPercent: 100, resetsAt: at(0) }],
+    expected: first,
+  },
+  {
+    name: "keeps a short cooldown active until its timestamp",
+    windows: [{ ...session, usedPercent: 100, resetsAt: at(2) }],
+    expected: second,
+  },
+  {
+    name: "skips short windows at the threshold",
+    windows: [{ ...session, usedPercent: 90 }],
+    expected: second,
+  },
+  {
+    name: "deprioritizes weekly usage ahead of pace",
+    windows: [{ ...weekly, usedPercent: 66 }],
+    expected: second,
+  },
+  {
+    name: "accepts usage at the upper pace margin",
+    windows: [{ ...weekly, usedPercent: 65 }],
+    expected: first,
+  },
+  {
+    name: "deprioritizes monthly usage ahead of pace",
+    windows: [{ ...monthly, usedPercent: 66 }],
+    expected: second,
+  },
+])("$name", ({ windows, expected }) => {
+  expect(
+    selectQuotaCandidate(
+      [first, second],
+      [native("first", windows), native("second", [session])],
+      now,
+    ),
+  ).toMatchObject({ outcome: "selected", candidate: expected });
+});
+
+it("honors all three overrides and falls back to the first non-exhausted ordinary candidate", () => {
+  const snapshot = [
+    native(
+      "first",
+      [
+        { ...session, usedPercent: 89 },
+        { ...weekly, usedPercent: 56 },
+      ],
+      at(-10),
+    ),
+    native("second", [{ ...weekly, usedPercent: 70 }]),
+  ];
+  expect(
+    selectQuotaCandidate([first, second], snapshot, now, { sessionThresholdPercent: 88 }),
+  ).toMatchObject({ candidate: first, reason: expect.stringContaining("short window") });
+  expect(
+    selectQuotaCandidate([first, second], snapshot, now, { aheadMarginPercent: 5 }),
+  ).toMatchObject({ candidate: first, reason: expect.stringContaining("running ahead") });
+  expect(
+    selectQuotaCandidate([first, second], snapshot, now, { maxAgeMs: 5 * 60_000 }),
+  ).toMatchObject({ candidate: first, reason: expect.stringContaining("unknown or stale") });
+});
+
+it.each([
+  {
+    name: "every long window is below elapsed pace",
+    windows: [session, weekly, monthly],
+    expected: high,
+  },
+  {
+    name: "a long window is exactly on pace",
+    windows: [weekly, { ...monthly, usedPercent: 50 }],
+    expected: first,
+  },
+  {
+    name: "a long window has no duration",
+    windows: [weekly, { ...monthly, windowDurationMins: undefined }],
+    expected: first,
+  },
+  { name: "there are only short windows", windows: [session], expected: first },
+  { name: "nothing was reported", windows: [], expected: first },
+  {
+    name: "the reading is stale even though it reported exhaustion",
+    windows: [{ ...weekly, usedPercent: 100 }],
+    checkedAt: at(-16),
+    expected: first,
+  },
+])("surplus requires fresh evidence when $name", ({ windows, checkedAt, expected }) => {
+  expect(
+    selectQuotaCandidate<QuotaCandidate>([high, first], [native("first", windows, checkedAt)], now),
+  ).toMatchObject({ outcome: "selected", candidate: expected });
+});
+
+it("requires short-window headroom for surplus", () => {
+  expect(selectQuotaCandidate([high], [native("first", [session])], now)).toMatchObject({
+    outcome: "unavailable",
+    earliestRecoveryAt: null,
+  });
+  expect(
+    selectQuotaCandidate([high], [native("first", [{ ...session, usedPercent: 95 }, weekly])], now),
+  ).toMatchObject({
+    outcome: "unavailable",
+  });
+});
+
+it("applies Claude scoped weekly windows and explicit model and provider scopes", () => {
+  const scoped = [
+    session,
+    { ...weekly, id: "seven_day_opus", usedPercent: 100 },
+    { ...weekly, modelIds: ["model-a"], usedPercent: 100 },
+    { ...monthly, providerIds: ["vendor"], usedPercent: 100 },
+  ];
+  const snapshot = [native("first", scoped)];
+  for (const model of ["claude-opus", "model-a", "vendor/model-b"]) {
+    expect(selectQuotaCandidate([{ ...first, model }], snapshot, now).outcome).toBe("unavailable");
+  }
+  expect(selectQuotaCandidate([{ ...first, model: "claude-sonnet" }], snapshot, now).outcome).toBe(
+    "selected",
+  );
+});
+
+it("does not apply the optional Codex credit cap on top of the subscription windows", () => {
+  const credit = { ...monthly, id: "individual", usedPercent: 100 };
+  const codex = {
+    ...native("first", []),
+    driver: ProviderDriverKind.make("codex"),
+    status: "known" as const,
+  };
+  expect(selectQuotaCandidate([first], [{ ...codex, windows: [credit] }], now).outcome).toBe(
+    "unavailable",
+  );
+  expect(
+    selectQuotaCandidate(
+      [first],
+      [{ ...codex, windows: [credit, { ...weekly, id: "primary" }] }],
+      now,
+    ).outcome,
+  ).toBe("selected");
+});
+
+it("selects Claude subscription surplus independently of the optional paid overage limit", () => {
+  const overage = { ...monthly, id: "monthly_spend", usedPercent: 100 };
+  expect(selectQuotaCandidate([high], [native("first", [weekly, overage])], now)).toMatchObject({
+    outcome: "selected",
+    candidate: high,
+  });
+  expect(selectQuotaCandidate([first], [native("first", [overage])], now).outcome).toBe(
+    "unavailable",
+  );
+});
+
+it("uses the hub model routes and only requires one account that can run the model", () => {
+  const model = { ...first, model: "claude-opus(high)[1m]" };
+  const spent = { ...weekly, usedPercent: 100 };
+  const oneSpent = { windows: [spent], models: ["claude-opus"] };
+  const clear = { windows: [weekly], models: ["claude-opus"] };
+  const otherModel = { windows: [weekly], models: ["claude-sonnet"] };
+  expect(selectQuotaCandidate([model], [pool(oneSpent, clear, otherModel)], now).outcome).toBe(
+    "selected",
+  );
+  expect(selectQuotaCandidate([model], [pool(oneSpent, otherModel)], now).outcome).toBe(
+    "unavailable",
+  );
+  expect(selectQuotaCandidate([model], [pool(oneSpent, { windows: [] })], now).outcome).toBe(
+    "selected",
+  );
+  const incomplete = pool(oneSpent);
+  expect(
+    selectQuotaCandidate(
+      [model],
+      [{ ...incomplete, pool: { ...incomplete.pool, incomplete: true } }],
+      now,
+    ),
+  ).toMatchObject({ outcome: "selected", reason: expect.stringContaining("unknown") });
+  expect(
+    selectQuotaCandidate(
+      [high],
+      [pool(clear, { windows: [session], models: ["claude-opus"] })],
+      now,
+    ).outcome,
+  ).toBe("unavailable");
+});
+
+it("computes the earliest usable account across candidates after each account's last blocker resets", () => {
+  const spentSession = { ...session, usedPercent: 100 };
+  const spentWeek = { ...weekly, usedPercent: 100 };
+  const gateway = pool(
+    {
+      windows: [
+        { ...spentSession, resetsAt: at(5) },
+        { ...spentWeek, resetsAt: at(60) },
+      ],
+    },
+    { windows: [{ ...spentSession, resetsAt: at(30) }, weekly] },
+    { windows: [spentSession] },
+  );
+  const pick = (minutes: number) =>
+    selectQuotaCandidate(
+      [first, second],
+      [gateway, native("second", [{ ...spentWeek, resetsAt: at(minutes) }])],
+      now,
+    );
+  expect(pick(90)).toMatchObject({ outcome: "unavailable", earliestRecoveryAt: at(30) });
+  expect(pick(20)).toMatchObject({ outcome: "unavailable", earliestRecoveryAt: at(20) });
+  expect(selectQuotaCandidate([first], [native("first", [spentSession])], now)).toMatchObject({
+    outcome: "unavailable",
+    earliestRecoveryAt: null,
+  });
+  expect(selectQuotaCandidate([first], [], now)).toMatchObject({
+    outcome: "unavailable",
+    reason: expect.stringContaining("enabled or configured"),
+  });
+});
+
+it("conserves weekly Devin quota by choosing the cheaper lead", () => {
+  const fable = { ...first, model: "devin/claude-fable-5-2", when: "paced" } as const;
+  const opus = {
+    ...first,
+    model: "devin/claude-opus-5-5",
+    options: [{ id: "effort", value: "low" }],
+  } as const;
+  const snapshot = pool({
+    models: [fable.model, opus.model],
+    windows: [{ ...weekly, usedPercent: 44, resetsAt: at(8_640) }],
+  });
+  expect(selectQuotaCandidate([fable, opus], [snapshot], now)).toMatchObject({
+    candidate: opus,
+    reason: expect.stringContaining("weekly 56% remaining (resets in 6d), 44% used at 14% elapsed"),
+  });
+});
+
+it("uses reset cards from the routed Codex account to budget for higher effort", () => {
+  const codex = ProviderDriverKind.make("codex");
+  const execute = { ...high, model: "gpt-6.2-sol" };
+  const other = { ...second, model: "other-model" };
+  const routed = {
+    driver: codex,
+    count: 1,
+    checkedAt: at(0),
+    models: [execute.model],
+    windows: [
+      { ...session, id: "primary", usedPercent: 70, resetsAt: at(70) },
+      { ...weekly, id: "secondary", usedPercent: 80 },
+    ],
+    resetCredits: { availableCount: 3, nextExpiresAt: at(60) },
+  };
+  const unrelated = { ...routed, models: [other.model] };
+  const choose = (reading: typeof routed) =>
+    selectQuotaCandidate(
+      [execute, other],
+      [
+        {
+          ...native("first", []),
+          driver: codex,
+          pool: { incomplete: false, readings: [reading, unrelated] },
+        },
+        native("second", [weekly]),
+      ],
+      now,
+    );
+  expect(choose(routed)).toMatchObject({
+    candidate: execute,
+    reason: expect.stringContaining("3 reset cards available"),
+  });
+  expect(
+    choose({ ...routed, resetCredits: { ...routed.resetCredits, nextExpiresAt: at(0) } }),
+  ).toMatchObject({ candidate: other });
+  const spent = {
+    ...routed,
+    windows: routed.windows.map((window) => ({ ...window, usedPercent: 100 })),
+  };
+  expect(choose(spent)).toMatchObject({ candidate: other });
+  expect(
+    selectQuotaCandidate(
+      [execute],
+      [{ ...native("first", spent.windows), driver: codex, resetCredits: spent.resetCredits }],
+      now,
+    ),
+  ).toMatchObject({
+    outcome: "unavailable",
+    reason: expect.stringContaining("A manual reset card redemption may help"),
+    earliestRecoveryAt: weekly.resetsAt,
+  });
+});
+
+it("spends surplus near the weekly reset on high effort", () => {
+  expect(
+    selectQuotaCandidate(
+      [high, first],
+      [native("first", [{ ...weekly, usedPercent: 70, resetsAt: at(180) }])],
+      now,
+    ),
+  ).toMatchObject({
+    candidate: high,
+    reason: expect.stringContaining("weekly 30% remaining (resets in 3h)"),
+  });
+});

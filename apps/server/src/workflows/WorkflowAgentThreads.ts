@@ -3,12 +3,15 @@ import {
   CommandId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   ProjectId,
   ProviderInstanceId,
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { subagentResultForRun } from "@t3tools/provider-core/server/subagentProjection";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Digest from "effect/crypto/Digest";
@@ -21,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -45,6 +49,32 @@ const failed = (reason: string) => (cause: unknown) =>
   new WorkflowAgentError({
     reason: `${reason}: ${cause instanceof Error ? cause.message : String(cause)}`,
   });
+
+export const readFailedTurn = Effect.fn("WorkflowAgentThreads.readFailedTurn")(function* <E>(
+  getThreadRecords: (
+    threadId: ThreadId,
+    fields: ReadonlyArray<"turnItems">,
+    filter: ProjectionRecordFilter,
+  ) => Effect.Effect<{ readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem> }, E>,
+  threadId: ThreadId,
+  run: OrchestrationV2Run,
+) {
+  const { turnItems } = yield* getThreadRecords(threadId, ["turnItems"], {
+    turnItemRunId: run.id,
+    turnItemTypes: ["error"],
+    turnItemStatuses: ["failed"],
+  }).pipe(Effect.mapError(failed("Could not read the turn failure")));
+  const failure = latestRootProviderFailure(run, turnItems);
+  if (failure?.class === "usage_limit") {
+    return {
+      ending: "failed" as const,
+      detail: failure.resetAt ? `usage limit until ${failure.resetAt}` : "usage limit",
+      reply: "",
+      usageLimitResetAt: failure.resetAt ?? null,
+    };
+  }
+  return { ending: "failed" as const, detail: run.status, reply: "" };
+});
 
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -292,10 +322,11 @@ const make = Effect.gen(function* () {
           quietSince = latest.timedOut ? quietSince : latest.run.ordinal;
         }
         yield* noteLinked(threadId, turn.startedAt);
+        if (run.status === "failed") {
+          return yield* readFailedTurn(threads.getThreadRecords, threadId, run);
+        }
         if (run.status !== "completed") {
-          // Interrupted or cancelled is someone stopping it; the rest is the turn dying.
-          const ending = run.status === "failed" ? ("failed" as const) : ("stopped" as const);
-          return { ending, detail: run.status, reply: "" };
+          return { ending: "stopped" as const, detail: run.status, reply: "" };
         }
         const records = yield* threads
           .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"])

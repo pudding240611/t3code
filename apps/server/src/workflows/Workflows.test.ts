@@ -2,7 +2,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { ProjectId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ProjectId, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -19,12 +20,14 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { checkTriggers, daily, every, Tick, webhook, WebhookRequest } from "./triggers.ts";
 import { issues, pullRequests } from "./forgeApi.ts";
 import { cancel, runs, signalAll, start, withdraw } from "./stepServices.ts";
 import {
   type InRun,
+  type WorkflowDefinition,
   invoke,
   skip,
   sleep,
@@ -55,9 +58,11 @@ import {
   WorkflowForge,
   WorkflowForgeError,
 } from "./WorkflowForge.ts";
+import * as WorkflowQuota from "./WorkflowQuota.ts";
 import { issueReference, noteReference } from "./runReferences.ts";
 import { agent, ask } from "./workflowAgent.ts";
 import * as Workflows from "./Workflows.ts";
+import { loadDefinitions } from "./WorkflowRuntime.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
 import type { WorkflowRun, WorkflowRunStatus } from "./WorkflowStore.ts";
 
@@ -1007,7 +1012,10 @@ const stampedBetween = (stamp: string, from: DateTime.Utc, to: DateTime.Utc) => 
   return DateTime.toEpochMillis(from) <= at && at <= DateTime.toEpochMillis(to);
 };
 
-const harness = Effect.fnUntraced(function* (store?: typeof WorkflowStore.layer) {
+const harness = Effect.fnUntraced(function* (
+  store?: typeof WorkflowStore.layer,
+  quota = WorkflowQuota.unavailable,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-workflows-" });
@@ -1032,7 +1040,7 @@ const harness = Effect.fnUntraced(function* (store?: typeof WorkflowStore.layer)
   // One database file, so a second engine built from it is the server after a restart.
   const agents = fakeAgents();
   const forge = fakeForge();
-  const all = [
+  const all: ReadonlyArray<WorkflowDefinition> = [
     triage,
     land,
     ...definitions(counts, failures, latch),
@@ -1049,6 +1057,7 @@ const harness = Effect.fnUntraced(function* (store?: typeof WorkflowStore.layer)
     WorkflowEngine.layer(registered, store).pipe(
       Layer.provide(Layer.succeed(WorkflowAgents, agents.service)),
       Layer.provide(Layer.succeed(WorkflowForge, forge.service)),
+      Layer.provide(Layer.succeed(WorkflowQuota.WorkflowQuota, quota)),
       Layer.provide(database),
       Layer.provide(NodeCrypto.layer),
     );
@@ -1083,6 +1092,385 @@ const status =
   (...statuses: ReadonlyArray<WorkflowRunStatus>) =>
   (run: WorkflowRun) =>
     statuses.includes(run.status);
+
+const decodeApproval = Schema.decodeUnknownSync(
+  Schema.Struct({ data: Schema.Struct({ body: Schema.String }) }),
+);
+const decodeVerification = Schema.decodeUnknownSync(
+  Schema.Struct({
+    passed: Schema.Boolean,
+    exitCode: Schema.NullOr(Schema.Int),
+    summary: Schema.String,
+    logPath: Schema.String,
+  }),
+);
+
+it.effect("personal development hands off quota-limited work and rechecks after a revision", () =>
+  Effect.gen(function* () {
+    const { boot, agents } = yield* harness();
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-personal-development-" });
+    const project = yield* fs.realPath(directory);
+    const definitions = yield* loadDefinitions(
+      path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
+    );
+    assert.lengthOf(definitions, 1);
+    const changed = path.join(project, "implementation.txt");
+    yield* fs.writeFileString(changed, "");
+    for (const args of [
+      ["init", "--quiet"],
+      ["add", "--intent-to-add", "implementation.txt"],
+    ]) {
+      assert.equal(
+        Number(yield* spawner.exitCode(ChildProcess.make("git", args, { cwd: project }))),
+        0,
+      );
+    }
+    const model = (instanceId: string) => ({ instanceId, model: "model" });
+    const plan = { summary: "Plan", steps: "Modify the file", acceptance: "File contains done" };
+    const input = {
+      project,
+      mode: "develop",
+      requirement: "Finish the implementation",
+      lead: model("primary"),
+      leadFallback: model("backup"),
+      reviewers: [model("reviewer"), model("auditor")],
+      implementer: model("primary"),
+      implementerFallback: model("backup"),
+      auditor: model("auditor"),
+      verification: "git-diff-check",
+    };
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const invalidRecipe = yield* Effect.flip(
+          workflows.start(
+            "personal-development",
+            { ...input, verification: "unknown" },
+            {
+              idempotencyKey: "unknown-recipe",
+            },
+          ),
+        );
+        assert.equal(invalidRecipe._tag, "WorkflowInputError");
+        const invalidLead = yield* workflows.start(
+          "personal-development",
+          { ...input, leadFallback: model("reviewer") },
+          { idempotencyKey: "reviewer-lead-fallback" },
+        );
+        const rejected = yield* workflows.waitFor(invalidLead.runId, status("stopped", "paused"));
+        assert.equal(rejected.status, "stopped");
+        assert.include(rejected.detail ?? "", "distinct from the lead and all reviewers");
+        const { runId } = yield* workflows.start("personal-development", input, {
+          idempotencyKey: "development",
+        });
+        if ((yield* HostProcess.Platform) === "win32") {
+          const unsupported = yield* workflows.waitFor(runId, status("stopped", "paused"));
+          assert.equal(unsupported.status, "stopped");
+          assert.include(unsupported.detail ?? "", "requires a server with POSIX process groups");
+          return;
+        }
+        const questionBody = (name: string) =>
+          Effect.map(workflows.questions, (questions) => {
+            const question = questions.find((item) => item.runId === runId && item.name === name);
+            return decodeApproval(question?.request).data.body;
+          });
+        const verificationOf = Effect.fnUntraced(function* (pass: number) {
+          const { steps } = yield* workflows.get(runId);
+          const verification = decodeVerification(
+            steps.find((step) => step.name === `verify-${pass}`)?.result,
+          );
+          const logDirectory = path.dirname(verification.logPath);
+          assert.match(path.relative(project, verification.logPath), /^\.\.[\\/]/);
+          assert.match(path.basename(logDirectory), /^t3-personal-development-/);
+          yield* Effect.addFinalizer(() =>
+            fs.remove(logDirectory, { recursive: true }).pipe(Effect.ignore),
+          );
+          return verification;
+        });
+        yield* agents.started(runId, "review-1/0");
+        yield* agents.started(runId, "review-2/0");
+        yield* agents.end(runId, "review-2/0", { output: { summary: "Test the final content" } });
+        yield* agents.end(runId, "review-1/0", { output: { summary: "Preserve existing work" } });
+        assert.deepStrictEqual((yield* agents.started(runId, "plan/0")).model, model("primary"));
+        yield* agents.end(runId, "plan/0", {
+          ending: "failed",
+          detail: "usage limit",
+          usageLimitResetAt: null,
+        });
+        const fallback = yield* agents.started(runId, "plan-fallback/0");
+        assert.deepStrictEqual(fallback.model, model("backup"));
+        assert.include(fallback.prompt, "Preserve existing work");
+        assert.include(fallback.prompt, "Test the final content");
+        yield* agents.end(runId, "plan-fallback/0", { output: plan });
+
+        yield* workflows.waitFor(runId, (run) => run.detail === "approve-plan");
+        const body = yield* questionBody("approve-plan");
+        for (const section of [plan.summary, plan.steps, plan.acceptance])
+          assert.include(body, section);
+        yield* workflows.signal(
+          { runId, wait: "approve-plan" },
+          { choice: "proceed" },
+          { id: "plan" },
+        );
+        yield* agents.started(runId, "implement/0");
+        yield* fs.writeFileString(changed, "partial \n");
+        yield* agents.end(runId, "implement/0", {
+          ending: "failed",
+          detail: "usage limit",
+          usageLimitResetAt: "2030-01-01T00:00:00Z",
+        });
+        yield* workflows.waitFor(runId, (run) => run.detail === "approve-handoff");
+        const handoffBody = yield* questionBody("approve-handoff");
+        for (const detail of ["primary (model)", "backup (model)", "2030-01-01T00:00:00Z"]) {
+          assert.include(handoffBody, detail);
+        }
+
+        const competing = yield* workflows.start(
+          "personal-development",
+          { ...input, reviewers: [model("auditor")], requirePlanApproval: false },
+          { idempotencyKey: "same-workspace" },
+        );
+        yield* agents.started(competing.runId, "review-1/0");
+        yield* agents.end(competing.runId, "review-1/0", { output: { summary: "Check the file" } });
+        yield* agents.started(competing.runId, "plan/0");
+        yield* agents.end(competing.runId, "plan/0", { output: plan });
+        const blocked = yield* workflows.waitFor(competing.runId, status("stopped", "paused"));
+        assert.equal(blocked.status, "stopped");
+        assert.include(blocked.detail ?? "", "Another development run owns this workspace");
+
+        yield* workflows.signal(
+          { runId, wait: "approve-handoff" },
+          { choice: "continue" },
+          { id: "handoff" },
+        );
+        const writer = yield* agents.started(runId, "implement-fallback/0");
+        assert.deepStrictEqual([writer.model, writer.project], [model("backup"), project]);
+        assert.include(writer.prompt, "existing changes from the earlier attempt");
+        yield* agents.end(runId, "implement-fallback/0", {
+          output: { summary: "Continued", verification: "Test pending" },
+        });
+
+        const audit = yield* agents.started(runId, "audit-1/0");
+        assert.deepStrictEqual(audit.model, model("auditor"));
+        assert.include(audit.prompt, '"passed":false');
+        const failedCheck = yield* verificationOf(1);
+        assert.isFalse(failedCheck.passed);
+        assert.isAbove(failedCheck.exitCode ?? 0, 0);
+        assert.include(failedCheck.summary, "trailing whitespace");
+        assert.include(yield* fs.readFileString(failedCheck.logPath), "trailing whitespace");
+        yield* agents.end(runId, "audit-1/0", {
+          output: { verdict: "approve", findings: "Looks sound" },
+        });
+        const revision = yield* agents.started(runId, "revise/0");
+        const { steps } = yield* workflows.get(runId);
+        const primaryThread = steps.find((step) => step.name === "implement")?.threadId;
+        const backupThread = steps.find((step) => step.name === "implement-fallback")?.threadId;
+        assert.isString(primaryThread);
+        assert.isString(backupThread);
+        assert.notEqual(backupThread, primaryThread);
+        assert.equal(revision.thread, backupThread);
+        yield* fs.writeFileString(changed, "done\n");
+        yield* agents.end(runId, "revise/0", {
+          output: { summary: "Fixed", verification: "Tests pass" },
+        });
+        const secondAudit = yield* agents.started(runId, "audit-2/0");
+        assert.include(secondAudit.prompt, '"passed":true');
+        const passedCheck = yield* verificationOf(2);
+        assert.deepStrictEqual(passedCheck, {
+          passed: true,
+          exitCode: 0,
+          summary: "Verification passed.",
+          logPath: passedCheck.logPath,
+        });
+        yield* agents.end(runId, "audit-2/0", {
+          output: { verdict: "approve", findings: "Verified" },
+        });
+        const finished = yield* workflows.waitFor(runId, status("completed", "paused", "stopped"));
+        assert.deepStrictEqual(
+          [finished.status, finished.result],
+          [
+            "completed",
+            {
+              lead: model("backup"),
+              plan,
+              implementer: model("backup"),
+              auditor: model("auditor"),
+              implementation: { summary: "Fixed", verification: "Tests pass" },
+              verification: passedCheck,
+              audit: { verdict: "approve", findings: "Verified" },
+            },
+          ],
+        );
+      }).pipe(Effect.scoped),
+      definitions,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "personal development checks each role when needed and replays its recorded selection",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const directory = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-personal-development-quota-",
+      });
+      const project = yield* fs.realPath(directory);
+      assert.equal(
+        Number(
+          yield* spawner.exitCode(ChildProcess.make("git", ["init", "--quiet"], { cwd: project })),
+        ),
+        0,
+      );
+      const definitions = yield* loadDefinitions(
+        path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
+      );
+      const reads: string[][] = [];
+      let spent = new Set(["first-lead", "second-build"]);
+      const { boot, agents } = yield* harness(
+        undefined,
+        WorkflowQuota.WorkflowQuota.of({
+          read: (options) =>
+            Effect.gen(function* () {
+              const ids = [...(options?.instanceIds ?? [])];
+              reads.push(ids);
+              const checkedAt = DateTime.formatIso(yield* DateTime.now);
+              return ids.map((instanceId) => ({
+                instanceId,
+                driver: ProviderDriverKind.make("codex"),
+                status: "known" as const,
+                checkedAt,
+                windows: [
+                  {
+                    id: "primary",
+                    kind: "session" as const,
+                    usedPercent: spent.has(instanceId) ? 100 : 10,
+                  },
+                ],
+              }));
+            }),
+        }),
+      );
+      const model = (instanceId: string) => ({ instanceId, model: "model" });
+      const strong = {
+        ...model("second-build"),
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      const runId = yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            "personal-development",
+            {
+              project,
+              mode: "develop",
+              requirement: "Choose when work starts",
+              lead: [model("reviewer"), model("first-lead"), model("second-lead")],
+              leadFallback: model("backup-lead"),
+              reviewers: [model("reviewer")],
+              implementer: [model("first-build"), { ...strong, when: "paced" }],
+              implementerFallback: model("backup-build"),
+              auditor: [strong, model("backup-build"), model("first-audit"), model("second-audit")],
+              verification: "git-diff-check",
+            },
+            { idempotencyKey: "quota-selection" },
+          );
+          yield* agents.started(runId, "review-1/0");
+          assert.deepStrictEqual(reads, []);
+          yield* agents.end(runId, "review-1/0", { output: { summary: "Check the change" } });
+          assert.deepStrictEqual(
+            (yield* agents.started(runId, "plan/0")).model,
+            model("second-lead"),
+          );
+          yield* agents.end(runId, "plan/0", {
+            output: { summary: "Plan", steps: "Make the change", acceptance: "Check the result" },
+          });
+          yield* workflows.waitFor(runId, (run) => run.detail === "approve-plan");
+          assert.deepStrictEqual(reads, [["first-lead", "second-lead"]]);
+          return runId;
+        }),
+        definitions,
+      );
+
+      spent = new Set(["second-lead", "first-build"]);
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          yield* workflows.answer(runId, "approve-plan", { choice: "proceed" });
+          assert.deepStrictEqual((yield* agents.started(runId, "implement/0")).model, strong);
+          assert.deepStrictEqual(reads, [
+            ["first-lead", "second-lead"],
+            ["first-build", "second-build"],
+          ]);
+          spent.add("first-audit");
+          yield* agents.end(runId, "implement/0", {
+            output: { summary: "Implemented", verification: "Ready to verify" },
+          });
+          assert.deepStrictEqual(
+            (yield* agents.started(runId, "audit-1/0")).model,
+            model("second-audit"),
+          );
+          const { steps } = yield* workflows.get(runId);
+          const verification = decodeVerification(
+            steps.find(({ name }) => name === "verify-1")?.result,
+          );
+          yield* Effect.addFinalizer(() =>
+            fs.remove(path.dirname(verification.logPath), { recursive: true }).pipe(Effect.ignore),
+          );
+          yield* agents.end(runId, "audit-1/0", {
+            output: { verdict: "approve", findings: "Verified" },
+          });
+          assert.equal(
+            (yield* workflows.waitFor(runId, status("completed", "paused", "stopped"))).status,
+            "completed",
+          );
+          assert.deepStrictEqual(reads, [
+            ["first-lead", "second-lead"],
+            ["first-build", "second-build"],
+            ["first-audit", "second-audit"],
+          ]);
+          assert.deepStrictEqual(
+            steps
+              .filter(({ name }) => name.startsWith("select-"))
+              .map(({ name, result }) => [name, result]),
+            [
+              [
+                "select-lead",
+                {
+                  outcome: "selected",
+                  candidate: model("second-lead"),
+                  reason: "Quota is available. session 90% remaining (reset time unknown).",
+                },
+              ],
+              [
+                "select-implementer",
+                {
+                  outcome: "selected",
+                  candidate: { ...strong, when: "paced" },
+                  reason: "Quota is available. session 90% remaining (reset time unknown).",
+                },
+              ],
+              [
+                "select-auditor",
+                {
+                  outcome: "selected",
+                  candidate: model("second-audit"),
+                  reason: "Quota is available. session 90% remaining (reset time unknown).",
+                },
+              ],
+            ],
+          );
+        }).pipe(Effect.scoped),
+        definitions,
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.effect(
   "a failing step pauses its run, and resuming runs that step again and nothing before it",

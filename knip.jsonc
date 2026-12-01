@@ -64,6 +64,8 @@
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
+        // Users can copy these source examples into their server's workflows directory.
+        "examples/workflows/*.ts",
         // graphqlgen reads its config.
         "graphql.config.ts",
       ],

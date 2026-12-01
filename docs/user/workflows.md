@@ -40,6 +40,34 @@ export default workflow(
 - Filenames may use letters, digits, `-`, `_`, and `.`. Dot-files and subfolders are ignored (put shared helpers in a subfolder; restart the server after editing imported helpers).
 - **Versioning**: Keep older workflow versions defined while they have unfinished runs; bump `version` to deploy new steps alongside active runs.
 
+## Run multi-agent development on one machine
+
+Copy [`personal-development.ts`](../../apps/server/examples/workflows/personal-development.ts) from the source repository into the server's workflows directory after enabling Workflows. Register a regular project folder and configure at least two Provider instances in **Settings → Providers**. Avoid the **No project** folder because T3 gives each of its threads a separate workspace. Use the configured instance IDs and model IDs in the run input.
+
+Save this JSON as `development.json` and edit the project path, requirement, model choices, and verification recipe.
+
+```json
+{
+  "project": "/home/user/app",
+  "requirement": "Add validation for empty project names and cover it with a test",
+  "mode": "develop",
+  "lead": { "instanceId": "codex", "model": "your-codex-model" },
+  "reviewers": [{ "instanceId": "antigravity", "model": "your-gemini-model" }],
+  "verification": "git-diff-check"
+}
+```
+
+```sh
+t3 workflow start personal-development --input "$(cat development.json)" --key project-name-validation
+```
+
+- `review` mode returns a plan after parallel reviews. `develop` mode asks you to approve the plan, then implements it, runs `verification` in the project directory, and asks a separate instance to audit the resulting files and test output. After a failed check or a request for changes, it makes one revision and runs both checks again.
+- Set `implementer` or `auditor` to choose a different instance and model. By default, the lead implements and an available reviewer audits. An optional `leadFallback` takes over planning after a confirmed usage limit and must be a different instance from the lead and all reviewers. An optional `implementerFallback` takes over a quota-limited implementation only after you approve the handoff. Use a separate auditor when your reviewer is also a backup implementer.
+- For `lead`, `implementer`, or `auditor`, pass a non-empty array to choose from an ordered list just before that role starts. For example, `"lead": [{"instanceId":"codex","model":"your-model","when":"surplus","options":[{"id":"reasoningEffort","value":"high"}]},{"instanceId":"codex","model":"your-model"},{"instanceId":"claude","model":"your-claude-model"}]` tries high reasoning effort when there is surplus quota, then the normal configurations in order. For a lead that shares a weekly pool, put the expensive model behind `"when":"paced"` and follow it with a cheaper model at lower effort. For execution, list the high-effort options for your preferred pools with `"when":"surplus"`, followed by ordinary fallbacks. Single model objects use the specified model directly. The selection and its reason appear in `t3 workflow show`.
+- The definition provides `git-diff-check` for unstaged whitespace errors, `workflow-tests` for T3 Code's workflow tests, and `server-typecheck` for its server typecheck. Select a recipe ID in `verification`. Development verification runs on a POSIX server with a five-minute deadline. The full log is written to the server's temporary directory, which must be outside the project. The step result shows its path and, on failure, the last lines of output.
+- The workflow writes to the registered directory and leaves the changes there for review. It reserves the workspace against other runs of this workflow until completion or cancellation. Avoid editing the same files from other threads during a run.
+- Follow the run and answer approvals in **Workflows**. Set `requirePlanApproval` to `false` if starting the run already approves implementation. Provider command and file permissions still apply. `implementationMode` defaults to `approval-required` and can be set to `auto` or `auto-accept-edits` where the implementation provider supports it. Review, planning, and audit agents also default to `approval-required`, so their commands wait for you in a connected client. Set `reviewMode` to `auto` to let them run unattended; they are then read-only by instruction only.
+
 ## CLI commands
 
 ```sh
@@ -61,6 +89,28 @@ t3 workflow store set <key> '<json>'
 - `signal` answers an open question or wakes a channel wait (signals sent before a channel wait are buffered for 7 days by default).
 - `withdraw` cancels an open question so `ask` returns `None`.
 - `store` reads/writes shared state persisted between runs.
+
+## Choose an agent by available quota
+
+In the workflow body, use `T3.quota.choose` before an `agent` step. Each call takes a unique step name, and the workflow reuses the recorded decision on replay.
+
+```ts
+const build = Effect.fn(function* () {
+  const decision = yield* T3.quota.choose("select-builder", candidates);
+  if (decision.outcome === "unavailable") {
+    return yield* T3.stop(
+      decision.earliestRecoveryAt
+        ? `${decision.reason} Earliest known recovery ${decision.earliestRecoveryAt}.`
+        : decision.reason,
+    );
+  }
+  yield* T3.agent("build", { project, model: decision.candidate, brief });
+});
+```
+
+Each candidate takes the same fields as an agent's `model` and an optional `when`. The default `"any"` allows instances with unknown quota. Use `"paced"` for candidates that need a fresh reading with no known pace or short-window pressure. Use `"surplus"` for higher-cost candidates that need short-window headroom and budget left over relative to elapsed time in every applicable weekly or monthly window. Eligible reset cards add to the long-window budget of the account that holds them. Redeem cards manually. Exhausted candidates are skipped, and ordinary candidates under quota pressure are considered after the other choices.
+
+For custom routing, call `T3.quota.read({ instanceIds?, refresh? })` inside a `step` or `onEnd`, and use `T3.quota.Snapshot` as the step's return schema if you want to keep the readings. It reads enabled instances on this server and refreshes by default. Native limits appear under `windows`, and gateway limits are grouped anonymously under `pool.readings`. Instances without readings have `status: "unknown"`. `T3.quota.select(candidates, snapshot, now)` is pure and takes an epoch timestamp in milliseconds. Both `choose` and `select` accept `sessionThresholdPercent` (90), `aheadMarginPercent` (15), and `maxAgeMs` (15 minutes). Set `refresh: false` on `read` or `choose` to use cached readings.
 
 ## Questions, tags, and subjects
 

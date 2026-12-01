@@ -2,10 +2,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
+  ProviderInstanceId,
   SecretProviderId,
   ServerConfigStreamEvent,
   UsageLimitSourceId,
   type ServerProviderUsageWindow,
+  type ServerProvider,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -19,7 +21,9 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkflowQuota from "../workflows/WorkflowQuota.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
@@ -522,4 +526,138 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
     yield* TestClock.adjust("5 seconds");
     expect(yield* Fiber.join(stalled)).toBeNull();
   }),
+);
+
+it.effect(
+  "workflows receive compact native and gateway quotas even when the hub refresh fails",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const window = spent("seven_day", 2);
+      const credits = { availableCount: 2, nextExpiresAt: at(24), nextCreditId: "private-credit" };
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("native"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", email: "subscriber@example.test" },
+        checkedAt: at(0),
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: at(0),
+          windows: [window],
+          resetCredits: credits,
+          credentialFingerprint: "private-fingerprint",
+          externalUsage: { label: "Private", url: "https://quota.example.test" },
+        },
+      };
+      const endpoint = "http://hub.test";
+      const first = hub([
+        { models: ["opus"], windows: [window] },
+        { models: ["opus"], windows: [window] },
+      ]);
+      const good = {
+        ...first,
+        origin: endpoint,
+        endpoint,
+        accounts: first.accounts.map((account, index) => ({
+          ...account,
+          email: "hub-subscriber@example.test",
+          usageLimits: {
+            ...account.usageLimits,
+            resetCredits: { ...credits, nextExpiresAt: at(index === 0 ? 24 : 12) },
+          },
+        })),
+      };
+      let current: readonly UsageLimitSourceSnapshot[] = [good];
+      let refresh: Effect.Effect<void> = Effect.sync(() => {
+        current = [{ ...good, accounts: [], error: "Could not list accounts." }];
+      });
+      const gatewayId = ProviderInstanceId.make("gateway");
+      const unknownId = ProviderInstanceId.make("unknown");
+      const lookup = Effect.gen(function* () {
+        const quota = yield* WorkflowQuota.WorkflowQuota;
+        const read = yield* quota.read();
+        const { label: _, ...compact } = window;
+        const balance = { availableCount: 2, nextExpiresAt: at(24) };
+        expect(read).toEqual([
+          {
+            instanceId: "native",
+            driver: "claudeAgent",
+            status: "known",
+            checkedAt: at(0),
+            windows: [compact],
+            resetCredits: balance,
+          },
+          {
+            instanceId: "gateway",
+            driver: "claudeAgent",
+            status: "known",
+            checkedAt: at(0),
+            windows: [],
+            resetCredits: { availableCount: 4, nextExpiresAt: at(12) },
+            pool: {
+              incomplete: false,
+              readings: [at(24), at(12)].map((nextExpiresAt) => ({
+                driver: "claudeAgent",
+                models: ["opus"],
+                count: 1,
+                checkedAt: at(0),
+                windows: [compact],
+                resetCredits: { availableCount: 2, nextExpiresAt },
+              })),
+            },
+          },
+          {
+            instanceId: "unknown",
+            driver: "antigravity",
+            status: "unknown",
+            checkedAt: null,
+            windows: [],
+          },
+        ]);
+        expect(current[0]?.error).toBeDefined();
+        expect(yield* quota.read({ instanceIds: [gatewayId], refresh: false })).toEqual([read[1]]);
+        refresh = Effect.never;
+        const stalled = yield* Effect.forkChild(
+          quota.read({ instanceIds: [gatewayId] }).pipe(Effect.uninterruptible),
+        );
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Fiber.join(stalled)).toEqual([read[1]]);
+      });
+      yield* lookup.pipe(
+        Effect.provide(
+          WorkflowQuota.layer.pipe(
+            Layer.provide(
+              ProviderRegistryMock.layer([
+                provider,
+                {
+                  ...provider,
+                  instanceId: gatewayId,
+                  auth: { status: "authenticated", endpoint },
+                  usageLimits: undefined,
+                },
+                {
+                  ...provider,
+                  instanceId: unknownId,
+                  driver: ProviderDriverKind.make("antigravity"),
+                  usageLimits: undefined,
+                },
+                { ...provider, instanceId: ProviderInstanceId.make("disabled"), enabled: false },
+              ]),
+            ),
+            Layer.provide(
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => current),
+                refresh: Effect.suspend(() => refresh),
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
 );
