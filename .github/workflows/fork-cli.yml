@@ -1,6 +1,9 @@
 name: Build fork CLI
 
 on:
+  push:
+    branches:
+      - build/cli
   workflow_dispatch:
     inputs:
       version:
@@ -13,6 +16,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/build/cli'
     name: CLI (${{ matrix.platform }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -36,7 +40,6 @@ jobs:
             resource_key: darwin-arm64
             rust_target: aarch64-apple-darwin
     env:
-      PACKAGE_VERSION: ${{ inputs.version }}
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
       RESOURCE_KEY: ${{ matrix.resource_key }}
@@ -44,14 +47,6 @@ jobs:
       T3CODE_TELEMETRY_ENABLED: "false"
 
     steps:
-      - name: Validate fork version
-        shell: bash
-        run: |
-          if [[ ! "$PACKAGE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.13-fork.1."
-            exit 1
-          fi
-
       # The vendored reference trees include gitlinks that have no .gitmodules
       # entries. Fetch this public repository without submodule processing.
       - name: Check out the source commit
@@ -66,6 +61,24 @@ jobs:
           git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
 
       - uses: ./.github/actions/setup-ci-deps
+
+      - name: Resolve fork version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base_version=$(node -p 'require("./apps/server/package.json").version')
+            package_version="$base_version-fork.$GITHUB_RUN_NUMBER"
+          else
+            package_version="$REQUESTED_VERSION"
+          fi
+          if [[ ! "$package_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.13-fork.1."
+            exit 1
+          fi
+          echo "PACKAGE_VERSION=$package_version" >> "$GITHUB_ENV"
+          echo "Building fork CLI $package_version"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
