@@ -6,6 +6,15 @@ on:
       - build/cli
   workflow_dispatch:
     inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: linux-x64
+        options:
+          - linux-x64
+          - linux-arm64
+          - macos-arm64
+          - all
       version:
         description: "Fork package version, for example 0.1.13-fork.1"
         required: true
@@ -15,30 +24,48 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  select-platforms:
     if: github.ref == 'refs/heads/build/cli'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Select build platforms
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            target=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/.github/fork-cli-platform?ref=$GITHUB_SHA")
+          else
+            target="$REQUESTED_PLATFORM"
+          fi
+
+          matrix=$(jq -cen --arg target "$target" '
+            [
+              {key: "linux-x64", platform: "linux", arch: "x64", runner: "ubuntu-24.04", resource_key: "linux-x64", rust_target: "x86_64-unknown-linux-gnu"},
+              {key: "linux-arm64", platform: "linux", arch: "arm64", runner: "ubuntu-24.04-arm", resource_key: "linux-arm64", rust_target: "aarch64-unknown-linux-gnu"},
+              {key: "macos-arm64", platform: "mac", arch: "arm64", runner: "macos-15", resource_key: "darwin-arm64", rust_target: "aarch64-apple-darwin"}
+            ] | map(select(.key == $target or $target == "all"))
+            | if length == 0 then empty else {include: .} end
+          ') || {
+            echo '::error::Choose linux-x64, linux-arm64, macos-arm64, or all.'
+            exit 1
+          }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          printf 'Selected platform: %s\n' "$target"
+
+  build:
+    needs: select-platforms
     name: CLI (${{ matrix.platform }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: linux
-            arch: x64
-            runner: ubuntu-24.04
-            resource_key: linux-x64
-            rust_target: x86_64-unknown-linux-gnu
-          - platform: linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-            resource_key: linux-arm64
-            rust_target: aarch64-unknown-linux-gnu
-          - platform: mac
-            arch: arm64
-            runner: macos-15
-            resource_key: darwin-arm64
-            rust_target: aarch64-apple-darwin
+      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
     env:
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
