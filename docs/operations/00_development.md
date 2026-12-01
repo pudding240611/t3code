@@ -24,6 +24,8 @@ vp run dev
 
 Open the pairing URL printed by the dev runner (the bare origin does not authenticate a new browser). Prefer a container? See [Dev container](./01_devcontainer.md).
 
+For an existing remote development server, see [部署本机开发版到 nas-dev](./06_nas-dev-deployment.md).
+
 ## Forge mirror (optional)
 
 GitHub is the source of truth; [source.tanstack.com/@pingdotgg/t3code](https://source.tanstack.com/@pingdotgg/t3code) is a two-way mirror for parallel agent work:
