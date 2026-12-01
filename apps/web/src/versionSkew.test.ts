@@ -86,6 +86,14 @@ describe("versionSkew", () => {
     expect(resolveVersionMismatch("0.0.34")).toBeNull();
   });
 
+  it.each(["0.1.14", "0.1.15"])("detects that a fork server is behind Stable %s", (version) => {
+    expect(resolveVersionMismatch("0.1.14-fork.2", version)).toMatchObject({
+      clientVersion: version,
+      serverVersion: "0.1.14-fork.2",
+    });
+    expect(resolveVersionMismatch(version, "0.1.14-fork.2")).toBeNull();
+  });
+
   it.each(["0.0.34-nightly.20260823.1124", "0.0.34-nightly.20260824.1124"])(
     "warns when nightly server %s is behind a nightly client on the same release",
     (serverVersion) => {

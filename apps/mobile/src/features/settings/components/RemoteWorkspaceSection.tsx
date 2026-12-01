@@ -330,6 +330,7 @@ function RemoteWorkspaceProject(props: {
           key={`${props.status.endpoint}/${saved}`}
           environmentId={props.project.environmentId}
           projectId={props.project.id}
+          target={binding.target}
         />
       ) : null}
     </View>
@@ -339,11 +340,14 @@ function RemoteWorkspaceProject(props: {
 function RemoteValidationJobs(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  readonly target: string;
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const query = useEnvironmentQuery(
-    expanded ? remoteWorkspaceEnvironment.projectJobs(props.environmentId, props.projectId) : null,
+    expanded
+      ? remoteWorkspaceEnvironment.projectJobs(props.environmentId, props.projectId, props.target)
+      : null,
   );
   const result = query.successResult?.value;
   return (

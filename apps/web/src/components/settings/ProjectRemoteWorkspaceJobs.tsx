@@ -12,14 +12,16 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 export function ProjectRemoteWorkspaceJobs({
   environmentId,
   projectId,
+  target,
 }: {
   environmentId: EnvironmentId;
   projectId: ProjectId;
+  target: string;
 }) {
   const gt = useGT();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const query = useEnvironmentQuery(
-    remoteWorkspaceEnvironment.projectJobs(environmentId, projectId),
+    remoteWorkspaceEnvironment.projectJobs(environmentId, projectId, target),
   );
   const jobs = query.data?.jobs ?? [];
   const titleId = useId();

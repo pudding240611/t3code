@@ -74,7 +74,11 @@ it.effect("authenticates each release page until a compatible release is found",
             ]
           : [
               { tag_name: "v0.1.13-fork.5", prerelease: true },
-              { tag_name: "v0.1.13-fork.6", prerelease: true },
+              {
+                tag_name: "v0.1.13-fork.6",
+                prerelease: true,
+                assets: [{ name: "SHA256SUMS" }, { name: "t3-0.1.13-fork.6-linux-arm64.tar.gz" }],
+              },
             ];
       return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(releases)));
     });

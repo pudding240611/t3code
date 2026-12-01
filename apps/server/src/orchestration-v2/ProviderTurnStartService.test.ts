@@ -2796,8 +2796,11 @@ effectIt.effect.each(
       yield* harness.start.pipe(
         Effect.provide(
           Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            targetForProject: () =>
-              Effect.succeed({ project: target, originFingerprint: "origin" }),
+            bindingStateForProject: () =>
+              Effect.succeed({
+                status: "active",
+                target: { project: target, originFingerprint: "origin" },
+              }),
           }),
         ),
       );
@@ -2843,13 +2846,16 @@ effectIt.effect("pins a local-only workflow turn even when its project is bound 
       runs: projection.runs.map((run) => ({ ...run, localWorkspaceOnly: true })),
     });
     harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-    const targetForProject = vi.fn(() =>
-      Effect.succeed({ project: "agent:fixture:remote", originFingerprint: "remote-origin" }),
+    const bindingStateForProject = vi.fn(() =>
+      Effect.succeed({
+        status: "active",
+        target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
+      } as const),
     );
     yield* harness.start.pipe(
-      Effect.provide(Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject })),
+      Effect.provide(Layer.mock(RemoteWorkspace.RemoteWorkspace)({ bindingStateForProject })),
     );
-    expect(targetForProject).not.toHaveBeenCalled();
+    expect(bindingStateForProject).not.toHaveBeenCalled();
     expect(harness.startRootRun.mock.calls[0]?.[0].attempt.authorizedRemoteWorkspace).toBe(
       "local-only",
     );
@@ -2859,18 +2865,20 @@ effectIt.effect("pins a local-only workflow turn even when its project is bound 
   }),
 );
 
-effectIt.effect("announces a new remote target only on its first delivered turn", () =>
+effectIt.effect("announces WebCodex binding changes and fails closed", () =>
   Effect.gen(function* () {
     const initialTarget = "agent:fixture:initial";
     const nextTarget = "agent:fixture:next";
     const delivered: Array<OrchestrationV2ThreadProjection> = [];
-    for (const [binding, expectedNotice, promptDropped, manualContinuation, compact] of [
+    for (const [binding, expectedNotice, promptDropped, resume, compact, reason] of [
       [{ project: initialTarget, originFingerprint: "old-origin" }, undefined, false, true],
       [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", true],
       [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", false],
       [{ project: nextTarget, originFingerprint: "old-origin" }, undefined, false],
       [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
       [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
+      [undefined, undefined, false, true, false, "The WebCodex personal access token is missing."],
+      [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
       [undefined, "Remote binding removed", false, false, true],
       [undefined, "Remote binding removed", true],
       [undefined, "Remote binding removed", false, true],
@@ -2878,9 +2886,9 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
     ] as const) {
       const harness = makeLocalCommandHarness({
-        text: manualContinuation ? "" : compact ? "/compact" : "Read the project file",
+        text: resume ? "" : compact ? "/compact" : "Read the project file",
         ...(compact ? { previousMessages: ["Read the project file"] } : {}),
-        ...(manualContinuation ? { manualContinuation } : {}),
+        ...(resume ? { manualContinuation: true } : {}),
         sideChat: { contextRun: "delivered" },
       });
       const projection = harness.projection();
@@ -2894,20 +2902,30 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       yield* harness.start.pipe(
         Effect.provide(
           Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            targetForProject: () => Effect.succeed(binding),
+            bindingStateForProject: () =>
+              Effect.succeed(
+                reason !== undefined
+                  ? { status: "unavailable", project: nextTarget, reason }
+                  : binding === undefined
+                    ? { status: "unbound" }
+                    : { status: "active", target: binding },
+              ),
           }),
         ),
       );
       const sent = harness.startTurn.mock.calls[0]?.[0];
       expect(sent?.message.text).toBe(
-        manualContinuation
-          ? "Continue where you left off."
-          : compact
-            ? "/compact"
-            : "Read the project file",
+        resume ? "Continue where you left off." : compact ? "/compact" : "Read the project file",
       );
       const instructions = sent?.runtimePolicy.workspaceInstructions ?? "";
       if (binding !== undefined) expect(instructions).toContain(binding.project);
+      if (reason !== undefined) {
+        expect(instructions).toContain(`still bound to WebCodex target "${nextTarget}"`);
+        expect(instructions).toContain(reason);
+        expect(instructions).toContain("Do not modify the local placeholder checkout.");
+        expect(instructions).toContain("Ask the user to restore");
+        expect(instructions).not.toMatch(/now uses its local workspace|remote_read_files/);
+      }
       if (expectedNotice === undefined) {
         expect(instructions).not.toMatch(
           /Remote target changed|WebCodex server|Remote binding removed/,
@@ -2917,9 +2935,12 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       }
       const started = harness.startRootRun.mock.calls[0]![0];
       expect(started.attempt.authorizedRemoteWorkspace).toEqual(binding ?? null);
-      expect(started.attempt.remoteWorkspaceTarget).toBe(binding?.project);
+      expect(started.attempt.remoteWorkspaceTarget).toBe(
+        binding?.project ?? (reason === undefined ? undefined : nextTarget),
+      );
       expect(started.attempt.remoteWorkspaceOriginFingerprint).toBe(
-        binding?.originFingerprint ?? (expectedNotice === undefined || compact ? undefined : null),
+        binding?.originFingerprint ??
+          ((expectedNotice !== undefined || reason !== undefined) && !compact ? null : undefined),
       );
       const ordinal = delivered.length + 1;
       const runId = RunId.make(`remote-run-${ordinal}`);

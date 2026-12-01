@@ -169,6 +169,18 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
 export const instructions = (target: string) =>
   `This thread's WebCodex target is "${target}". Use the t3-code remote_* tools for project reads, searches, edits, diffs and checks. If needed, use tool_search with the exact remote tool name. The local working directory is a placeholder. Use the read_revision from remote_read_files for guarded edits, and follow the returned job handle to observe long checks.`;
 
+type ProjectBindingState =
+  | {
+      readonly status: "active";
+      readonly target: { readonly project: string; readonly originFingerprint: string };
+    }
+  | {
+      readonly status: "unavailable";
+      readonly project: string | undefined;
+      readonly reason: string;
+    }
+  | { readonly status: "unbound" };
+
 export class RemoteWorkspace extends Context.Service<
   RemoteWorkspace,
   {
@@ -182,11 +194,7 @@ export class RemoteWorkspace extends Context.Service<
     readonly listProjectJobs: (
       input: RemoteWorkspaceListProjectJobsInput,
     ) => Effect.Effect<RemoteWorkspaceProjectJobs, RemoteWorkspaceRpcError>;
-    readonly targetForProject: (
-      projectId: ProjectId,
-    ) => Effect.Effect<
-      { readonly project: string; readonly originFingerprint: string } | undefined
-    >;
+    readonly bindingStateForProject: (projectId: ProjectId) => Effect.Effect<ProjectBindingState>;
     readonly isThreadBound: (
       threadId: ThreadId,
       providerInstanceId?: ProviderInstanceId,
@@ -339,6 +347,7 @@ const make = Effect.gen(function* () {
   const patFile = path.join(secretsDir, `${tokenSecretName}.bin`);
   const stateLock = yield* Semaphore.make(1);
   const bindingError = new RemoteWorkspaceRpcError({ reason: "binding_file" });
+  const bindingFileIssue = "The WebCodex binding file is invalid or cannot be read safely.";
   const patError = new RemoteWorkspaceRpcError({ reason: "pat_file" });
   const statFile = (file: string) =>
     fs.lstat(file).pipe(
@@ -444,11 +453,15 @@ const make = Effect.gen(function* () {
     const pat = yield* loadPat(before.pat).pipe(Effect.result);
     const after = yield* readStamp;
     const stamp = sameStamp(before, after) ? before : undefined;
+    const bindingVerified =
+      binding._tag === "Success" &&
+      before.binding !== undefined &&
+      before.binding === after.binding;
     const saved = binding._tag === "Success" ? binding.success : undefined;
     const secret = pat._tag === "Success" ? pat.success : undefined;
     let configIssue =
-      binding._tag === "Failure" || (saved !== undefined && saved.origin === undefined)
-        ? "The WebCodex binding file is invalid or cannot be read safely."
+      !bindingVerified || (saved !== undefined && saved.origin === undefined)
+        ? bindingFileIssue
         : pat._tag === "Failure"
           ? "The WebCodex personal access token file is invalid or cannot be read safely."
           : null;
@@ -476,7 +489,7 @@ const make = Effect.gen(function* () {
       configIssue,
       bindings: saved?.projects ?? {},
     };
-    return { binding, active, status, stamp };
+    return { binding, bindingVerified, active, status, stamp };
   });
   let state = yield* loadState(yield* readStamp);
   if (state.status.configIssue !== null) yield* Effect.logWarning(state.status.configIssue);
@@ -910,6 +923,7 @@ const make = Effect.gen(function* () {
 
   const listProjectJobs = Effect.fn("RemoteWorkspace.listProjectJobs")(function* ({
     projectId,
+    expectedTarget,
   }: RemoteWorkspaceListProjectJobsInput) {
     const { active } = yield* current;
     const project = projectTarget(active, projectId);
@@ -917,6 +931,7 @@ const make = Effect.gen(function* () {
       return yield* new RemoteWorkspaceRpcError({ reason: "unbound" });
     }
     const unavailable = new RemoteWorkspaceRpcError({ reason: "jobs_unavailable" });
+    if (expectedTarget !== undefined && expectedTarget !== project) return yield* unavailable;
     const { result } = yield* requestTool(active, "list_jobs", { project }).pipe(
       Effect.mapError(() => unavailable),
     );
@@ -958,13 +973,29 @@ const make = Effect.gen(function* () {
     configure,
     setProjectBinding,
     listProjectJobs,
-    targetForProject: Effect.fn("RemoteWorkspace.targetForProject")(function* (projectId) {
-      const { active } = yield* current;
-      const project = projectTarget(active, projectId);
-      return active === undefined || project === undefined
-        ? undefined
-        : { project, originFingerprint: active.originFingerprint };
-    }),
+    bindingStateForProject: Effect.fn("RemoteWorkspace.bindingStateForProject")(
+      function* (projectId): Effect.fn.Return<ProjectBindingState> {
+        const { active, bindingVerified, status } = yield* current;
+        if (!bindingVerified) {
+          return { status: "unavailable", project: undefined, reason: bindingFileIssue };
+        }
+        const project = Object.hasOwn(status.bindings, projectId)
+          ? status.bindings[projectId]
+          : undefined;
+        if (project === undefined) return { status: "unbound" };
+        if (active === undefined) {
+          return {
+            status: "unavailable",
+            project,
+            reason: status.configIssue ?? "The WebCodex personal access token is missing.",
+          };
+        }
+        return {
+          status: "active",
+          target: { project, originFingerprint: active.originFingerprint },
+        };
+      },
+    ),
     isThreadBound: Effect.fn("RemoteWorkspace.isThreadBound")((threadId, providerInstanceId) =>
       resolveAccess(
         threadId,

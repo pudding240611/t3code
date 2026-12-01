@@ -2,7 +2,11 @@ import { msg, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText } from "@t3tools/client-runtime/connection";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
-import { fetchCliReleaseVersion } from "@t3tools/shared/cliRelease";
+import {
+  cliArchivePlatformForEnvironment,
+  fetchCliReleaseVersion,
+  type CliArchivePlatformKey,
+} from "@t3tools/shared/cliRelease";
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { Atom } from "effect/reactivity";
@@ -41,20 +45,30 @@ import {
 } from "./updateEverythingRun";
 
 const UPDATE_RESTART_DELAY_MS = 5_000;
-const FORK_RELEASE_REFRESH_MS = 15 * 60_000;
+const PUBLIC_STABLE_RELEASE_REFRESH_MS = 15 * 60_000;
 
-const forkReleaseAtom = Atom.family((enabled: boolean) =>
+const stableReleaseAtom = Atom.family((platform: CliArchivePlatformKey) =>
   Atom.make(
-    enabled
-      ? Effect.promise((signal) =>
-          fetchCliReleaseVersion("stable", signal, fetch).catch(() => undefined),
-        )
-      : Effect.undefined,
+    Effect.promise((signal) =>
+      fetchCliReleaseVersion("stable", signal, fetch, platform).catch(() => undefined),
+    ),
   ).pipe(
-    (atom) => (enabled ? Atom.withRefresh(atom, FORK_RELEASE_REFRESH_MS) : atom),
+    Atom.withRefresh(PUBLIC_STABLE_RELEASE_REFRESH_MS),
     Atom.setIdleTTL(60_000),
-    Atom.withLabel("fork-release"),
+    Atom.withLabel(`public-stable-release:${platform}`),
   ),
+);
+
+const stableReleasesAtom = Atom.family((platformsKey: string) =>
+  Atom.make((get) => {
+    const releases = new Map<CliArchivePlatformKey, string>();
+    if (platformsKey === "") return releases;
+    for (const platform of platformsKey.split("\n") as CliArchivePlatformKey[]) {
+      const version = AsyncResult.getOrElse(get(stableReleaseAtom(platform)), () => undefined);
+      if (version !== undefined) releases.set(platform, version);
+    }
+    return releases;
+  }),
 );
 
 /** Servers this desktop app runs; they update with it. */
@@ -92,21 +106,25 @@ export function useUpdateEverything(
     canMaintain: canUpdateServer(sessionStates[index]!),
     updateState: updateStates[index]!,
   }));
-  const checkForkRelease =
-    channelSwitch === undefined &&
-    machines.some(
-      ({ connected, canMaintain, serverConfig }) =>
-        connected && canMaintain && usesPublicForkReleases(serverConfig),
-    );
-  const forkRelease = useAtomValue(forkReleaseAtom(checkForkRelease));
+  const stablePlatforms = new Set<CliArchivePlatformKey>();
+  if (channelSwitch === undefined) {
+    for (const { connected, canMaintain, hostedByThisApp, serverConfig } of machines) {
+      if (
+        !connected ||
+        !canMaintain ||
+        hostedByThisApp ||
+        serverConfig === null ||
+        !usesPublicForkReleases(serverConfig)
+      )
+        continue;
+      const platform = cliArchivePlatformForEnvironment(serverConfig.environment.platform);
+      if (platform !== undefined) stablePlatforms.add(platform);
+    }
+  }
+  const stableReleases = useAtomValue(stableReleasesAtom([...stablePlatforms].sort().join("\n")));
   const { targets: servers, skipped } = channelSwitch
     ? collectChannelSwitchTargets(machines, channelSwitch, resolve)
-    : collectServerUpdateTargets(
-        machines,
-        targetVersion,
-        resolve,
-        AsyncResult.getOrElse(forkRelease, () => undefined),
-      );
+    : collectServerUpdateTargets(machines, targetVersion, resolve, stableReleases);
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
   const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);

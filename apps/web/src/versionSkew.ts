@@ -62,7 +62,9 @@ export function resolveVersionMismatch(
   const clientBuild = parseSemver(normalizedClientVersion)?.prerelease[0];
   const serverBuild = parseSemver(normalizedServerVersion)?.prerelease[0];
   const compareBuilds =
-    clientBuild === serverBuild && (clientBuild === "nightly" || clientBuild === "fork");
+    (clientBuild === serverBuild && clientBuild === "nightly") ||
+    (clientBuild === "fork" && (serverBuild === "fork" || serverBuild === undefined)) ||
+    (serverBuild === "fork" && clientBuild === undefined);
   const serverIsBehind =
     parseSemver(clientCore) && parseSemver(serverCore)
       ? compareSemverVersions(

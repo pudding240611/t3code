@@ -159,6 +159,7 @@ const noOpenRequests: ReadonlyArray<ProviderReplayEntry> = [
 
 const withInstructions = (
   entries: ReadonlyArray<ProviderReplayEntry>,
+  value = "<any>",
 ): ReadonlyArray<ProviderReplayEntry> => {
   const first = entries.findIndex(
     (entry) =>
@@ -192,7 +193,7 @@ const withInstructions = (
         out("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "t3-code",
-          value: "<any>",
+          value,
         }),
         reply("session.instructions.entry.put", null),
         ...entries.slice(at),
@@ -344,6 +345,7 @@ const resumed = (
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     readonly fileSystem?: FileSystem.FileSystem;
     readonly onPrompt?: (input: unknown) => void;
+    readonly expectedInstructions?: string;
   },
 ) =>
   Effect.gen(function* () {
@@ -364,17 +366,20 @@ const resumed = (
                   ? [out("job.list", { kind: "shell" }), reply("job.list", { data: [] })]
                   : emptyShellInventory),
               ])),
-        ...withInstructions([
-          ...(options?.supervised === true
-            ? [
-                out("agent.list", "<any>"),
-                reply("agent.list", agentList),
-                out("session.update", { sessionID: SESSION, permissions: supervisedRules }),
-                reply("session.update", null),
-              ]
-            : []),
-          ...entries,
-        ]),
+        ...withInstructions(
+          [
+            ...(options?.supervised === true
+              ? [
+                  out("agent.list", "<any>"),
+                  reply("agent.list", agentList),
+                  out("session.update", { sessionID: SESSION, permissions: supervisedRules }),
+                  reply("session.update", null),
+                ]
+              : []),
+            ...entries,
+          ],
+          options?.expectedInstructions,
+        ),
       ],
       {
         ...(options?.version === undefined ? {} : { version: options.version }),
@@ -904,21 +909,50 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("stops running turns on an external server when the session closes", () =>
-    Effect.gen(function* () {
-      const scope = yield* Scope.make();
-      const { runtime, thread } = yield* resumed(
-        [
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-          promptAccepted,
-          out("session.interrupt", { sessionID: SESSION }),
-          reply("session.interrupt", { interrupted: true }),
-        ],
-        { external: true },
-      ).pipe(Scope.provide(scope));
-      yield* runtime.startTurn(turnInput(thread));
-      yield* Scope.close(scope, Exit.void);
-    }),
+  it.effect(
+    "warns about unavailable remote tools and stops running turns on an external server",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment:opencode2-adapter"),
+          threadId,
+          providerSessionId: "mcp:opencode2-adapter",
+          providerInstanceId: instanceId,
+          endpoint: "https://mcp.test.invalid",
+          authorizationHeader: "Bearer thread-credential",
+          browserToolsAvailable: false,
+        });
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const workspaceInstructionsWithoutMcp =
+          "WebCodex is unavailable. Leave the placeholder checkout alone.";
+        const scope = yield* Scope.make();
+        const { runtime, thread } = yield* resumed(
+          [
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            out("session.interrupt", { sessionID: SESSION }),
+            reply("session.interrupt", { interrupted: true }),
+          ],
+          {
+            external: true,
+            expectedInstructions: buildRuntimeInstructions({
+              harness: "OpenCode",
+              model: bigPickle.model,
+              runtimePolicy: { cwd: WORK, workspaceInstructions: workspaceInstructionsWithoutMcp },
+            }),
+          },
+        ).pipe(Scope.provide(scope));
+        yield* runtime.startTurn({
+          ...turnInput(thread),
+          runtimePolicy: {
+            ...policy(),
+            workspaceInstructions: "Use remote_read_files and remote_edit_files.",
+            workspaceInstructionsWithoutMcp,
+          },
+        });
+        yield* Scope.close(scope, Exit.void);
+      }),
   );
 
   it.effect("sends nothing for a turn stopped while extracting document text", () =>

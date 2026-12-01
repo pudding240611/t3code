@@ -1084,19 +1084,31 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const remoteTarget = run.localWorkspaceOnly
+      const remoteBinding = run.localWorkspaceOnly
         ? undefined
         : yield* (
-            Option.getOrUndefined(remoteWorkspace)?.targetForProject(projection.thread.projectId) ??
-            Effect.undefined
+            Option.getOrUndefined(remoteWorkspace)?.bindingStateForProject(
+              projection.thread.projectId,
+            ) ?? Effect.undefined
           );
-      const resolvedRuntimePolicy =
-        remoteTarget === undefined
-          ? resolvedPolicy.success
-          : {
-              ...resolvedPolicy.success,
-              workspaceInstructions: RemoteWorkspace.instructions(remoteTarget.project),
-            };
+      const remoteTarget = remoteBinding?.status === "active" ? remoteBinding.target : undefined;
+      let resolvedRuntimePolicy = resolvedPolicy.success;
+      if (remoteTarget !== undefined) {
+        resolvedRuntimePolicy = {
+          ...resolvedRuntimePolicy,
+          workspaceInstructions: RemoteWorkspace.instructions(remoteTarget.project),
+          workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with T3 Code's MCP server connected.`,
+        };
+      } else if (remoteBinding?.status === "unavailable") {
+        const bindingNotice =
+          remoteBinding.project === undefined
+            ? "The WebCodex workspace configuration could not be verified."
+            : `This project is still bound to WebCodex target "${remoteBinding.project}".`;
+        resolvedRuntimePolicy = {
+          ...resolvedRuntimePolicy,
+          workspaceInstructions: `${bindingNotice} The WebCodex tools are unavailable. ${remoteBinding.reason} Do not modify the local placeholder checkout. Ask the user to restore the WebCodex configuration and personal access token before continuing project work.`,
+        };
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -2203,18 +2215,21 @@ export const layer: Layer.Layer<
       const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
       let remoteTargetChange: string | undefined;
       if (previousProject !== undefined) {
-        if (remoteTarget === undefined) {
+        if (remoteBinding?.status === "unbound") {
           remoteTargetChange = `Remote binding removed for "${previousProject}". Stop using the old WebCodex target. This thread now uses its local workspace.`;
-        } else if (previousProject !== remoteTarget.project) {
-          remoteTargetChange = `Remote target changed from "${previousProject}" to "${remoteTarget.project}".`;
-        } else if (previousOriginFingerprint === undefined) {
-          remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
-        } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
-          remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
+        } else if (remoteTarget !== undefined) {
+          if (previousProject !== remoteTarget.project) {
+            remoteTargetChange = `Remote target changed from "${previousProject}" to "${remoteTarget.project}".`;
+          } else if (previousOriginFingerprint == null) {
+            remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
+          } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
+            remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
+          }
         }
       }
       const needsWorkspacePrompt =
         remoteTargetChange !== undefined ||
+        remoteBinding?.status === "unavailable" ||
         (previousProject === undefined && remoteTarget !== undefined);
       // An unprompted native resume cannot deliver a new binding or a binding change.
       const resume = manualResume && unsentResumeMessage === undefined && !needsWorkspacePrompt;
@@ -2267,7 +2282,12 @@ export const layer: Layer.Layer<
                 .join("\n\n"),
             };
       // Native commands and unprompted resumes can start a provider turn without delivering context.
-      const promptedRemoteTarget = slashCommand || resume ? undefined : remoteTarget;
+      const unavailableProject =
+        remoteBinding?.status === "unavailable"
+          ? (remoteBinding.project ?? previousProject)
+          : undefined;
+      const promptedRemoteProject =
+        slashCommand || resume ? undefined : (remoteTarget?.project ?? unavailableProject);
       const turnUserText =
         manualResume && needsWorkspacePrompt && userText === "" ? RESUME_PROMPT : userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
@@ -2282,10 +2302,10 @@ export const layer: Layer.Layer<
           interactionMode: turnRuntimePolicy.interactionMode,
         },
         authorizedRemoteWorkspace: run.localWorkspaceOnly ? "local-only" : (remoteTarget ?? null),
-        ...(promptedRemoteTarget !== undefined
+        ...(promptedRemoteProject !== undefined
           ? {
-              remoteWorkspaceTarget: promptedRemoteTarget.project,
-              remoteWorkspaceOriginFingerprint: promptedRemoteTarget.originFingerprint,
+              remoteWorkspaceTarget: promptedRemoteProject,
+              remoteWorkspaceOriginFingerprint: remoteTarget?.originFingerprint ?? null,
             }
           : slashCommand || remoteTargetChange === undefined
             ? {}

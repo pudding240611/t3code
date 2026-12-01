@@ -83,8 +83,8 @@ export function createRemoteWorkspaceEnvironmentAtoms<R, E>(
   return {
     status,
     projectTarget: (project: ScopedProjectRef) => projectTargetAtom(projectKey(project)),
-    projectJobs: (environmentId: EnvironmentId, projectId: ProjectId) =>
-      jobs({ environmentId, input: { projectId } }),
+    projectJobs: (environmentId: EnvironmentId, projectId: ProjectId, expectedTarget: string) =>
+      jobs({ environmentId, input: { projectId, expectedTarget } }),
     configure: createEnvironmentRpcCommand(runtime, {
       ...options,
       label: "environment-data:remote-workspace:configure",

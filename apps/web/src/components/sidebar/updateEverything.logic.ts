@@ -9,7 +9,12 @@ import {
   type ServerConfig,
   type ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
-import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import {
+  cliArchivePlatformForEnvironment,
+  cliReleaseChannelOf,
+  desktopUpdateChannelOf,
+  type CliArchivePlatformKey,
+} from "@t3tools/shared/cliRelease";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { msg } from "gt-react";
 
@@ -94,24 +99,23 @@ export function collectServerUpdateTargets(
   machines: ReadonlyArray<UpdateEverythingMachine>,
   appTargetVersion: string,
   resolve: MessageResolver = m,
-  forkTargetVersion?: string,
+  publicStableReleases?: ReadonlyMap<CliArchivePlatformKey, string>,
 ): {
   readonly targets: ServerUpdateTarget[];
   readonly skipped: SkippedMachine[];
 } {
   const targets: ServerUpdateTarget[] = [];
   const skipped: SkippedMachine[] = [];
-  const publishedForkVersion =
-    forkTargetVersion !== undefined && parseSemver(forkTargetVersion)?.prerelease[0] === "fork"
-      ? forkTargetVersion
-      : undefined;
   for (const machine of machines) {
     const config = machine.serverConfig;
     if (machine.hostedByThisApp) continue;
-    const targetVersion =
-      publishedForkVersion !== undefined && usesPublicForkReleases(config)
-        ? publishedForkVersion
-        : appTargetVersion;
+    let targetVersion = appTargetVersion;
+    if (config !== null && publicStableReleases !== undefined && usesPublicForkReleases(config)) {
+      const platform = cliArchivePlatformForEnvironment(config.environment.platform);
+      const release = platform === undefined ? undefined : publicStableReleases.get(platform);
+      if (release !== undefined) targetVersion = release;
+      else if (machine.connected && machine.canMaintain) continue;
+    }
     if (
       config !== null &&
       resolveVersionMismatch(config.environment.serverVersion, targetVersion) === null

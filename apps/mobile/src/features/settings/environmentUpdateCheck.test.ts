@@ -1,6 +1,8 @@
+import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import { AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { vi } from "vite-plus/test";
 
 import { environmentReleaseCheckAtom, releaseCheckError } from "./environmentUpdateCheck";
 
@@ -30,13 +32,46 @@ function makeRegistry() {
 }
 
 describe("environmentReleaseCheckAtom", () => {
+  it.effect("finds updates for desktop-managed hosts without CLI archives", () =>
+    Effect.gen(function* () {
+      using _fetch = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+      const fetchRelease = vi.fn(async () =>
+        Object.defineProperty(new Response(null), "url", {
+          value: "https://github.com/pudding240611/t3code/releases/tag/v0.0.41",
+        }),
+      );
+      vi.stubGlobal("fetch", fetchRelease);
+      const registry = AtomRegistry.make();
+      using _registry = { [Symbol.dispose]: () => registry.dispose() };
+      const atom = environmentReleaseCheckAtom(EnvironmentId.make("env-desktop"));
+      using _subscription = { [Symbol.dispose]: registry.mount(atom) };
+      registry.set(atom, async () => ({
+        serverVersion: "0.0.40",
+        platform: { os: "darwin", arch: "x64" },
+        capabilities: { repositoryIdentity: true, serverSelfUpdate: "desktop-managed" },
+      }));
+      expect(yield* AtomRegistry.getResult(registry, atom, { suspendOnWaiting: true })).toEqual({
+        fromVersion: "0.0.40",
+        targetVersion: "0.0.41",
+      });
+      expect(fetchRelease).toHaveBeenCalledExactlyOnceWith(
+        "https://github.com/pudding240611/t3code/releases/latest",
+        { signal: expect.any(AbortSignal) },
+      );
+    }),
+  );
+
   it("aborts the release lookup when the screen stops reading it", async () => {
     using fetchStub = stubHangingFetch();
     const { registry, flush } = makeRegistry();
     const atom = environmentReleaseCheckAtom(EnvironmentId.make("env-unmount"));
     const unmount = registry.mount(atom);
 
-    registry.set(atom, async () => "0.0.40");
+    registry.set(atom, async () => ({
+      serverVersion: "0.0.40",
+      platform: { os: "linux", arch: "x64" },
+      capabilities: { repositoryIdentity: true, serverSelfUpdate: "boot-service" },
+    }));
     const signal = await fetchStub.called;
     expect(signal.aborted).toBe(false);
 
@@ -53,7 +88,11 @@ describe("environmentReleaseCheckAtom", () => {
     const atom = environmentReleaseCheckAtom(EnvironmentId.make("env-timeout"));
     const unmount = registry.mount(atom);
 
-    registry.set(atom, async () => "0.0.40");
+    registry.set(atom, async () => ({
+      serverVersion: "0.0.40",
+      platform: { os: "linux", arch: "x64" },
+      capabilities: { repositoryIdentity: true, serverSelfUpdate: "boot-service" },
+    }));
     const signal = await fetchStub.called;
 
     await vi.advanceTimersByTimeAsync(20_000);

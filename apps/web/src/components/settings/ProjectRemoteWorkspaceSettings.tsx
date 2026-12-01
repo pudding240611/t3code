@@ -277,7 +277,11 @@ function WorkspaceBinding({
         </p>
       ) : null}
       {active ? (
-        <ProjectRemoteWorkspaceJobs environmentId={environmentId} projectId={projectId} />
+        <ProjectRemoteWorkspaceJobs
+          environmentId={environmentId}
+          projectId={projectId}
+          target={target}
+        />
       ) : null}
     </div>
   );

@@ -3525,6 +3525,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 harness: "OpenCode",
                 model: turn.modelSelection.model,
                 agentFeedback: hasT3Mcp ? turn.agentFeedback : "off",
+                workspaceMcpAvailable: hasT3Mcp,
                 runtimePolicy: turn.runtimePolicy,
               }),
             ]

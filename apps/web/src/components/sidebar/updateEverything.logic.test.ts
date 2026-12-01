@@ -91,12 +91,38 @@ describe("collectServerUpdateTargets", () => {
       ],
       "0.1.13-fork.5",
       undefined,
-      "0.1.13-fork.6",
+      new Map([["linux-x64", "0.1.13-fork.6"]]),
     );
     expect(targets.map(({ serverLabel, targetVersion }) => [serverLabel, targetVersion])).toEqual([
       ["fork", "0.1.13-fork.6"],
       ["managed", "0.1.13-fork.6"],
     ]);
+  });
+
+  it.each(["0.1.14", "0.1.15"])(
+    "offers Stable %s to a fork host with a matching archive",
+    (version) => {
+      const { targets } = collectServerUpdateTargets(
+        [machine("fork", "0.1.14-fork.2", "boot-service")],
+        "0.1.14-fork.2",
+        undefined,
+        new Map([["linux-x64", version]]),
+      );
+      expect(targets.map(({ targetVersion }) => targetVersion)).toEqual([version]);
+    },
+  );
+
+  it("only offers a published release for the fork host's platform", () => {
+    const { targets } = collectServerUpdateTargets(
+      [machine("fork", "0.1.14-fork.1", "boot-service")],
+      "0.1.14-fork.2",
+      undefined,
+      new Map([
+        ["darwin-arm64", "0.1.14-fork.2"],
+        ["linux-x64", "0.1.14-fork.1"],
+      ]),
+    );
+    expect(targets).toEqual([]);
   });
 
   it("updates remote servers that can move to the target and names every skipped one", () => {

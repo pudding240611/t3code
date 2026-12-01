@@ -88,7 +88,9 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
-  Layer.mock(RemoteWorkspace)({ targetForProject: () => Effect.undefined }),
+  Layer.mock(RemoteWorkspace)({
+    bindingStateForProject: () => Effect.succeed({ status: "unbound" }),
+  }),
   Layer.mock(ScheduledTaskService)({}),
   Layer.mock(SecretRequests)({}),
   Layer.mock(FeedbackStore)({}),

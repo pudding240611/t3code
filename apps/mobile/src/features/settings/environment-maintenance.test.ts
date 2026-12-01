@@ -98,6 +98,58 @@ describe("environment release checks", () => {
     expect(fetchRelease).toHaveBeenCalledExactlyOnceWith(latestUrl, { signal });
   });
 
+  it.each(["0.1.14", "0.1.15"])("finds clean Stable %s for a Linux fork host", async (version) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json([
+          {
+            tag_name: `v${version}`,
+            assets: [{ name: "SHA256SUMS" }, { name: `t3-${version}-linux-x64.tar.gz` }],
+          },
+        ]),
+      ),
+    );
+    expect(await findEnvironmentUpdate("0.1.14-fork.2", signal, { os: "linux", arch: "x64" })).toBe(
+      version,
+    );
+  });
+
+  it("skips a macOS-only Stable release for a Linux host", async () => {
+    const fetchRelease = vi.fn(async () =>
+      Response.json([
+        {
+          tag_name: "v0.1.14-fork.2",
+          assets: [{ name: "SHA256SUMS" }, { name: "t3-0.1.14-fork.2-darwin-arm64.tar.gz" }],
+        },
+        {
+          tag_name: "v0.1.14-fork.1",
+          assets: [{ name: "SHA256SUMS" }, { name: "t3-0.1.14-fork.1-linux-x64.tar.gz" }],
+        },
+      ]),
+    );
+    vi.stubGlobal("fetch", fetchRelease);
+    expect(
+      await findEnvironmentUpdate("0.1.14-fork.1", signal, { os: "linux", arch: "x64" }),
+    ).toBeNull();
+    expect(
+      await findEnvironmentUpdate("0.1.14-fork.1", signal, { os: "darwin", arch: "arm64" }),
+    ).toBe("0.1.14-fork.2");
+    expect(fetchRelease).toHaveBeenCalledWith(
+      expect.stringContaining("api.github.com"),
+      expect.anything(),
+    );
+  });
+
+  it("does not offer native archives for an unsupported platform", async () => {
+    const fetchRelease = vi.fn();
+    vi.stubGlobal("fetch", fetchRelease);
+    expect(
+      await findEnvironmentUpdate("0.1.14-fork.2", signal, { os: "darwin", arch: "x64" }),
+    ).toBeNull();
+    expect(fetchRelease).not.toHaveBeenCalled();
+  });
+
   it.each(["desktop-only", "v1.2.5-nightly.20261126.1", "v1.2.2", "v1.2.3-fork.5"])(
     "falls back to the API when the latest tag is %s",
     async (tag) => {

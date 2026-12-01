@@ -3,11 +3,13 @@ import {
   sessionGrantsScope,
   type AuthSessionState,
   type ExecutionEnvironmentCapabilities,
+  type ExecutionEnvironmentPlatform,
   type ServerProvider,
 } from "@t3tools/contracts";
 import {
   CLI_RELEASES_PAGE_URL,
   CliReleaseIndexHttpError,
+  cliArchivePlatformForEnvironment,
   cliReleaseChannelOf,
   fetchCliReleaseVersion,
   newestCliReleaseVersion,
@@ -62,11 +64,20 @@ async function findLatestStableRelease(signal: AbortSignal) {
     : undefined;
 }
 
-export async function findEnvironmentUpdate(currentVersion: string, signal: AbortSignal) {
+export async function findEnvironmentUpdate(
+  currentVersion: string,
+  signal: AbortSignal,
+  platform?: ExecutionEnvironmentPlatform,
+) {
   const channel = cliReleaseChannelOf(currentVersion);
+  const platformKey =
+    platform === undefined ? undefined : cliArchivePlatformForEnvironment(platform);
+  if (platform !== undefined && platformKey === undefined) return null;
   let version: string | undefined;
   try {
-    if (channel === "stable") {
+    if (platformKey !== undefined) {
+      version = await fetchCliReleaseVersion(channel, signal, fetch, platformKey);
+    } else if (channel === "stable") {
       const latest = await findLatestStableRelease(signal);
       if (latest !== undefined) {
         const comparison = compareSemverVersions(latest, currentVersion);
@@ -88,7 +99,7 @@ export async function findEnvironmentUpdate(currentVersion: string, signal: Abor
       version = newestCliReleaseVersion(releases, channel);
     }
     // The feed only includes ten releases, so later nightlies can displace a published preview.
-    version ??= await fetchCliReleaseVersion(channel, signal, fetch);
+    if (platformKey === undefined) version ??= await fetchCliReleaseVersion(channel, signal, fetch);
   } catch (error) {
     if (!isReleaseIndexHttpError(error)) throw error;
     throw new Error(

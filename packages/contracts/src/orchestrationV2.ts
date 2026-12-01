@@ -915,9 +915,9 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
       Schema.Struct({ project: TrimmedNonEmptyString, originFingerprint: TrimmedNonEmptyString }),
     ]),
   ),
-  /** Configured WebCodex project ID sent with this attempt's prompt. */
+  /** WebCodex project ID associated with this attempt's workspace guidance. */
   remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
-  /** Origin fingerprint for the target in this attempt’s prompt, or null for a removal notice. */
+  /** Origin fingerprint for the target in this attempt's prompt, or null for an unavailable or removed binding. */
   remoteWorkspaceOriginFingerprint: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;

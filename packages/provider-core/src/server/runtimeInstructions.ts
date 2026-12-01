@@ -24,9 +24,13 @@ export function buildRuntimeInstructions(runtime: {
   readonly reasoningEffort?: string | undefined;
   /** False when the session's system prompt already carries the linking instructions. */
   readonly pullRequestLinking?: boolean;
+  readonly workspaceMcpAvailable?: boolean;
   /** Adds the folder list of a multi-folder thread. */
   readonly runtimePolicy?:
-    | Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace" | "workspaceInstructions">
+    | Pick<
+        ProviderAdapterV2RuntimePolicy,
+        "cwd" | "workspace" | "workspaceInstructions" | "workspaceInstructionsWithoutMcp"
+      >
     | undefined;
 }): string {
   const harness = toSingleLine(runtime.harness);
@@ -40,8 +44,13 @@ export function buildRuntimeInstructions(runtime: {
   const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
   const feedbackLine = AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
+  const { runtimePolicy } = runtime;
   const workspace =
-    runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
+    runtimePolicy === undefined
+      ? ""
+      : ((runtime.workspaceMcpAvailable === false
+          ? runtimePolicy.workspaceInstructionsWithoutMcp
+          : undefined) ?? buildWorkspaceInstructions(runtimePolicy));
   const linked =
     runtime.pullRequestLinking === false
       ? runtimeInfo

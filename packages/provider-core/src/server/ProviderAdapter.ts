@@ -76,6 +76,8 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   workspace: Schema.optional(ProviderAdapterV2RuntimeWorkspace),
   /** Server-authored guidance for a workspace whose files live outside the local checkout. */
   workspaceInstructions: Schema.optional(Schema.String),
+  /** Workspace guidance for sessions that cannot register T3 Code's MCP server. */
+  workspaceInstructionsWithoutMcp: Schema.optional(Schema.String),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 

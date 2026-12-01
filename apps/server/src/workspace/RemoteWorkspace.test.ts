@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  EnvironmentId,
   type OrchestrationV2AppThread,
   ProjectId,
   ProviderInstanceId,
@@ -20,7 +21,20 @@ import * as Redacted from "effect/Redacted";
 import { FetchHttpClient } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
+import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
+import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as RemoteWorkspace from "./RemoteWorkspace.ts";
 
 const first = ThreadId.make("thread:first");
@@ -198,7 +212,8 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
         { concurrency: "unbounded" },
       );
       assert.deepEqual((yield* workspace.getStatus()).bindings, { [projectId]: target });
-      assert.equal((yield* workspace.targetForProject(projectId))?.project, target);
+      const active = yield* workspace.bindingStateForProject(projectId);
+      assert.equal(active.status === "active" ? active.target.project : undefined, target);
       yield* workspace.call(first, "read_files", {});
       const cleared = yield* workspace.configure({
         action: "update",
@@ -239,6 +254,71 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
       return Response.json({ success: true, output: {} });
     },
   ),
+);
+
+it.effect(
+  "keeps workflows off a saved or unreadable binding when WebCodex tools are unavailable",
+  () =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const projectId = ProjectId.make(first);
+        const unboundProject = ProjectId.make(unbound);
+        const workflows = yield* WorkflowAgents;
+        assert.isTrue(yield* workflows.isWebCodexBound(projectId));
+        assert.isFalse(yield* workflows.isWebCodexBound(unboundProject));
+
+        yield* workspace.configure({
+          action: "update",
+          expectedOrigin: "https://webcodex.invalid",
+          pat: null,
+        });
+        assert.deepEqual(yield* workspace.bindingStateForProject(projectId), {
+          status: "unavailable",
+          project: "agent:runner:first",
+          reason: "The WebCodex personal access token is missing.",
+        });
+        assert.isTrue(yield* workflows.isWebCodexBound(projectId));
+        assert.isFalse(yield* workflows.isWebCodexBound(unboundProject));
+        assert.isFalse(yield* workspace.isThreadBound(first));
+
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.writeFileString(path.join(stateDir, "remote-workspace.json"), "invalid");
+        assert.deepEqual(yield* workspace.bindingStateForProject(projectId), {
+          status: "unavailable",
+          project: undefined,
+          reason: "The WebCodex binding file is invalid or cannot be read safely.",
+        });
+        assert.isTrue(yield* workflows.isWebCodexBound(projectId));
+        assert.isTrue(yield* workflows.isWebCodexBound(unboundProject));
+      }).pipe(
+        Effect.provide(
+          WorkflowAgentThreads.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagement.ThreadManagementService)({}),
+                Layer.mock(EffectOutbox.EffectOutboxV2)({}),
+                Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+                Layer.mock(ProjectService.ProjectService)({}),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                Layer.mock(ServerSettings.ServerSettingsService)({}),
+                Layer.mock(PeerLinks.PeerLinks)({}),
+                Layer.mock(PeerMcpClient.PeerMcpClient)({}),
+                Layer.succeed(WorkflowForge.WorkflowForge, WorkflowForge.unavailable),
+                Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+                Layer.mock(ServerEnvironment.ServerEnvironment)({
+                  getEnvironmentId: Effect.succeed(EnvironmentId.make("fixture")),
+                }),
+                NodeCrypto.layer,
+              ),
+            ),
+          ),
+        ),
+      ),
+      async () => assert.fail("unexpected WebCodex request"),
+    ),
 );
 
 it.effect.each(["https://webcodex.invalid/path", null, undefined])(
@@ -357,6 +437,11 @@ it.effect("keeps an RPC-saved PAT on its canonical origin after a manual binding
         patConfigured: true,
         configIssue: "The WebCodex personal access token was saved for a different origin.",
       });
+      assert.deepEqual(yield* workspace.bindingStateForProject(ProjectId.make(first)), {
+        status: "unavailable",
+        project: "agent:runner:first",
+        reason: "The WebCodex personal access token was saved for a different origin.",
+      });
       assert.equal((yield* Effect.flip(workspace.call(first, "read_files", {}))).reason, "unbound");
       assert.deepEqual(requests, []);
       yield* writeOrigin("https://webcodex.invalid");
@@ -436,6 +521,13 @@ it.effect("lists only project validation summaries and discards upstream secrets
         workspace.listProjectJobs({ projectId: ProjectId.make(unbound) }),
       );
       assert.equal(missing.reason, "unbound");
+      const switched = yield* Effect.flip(
+        workspace.listProjectJobs({
+          projectId: ProjectId.make(first),
+          expectedTarget: "agent:runner:second",
+        }),
+      );
+      assert.equal(switched.reason, "jobs_unavailable");
     }),
     async (_url, init) => {
       const project = "agent:runner:first";
@@ -776,7 +868,10 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     withWorkspace(
       Effect.gen(function* () {
         const workspace = yield* RemoteWorkspace.RemoteWorkspace;
-        assert.isUndefined(yield* workspace.targetForProject(ProjectId.make(first)));
+        assert.equal(
+          (yield* workspace.bindingStateForProject(ProjectId.make(first))).status,
+          "unavailable",
+        );
         assert.isNotNull((yield* workspace.getStatus()).configIssue);
         assert.equal(
           (yield* Effect.flip(workspace.configure({ action: "revoke" }))).reason,

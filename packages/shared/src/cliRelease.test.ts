@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  cliArchivePlatformForEnvironment,
   cliArchiveTarCommand,
   cliReleaseChannelOf,
   fetchCliReleaseVersion,
@@ -51,7 +52,13 @@ describe("cliRelease", () => {
     expect(newestCliReleaseVersion([{ tag_name: "v1.2.3" }], "preview")).toBeUndefined();
   });
 
-  it("requires both platform assets when the index includes asset metadata", async () => {
+  it("maps the remote environment to the CLI archive platform", () => {
+    expect(cliArchivePlatformForEnvironment({ os: "linux", arch: "x64" })).toBe("linux-x64");
+    expect(cliArchivePlatformForEnvironment({ os: "windows", arch: "arm64" })).toBe("win32-arm64");
+    expect(cliArchivePlatformForEnvironment({ os: "darwin", arch: "x64" })).toBeUndefined();
+  });
+
+  it("requires both platform assets for a platform-specific lookup", async () => {
     const assets = (...names: string[]) => names.map((name) => ({ name }));
     const releases = [
       { tag_name: "v1.2.7", assets: [] },
@@ -63,7 +70,7 @@ describe("cliRelease", () => {
     expect(newestCliReleaseVersion(releases, "stable")).toBe("1.2.7");
     expect(newestCliReleaseVersion(releases, "stable", "linux-x64")).toBe("1.2.6");
     expect(newestCliReleaseVersion(releases, "stable", "win32-arm64")).toBe("1.2.4");
-    expect(newestCliReleaseVersion(releases, "stable", "darwin-arm64")).toBe("1.2.3");
+    expect(newestCliReleaseVersion(releases, "stable", "darwin-arm64")).toBeUndefined();
     const fetchIndex = vi.fn(async () => Response.json(releases));
     expect(
       await fetchCliReleaseVersion(

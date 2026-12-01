@@ -211,7 +211,9 @@ const make = Effect.gen(function* () {
   });
 
   const isBound = (projectId: ProjectId) =>
-    remoteWorkspace.targetForProject(projectId).pipe(Effect.map((target) => target !== undefined));
+    remoteWorkspace
+      .bindingStateForProject(projectId)
+      .pipe(Effect.map(({ status }) => status !== "unbound"));
   const remoteWorkspaceUnsupported = new WorkflowAgentError({
     reason:
       "This agent step requires a local workspace. Use a WebCodex thread for remote changes and checks.",

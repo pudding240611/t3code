@@ -1,3 +1,4 @@
+import type { ExecutionEnvironmentPlatform } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -36,6 +37,12 @@ export function cliArchivePlatformKey(
 ): CliArchivePlatformKey | undefined {
   const key = `${platform}-${arch}`;
   return CLI_ARCHIVE_PLATFORM_KEYS.find((candidate) => candidate === key);
+}
+
+export function cliArchivePlatformForEnvironment({ os, arch }: ExecutionEnvironmentPlatform) {
+  return os === "unknown"
+    ? undefined
+    : cliArchivePlatformKey(os === "windows" ? "win32" : os, arch);
 }
 
 /** Use System32 bsdtar on Windows; Git-for-Windows GNU tar cannot open zip archives. */
@@ -165,10 +172,10 @@ export function newestCliReleaseVersion(
     if (release.draft) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
     if (version === undefined) continue;
-    if (platformKey !== undefined && release.assets !== undefined) {
+    if (platformKey !== undefined) {
       const archive = cliArchiveFileName(version, platformKey);
       if (
-        !release.assets.some(({ name }) => name === archive) ||
+        !release.assets?.some(({ name }) => name === archive) ||
         !release.assets.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE)
       ) {
         continue;

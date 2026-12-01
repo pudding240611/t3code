@@ -9,6 +9,7 @@ import type { OpencodeClient, ToolPart } from "@opencode-ai/sdk/v2";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import {
   CheckpointId,
+  EnvironmentId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -3786,6 +3787,16 @@ describe("OpenCodeAdapterV2", () => {
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();
       const promptInputs: Array<{ agent?: string; variant?: string; system?: string }> = [];
+      const mcp = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcp.set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: ThreadId.make("thread-opencode-steer-agent"),
+        providerSessionId: "mcp:opencode",
+        providerInstanceId: ProviderInstanceId.make("opencode-steer-agent"),
+        endpoint: "https://mcp.test.invalid",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: false,
+      });
       const harness = yield* makeOpenCodeRuntimeHarness(
         "steer-agent",
         "root",
@@ -3806,7 +3817,13 @@ describe("OpenCodeAdapterV2", () => {
         {},
         { options: [{ id: "variant", value: "high" }], interactionMode: "plan" },
       );
-      yield* harness.startTurn();
+      const workspaceInstructionsWithoutMcp =
+        "WebCodex is unavailable. Leave the placeholder checkout alone.";
+      yield* harness.startTurn("hello", harness.providerThread, {
+        ...harness.policy,
+        workspaceInstructions: "Use remote_read_files and remote_edit_files.",
+        workspaceInstructionsWithoutMcp,
+      });
       const turn = yield* harness.awaitLatestTurn();
       yield* harness.runtime.steerTurn({
         threadId: harness.threadId,
@@ -3826,6 +3843,8 @@ describe("OpenCodeAdapterV2", () => {
       assert.equal(start?.agent, "plan");
       assert.equal(start?.variant, "high");
       assert.include(start?.system ?? "", "OpenCode");
+      assert.include(start?.system ?? "", workspaceInstructionsWithoutMcp);
+      assert.notMatch(start?.system ?? "", /remote_read_files|remote_edit_files/);
       assert.deepEqual(
         { agent: steer?.agent, variant: steer?.variant, system: steer?.system },
         { agent: start?.agent, variant: start?.variant, system: start?.system },

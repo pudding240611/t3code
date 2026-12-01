@@ -12,6 +12,7 @@ import {
   type RemoteWorkspaceStatus,
   RemoteWorkspaceRpcError,
   type RemoteWorkspaceConfigureInput,
+  type RemoteWorkspaceListProjectJobsInput,
   type RemoteWorkspaceSetProjectBindingInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -85,23 +86,29 @@ describe("remote workspace state", () => {
       };
       const client = {
         [WS_METHODS.remoteWorkspaceGetStatus]: () => Effect.sync(() => status),
-        [WS_METHODS.remoteWorkspaceListProjectJobs]: () =>
-          Effect.sync(() => ({
-            jobs:
-              status.bindings[projectId] === undefined
-                ? []
-                : [
-                    {
-                      jobId: "job",
-                      status: "running",
-                      action: "test",
-                      createdAt: 1,
-                      startedAt: null,
-                      endedAt: null,
-                    },
-                  ],
-            truncated: false,
-          })),
+        [WS_METHODS.remoteWorkspaceListProjectJobs]: (input: RemoteWorkspaceListProjectJobsInput) =>
+          Effect.gen(function* () {
+            const jobId = status.bindings[input.projectId];
+            if (jobId !== undefined && input.expectedTarget !== jobId) {
+              return yield* new RemoteWorkspaceRpcError({ reason: "jobs_unavailable" });
+            }
+            return {
+              jobs:
+                jobId === undefined
+                  ? []
+                  : [
+                      {
+                        jobId,
+                        status: "running",
+                        action: "test",
+                        createdAt: 1,
+                        startedAt: null,
+                        endedAt: null,
+                      },
+                    ],
+              truncated: false,
+            };
+          }),
         [WS_METHODS.remoteWorkspaceConfigure]: vi.fn((input: RemoteWorkspaceConfigureInput) =>
           Effect.gen(function* () {
             if (
@@ -193,7 +200,7 @@ describe("remote workspace state", () => {
       );
       const statusAtom = atoms.status(environmentId);
       const projectTarget = atoms.projectTarget({ environmentId, projectId });
-      const jobsAtom = atoms.projectJobs(environmentId, projectId);
+      const jobsAtom = atoms.projectJobs(environmentId, projectId, target);
       yield* AtomRegistry.mount(registry, statusAtom);
       yield* AtomRegistry.mount(registry, jobsAtom);
       yield* AtomRegistry.mount(registry, sessions(environmentId));
@@ -238,6 +245,24 @@ describe("remote workspace state", () => {
       expect((yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).endpoint).toBe(
         "https://example.test",
       );
+      yield* AtomRegistry.mount(otherDevice, jobsAtom);
+      expect((yield* AtomRegistry.getResult(otherDevice, jobsAtom, settled)).jobs[0]?.jobId).toBe(
+        target,
+      );
+      const nextTarget = "agent:runner-1:other.project";
+      yield* bind.run(registry, { environmentId, input: { projectId, target: nextTarget } });
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(
+        (yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).bindings[projectId],
+      ).toBe(nextTarget);
+      const nextJobsAtom = atoms.projectJobs(environmentId, projectId, nextTarget);
+      expect(nextJobsAtom).not.toBe(jobsAtom);
+      expect(
+        AsyncResult.getOrElse(otherDevice.get(nextJobsAtom), () => undefined)?.jobs[0]?.jobId,
+      ).not.toBe(target);
+      expect(
+        (yield* AtomRegistry.getResult(otherDevice, nextJobsAtom, settled)).jobs[0]?.jobId,
+      ).toBe(nextTarget);
       status = {
         ...status,
         endpoint: "https://changed.test",

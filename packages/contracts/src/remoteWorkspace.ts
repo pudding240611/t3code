@@ -33,7 +33,10 @@ export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;
 
-export const RemoteWorkspaceListProjectJobsInput = Schema.Struct({ projectId: ProjectId });
+export const RemoteWorkspaceListProjectJobsInput = Schema.Struct({
+  projectId: ProjectId,
+  expectedTarget: Schema.optionalKey(RemoteWorkspaceTarget),
+});
 export type RemoteWorkspaceListProjectJobsInput = typeof RemoteWorkspaceListProjectJobsInput.Type;
 
 export const RemoteWorkspaceProjectJobs = Schema.Struct({
