@@ -902,12 +902,14 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   ]),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
-  /** The thread's modes when this attempt's turn started. A later change reaches only the next turn. */
+  /** The provider's effective modes when this attempt's turn started. */
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
   /** Configured WebCodex project ID sent with this attempt's prompt. */
   remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
+  /** Origin fingerprint for the target in this attempt’s prompt, or null for a removal notice. */
+  remoteWorkspaceOriginFingerprint: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

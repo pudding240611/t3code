@@ -72,7 +72,7 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 
 On a T3 Code server built with WebCodex support, add a T3 project with a local folder to start agent sessions. Each remote workspace needs its own T3 project. Find the T3 project ID in the result of `t3 project add`.
 
-In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to the WebCodex server origin. In `projects`, map each T3 project ID to its WebCodex project ID. Save the WebCodex personal access token as plain text in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. Set both files to `0600` on Unix or restrict them to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
+In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to the WebCodex server origin. In `projects`, map each T3 project ID to its WebCodex project ID. Save the WebCodex personal access token as plain text in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
 
 ```json
 {
@@ -83,7 +83,7 @@ In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `ur
 }
 ```
 
-Restart the T3 server after adding, replacing, or removing a binding. Start or continue a thread in the project to work with the current binding. T3 tells the agent which WebCodex target it is using and tells it when that target differs from the one it last received. T3 starts the chosen provider locally and gives it the project's remote file and validation tools through the built-in MCP server. Remote edits require Auto-accept edits, Auto, or Full access. Running or stopping a check requires Full access. Plan mode allows inspection.
+Restart the T3 server after adding, replacing, or removing a binding. Start or continue a thread in the project to work with the current binding. T3 tells the agent which WebCodex target it is using and when the target or server changes or the binding is removed. T3 starts the chosen provider locally and gives it the project's remote file and validation tools through the built-in MCP server. Remote edits require an active turn with Auto-accept edits, Auto, or Full access. Starting or stopping a check requires Full access. T3 applies the mode the provider actually started in, the current thread mode, and any administrator limit. Plan mode allows inspection.
 
 Threads bound to the same remote project share its checkout. Review remote changes in the agent's tool output. T3's built-in Git, terminal, worktree, and checkpoint features use the local folder.
 

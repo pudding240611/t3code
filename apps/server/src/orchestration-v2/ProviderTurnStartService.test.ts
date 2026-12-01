@@ -1291,12 +1291,13 @@ function makeLocalCommandHarness(input: {
             return { committed, storedEvents: [] };
           }),
   );
-  const resolveRuntimePolicy = vi.fn(
-    ({ thread }: Parameters<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>[0]) =>
+  const resolveRuntimePolicy = vi.fn<RuntimePolicy.RuntimePolicyV2["Service"]["resolve"]>(
+    ({ thread }) =>
       Effect.succeed({
         cwd: thread.worktreePath ?? "/tmp/native-account-command",
         runtimeMode: thread.runtimeMode,
-      } as never),
+        interactionMode: thread.interactionMode,
+      }),
   );
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
     Effect.succeed({} as never),
@@ -2794,7 +2795,9 @@ effectIt.effect.each(
       const target = "agent:fixture:project";
       yield* harness.start.pipe(
         Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => target }),
+          Layer.mock(RemoteWorkspace.RemoteWorkspace)({
+            targetForProject: () => ({ project: target, originFingerprint: "origin" }),
+          }),
         ),
       );
       expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("/goal all tests pass");
@@ -2804,19 +2807,49 @@ effectIt.effect.each(
     }),
 );
 
+effectIt.effect("records the provider's effective modes on the active attempt", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Read the project file",
+      sideChat: { contextRun: "delivered" },
+    });
+    const requested = harness.projection().thread;
+    const effective = {
+      runtimeMode: RuntimePolicy.providerRuntimeMode(requested.runtimeMode, ["approval-required"]),
+      interactionMode: requested.interactionMode,
+    };
+    harness.resolveRuntimePolicy.mockReturnValue(
+      Effect.succeed({ cwd: "/tmp/native-account-command", ...effective }),
+    );
+    harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+    yield* harness.start;
+
+    expect(requested.runtimeMode).toBe("full-access");
+    expect(harness.startTurn.mock.calls[0]?.[0].runtimePolicy).toMatchObject(effective);
+    expect(harness.startRootRun.mock.calls[0]?.[0].attempt.startedModes).toEqual(effective);
+  }),
+);
+
 effectIt.effect("announces a new remote target only on its first delivered turn", () =>
   Effect.gen(function* () {
     const initialTarget = "agent:fixture:initial";
     const nextTarget = "agent:fixture:next";
     const delivered: Array<OrchestrationV2ThreadProjection> = [];
-    for (const [target, expectedChange, promptDropped] of [
-      [initialTarget, undefined, false],
-      [nextTarget, initialTarget, true],
-      [nextTarget, initialTarget, false],
-      [nextTarget, undefined, false],
+    for (const [binding, expectedNotice, promptDropped, manualContinuation] of [
+      [{ project: initialTarget, originFingerprint: "old-origin" }, undefined, false],
+      [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", true],
+      [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", false],
+      [{ project: nextTarget, originFingerprint: "old-origin" }, undefined, false],
+      [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
+      [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
+      [undefined, "Remote binding removed", true],
+      [undefined, "Remote binding removed", false, true],
+      [undefined, undefined, false],
+      [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
     ] as const) {
       const harness = makeLocalCommandHarness({
-        text: "Read the project file",
+        text: manualContinuation ? "" : "Read the project file",
+        ...(manualContinuation ? { manualContinuation } : {}),
         sideChat: { contextRun: "delivered" },
       });
       const projection = harness.projection();
@@ -2829,21 +2862,27 @@ effectIt.effect("announces a new remote target only on its first delivered turn"
       harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
       yield* harness.start.pipe(
         Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => target }),
+          Layer.mock(RemoteWorkspace.RemoteWorkspace)({ targetForProject: () => binding }),
         ),
       );
       const sent = harness.startTurn.mock.calls[0]?.[0];
-      expect(sent?.message.text).toBe("Read the project file");
-      expect(sent?.runtimePolicy.workspaceInstructions).toContain(target);
-      if (expectedChange === undefined) {
-        expect(sent?.runtimePolicy.workspaceInstructions).not.toContain("Remote target changed");
-      } else {
-        expect(sent?.runtimePolicy.workspaceInstructions).toContain(
-          `Remote target changed from "${expectedChange}" to "${target}"`,
+      expect(sent?.message.text).toBe(
+        manualContinuation ? "Continue where you left off." : "Read the project file",
+      );
+      const instructions = sent?.runtimePolicy.workspaceInstructions ?? "";
+      if (binding !== undefined) expect(instructions).toContain(binding.project);
+      if (expectedNotice === undefined) {
+        expect(instructions).not.toMatch(
+          /Remote target changed|WebCodex server|Remote binding removed/,
         );
+      } else {
+        expect(instructions).toContain(expectedNotice);
       }
       const started = harness.startRootRun.mock.calls[0]![0];
-      expect(started.attempt.remoteWorkspaceTarget).toBe(target);
+      expect(started.attempt.remoteWorkspaceTarget).toBe(binding?.project);
+      expect(started.attempt.remoteWorkspaceOriginFingerprint).toBe(
+        binding?.originFingerprint ?? (expectedNotice === undefined ? undefined : null),
+      );
       const ordinal = delivered.length + 1;
       const runId = RunId.make(`remote-run-${ordinal}`);
       const attemptId = RunAttemptId.make(`remote-attempt-${ordinal}`);

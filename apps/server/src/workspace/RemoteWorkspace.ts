@@ -1,6 +1,7 @@
 import type { ProjectId, ProviderInstanceId, RuntimeMode, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -95,7 +96,9 @@ export const instructions = (target: string) =>
 export class RemoteWorkspace extends Context.Service<
   RemoteWorkspace,
   {
-    readonly targetForProject: (projectId: ProjectId) => string | undefined;
+    readonly targetForProject: (
+      projectId: ProjectId,
+    ) => { readonly project: string; readonly originFingerprint: string } | undefined;
     readonly isThreadBound: (threadId: ThreadId) => Effect.Effect<boolean>;
     readonly call: (
       threadId: ThreadId,
@@ -201,17 +204,23 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const client = yield* HttpClient.HttpClient;
+  const digest = yield* Digest.Digest;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const secrets = yield* ServerSecretStore;
-  const { stateDir } = yield* ServerConfig;
+  const { stateDir, secretsDir } = yield* ServerConfig;
   const platform = yield* HostProcess.Platform;
-  const file = path.join(stateDir, remoteWorkspaceBindingFile);
-  const config = yield* Effect.gen(function* () {
+  const requirePrivateFile = Effect.fn("RemoteWorkspace.requirePrivateFile")(function* (
+    file: string,
+  ) {
     const stat = yield* fs.lstat(file);
     if (stat.type !== "File" || ((stat.mode & 0o077) !== 0 && platform !== "win32")) {
       return yield* Effect.fail("permissions");
     }
-    const config = yield* decodeConfig(yield* fs.readFileString(file));
+  });
+  const bindingFile = path.join(stateDir, remoteWorkspaceBindingFile);
+  const config = yield* Effect.gen(function* () {
+    yield* requirePrivateFile(bindingFile);
+    const config = yield* decodeConfig(yield* fs.readFileString(bindingFile));
     const url = URL.parse(config.url);
     if (url === null) return yield* Effect.fail("url");
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
@@ -225,12 +234,17 @@ const make = Effect.gen(function* () {
     ) {
       return yield* Effect.fail("url");
     }
+    yield* requirePrivateFile(path.join(secretsDir, `${tokenSecretName}.bin`));
     const secret = yield* secrets.get(tokenSecretName);
     const token = Option.isSome(secret) ? new TextDecoder().decode(secret.value).trim() : "";
     if (!tokenPattern.test(token)) return yield* Effect.fail("token");
     return {
       endpoint: new URL("/api/tools/call", url).href,
       origin: url.origin,
+      originFingerprint: yield* digest.digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(url.origin),
+      ),
       token,
       projects: new Map(Object.entries(config.projects)),
       signer: yield* PayloadSigner.fromSecret(
@@ -239,7 +253,9 @@ const make = Effect.gen(function* () {
     };
   }).pipe(
     Effect.catch((error) =>
-      PlatformError.isPlatformError(error) && error.reason._tag === "NotFound"
+      PlatformError.isPlatformError(error) &&
+      error.reason._tag === "NotFound" &&
+      error.reason.pathOrDescriptor === bindingFile
         ? Effect.undefined
         : Effect.logWarning(
             "Remote workspace configuration is unusable. Check the binding file and WebCodex PAT in the server state directory.",
@@ -430,7 +446,13 @@ const make = Effect.gen(function* () {
   });
 
   return RemoteWorkspace.of({
-    targetForProject: (projectId) => config?.projects.get(projectId),
+    targetForProject: (projectId) => {
+      if (config === undefined) return undefined;
+      const project = config.projects.get(projectId);
+      return project === undefined
+        ? undefined
+        : { project, originFingerprint: config.originFingerprint };
+    },
     isThreadBound: Effect.fn("RemoteWorkspace.isThreadBound")(function* (threadId) {
       if (!config?.projects.size) return false;
       const thread = yield* projections.findThread(threadId).pipe(Effect.orElseSucceed(() => null));

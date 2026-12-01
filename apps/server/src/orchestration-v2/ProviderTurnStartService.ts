@@ -1,3 +1,4 @@
+import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -342,28 +343,33 @@ const RESUME_PROMPT = "Continue where you left off.";
 
 function lastDeliveredRemoteTarget(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
-): string | undefined {
-  const attempts = new Map(projection.attempts.map((attempt) => [attempt.id, attempt]));
+): OrchestrationV2RunAttempt | undefined {
+  const attempts = new Map(
+    projection.attempts
+      .filter(
+        (attempt) =>
+          attempt.remoteWorkspaceTarget !== undefined ||
+          attempt.remoteWorkspaceOriginFingerprint !== undefined,
+      )
+      .map((attempt) => [attempt.id, attempt]),
+  );
+  if (attempts.size === 0) return undefined;
   const runOrdinals = new Map(projection.runs.map((run) => [run.id, run.ordinal]));
-  let latest: { target: string; runOrdinal: number; attemptOrdinal: number } | undefined;
+  let latest: { attempt: OrchestrationV2RunAttempt; runOrdinal: number } | undefined;
   for (const turn of projection.providerTurns) {
     if (turn.runAttemptId === null || !isDeliveredProviderTurn(turn)) continue;
     const attempt = attempts.get(turn.runAttemptId);
-    if (attempt?.remoteWorkspaceTarget === undefined) continue;
+    if (attempt === undefined) continue;
     const runOrdinal = runOrdinals.get(attempt.runId) ?? 0;
     if (
       latest === undefined ||
       runOrdinal > latest.runOrdinal ||
-      (runOrdinal === latest.runOrdinal && attempt.attemptOrdinal > latest.attemptOrdinal)
+      (runOrdinal === latest.runOrdinal && attempt.attemptOrdinal > latest.attempt.attemptOrdinal)
     ) {
-      latest = {
-        target: attempt.remoteWorkspaceTarget,
-        runOrdinal,
-        attemptOrdinal: attempt.attemptOrdinal,
-      };
+      latest = { attempt, runOrdinal };
     }
   }
-  return latest?.target;
+  return latest?.attempt;
 }
 
 const START_GAVE_UP_MESSAGE =
@@ -1084,7 +1090,7 @@ export const layer: Layer.Layer<
           ? resolvedPolicy.success
           : {
               ...resolvedPolicy.success,
-              workspaceInstructions: RemoteWorkspace.instructions(remoteTarget),
+              workspaceInstructions: RemoteWorkspace.instructions(remoteTarget.project),
             };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
@@ -2186,13 +2192,25 @@ export const layer: Layer.Layer<
         sideChatHandoff !== undefined ||
         restartNote !== "" ||
         noteContinuation;
-      // Pending context turns the resume into a prompted turn, which needs no native resume.
-      if (
-        manualResume &&
-        unsentResumeMessage === undefined &&
-        session.resumeTurn === undefined &&
-        !carriesPendingContext
-      ) {
+      const previousRemoteTarget = slashCommand ? undefined : lastDeliveredRemoteTarget(projection);
+      const previousProject = previousRemoteTarget?.remoteWorkspaceTarget;
+      const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
+      let remoteTargetChange: string | undefined;
+      if (previousProject !== undefined) {
+        if (remoteTarget === undefined) {
+          remoteTargetChange = `Remote binding removed for "${previousProject}". Stop using the old WebCodex target. This thread now uses its local workspace.`;
+        } else if (previousProject !== remoteTarget.project) {
+          remoteTargetChange = `Remote target changed from "${previousProject}" to "${remoteTarget.project}".`;
+        } else if (previousOriginFingerprint === undefined) {
+          remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
+        } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
+          remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
+        }
+      }
+      // An unprompted native resume cannot deliver a binding change.
+      const resume =
+        manualResume && unsentResumeMessage === undefined && remoteTargetChange === undefined;
+      if (resume && session.resumeTurn === undefined && !carriesPendingContext) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
           title: "Native resume is unavailable",
@@ -2228,20 +2246,24 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: run.startedAt ?? now,
       };
-      const resume = manualResume && unsentResumeMessage === undefined;
+      const turnRuntimePolicy =
+        remoteTargetChange === undefined
+          ? resolvedRuntimePolicy
+          : {
+              ...resolvedRuntimePolicy,
+              workspaceInstructions: [
+                remoteTargetChange,
+                buildWorkspaceInstructions(resolvedRuntimePolicy),
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+            };
       // Native commands and unprompted resumes can start a provider turn without delivering context.
       const promptedRemoteTarget = slashCommand || resume ? undefined : remoteTarget;
-      const previousRemoteTarget =
-        promptedRemoteTarget === undefined ? undefined : lastDeliveredRemoteTarget(projection);
-      const turnRuntimePolicy =
-        previousRemoteTarget !== undefined &&
-        promptedRemoteTarget !== undefined &&
-        previousRemoteTarget !== promptedRemoteTarget
-          ? {
-              ...resolvedRuntimePolicy,
-              workspaceInstructions: `${resolvedRuntimePolicy.workspaceInstructions}\n\nRemote target changed from "${previousRemoteTarget}" to "${promptedRemoteTarget}".`,
-            }
-          : resolvedRuntimePolicy;
+      const turnUserText =
+        manualResume && remoteTargetChange !== undefined && userText === ""
+          ? RESUME_PROMPT
+          : userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2250,12 +2272,17 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: now,
         startedModes: {
-          runtimeMode: projection.thread.runtimeMode,
-          interactionMode: projection.thread.interactionMode,
+          runtimeMode: turnRuntimePolicy.runtimeMode,
+          interactionMode: turnRuntimePolicy.interactionMode,
         },
-        ...(promptedRemoteTarget === undefined
-          ? {}
-          : { remoteWorkspaceTarget: promptedRemoteTarget }),
+        ...(promptedRemoteTarget !== undefined
+          ? {
+              remoteWorkspaceTarget: promptedRemoteTarget.project,
+              remoteWorkspaceOriginFingerprint: promptedRemoteTarget.originFingerprint,
+            }
+          : remoteTargetChange === undefined
+            ? {}
+            : { remoteWorkspaceOriginFingerprint: null }),
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,
@@ -2450,8 +2477,8 @@ export const layer: Layer.Layer<
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
-            turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+            turnInput.resume && prompted && turnUserText === "" ? RESUME_PROMPT : turnUserText;
+          const text = slashCommand ? turnUserText : withInlineContext(context, requestText);
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2470,9 +2497,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
+                  ...(text === turnUserText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: text.length - turnUserText.length }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -2585,7 +2612,7 @@ export const layer: Layer.Layer<
         loadUnsettledWork: runControls.loadUnsettledWork,
         message: {
           messageId: message.id,
-          text: userText,
+          text: turnUserText,
           attachments: providerMessage.attachments,
           createdBy: message.createdBy,
           creationSource: message.creationSource,

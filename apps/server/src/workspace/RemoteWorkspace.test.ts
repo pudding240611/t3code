@@ -36,7 +36,7 @@ const withWorkspace = <E>(
   symlink = false,
 ) =>
   Effect.gen(function* () {
-    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const { stateDir, secretsDir } = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const bindingFile = path.join(stateDir, "remote-workspace.json");
@@ -50,6 +50,10 @@ const withWorkspace = <E>(
       { mode: 0o600 },
     );
     if (symlink) yield* fs.symlink(configFile, bindingFile);
+    yield* fs.makeDirectory(secretsDir, { recursive: true });
+    yield* fs.writeFileString(path.join(secretsDir, "remote-workspace-pat.bin"), "fixture-value", {
+      mode: 0o600,
+    });
     const thread = (id: ThreadId) =>
       ({
         projectId: ProjectId.make(id),
