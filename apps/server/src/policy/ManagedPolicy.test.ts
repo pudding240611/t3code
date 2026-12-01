@@ -478,7 +478,15 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         };
         const policy = yield* loadFrom(JSON.stringify({ ...base, limits: { updates } }));
         const { feedUrl: _feedUrl, ...clientUpdates } = updates;
-        assert.deepEqual(policy.summary?.limits, { updates: clientUpdates });
+        assert.deepEqual(policy.summary?.limits, {
+          updates: { ...clientUpdates, hasCustomFeed: true },
+        });
+        const publicFeed = yield* loadFrom(
+          JSON.stringify({ ...base, limits: { updates: clientUpdates } }),
+        );
+        assert.deepEqual(publicFeed.summary?.limits, {
+          updates: { ...clientUpdates, hasCustomFeed: false },
+        });
         for (const invalid of [
           { mode: "auto", feedUrl: "http://updates.example/t3" },
           { mode: "manual" },

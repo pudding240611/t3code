@@ -108,10 +108,11 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
       // regression: #32897
       ["stable", "1.2.3-fork.6", 1, "1.2.2"],
       ["stable", "1.2.3", 0, "1.2.3-fork.10"],
+      ["stable", "0.1.14-fork.9", 0, "0.1.15-preview.1"],
       ["preview", "1.2.4-preview.20261019.50", 0, "1.2.4-preview.20261019.9"],
     ])(
       "finds %s %s behind nightlies and %i HTTP 504s",
-      async (channel, version, failures, older) => {
+      async (channel, version, failures, otherVersion) => {
         const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-index-"));
         const target = NodePath.join(root, "home/runtime/versions", version);
         const server = NodeHttp.createServer((request, response) => {
@@ -121,7 +122,10 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
             url.pathname === "/repos/pudding240611/t3code/releases"
               ? {
                   "1": nightlies,
-                  "2": [{ tag_name: `v${older}` }, { tag_name: `v${version}`, prerelease: true }],
+                  "2": [
+                    { tag_name: `v${otherVersion}` },
+                    { tag_name: `v${version}`, prerelease: true },
+                  ],
                 }[url.searchParams.get("page") ?? ""]
               : undefined;
           if (body === undefined) response.statusCode = 404;

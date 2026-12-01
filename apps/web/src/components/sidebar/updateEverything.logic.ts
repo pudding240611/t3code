@@ -79,10 +79,11 @@ export interface SkippedMachine {
 const UPDATE_ON_THAT_MACHINE = msg("update T3 Code on that machine");
 
 export function usesPublicForkReleases(config: UpdateEverythingMachine["serverConfig"]): boolean {
+  const updates = config?.managedPolicy?.limits?.updates;
   return (
     config?.environment.capabilities.serverSelfUpdate === "boot-service" &&
     parseSemver(config.environment.serverVersion)?.prerelease[0] === "fork" &&
-    config.managedPolicy?.limits?.updates === undefined
+    (updates === undefined || (updates.mode !== "off" && updates.hasCustomFeed === false))
   );
 }
 

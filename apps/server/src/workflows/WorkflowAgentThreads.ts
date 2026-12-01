@@ -3,7 +3,11 @@ import {
   CommandId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderInstanceId,
@@ -22,9 +26,14 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
-import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import {
+  ProjectionStoreThreadNotFoundError,
+  type ProjectionRecordFilter,
+} from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -45,6 +54,7 @@ import { withoutRoutineSpans } from "@t3tools/shared/observability";
 
 // A turn can run for hours. Each look is bounded so a wait that lost its event is asked again.
 const WAIT_SLICE = Duration.minutes(10);
+const isMissingThread = Schema.is(ProjectionStoreThreadNotFoundError);
 
 const failed = (reason: string) => (cause: unknown) =>
   new WorkflowAgentError({
@@ -77,8 +87,36 @@ export const readFailedTurn = Effect.fn("WorkflowAgentThreads.readFailedTurn")(f
   return { ending: "failed" as const, detail: run.status, reply: "" };
 });
 
+export const isLocalWriterSettled = Effect.fn("WorkflowAgentThreads.isLocalWriterSettled")(
+  function* <E>(
+    turnId: string,
+    records: {
+      readonly thread: Pick<OrchestrationV2AppThread, "deletedAt">;
+      readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status">>;
+      readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "status">>;
+      readonly providerTurns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "status">>;
+      readonly providerSessions: ReadonlyArray<Pick<OrchestrationV2ProviderSession, "status">>;
+    } | null,
+    hasPendingSessionDetach: Effect.Effect<boolean, E>,
+  ) {
+    if (records?.runs.some(({ status }) => !ThreadManagement.isTerminalRunStatus(status)))
+      return false;
+    if (records !== null && records.thread.deletedAt === null) {
+      return (
+        records.runs.some((run) => run.id === turnId) &&
+        records.attempts.every(({ status }) => status !== "running") &&
+        records.providerTurns.every(({ status }) => status !== "pending" && status !== "running")
+      );
+    }
+    if (records?.providerSessions.some(({ status }) => status !== "stopped")) return false;
+    // Deletion removes the session binding before its outbox effect detaches the runtime.
+    return !(yield* hasPendingSessionDetach);
+  },
+);
+
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const projects = yield* ProjectService.ProjectService;
   const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
@@ -185,15 +223,21 @@ const make = Effect.gen(function* () {
           reason: "Cannot confirm a linked workspace writer settled.",
         });
       }
+      const threadId = ThreadId.make(turn.threadId);
       const records = yield* threads
-        .getThreadRecords(ThreadId.make(turn.threadId), ["runs", "attempts", "providerTurns"])
-        .pipe(Effect.mapError(failed("Could not confirm the writer settled")));
-      return (
-        records.runs.some((run) => run.id === turn.turnId) &&
-        records.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)) &&
-        records.attempts.every(({ status }) => status !== "running") &&
-        records.providerTurns.every(({ status }) => status !== "pending" && status !== "running")
-      );
+        .getThreadRecords(threadId, ["runs", "attempts", "providerTurns", "providerSessions"])
+        .pipe(
+          Effect.catchIf(
+            (error) => error._tag === "OrchestratorProjectionError" && isMissingThread(error.cause),
+            () => Effect.succeed(null),
+          ),
+          Effect.mapError(failed("Could not confirm the writer settled")),
+        );
+      return yield* isLocalWriterSettled(
+        turn.turnId,
+        records,
+        outbox.hasPendingSessionDetach(threadId),
+      ).pipe(Effect.mapError(failed("Could not confirm the writer settled")));
     }),
     isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(function* (project) {
       return yield* isBound(yield* projectIdOf(project));

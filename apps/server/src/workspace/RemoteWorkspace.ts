@@ -36,19 +36,21 @@ import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 
-const Config = Schema.fromJsonString(
-  Schema.Struct({
-    url: Schema.String,
-    projects: Schema.Record(ProjectId, RemoteWorkspaceTarget),
-  }),
-);
+const Config = Schema.Struct({
+  url: Schema.String,
+  projects: Schema.Record(ProjectId, RemoteWorkspaceTarget),
+});
 const ToolResult = Schema.Struct({
   success: Schema.Boolean,
   output: Schema.Json,
   error: Schema.optionalKey(Schema.String),
 });
-const decodeConfig = Schema.decodeEffect(Config);
-const encodeConfig = Schema.encodeEffect(Config);
+const decodeConfig = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Config.mapFields((fields) => ({ ...fields, url: Schema.optionalKey(Schema.Unknown) })),
+  ),
+);
+const encodeConfig = Schema.encodeEffect(Schema.fromJsonString(Config));
 const decodeToolResult = Schema.decodeUnknownEffect(ToolResult);
 const decodeResponseBody = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const BoundPat = Schema.fromJsonString(
@@ -248,7 +250,7 @@ const translateOutput = (
   if (object === undefined) return value;
   return Object.fromEntries(
     Object.entries(object).flatMap(([key, child]) => {
-      if (privateOutputFields.has(key)) return [];
+      if (privateOutputFields.has(key) || key.includes(token)) return [];
       if (key === "items" && Array.isArray(child)) {
         return [
           [
@@ -326,7 +328,7 @@ const translateOutput = (
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const client = yield* HttpClient.HttpClient;
+  const client = HttpClient.withScope(yield* HttpClient.HttpClient);
   const digest = yield* Digest.Digest;
   const mac = yield* Mac.Mac;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -394,9 +396,7 @@ const make = Effect.gen(function* () {
     const contents = yield* readPrivateFile(bindingFile, bindingError, stamp);
     if (contents === undefined) return undefined;
     const config = yield* decodeConfig(contents).pipe(Effect.mapError(() => bindingError));
-    const origin = parseOrigin(config.url);
-    if (origin === undefined)
-      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_endpoint" });
+    const origin = typeof config.url === "string" ? parseOrigin(config.url) : undefined;
     return { origin, projects: config.projects };
   });
   const loadPat = Effect.fn("RemoteWorkspace.loadPat")(function* (stamp: string | undefined) {
@@ -447,7 +447,7 @@ const make = Effect.gen(function* () {
     const saved = binding._tag === "Success" ? binding.success : undefined;
     const secret = pat._tag === "Success" ? pat.success : undefined;
     let configIssue =
-      binding._tag === "Failure"
+      binding._tag === "Failure" || (saved !== undefined && saved.origin === undefined)
         ? "The WebCodex binding file is invalid or cannot be read safely."
         : pat._tag === "Failure"
           ? "The WebCodex personal access token file is invalid or cannot be read safely."
@@ -455,7 +455,7 @@ const make = Effect.gen(function* () {
     let active;
     if (stamp === undefined) {
       configIssue ??= "The WebCodex configuration changed or could not be verified while reading.";
-    } else if (saved !== undefined && secret !== undefined) {
+    } else if (saved?.origin !== undefined && secret !== undefined) {
       if (secret.origin !== undefined && secret.origin !== saved.origin) {
         configIssue = "The WebCodex personal access token was saved for a different origin.";
       } else {
@@ -606,6 +606,7 @@ const make = Effect.gen(function* () {
   const setProjectBinding = Effect.fn("RemoteWorkspace.setProjectBinding")(function* ({
     projectId,
     target,
+    expectedOrigin,
   }: RemoteWorkspaceSetProjectBindingInput) {
     if (target !== null && !isTarget(target)) {
       return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
@@ -613,15 +614,21 @@ const make = Effect.gen(function* () {
     yield* requireRegularFile(bindingFile, bindingError);
     const { binding, status, stamp } = yield* refresh();
     if (stamp === undefined) return yield* bindingError;
+    if (expectedOrigin !== undefined && expectedOrigin !== status.endpoint) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "origin_conflict" });
+    }
     if (binding._tag === "Failure") return yield* binding.failure;
     if (binding.success === undefined) {
       if (target === null) return;
       return yield* new RemoteWorkspaceRpcError({ reason: "endpoint_required" });
     }
+    const { origin } = binding.success;
+    if (origin === undefined)
+      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_endpoint" });
     const projects: Record<ProjectId, string> = { ...status.bindings };
     const updated = target === null ? projects : { ...projects, [projectId]: target };
     if (target === null) delete projects[projectId];
-    yield* writeBinding(binding.success.origin, updated);
+    yield* writeBinding(origin, updated);
   }, mutate);
 
   type ActiveConfig = NonNullable<typeof state.active>;

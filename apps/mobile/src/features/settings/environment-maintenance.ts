@@ -12,7 +12,7 @@ import {
   fetchCliReleaseVersion,
   newestCliReleaseVersion,
 } from "@t3tools/shared/cliRelease";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
 import { m } from "../../i18n/messages";
@@ -68,8 +68,10 @@ export async function findEnvironmentUpdate(currentVersion: string, signal: Abor
   try {
     if (channel === "stable") {
       const latest = await findLatestStableRelease(signal);
-      if (latest !== undefined && compareSemverVersions(latest, currentVersion) >= 0) {
-        version = latest;
+      if (latest !== undefined) {
+        const comparison = compareSemverVersions(latest, currentVersion);
+        const fork = parseSemver(currentVersion)?.prerelease[0] === "fork";
+        if (comparison > 0 || (comparison === 0 && !fork)) version = latest;
       }
     } else {
       const response = await fetch(`${CLI_RELEASES_PAGE_URL}.atom`, {

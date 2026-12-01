@@ -116,14 +116,17 @@ export function RemoteWorkspaceSection(props: {
           ) : null}
           {props.projects.map((project) => (
             <RemoteWorkspaceProject
-              key={project.id}
+              key={JSON.stringify([project.id, state.endpoint])}
               project={project}
               status={state}
               canEdit={canBind}
               busy={writing}
               onBind={(target) =>
                 runWrite(() =>
-                  setBinding({ environmentId, input: { projectId: project.id, target } }),
+                  setBinding({
+                    environmentId,
+                    input: { projectId: project.id, target, expectedOrigin: state.endpoint },
+                  }),
                 )
               }
             />

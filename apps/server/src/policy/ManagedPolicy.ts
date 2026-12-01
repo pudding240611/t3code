@@ -166,6 +166,7 @@ function summarizeLimits(
           updates: {
             mode: updates.mode,
             ...(updates.allowNightly === undefined ? {} : { allowNightly: updates.allowNightly }),
+            hasCustomFeed: updates.feedUrl !== undefined,
           },
         }),
   };

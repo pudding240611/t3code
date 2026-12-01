@@ -90,6 +90,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const turns: Array<AgentTurnInput> = [];
   const asked = new Map<string, AgentTurnInput>();
   const agents = WorkflowAgents.of({
+    isSettled: Effect.fn("gradeWorkflow.agents.isSettled")(() => Effect.succeed(true)),
     isWebCodexBound: Effect.fn("gradeWorkflow.agents.isWebCodexBound")(function* () {
       return yield* Effect.succeed(false);
     }),

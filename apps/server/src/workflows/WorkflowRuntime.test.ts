@@ -475,6 +475,7 @@ it.effect(
       const ended = yield* Deferred.make<AgentResult>();
       const started = yield* Deferred.make<void>();
       const { fileSystem, at, runtime } = yield* setup(undefined, undefined, {
+        isSettled: () => Effect.succeed(true),
         isWebCodexBound: () => Effect.succeed(false),
         start: (input) =>
           Effect.as(Deferred.succeed(started, undefined), {

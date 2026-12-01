@@ -325,6 +325,7 @@ const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       ThreadIssueService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
+      EffectOutbox.layer,
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),
   // Layers memoize by reference, so these are the links Settings and agents use.

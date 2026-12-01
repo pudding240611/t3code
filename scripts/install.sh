@@ -249,9 +249,11 @@ select_release() {
       releases++
       if (draft || tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/) return
       version = substr(tag, 2)
-      track = "stable"
+      track = ""
       prerelease = version
-      if (sub(/^[^-]+-/, "", prerelease)) {
+      if (version ~ /^[0-9]+\.[0-9]+\.[0-9]+(-fork\.[0-9]+)?$/) {
+        track = "stable"
+      } else if (sub(/^[^-]+-/, "", prerelease)) {
         count = split(prerelease, parts, /\./)
         if (count == 3 && parts[1] ~ /^(nightly|preview)$/ &&
             parts[2] ~ /^[0-9]+$/ && length(parts[2]) == 8 && parts[3] ~ /^[0-9]+$/) track = parts[1]

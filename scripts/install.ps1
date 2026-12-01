@@ -181,7 +181,11 @@ if (-not $version) {
     foreach ($release in $releases) {
       if ($release.draft -or $release.tag_name -cnotmatch '\Av([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\z') { continue }
       $candidate = $Matches[1]
-      $track = if ($candidate -cmatch '\A[^-]+-(nightly|preview)\.[0-9]{8}\.[0-9]+\z') { $Matches[1] } else { "stable" }
+      $track = if ($candidate -cmatch '\A[^-]+-(nightly|preview)\.[0-9]{8}\.[0-9]+\z') {
+        $Matches[1]
+      } elseif ($candidate -cmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-fork\.[0-9]+)?\z') {
+        "stable"
+      }
       if ($track -ne $channel) { continue }
       if ($release.assets -is [array]) {
         $assetNames = $release.assets.name

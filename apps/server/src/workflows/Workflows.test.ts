@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   UsageLimitSourceId,
   type ServerProvider,
   type UsageLimitSourceSnapshot,
@@ -49,6 +50,7 @@ import {
   workflow,
 } from "./workflow.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
+import { isLocalWriterSettled } from "./WorkflowAgentThreads.ts";
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1436,6 +1438,54 @@ it.effect("personal development refuses a WebCodex binding before using the loca
       definitions,
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("releases a deleted workspace writer once its runs and session detach settle", () =>
+  Effect.gen(function* () {
+    const turnId = RunId.make("writer");
+    const deleted = {
+      thread: { deletedAt: yield* DateTime.now },
+      runs: [],
+      attempts: [],
+      providerTurns: [],
+      providerSessions: [],
+    };
+    const noDetach = Effect.succeed(false);
+    assert.isTrue(yield* isLocalWriterSettled(turnId, deleted, noDetach));
+    assert.isTrue(yield* isLocalWriterSettled(turnId, null, noDetach));
+    assert.isFalse(yield* isLocalWriterSettled(turnId, deleted, Effect.succeed(true)));
+    assert.isFalse(yield* isLocalWriterSettled(turnId, null, Effect.succeed(true)));
+    assert.isFalse(
+      yield* isLocalWriterSettled(
+        turnId,
+        {
+          ...deleted,
+          runs: [{ id: turnId, status: "running" }],
+        },
+        noDetach,
+      ),
+    );
+    assert.isFalse(
+      yield* isLocalWriterSettled(
+        turnId,
+        {
+          ...deleted,
+          providerSessions: [{ status: "ready" }],
+        },
+        noDetach,
+      ),
+    );
+    assert.isFalse(
+      yield* isLocalWriterSettled(
+        turnId,
+        {
+          ...deleted,
+          thread: { deletedAt: null },
+        },
+        noDetach,
+      ),
+    );
+  }),
 );
 
 it.effect("personal development hands off quota-limited work and rechecks after a revision", () =>

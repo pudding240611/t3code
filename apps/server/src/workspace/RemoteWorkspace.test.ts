@@ -181,10 +181,19 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
         assert.equal((yield* fs.lstat(patFile)).mode & 0o777, 0o600);
       }
       const target = "agent:runner:replacement";
+      const staleBinding = yield* Effect.flip(
+        workspace.setProjectBinding({ projectId, target, expectedOrigin: originalOrigin }),
+      );
+      assert.equal(staleBinding.reason, "origin_conflict");
+      assert.equal((yield* workspace.getStatus()).bindings[projectId], "agent:runner:first");
       yield* Effect.all(
         [
-          workspace.setProjectBinding({ projectId, target }),
-          workspace.setProjectBinding({ projectId: ProjectId.make(second), target: null }),
+          workspace.setProjectBinding({ projectId, target, expectedOrigin: endpoint }),
+          workspace.setProjectBinding({
+            projectId: ProjectId.make(second),
+            target: null,
+            expectedOrigin: endpoint,
+          }),
         ],
         { concurrency: "unbounded" },
       );
@@ -230,6 +239,40 @@ it.effect("persists configuration, rotates and clears the PAT, and switches targ
       return Response.json({ success: true, output: {} });
     },
   ),
+);
+
+it.effect.each(["https://webcodex.invalid/path", null, undefined])(
+  "preserves project bindings while repairing a malformed origin (%s)",
+  (url) =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const bindings = (yield* workspace.getStatus()).bindings;
+        yield* fs.writeFileString(
+          path.join(stateDir, "remote-workspace.json"),
+          JSON.stringify({ url, projects: bindings }),
+        );
+        const invalid = yield* workspace.getStatus();
+        assert.isFalse(invalid.configured);
+        assert.isNull(invalid.endpoint);
+        assert.isNotNull(invalid.configIssue);
+        assert.deepEqual(invalid.bindings, bindings);
+        assert.isFalse(yield* workspace.isThreadBound(first));
+        const repaired = yield* workspace.configure({
+          action: "update",
+          endpoint: "https://webcodex.invalid",
+          expectedOrigin: null,
+          pat: Redacted.make("replacement-value"),
+        });
+        assert.isTrue(repaired.configured);
+        assert.deepEqual(repaired.bindings, bindings);
+        assert.isTrue(yield* workspace.isThreadBound(first));
+      }),
+      () => Promise.reject(new Error("Unexpected WebCodex request")),
+    ),
 );
 
 it.effect("rejects unsafe update inputs and PAT links without disclosing their values", () =>
@@ -437,9 +480,10 @@ it.effect("scopes and flattens remote reads and translates the continuation", ()
         project: "agent:runner:second",
         items: [{ path: "notes.txt" }],
       });
+      assert.notInclude(JSON.stringify(result), "fixture-value");
       assert.deepEqual(result.output, {
         items: [{ path: "notes.txt", index: 0, success: true, text: "notes", read_revision: 42 }],
-        "key fixture-value": [{ stdout: "before ⟦redacted⟧ after" }],
+        logs: [{ stdout: "before ⟦redacted⟧ after" }],
         suggested_call: {
           tool: "remote_read_files",
           arguments: { items: [{ path: "notes.txt", start_line: 2, expected_read_revision: 42 }] },
@@ -466,6 +510,7 @@ it.effect("scopes and flattens remote reads and translates the continuation", ()
           job_project: "agent:runner:second",
           candidates: [{ name: "another checkout" }],
           "key fixture-value": [{ stdout: "before fixture-value after" }],
+          logs: [{ "nested fixture-value": true, stdout: "before fixture-value after" }],
           items: [
             {
               path: "notes.txt",
@@ -698,6 +743,32 @@ it.effect("distinguishes malformed replies from safe request rejections", () =>
     })(),
   ),
 );
+
+it.effect("aborts unopened WebCodex error bodies after the request finishes", () => {
+  const signals: AbortSignal[] = [];
+  const statuses = [401, 500];
+  return withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      for (const status of statuses) {
+        const error = yield* Effect.flip(workspace.call(first, "read_files", {}));
+        assert.equal(error.status, status);
+      }
+      assert.deepEqual(
+        signals.map((signal) => signal.aborted),
+        [true, true],
+      );
+    }),
+    async (_url, init) => {
+      const signal = init?.signal;
+      const status = statuses[signals.length];
+      assert.exists(signal);
+      assert.exists(status);
+      signals.push(signal);
+      return new Response("unread", { status });
+    },
+  );
+});
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "refuses a binding symlink even when its target is a private regular file",

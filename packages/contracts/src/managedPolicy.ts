@@ -1,5 +1,4 @@
 import * as Schema from "effect/Schema";
-import * as Struct from "effect/Struct";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceEnvironmentVariableName } from "./providerInstance.ts";
@@ -116,8 +115,14 @@ export const ManagedPolicySummaryLimits = Schema.Struct({
       ),
     }),
   ),
-  /** No `feedUrl`: it can carry a token, and only the desktop app, which reads the file, uses it. */
-  updates: Schema.optionalKey(ManagedUpdatesPolicy.mapFields(Struct.omit(["feedUrl"]))),
+  updates: Schema.optionalKey(
+    Schema.Struct({
+      mode: ManagedUpdatesMode,
+      allowNightly: Schema.optionalKey(Schema.Boolean),
+      /** The feed URL can carry a token. Clients only need to know whether a mirror is configured. */
+      hasCustomFeed: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
 });
 export type ManagedPolicySummaryLimits = typeof ManagedPolicySummaryLimits.Type;
 

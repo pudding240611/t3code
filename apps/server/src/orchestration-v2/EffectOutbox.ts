@@ -235,6 +235,9 @@ export interface EffectOutboxV2Shape {
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly hasPendingSessionDetach: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   /** A message's first steer effect: it records which runs were queued before the message. */
   readonly firstSteer: (
     threadId: ThreadId,
@@ -486,6 +489,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               : new EffectOutboxError({ operation: "list", cause }),
           ),
         ),
+      hasPendingSessionDetach: Effect.fn("EffectOutbox.hasPendingSessionDetach")(
+        function* (threadId) {
+          const rows = yield* sql`
+            SELECT 1 FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${threadId}
+              AND status IN ('pending', 'running')
+              AND effect_type = 'provider-session.detach'
+            LIMIT 1
+          `.pipe(NodeSqliteClient.readOnly);
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "check-session-detach", cause }),
+        ),
+      ),
       firstSteer: (threadId, messageId) =>
         sql<EffectRow>`
           SELECT *

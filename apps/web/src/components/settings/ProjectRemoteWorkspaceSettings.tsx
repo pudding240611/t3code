@@ -116,7 +116,7 @@ function RemoteWorkspaceEnvironmentSettings({
               : null;
             return (
               <WorkspaceBinding
-                key={member.physicalProjectKey}
+                key={JSON.stringify([member.physicalProjectKey, status.endpoint])}
                 member={member}
                 target={target}
                 configured={status.configured}
@@ -182,7 +182,10 @@ function WorkspaceBinding({
     if (!canRun) return;
     setBusy(true);
     setFailure(null);
-    const result = await bind({ environmentId, input: { projectId, target: next } });
+    const result = await bind({
+      environmentId,
+      input: { projectId, target: next, expectedOrigin: endpoint },
+    });
     setBusy(false);
     if (result._tag === "Success") {
       setDraft(null);

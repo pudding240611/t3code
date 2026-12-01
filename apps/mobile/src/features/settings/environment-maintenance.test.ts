@@ -98,11 +98,13 @@ describe("environment release checks", () => {
     expect(fetchRelease).toHaveBeenCalledExactlyOnceWith(latestUrl, { signal });
   });
 
-  it.each(["desktop-only", "v1.2.5-nightly.20261126.1", "v1.2.2"])(
+  it.each(["desktop-only", "v1.2.5-nightly.20261126.1", "v1.2.2", "v1.2.3-fork.5"])(
     "falls back to the API when the latest tag is %s",
     async (tag) => {
       const fetchRelease = vi.fn(async (url: string) =>
-        url === latestUrl ? latest(tag) : Response.json([{ tag_name: "v1.2.4-fork.1" }]),
+        url === latestUrl
+          ? latest(tag)
+          : Response.json([{ tag_name: "v1.2.4-fork.1", prerelease: true }]),
       );
       vi.stubGlobal("fetch", fetchRelease);
       expect(await findEnvironmentUpdate("1.2.3-fork.5", signal)).toBe("1.2.4-fork.1");

@@ -28,6 +28,7 @@ export type RemoteWorkspaceConfigureInput = typeof RemoteWorkspaceConfigureInput
 export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
   projectId: ProjectId,
   target: Schema.NullOr(RemoteWorkspaceTarget),
+  expectedOrigin: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;
@@ -77,7 +78,7 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
       case "endpoint_required":
         return "Configure the WebCodex endpoint first.";
       case "origin_conflict":
-        return "The WebCodex origin changed. Review the current endpoint and enter the token again.";
+        return "The WebCodex origin changed. Review the current endpoint and try again.";
       case "binding_file":
         return "The WebCodex binding file could not be saved safely.";
       case "pat_file":

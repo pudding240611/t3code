@@ -63,7 +63,20 @@ function withoutDesktopControl(base: UpdateEverythingMachine): UpdateEverythingM
 
 describe("collectServerUpdateTargets", () => {
   it("offers the published fork build to fork services even when the web client matches the server", () => {
-    const managed = machine("managed", "0.1.13-fork.5", "boot-service");
+    const managed = (id: string, updates: { mode: "auto" | "off"; hasCustomFeed?: boolean }) => {
+      const host = machine(id, "0.1.13-fork.5", "boot-service");
+      return {
+        ...host,
+        serverConfig: {
+          ...host.serverConfig!,
+          managedPolicy: {
+            organization: "Example Corp",
+            lockedSettings: [],
+            limits: { updates },
+          },
+        },
+      };
+    };
     const { targets } = collectServerUpdateTargets(
       [
         machine("fork", "0.1.13-fork.5", "boot-service"),
@@ -71,17 +84,10 @@ describe("collectServerUpdateTargets", () => {
         machine("legacy-fork", "0.1.13-fork.gaa51d34f", "boot-service"),
         machine("desktop", "0.1.13-fork.5", "desktop-managed"),
         machine("upstream", "0.1.13", "boot-service"),
-        {
-          ...managed,
-          serverConfig: {
-            ...managed.serverConfig!,
-            managedPolicy: {
-              organization: "Example Corp",
-              lockedSettings: [],
-              limits: { updates: { mode: "auto" } },
-            },
-          },
-        },
+        managed("managed", { mode: "auto", hasCustomFeed: false }),
+        managed("managed-old", { mode: "auto" }),
+        managed("mirrored", { mode: "auto", hasCustomFeed: true }),
+        managed("updates-off", { mode: "off", hasCustomFeed: false }),
       ],
       "0.1.13-fork.5",
       undefined,
@@ -89,6 +95,7 @@ describe("collectServerUpdateTargets", () => {
     );
     expect(targets.map(({ serverLabel, targetVersion }) => [serverLabel, targetVersion])).toEqual([
       ["fork", "0.1.13-fork.6"],
+      ["managed", "0.1.13-fork.6"],
     ]);
   });
 
