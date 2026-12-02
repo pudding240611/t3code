@@ -72,6 +72,12 @@ export const OptimizationProposalSummary = Schema.Struct({
 });
 export type OptimizationProposalSummary = typeof OptimizationProposalSummary.Type;
 
+const OptimizationProposalOverview = Schema.Struct({
+  ...OptimizationProposalSummary.fields,
+  latestSourceKind: Schema.optionalKey(Schema.NullOr(OptimizationProposalSourceKind)),
+  provenanceCount: Schema.optionalKey(NonNegativeInt),
+});
+
 export const OptimizationProposalDetail = Schema.Struct({
   ...OptimizationProposalSummary.fields,
   body: Schema.String.check(Schema.isMaxLength(6_000)),
@@ -106,7 +112,7 @@ export const OptimizationProposalListInput = Schema.Struct({
 });
 export type OptimizationProposalListInput = typeof OptimizationProposalListInput.Type;
 export const OptimizationProposalListResult = Schema.Struct({
-  proposals: Schema.Array(OptimizationProposalSummary).check(Schema.isMaxLength(100)),
+  proposals: Schema.Array(OptimizationProposalOverview).check(Schema.isMaxLength(100)),
 });
 export type OptimizationProposalListResult = typeof OptimizationProposalListResult.Type;
 

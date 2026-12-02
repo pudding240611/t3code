@@ -74,6 +74,8 @@ it.effect(
       assert.notEqual(observations?.firstObservedAt, observations?.observedAt);
       const { proposals } = yield* collector.list({ projectId, disposition: "accepted", limit: 1 });
       assert.lengthOf(proposals, 1);
+      assert.strictEqual(proposals[0]?.latestSourceKind, "muse-bot");
+      assert.strictEqual(proposals[0]?.provenanceCount, 2);
       assert.notProperty(proposals[0], "body");
       assert.notProperty(proposals[0], "provenance");
     }).pipe(Effect.provide(layerCollector)),

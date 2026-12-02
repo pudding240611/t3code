@@ -38,6 +38,7 @@ import {
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import { OptimizationProposalsSection } from "./components/OptimizationProposalsSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { ProjectRepositoriesSection } from "./ProjectRepositoriesSection";
@@ -92,6 +93,7 @@ export function SettingsProjectOverviewRouteScreen() {
     <SettingsScreen title={gt("Projects")} menus={[environmentMenu]}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         className="flex-1"
         contentContainerClassName="gap-6 px-5 pt-4"
@@ -458,6 +460,23 @@ function ProjectOverviewContent(props: {
           />
         );
       })}
+      {props.members
+        .filter((member) => !member.isScratch)
+        .map((member) => (
+          <OptimizationProposalsSection
+            key={JSON.stringify([member.environmentId, member.id])}
+            member={member}
+            title={
+              props.members.length > 1
+                ? [
+                    props.environments.find((entry) => entry.environmentId === member.environmentId)
+                      ?.label ?? member.environmentId,
+                    member.workspaceRoot,
+                  ].join(" · ")
+                : undefined
+            }
+          />
+        ))}
       <SettingsSection
         title={gt("Danger", { $context: "section heading for destructive actions" })}
       >

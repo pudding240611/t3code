@@ -291,8 +291,15 @@ const make = Effect.gen(function* () {
     yield* checkProject(input.projectId);
     const disposition =
       input.disposition === undefined ? sql`1 = 1` : sql`disposition = ${input.disposition}`;
-    const proposals = yield* sql<OptimizationProposalSummary>`
-      SELECT ${summaryFields} FROM optimization_proposals
+    const proposals = yield* sql<OptimizationProposalListResult["proposals"][number]>`
+      SELECT ${summaryFields},
+        (SELECT source_kind FROM optimization_proposal_provenance AS source
+          WHERE source.project_id = proposal.project_id AND source.proposal_id = proposal.proposal_id
+          ORDER BY observed_at DESC, source_id, external_id LIMIT 1) AS latestSourceKind,
+        (SELECT count(*) FROM optimization_proposal_provenance AS source
+          WHERE source.project_id = proposal.project_id AND source.proposal_id = proposal.proposal_id
+        ) AS provenanceCount
+      FROM optimization_proposals AS proposal
       WHERE project_id = ${input.projectId} AND ${disposition}
       ORDER BY updated_at DESC, proposal_id LIMIT ${input.limit ?? 50}
     `;

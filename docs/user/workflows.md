@@ -71,6 +71,44 @@ t3 workflow start personal-development --input "$(cat development.json)" --key p
 - The workflow writes to the registered directory and leaves the changes there for review. It reserves the workspace against other runs of this workflow until completion or cancellation. Avoid editing the same files from other threads during a run.
 - Follow the run and answer approvals in **Workflows**. With `git-diff-check`, set `requirePlanApproval` to `false` if starting the run already approves implementation. Provider command and file permissions still apply. `implementationMode` defaults to `approval-required` and can be set to `auto` or `auto-accept-edits` where the implementation provider supports it. Review, planning, and audit prefer native Plan mode with `reviewMode` (Supervised by default). Providers without advertised native Plan support receive the read-only brief in their default interaction mode with Supervised permissions.
 
+## Collect and review optimization proposals
+
+Optimization proposals are suggestions for a registered project. Submit one yourself or collect them from a bot. The proposal keeps its sources together so you can review the evidence before starting work.
+
+Open **Optimization proposals** in Project Settings for the checkout that owns the proposal. On web and desktop, you can also open it from the command palette while working in that project. Review the description, evidence, and sources, then accept or dismiss the proposal. Reopen a dismissed proposal to return it to **New**.
+
+Hand off an accepted proposal to a model from any enabled coding agent, or to a workflow on the checkout's environment if you have terminal access. To use `personal-development`, register the workflow as [described above](#run-multi-agent-development-on-one-machine) and choose lead and reviewer models from different provider instances. The workflow starts in review mode. You can open the resulting thread or run from the proposal's handoff history.
+
+### Collect from OpenSWE Muse Bot
+
+Install the [OpenSWE `muse-bot`](https://github.com/OpenSWE/muse-bot) CLI on the environment's server and sign in there. Set these variables for the server process as needed.
+
+- `T3CODE_MUSE_BOT_BINARY` points to the executable if it is outside the server's PATH.
+- `MUSE_COOKIES` points to the CLI's saved cookie file if you use a custom location.
+- `MUSE_VM_ID` selects the Muse VM to collect from.
+- `MUSE_NO_AUTO_LOGIN=1` keeps unattended pulls from opening a login prompt. The collector already sets this for its subprocesses.
+
+Choose which sources to pull in Project Settings, or run this on the server with your registered project ID.
+
+```sh
+t3 proposals pull-muse --project your-project-id --sources ideas,goals,feed --json
+```
+
+If the result sets `authRequired`, sign in to the Muse CLI on the server and retry. To collect hourly, enable Workflows, copy [`collect-proposals.ts`](../../apps/server/examples/workflows/collect-proposals.ts) into the server's workflows directory, and set `defaultProjectId` to your registered project ID.
+
+### Send proposals from other bots
+
+[`yincongcyincong/MuseBot`](https://github.com/yincongcyincong/MuseBot), Feishu, Telegram or Discord bridges, and custom scripts can send a title and description. Supply a stable external ID to deduplicate retries. You can attach evidence when submitting over RPC or MCP.
+
+- For an external RPC client, grant `proposals:submit` and enroll its session for the intended projects. Set `T3CODE_PROPOSAL_SOURCE_PROJECTS` on the server to a JSON map of session IDs to project ID arrays, such as `{"bot-session-id":["your-project-id"]}`. Call `optimizationProposals.submit` with the destination `projectId`.
+- For an [approved MCP client](./outside-agents.md), enroll its session in the same map and call `submit_optimization_proposal` with the destination `projectId`. An agent already running inside a project can submit to that project.
+- For a script running on the server host, use the local CLI.
+
+```sh
+t3 proposals submit --project your-project-id --title "Reuse build outputs" \
+  --body "Cache the build artifacts used by these checks." --external-id bridge-message-123 --json
+```
+
 ## CLI commands
 
 ```sh
