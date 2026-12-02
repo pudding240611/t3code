@@ -9317,6 +9317,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       const reset = DateTime.makeUnsafe(limitItem.failure.resetAt);
+      const autoArm = { ...recoveryOptions, autoResume: true };
+      assert.isTrue(
+        (yield* store.getLimitRecoveryCandidates(autoArm)).some((row) => row.id === threadId),
+      );
+      yield* sql`
+        INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+        VALUES (${threadId}, ${limitThread.projectId}, ${DateTime.formatIso(now)})
+      `;
+      assert.isFalse(
+        (yield* store.getLimitRecoveryCandidates(autoArm)).some((row) => row.id === threadId),
+      );
       const recovery = {
         runId: original.id,
         resetAt: limitItem.failure.resetAt,
@@ -9331,6 +9342,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           (row) => row.id === threadId,
         ),
       );
+      assert.isNull(yield* store.getLimitRecoveryWakeAt(now));
+      assert.isFalse(
+        (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, now: reset })).some(
+          (row) => row.id === threadId,
+        ),
+      );
+      yield* sql`DELETE FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}`;
       assert.strictEqual(yield* store.getLimitRecoveryWakeAt(now), DateTime.toEpochMillis(reset));
       assert.isNull(yield* store.getLimitRecoveryWakeAt(reset));
       const due = (yield* store.getLimitRecoveryCandidates({

@@ -46,6 +46,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -54,6 +55,7 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   DispatchModeLimit,
@@ -5866,6 +5868,96 @@ describe("OrchestratorMcpService thread list", () => {
       assert.deepStrictEqual(shellRequests, [[ThreadId.make("thread:a-snoozed")]]);
     }).pipe(Effect.provide(service)),
   );
+
+  it.effect("omits private threads before filtering titles, counting, and slicing pages", () => {
+    const database = SqlitePersistence.layerMemory;
+    const orchestration = ProviderReplayHarness.layerWithRegistry(
+      { name: "mcp-private-thread-list" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      { databaseLayer: database, runEffectWorker: false },
+    );
+    const settings = ServerSettings.layerTest();
+    const management = ThreadManagementService.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          orchestration,
+          settings,
+          CommandReceiptStore.layer.pipe(Layer.provide(database)),
+        ),
+      ),
+    );
+    const mcpLayer = layerOrchestratorService.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          management,
+          database,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project:mcp-private-list");
+      const older = ThreadId.make("thread:mcp-list-1");
+      const privateId = ThreadId.make("thread:mcp-list-2");
+      const newer = ThreadId.make("thread:mcp-list-3");
+      for (const [threadId, title] of [
+        [older, "Project plan first"],
+        [privateId, "Project plan private"],
+        [newer, "Project plan latest"],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${threadId}`),
+          threadId,
+          projectId,
+          title,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.1-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+      yield* sql`
+        INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+        VALUES (${privateId}, ${projectId}, ${DateTime.formatIso(yield* DateTime.now)})
+      `;
+      yield* Effect.gen(function* () {
+        const newest = yield* mcp.listThreads(client, { allProjects: true, limit: 1 });
+        assert.deepEqual(
+          [newest.threads.map((thread) => thread.threadId), newest.total, newest.nextCursor],
+          [[newer], 2, 1],
+        );
+        const next = yield* mcp.listThreads(client, {
+          allProjects: true,
+          titleContains: "PROJECT PLAN",
+          limit: 1,
+          cursor: newest.nextCursor!,
+        });
+        assert.deepEqual(
+          [next.threads.map((thread) => thread.threadId), next.total, next.nextCursor],
+          [[older], 2, null],
+        );
+        const hidden = yield* mcp.listThreads(client, {
+          allProjects: true,
+          titleContains: "private",
+        });
+        assert.deepEqual([hidden.threads, hidden.total, hidden.nextCursor], [[], 0, null]);
+      }).pipe(Effect.provideService(PrivateThreadAudience, false));
+    }).pipe(Effect.provide(mcpLayer));
+  });
 
   it.effect("points a caller outside any thread at allProjects when it omits projectId", () =>
     Effect.gen(function* () {

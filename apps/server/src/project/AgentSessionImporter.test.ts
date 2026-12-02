@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   type AgentSessionSource,
@@ -32,6 +33,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -196,6 +200,7 @@ const makeImporter = Effect.fn(function* (
     readonly workspaceRoot: string;
     readonly scanner: AgentSessionScanner.AgentSessionScanner["Service"];
   },
+  checkPrivateMemory = false,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
@@ -272,6 +277,21 @@ const makeImporter = Effect.fn(function* (
             ThreadCommandExecutor.ThreadCommandExecutor,
             threadCommands ?? (yield* ThreadCommandExecutor.make),
           ),
+          checkPrivateMemory
+            ? PrivateMemoryThreads.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    CrossProjectMemory.layer,
+                    Layer.mock(SessionStore.SessionStore)({
+                      cookieName: "test",
+                      legacyCookieName: undefined,
+                    }),
+                  ),
+                ),
+                Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+                Layer.provide(NodeCrypto.layer),
+              )
+            : Layer.empty,
         ),
       ),
     ),
@@ -1046,6 +1066,120 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+const importScanner = Effect.fn("test.importScanner")(function* (
+  claudeHome: string,
+  codexHome: string,
+) {
+  const scannerContext = yield* Layer.build(
+    AgentSessionScanner.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ServerConfig.layerTest(claudeHome, { prefix: "t3-import-budget-config-" }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [ProviderInstanceId.make("claudeAgent")]: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                config: { homePath: claudeHome },
+              },
+              [ProviderInstanceId.make("codex")]: {
+                driver: ProviderDriverKind.make("codex"),
+                config: { homePath: codexHome },
+              },
+              // Keeps the default Pi instance off the developer's real ~/.pi.
+              [ProviderInstanceId.make("pi")]: {
+                driver: ProviderDriverKind.make("pi"),
+                enabled: false,
+                config: {},
+              },
+            },
+          }),
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+          Layer.succeed(
+            ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+            yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
+          ),
+        ),
+      ),
+    ),
+  );
+  return Context.get(scannerContext, AgentSessionScanner.AgentSessionScanner);
+});
+
+it.effect("rejects a rewound Codex rollout that inherits a private native ancestor", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const sql = yield* SqlClient.SqlClient;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-private-codex-import-" });
+    const workspace = path.join(root, "repo");
+    const codexHome = path.join(root, "codex");
+    const sessions = path.join(codexHome, "sessions", "2026", "09", "01");
+    yield* fs.makeDirectory(workspace);
+    yield* fs.makeDirectory(sessions, { recursive: true });
+    const nowMs = DateTime.toEpochMillis(now);
+    yield* TestClock.setTime(nowMs);
+    const ancestor = "019a0000-0000-7000-8000-000000000001";
+    const intermediate = "019a0000-0000-7000-8000-000000000002";
+    const descendant = "019a0000-0000-7000-8000-000000000003";
+    const ordinary = "019a0000-0000-7000-8000-000000000004";
+    const history = (
+      id: string,
+      message: string,
+      base?: { thread_id: string; end_byte_offset: number },
+    ) =>
+      [
+        { type: "session_meta", payload: { id, cwd: workspace, history_base: base } },
+        { type: "event_msg", payload: { type: "user_message", message } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Done" }],
+          },
+        },
+      ]
+        .map((record) => JSON.stringify(record) + "\n")
+        .join("");
+    const writeRollout = Effect.fnUntraced(function* (
+      id: string,
+      contents: string,
+      secondsAgo: number,
+    ) {
+      const file = path.join(sessions, `rollout-2026-09-01T09-59-00-${id}.jsonl`);
+      yield* fs.writeFileString(file, contents);
+      yield* fs.utimes(file, nowMs / 1_000 - secondsAgo, nowMs / 1_000 - secondsAgo);
+      return { thread_id: id, end_byte_offset: Buffer.byteLength(contents) };
+    });
+    const first = yield* writeRollout(ancestor, history(ancestor, "Private ancestor title"), 3);
+    const second = yield* writeRollout(
+      intermediate,
+      history(intermediate, "Rewound once", first),
+      2,
+    );
+    yield* writeRollout(descendant, history(descendant, "Rewound twice", second), 1);
+    yield* writeRollout(ordinary, history(ordinary, "Ordinary prompt"), 0);
+    yield* sql`INSERT INTO cross_project_memory_private_native_threads VALUES ('codex', ${ancestor})`;
+    const importer = yield* makeImporter(
+      [],
+      Effect.void,
+      undefined,
+      undefined,
+      undefined,
+      {
+        workspaceRoot: workspace,
+        scanner: yield* importScanner(path.join(root, "claude"), codexHome),
+      },
+      true,
+    );
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 3 });
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const list = yield* projections.listActiveThreads(projectId);
+    expect(list.map((thread) => thread.title)).toEqual(["Ordinary prompt"]);
+    expect(JSON.stringify(importer.published)).not.toContain("Private ancestor title");
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
+);
+
 it.effect("repeated imports reach linked-worktree sessions behind the scan budget", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -1090,41 +1224,9 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
       yield* fs.utimes(file, modifiedAtSeconds, modifiedAtSeconds);
     }
 
-    const scannerContext = yield* Layer.build(
-      AgentSessionScanner.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            ServerConfig.layerTest(claudeHome, { prefix: "t3-import-budget-config-" }),
-            ServerSettings.layerTest({
-              providerInstances: {
-                [ProviderInstanceId.make("claudeAgent")]: {
-                  driver: ProviderDriverKind.make("claudeAgent"),
-                  config: { homePath: claudeHome },
-                },
-                [ProviderInstanceId.make("codex")]: {
-                  driver: ProviderDriverKind.make("codex"),
-                  config: { homePath: codexHome },
-                },
-                // Keeps the default Pi instance off the developer's real ~/.pi.
-                [ProviderInstanceId.make("pi")]: {
-                  driver: ProviderDriverKind.make("pi"),
-                  enabled: false,
-                  config: {},
-                },
-              },
-            }),
-            Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
-            Layer.succeed(
-              ProviderSessionRuntime.ProviderSessionRuntimeRepository,
-              yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
-            ),
-          ),
-        ),
-      ),
-    );
     const importer = yield* makeImporter([], Effect.void, undefined, undefined, undefined, {
       workspaceRoot: repo,
-      scanner: Context.get(scannerContext, AgentSessionScanner.AgentSessionScanner),
+      scanner: yield* importScanner(claudeHome, codexHome),
     });
 
     expect(yield* importer.run).toEqual({ importedCount: 100, skippedCount: 1 });

@@ -1360,6 +1360,74 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
   });
 });
 
+it.effect("cancels a v3 personal-development run and releases its lease after a cold upgrade", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const { boot, agents } = yield* harness();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const project = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-v3-lease-" }),
+    );
+    const example = path.resolve(
+      import.meta.dirname,
+      "../../examples/workflows/personal-development.ts",
+    );
+    const legacy = (yield* loadDefinitions(example)).filter(({ version }) => version === 3);
+    const leaseKey = `personal-development/workspace/${project}`;
+    const runId = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const started = yield* workflows.start(
+          "personal-development",
+          {
+            mode: "develop",
+            project,
+            requirement: "Update the project",
+            lead: { instanceId: "lead", model: "model" },
+            reviewers: [{ instanceId: "reviewer", model: "model" }],
+            verification: "git-diff-check",
+            requirePlanApproval: false,
+          },
+          { idempotencyKey: "v3-writer" },
+        );
+        yield* agents.started(started.runId, "review-1/0");
+        yield* agents.end(started.runId, "review-1/0", { output: { summary: "Project reviewed" } });
+        yield* agents.started(started.runId, "plan/0");
+        yield* agents.end(started.runId, "plan/0", {
+          output: { summary: "Plan", steps: "Edit file", acceptance: "Diff is clean" },
+        });
+        yield* agents.started(started.runId, "implement/0");
+        yield* workflows.waitFor(started.runId, (run) => run.detail === "agent implement");
+        assert.lengthOf(yield* workflows.stored(leaseKey), 1);
+        return started.runId;
+      }),
+      legacy,
+    );
+    const upgraded = yield* loadDefinitions(example);
+    assert.deepEqual(
+      upgraded.map(({ version }) => version),
+      [3, 4, 5],
+    );
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { run } = yield* workflows.get(runId);
+        assert.equal(run.version, 3);
+        assert.isFalse(run.retired);
+        assert.lengthOf(yield* workflows.stored(leaseKey), 1);
+        yield* agents.end(runId, "implement/0", { ending: "stopped" });
+        yield* workflows.cancel(runId);
+        const cancelled = yield* workflows.get(runId);
+        assert.equal(cancelled.run.status, "cancelled");
+        assert.equal(cancelled.steps.find(({ name }) => name === "onEnd")?.status, "completed");
+        assert.deepEqual(yield* workflows.stored(leaseKey), []);
+      }),
+      upgraded,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect("personal development refuses a WebCodex binding before using the local checkout", () =>
   Effect.gen(function* () {
     const { boot, agents } = yield* harness();
@@ -1605,7 +1673,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
     );
     assert.deepStrictEqual(
       definitions.map(({ version }) => version),
-      [4, 5],
+      [3, 4, 5],
     );
     const changed = path.join(project, "implementation.txt");
     yield* fs.writeFileString(changed, "");
@@ -5053,15 +5121,29 @@ it.effect(
             Effect.gen(function* () {
               yield* Ref.update(reads, (n) => n + 1);
               const open = yield* Ref.get(capacity);
+              const now = yield* DateTime.now;
+              const checkedAt = DateTime.formatIso(now);
+              const resetsAt = DateTime.formatIso(DateTime.add(now, { minutes: 20 }));
+              const driver = ProviderDriverKind.make("codex");
               return [
                 {
                   instanceId: "codex",
-                  driver: ProviderDriverKind.make("codex"),
+                  driver,
                   status: "known" as const,
-                  checkedAt: DateTime.formatIso(yield* DateTime.now),
-                  windows: [
-                    { id: "primary", kind: "session" as const, usedPercent: open ? 10 : 100 },
-                  ],
+                  checkedAt,
+                  windows: [],
+                  pool: {
+                    incomplete: false,
+                    readings: [10, open ? 10 : 100].map((usedPercent) => ({
+                      count: 1,
+                      driver,
+                      checkedAt,
+                      windows: [
+                        { id: "primary", kind: "session" as const, usedPercent, resetsAt },
+                        { id: "secondary", kind: "weekly" as const, usedPercent: 10, resetsAt },
+                      ],
+                    })),
+                  },
                 },
               ];
             }),
@@ -5073,7 +5155,7 @@ it.effect(
             const choice = yield* quota.choose(
               `select-build/${generation}`,
               [{ instanceId: "codex", model: "model" }],
-              { strategy: "codex-pace" },
+              { strategy: "codex-pace", workload: "heavy" },
             );
             if (choice.outcome === "selected") {
               yield* step(
@@ -5165,7 +5247,7 @@ it.effect(
 
 it.effect("a weekly quota park past its absolute deadline waits for the operator", () =>
   Effect.gen(function* () {
-    const { boot } = yield* harness();
+    const { boot, database } = yield* harness();
     const weeklyReset = "1970-01-08T00:00:00.000Z";
     const definition = workflow("weekly-limit", { version: 1, payload: Schema.Null }, () =>
       Effect.as(
@@ -5193,7 +5275,22 @@ it.effect("a weekly quota park past its absolute deadline waits for the operator
         assert.isNull(paused.resumesAt);
         assert.isNull(paused.result);
         assert.isUndefined(paused.waitReason);
-        yield* workflows.cancel(parked.runId);
+        yield* workflows.resume(parked.runId, parked.waitReason!.generation);
+        assert.equal((yield* workflows.get(parked.runId)).run.status, "paused");
+      }),
+      [definition],
+    );
+    // Leave the receipt a crash between the operator's resume and engine delivery would leave.
+    const recorded = yield* WorkflowStore.WorkflowStore.use((store) =>
+      store.runUnpaused(parked.runId, undefined, true),
+    ).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))), Effect.scoped);
+    assert.isTrue(recorded);
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        const completed = yield* workflows.waitFor(parked.runId, status("completed"));
+        assert.equal(completed.result, "rechecked");
       }),
       [definition],
     );

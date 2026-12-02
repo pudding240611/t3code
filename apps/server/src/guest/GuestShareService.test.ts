@@ -30,6 +30,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   createAttachmentId,
@@ -41,6 +42,7 @@ import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
@@ -260,10 +262,37 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("starts a stream with the runs and items already in the thread", () =>
+it.effect("serves the ordinary thread and active guest share alongside a private thread", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
+    const privateId = ThreadId.make("thread:guest-private-memory");
+    const projectId = ProjectId.make("project:guest-share-service");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-guest-private-memory"),
+      threadId: privateId,
+      projectId,
+      title: "Private memory thread",
+      modelSelection: { instanceId, model: "gpt-5.1-codex" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const { url: privateUrl } = yield* guestShares.create({ threadId: privateId });
+    const { token: privateSession } = yield* guestShares.redeem({
+      credential: privateUrl.slice(privateUrl.indexOf("#") + 1),
+      name: "Sam",
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+      VALUES (${privateId}, ${projectId}, ${DateTime.formatIso(yield* DateTime.now)})
+    `;
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.check(privateSession))));
     yield* orchestrator.dispatch({
       type: "message.dispatch",
       commandId: CommandId.make("owner-message-before"),
@@ -275,6 +304,26 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       createdBy: "user",
       creationSource: "web",
     });
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* Effect.gen(function* () {
+      assert.equal((yield* projections.getThread(threadId)).title, "Review me");
+      assert.isNull(yield* projections.findThread(privateId));
+      assert.deepEqual(yield* projections.getThreadTitles([threadId, privateId]), {
+        [threadId]: "Review me",
+      });
+      assert.deepEqual(yield* projections.getThreadLinkMetadata([threadId, privateId]), {
+        [threadId]: { title: "Review me", projectId },
+      });
+      const timeline = { limit: 10, view: "messages" } as const;
+      assert.include(
+        JSON.stringify(yield* projections.getTimelinePage(threadId, timeline)),
+        "Fix the login bug",
+      );
+      assert.isTrue(
+        Exit.isFailure(yield* Effect.exit(projections.getTimelinePage(privateId, timeline))),
+      );
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(projections.getThreadProjection(privateId))));
+    }).pipe(Effect.provideService(PrivateThreadAudience, false));
     const [view, snapshot] = Array.from(
       yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
     );
@@ -283,6 +332,8 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       return assert.fail("Expected the thread snapshot second.");
     }
     assert.equal(snapshot.item.projection.runs.length, 1);
+    assert.equal(snapshot.item.projection.thread.title, "Review me");
+    assert.include(JSON.stringify(snapshot.item.projection.visibleTurnItems), "Fix the login bug");
     assert.include(
       snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
       "user_message",

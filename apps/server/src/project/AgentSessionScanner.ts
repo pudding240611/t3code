@@ -235,6 +235,7 @@ export type AgentSessionRecentThread =
       readonly _tag: "Importable";
       readonly thread: AgentSessionThread;
       readonly source: AgentSessionImportSource;
+      readonly ancestorNativeIds?: ReadonlyArray<string>;
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
     }
@@ -249,6 +250,7 @@ export class AgentSessionScanner extends Context.Service<
     readonly recentThreads: (
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
+      hasPrivateCodexHistory?: (nativeIds: ReadonlyArray<string>) => Effect.Effect<boolean>,
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
   }
 >()("t3/project/AgentSessionScanner") {}
@@ -418,6 +420,11 @@ function codexHistoryBase(records: ReadonlyArray<DecodedTranscriptRecord>) {
     base.end_byte_offset >= 0
     ? base
     : undefined;
+}
+
+function codexNativeSessionId(records: ReadonlyArray<DecodedTranscriptRecord>) {
+  const metadata = records.find((record) => record.type === "session_meta")?.payload;
+  return metadata?.id?.trim() || metadata?.session_id?.trim();
 }
 
 // Where the run of sticky `block` matches at the start of `text` ends.
@@ -2175,6 +2182,7 @@ export const make = Effect.gen(function* () {
   const prepareRecentThreads = Effect.fn("AgentSessionScanner.prepareRecentThreads")(function* (
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
+    hasPrivateCodexHistory: (nativeIds: ReadonlyArray<string>) => Effect.Effect<boolean>,
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
@@ -2299,6 +2307,7 @@ export const make = Effect.gen(function* () {
     ) {
       const prefixes: Array<ReadonlyArray<DecodedTranscriptRecord>> = [];
       const visited = new Set<string>();
+      const nativeIds = new Set<string>();
       for (let base = codexHistoryBase(records); base !== undefined;) {
         const filePath = visited.has(base.thread_id)
           ? undefined
@@ -2323,11 +2332,16 @@ export const make = Effect.gen(function* () {
         );
         if (inherited === null) return null;
         historyBytes = inherited.historyBytes;
+        nativeIds.add(base.thread_id);
+        const threadId = CODEX_ROLLOUT_ID_PATTERN.exec(filePath)?.[1];
+        if (threadId) nativeIds.add(threadId);
+        const sessionId = codexNativeSessionId(inherited.records);
+        if (sessionId) nativeIds.add(sessionId);
         // The rollout's own session_meta names the thread; inherited ones may name a fork parent.
         prefixes.unshift(inherited.records.filter((record) => record.type !== "session_meta"));
         base = codexHistoryBase(inherited.records);
       }
-      return prefixes.flat();
+      return { records: prefixes.flat(), nativeIds: [...nativeIds] };
     });
     return Stream.fromIteratorSucceed(eligibleTranscripts.values(), 1).pipe(
       Stream.mapEffect(({ candidate, transcript }) =>
@@ -2388,7 +2402,7 @@ export const make = Effect.gen(function* () {
           }
           const worktree = yield* rootWorktree(path.resolve(expandedCwd));
 
-          const inheritedRecords =
+          const inherited =
             candidate.source === "codex"
               ? yield* readCodexHistoryBase(
                   candidate.providerInstanceId,
@@ -2396,6 +2410,14 @@ export const make = Effect.gen(function* () {
                   snapshot.historyBytes,
                 )
               : null;
+          if (candidate.source === "codex") {
+            const sessionId = codexNativeSessionId(snapshot.records);
+            const nativeIds = [...(inherited?.nativeIds ?? [])];
+            if (sessionId && !nativeIds.includes(sessionId)) nativeIds.push(sessionId);
+            if (nativeIds.length > 0 && (yield* hasPrivateCodexHistory(nativeIds))) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
+            }
+          }
           const parsedThread = parseAgentSessionRecords(
             {
               source: candidate.source,
@@ -2408,15 +2430,13 @@ export const make = Effect.gen(function* () {
               ),
               lastActiveAtMs: transcript.mtimeMs,
             },
-            inheritedRecords === null
-              ? snapshot.records
-              : [...inheritedRecords, ...snapshot.records],
+            inherited === null ? snapshot.records : [...inherited.records, ...snapshot.records],
             snapshot.claudeFields,
             snapshot.droppedMessageCount,
           );
           if (parsedThread === "empty") {
             // null means an unreadable history base, which may hold the conversation.
-            if (candidate.source === "codex" && inheritedRecords === null) {
+            if (candidate.source === "codex" && inherited === null) {
               return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
             }
             return Option.none<AgentSessionRecentThread>();
@@ -2452,6 +2472,7 @@ export const make = Effect.gen(function* () {
             thread:
               savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
             source,
+            ...(inherited?.nativeIds.length ? { ancestorNativeIds: inherited.nativeIds } : {}),
             worktree,
           });
         }).pipe(importReadLock.withPermits(1)),
@@ -2464,7 +2485,8 @@ export const make = Effect.gen(function* () {
   const recentThreads: AgentSessionScanner["Service"]["recentThreads"] = (
     workspaceRoot,
     completedSources = [],
-  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
+    hasPrivateCodexHistory = () => Effect.succeed(false),
+  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources, hasPrivateCodexHistory));
 
   return AgentSessionScanner.of({ scan, recentThreads });
 });

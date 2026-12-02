@@ -700,25 +700,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const resumeRun = Effect.fn("WorkflowEngine.resumeRun")(function* (
     runId: string,
     pause?: WorkflowStore.RunRow,
+    operator = false,
   ) {
     const row = yield* requireRun(runId);
     const engine = byTag.get(row.engine_tag);
     if (engine === undefined) {
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
-    if (row.ended_at !== null) return;
+    if (row.ended_at !== null || resuming.has(runId)) return;
     resuming.add(runId);
     const resumed = yield* Effect.gen(function* () {
       // Marked first: once the engine is resumed, the step may fail again and pause the run, and
       // that must be the last word. A crash in between leaves `running`, which the sweep corrects.
       if (row.status === "paused") {
+        if (pause === undefined) return false;
         const unpaused = yield* store.runUnpaused(
           runId,
-          pause === undefined
-            ? undefined
-            : { pauses: Number(pause.pauses), updatedAt: pause.updated_at },
+          { pauses: Number(pause.pauses), updatedAt: pause.updated_at, detail: pause.detail },
+          operator,
         );
-        if (!unpaused && pause !== undefined) return false;
+        if (!unpaused) return false;
       }
       // The places its pause gave up come back first, in its old turn.
       if (yield* store.placesBack(runId)) return "queued" as const;
@@ -748,7 +749,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (generation === undefined) {
         const row = yield* requireRun(runId);
         if (row.status === "waiting" && row.quota_json != null) return;
-        return yield* resumeRun(runId);
+        return yield* resumeRun(runId, row, true);
       }
       const row = yield* requireRun(runId);
       if (!byTag.has(row.engine_tag)) {
@@ -770,11 +771,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (Option.isNone(result) || result.value._tag !== "Suspended") return;
     if (result.value.failed !== true) return;
     const cause = result.value.cause;
+    const problem = cause === undefined ? "A step failed." : text(Cause.squash(cause));
+    const quotaSuffix = `: ${WorkflowStore.quotaPauseReason}`;
+    // A replayed failure can contain only StepFailed.reason after serialization.
+    if (problem === WorkflowStore.quotaPauseReason || problem.endsWith(quotaSuffix)) {
+      const generation =
+        problem === WorkflowStore.quotaPauseReason
+          ? undefined
+          : problem.slice(0, -quotaSuffix.length);
+      if (yield* store.quotaResumePending(row.run_id, generation)) {
+        yield* Effect.ignore(resumeRun(row.run_id));
+        return;
+      }
+    }
     // Held as it was: a run that waited for a person still does.
-    yield* store.runPaused(
-      row.run_id,
-      cause === undefined ? "A step failed." : text(Cause.squash(cause)),
-    );
+    yield* store.runPaused(row.run_id, problem);
     yield* placesFreed;
   });
 
@@ -870,14 +881,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
 
   const sweep: Workflows["Service"]["sweep"] = Effect.gen(function* () {
-    const sweepAt = DateTime.formatIso(yield* DateTime.now);
-    for (const wait of yield* store.waitsPastDeadline) {
-      const woke = {
-        expired: true,
-        value:
-          wait.quota_deadline !== null && wait.quota_deadline <= sweepAt ? "quota-deadline" : null,
-      };
-      if (yield* store.waitSignalled(wait.run_id, wait.name, woke)) yield* wake(wait, woke);
+    for (const due of yield* store.waitsPastDeadline) {
+      const wait = yield* store.waitTimedOut(due.run_id, due.name);
+      if (wait?.woke_json != null) {
+        yield* wake(wait, WorkflowStore.jsonValue(wait.woke_json) as typeof Woke.Type);
+      }
     }
     // A claim whose wake a crash swallowed: the wake is made again. Waking twice is harmless.
     for (const wait of yield* store.waitsToWake) {

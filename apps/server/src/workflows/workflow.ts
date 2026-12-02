@@ -464,20 +464,21 @@ export const waitForQuota = Effect.fn("workflow.waitForQuota")(function* (
       };
     }),
   });
-  const awaitOperator = journaled(
-    run,
-    name,
-    `${name}/operator`,
-    Schema.Void,
-    Effect.gen(function* () {
-      yield* run.store.stepStarted(run.runId, name, "step");
-      const arrival = yield* run.store.mark(run.runId, `${name}/operator`);
-      if (arrival === 1)
-        return yield* Effect.fail("Quota is still unavailable. Resume when capacity is available.");
-      yield* run.store.stepEnded(run.runId, name, "completed", null);
-    }),
-    true,
-  );
+  const awaitOperator = Activity.make({
+    name: `${name}/operator`,
+    success: Schema.Void,
+    error: StepFailed,
+    execute: run.inFlight.track(
+      run.runId,
+      withUpdateAdmission(
+        Effect.gen(function* () {
+          if (yield* run.store.quotaOperatorReady(run.runId, name)) return;
+          yield* run.placesFreed;
+          return yield* new StepFailed({ step: name, reason: WorkflowStore.quotaPauseReason });
+        }),
+      ),
+    ),
+  }).pipe(Effect.andThen(run.store.quotaOperatorCompleted(run.runId, name)));
   if (plan.resumeAt === null) {
     yield* awaitOperator;
     return plan.firstParkAt;

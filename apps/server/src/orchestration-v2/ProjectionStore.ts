@@ -3992,10 +3992,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         filter?: ProjectionRecordFilter,
       ) {
         const threadRows = yield* sql<PayloadRow>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_threads
-          WHERE thread_id = ${threadId}
-            AND ${visibleThread(sql, "thread_id", yield* PrivateThreadAudience)}
+          SELECT t.payload_json
+          FROM orchestration_v2_projection_threads t
+          WHERE t.thread_id = ${threadId}
+            AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
           LIMIT 1
         `;
         const threadRow = threadRows[0];
@@ -5161,6 +5161,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ELSE 0 END
             )
             AND t.archived_at IS NULL
+            AND ${visibleThread(sql, "t.thread_id", false)}
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_threads parent
               WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -5264,12 +5265,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             MIN(CASE WHEN julianday(snoozed_until) > julianday(${nowIso})
               THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
           FROM (
-            SELECT COALESCE(json_extract(payload_json, '$.limitRecovery.wakeAt'),
-              json_extract(payload_json, '$.limitRecovery.resetAt')) AS reset_at,
-              json_extract(payload_json, '$.snoozedUntil') AS snoozed_until
-            FROM orchestration_v2_projection_threads
-            WHERE deleted_at IS NULL
-              AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1
+            SELECT COALESCE(json_extract(t.payload_json, '$.limitRecovery.wakeAt'),
+              json_extract(t.payload_json, '$.limitRecovery.resetAt')) AS reset_at,
+              json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
+              AND ${visibleThread(sql, "t.thread_id", false)}
           )
         `;
         const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms].filter(
@@ -6146,8 +6148,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const selectThread = Effect.fn("ProjectionStore.selectThread")(function* (threadId: ThreadId) {
       const audience = yield* PrivateThreadAudience;
       return yield* sql<PayloadRow>`
-        SELECT payload_json FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${threadId} AND ${visibleThread(sql, "thread_id", audience)}
+        SELECT t.payload_json FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id = ${threadId} AND ${visibleThread(sql, "t.thread_id", audience)}
       `.pipe(
         Effect.flatMap((rows) =>
           rows[0] === undefined ? Effect.succeed(null) : decodeThreadPayload(rows[0].payload_json),
@@ -6172,8 +6174,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       threadId: ThreadId,
     ) {
       const rows = yield* sql<{ readonly thread_id: string }>`
-        SELECT thread_id FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${threadId} AND ${visibleThread(sql, "thread_id", yield* PrivateThreadAudience)}
+        SELECT t.thread_id FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id = ${threadId} AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
         LIMIT 1
       `;
       if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
@@ -9925,7 +9927,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
-          AND t.archived_at IS NULL${projectId === undefined ? sql`` : sql` AND t.project_id = ${projectId}`}
+          AND t.archived_at IS NULL
+          AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}${projectId === undefined ? sql`` : sql` AND t.project_id = ${projectId}`}
       `;
       return rows.map((row): ActiveThreadListEntry => ({
         id: ThreadId.make(row.thread_id),
@@ -9963,10 +9966,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly title: string;
         readonly project_id: ProjectId;
       }>`
-        SELECT thread_id, title, project_id
-        FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL AND thread_id IN ${sql.in(threadIds)}
-          AND ${visibleThread(sql, "thread_id", yield* PrivateThreadAudience)}
+        SELECT t.thread_id, t.title, t.project_id
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND t.thread_id IN ${sql.in(threadIds)}
+          AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
       `;
       return Object.fromEntries(
         rows.map((row) => [row.thread_id, { title: row.title, projectId: row.project_id }]),
@@ -9978,10 +9981,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     ) {
       if (threadIds.length === 0) return {};
       const rows = yield* sql<{ readonly thread_id: ThreadId; readonly title: string }>`
-        SELECT thread_id, title
-        FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL AND thread_id IN ${sql.in(threadIds)}
-          AND ${visibleThread(sql, "thread_id", yield* PrivateThreadAudience)}
+        SELECT t.thread_id, t.title
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND t.thread_id IN ${sql.in(threadIds)}
+          AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
       `;
       return Object.fromEntries(rows.map((row) => [row.thread_id, row.title]));
     }, Effect.mapError(shellSnapshotReadError));
@@ -9990,10 +9993,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       shareId: GuestShareId,
     ) {
       const rows = yield* sql<{ readonly thread_id: string }>`
-        SELECT thread_id
-        FROM orchestration_v2_projection_threads
-        WHERE json_extract(payload_json, '$.guestShare.id') = ${shareId}
-          AND ${visibleThread(sql, "thread_id", false)}
+        SELECT t.thread_id
+        FROM orchestration_v2_projection_threads t
+        WHERE json_extract(t.payload_json, '$.guestShare.id') = ${shareId}
+          AND ${visibleThread(sql, "t.thread_id", false)}
         LIMIT 1
       `;
       return rows[0] === undefined ? null : ThreadId.make(rows[0].thread_id);

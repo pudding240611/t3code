@@ -44,7 +44,7 @@ export default workflow(
 
 Copy [`personal-development.ts`](../../apps/server/examples/workflows/personal-development.ts) from the source repository into the server's workflows directory after enabling Workflows. Register a regular project folder and configure at least two Provider instances in **Settings → Providers**. Avoid the **No project** folder because zxcz Code gives each of its threads a separate workspace. Use the configured instance IDs and model IDs in the run input.
 
-Keep older definitions under separate filenames while their runs or cleanup are unfinished. New CLI runs use version 4. Cancel any unfinished `develop` run targeting a WebCodex project and use a new `--key` when starting a replacement run.
+Keep each version registered while its runs or cleanup are unfinished so it can finish or release its workspace lease after a restart. The example includes versions 3, 4, and 5. New CLI runs use version 5. Cancel any unfinished `develop` run targeting a WebCodex project and use a new `--key` when starting a replacement run.
 
 Save this JSON as `development.json` and edit the project path, requirement, model choices, and verification recipe.
 

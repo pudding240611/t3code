@@ -132,6 +132,11 @@ export const jsonValue = (text: string): Schema.Json => JSON.parse(text) as Sche
 export const subjectOf = (text: string) => JSON.parse(text) as WorkflowRunSubject;
 
 const now = Effect.map(DateTime.now, DateTime.formatIso);
+export const quotaPauseReason = "Quota is still unavailable. Resume when capacity is available.";
+// Quota receipts use negative marks so a legacy arrival cannot authorize a resume.
+const quotaHeld = -1;
+const quotaApproved = -2;
+const quotaResumed = -3;
 
 type WorkflowMilestone = Extract<MilestoneEvent, { readonly workflowRunId: string }>;
 /** What a workflow milestone says beyond its envelope and its run. */
@@ -220,13 +225,21 @@ export class WorkflowStore extends Context.Service<
     readonly runResumed: (runId: string) => Effect.Effect<void>;
     /** `held` unsaid keeps what the run had: a run put back to paused is still held. */
     readonly runPaused: (runId: string, detail: string, held?: boolean) => Effect.Effect<void>;
+    readonly quotaOperatorReady: (runId: string, generation: string) => Effect.Effect<boolean>;
+    readonly quotaOperatorCompleted: (runId: string, generation: string) => Effect.Effect<void>;
+    readonly quotaResumePending: (runId: string, generation?: string) => Effect.Effect<boolean>;
     /**
      * A paused run is running again. With `current`, only while that is still the pause: the
      * sweep's deadline was worked out from it. False when the run was not changed.
      */
     readonly runUnpaused: (
       runId: string,
-      current?: { readonly pauses: number; readonly updatedAt: string },
+      current?: {
+        readonly pauses: number;
+        readonly updatedAt: string;
+        readonly detail?: string | null;
+      },
+      operator?: boolean,
     ) => Effect.Effect<boolean>;
     /** The person's resume has reached the engine, so the run no longer waits for one. */
     readonly runUnheld: (runId: string) => Effect.Effect<void>;
@@ -372,6 +385,7 @@ export class WorkflowStore extends Context.Service<
       workflow: string | undefined,
     ) => Effect.Effect<ReadonlyArray<WaitRow>>;
     readonly waitsPastDeadline: Effect.Effect<ReadonlyArray<WaitRow>>;
+    readonly waitTimedOut: (runId: string, name: string) => Effect.Effect<WaitRow | undefined>;
     readonly requests: Effect.Effect<ReadonlyArray<WaitRow>>;
     /** Open waits the engine ends by looking at something. */
     readonly watches: Effect.Effect<ReadonlyArray<WaitRow>>;
@@ -681,6 +695,26 @@ export const make = Effect.gen(function* () {
     return given;
   });
 
+  const pauseRun = Effect.fn("WorkflowStore.pauseRun")(function* (
+    runId: string,
+    reason: string,
+    at: string,
+    held?: boolean,
+  ) {
+    const rows = yield* sql`
+      UPDATE workflow_runs
+      SET status = 'paused', detail = ${reason}, pauses = pauses + 1,
+        held = ${held === undefined ? sql`held` : held ? 1 : 0}, updated_at = ${at}
+      WHERE run_id = ${runId} AND ended_at IS NULL AND status != 'paused'
+      RETURNING run_id
+    `;
+    if (rows.length === 0) return false;
+    yield* sql`
+      UPDATE workflow_pool_places SET state = 'away' WHERE run_id = ${runId} AND state = 'held'
+    `;
+    return true;
+  });
+
   return WorkflowStore.of({
     placeAsked: Effect.fn("WorkflowStore.placeAsked")(function* (place) {
       const asked = yield* sql
@@ -817,42 +851,126 @@ export const make = Effect.gen(function* () {
       const at = yield* now;
       const reason = detailCut(detail);
       const paused = yield* sql
+        .withTransaction(pauseRun(runId, reason, at, held))
+        .pipe(Effect.orDie);
+      yield* PubSub.publish(changes, runId);
+      if (paused) {
+        yield* tell(runId, `${runId}:${at}`, at, { type: "workflow.run_paused", reason });
+      }
+    }),
+    quotaOperatorReady: Effect.fn("WorkflowStore.quotaOperatorReady")(
+      function* (runId, generation) {
+        const at = yield* now;
+        const mark = `${generation}/operator`;
+        const reason = detailCut(`${generation}: ${quotaPauseReason}`);
+        const outcome = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const rows = yield* sql`
+            SELECT 1 FROM workflow_marks
+            WHERE run_id = ${runId} AND name = ${mark}
+              AND count IN (${quotaApproved}, ${quotaResumed})
+          `;
+              if (rows.length > 0) return "resumed";
+              if (!(yield* pauseRun(runId, reason, at, true))) return "unchanged";
+              yield* sql`
+            INSERT INTO workflow_marks (run_id, name, count) VALUES (${runId}, ${mark}, ${quotaHeld})
+            ON CONFLICT (run_id, name) DO UPDATE SET count = excluded.count
+          `;
+              yield* sql`
+            INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, ended_at, detail)
+            VALUES (${runId}, ${generation}, 'step', 'failed', 1, ${at}, ${at}, ${quotaPauseReason})
+            ON CONFLICT (run_id, name) DO UPDATE
+              SET kind = 'step', status = 'failed', attempts = attempts + 1,
+                started_at = excluded.started_at, ended_at = excluded.ended_at, detail = excluded.detail
+          `;
+              return "paused";
+            }),
+          )
+          .pipe(Effect.orDie);
+        if (outcome === "paused") {
+          yield* PubSub.publish(changes, runId);
+          yield* tell(runId, `${runId}:${at}`, at, { type: "workflow.run_paused", reason });
+        }
+        return outcome === "resumed";
+      },
+    ),
+    quotaOperatorCompleted: Effect.fn("WorkflowStore.quotaOperatorCompleted")(
+      function* (runId, generation) {
+        const at = yield* now;
+        const marked = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const rows = yield* sql`
+            UPDATE workflow_marks SET count = ${quotaResumed}
+            WHERE run_id = ${runId} AND name = ${`${generation}/operator`} AND count = ${quotaApproved}
+            RETURNING name
+          `;
+              if (rows.length === 0) return false;
+              yield* sql`
+            UPDATE workflow_steps SET status = 'completed', detail = NULL, ended_at = ${at}
+            WHERE run_id = ${runId} AND name = ${generation}
+          `;
+              yield* sql`
+            UPDATE workflow_runs SET pauses = 0
+            WHERE run_id = ${runId} AND ended_at IS NULL AND status != 'paused'
+          `;
+              return true;
+            }),
+          )
+          .pipe(Effect.orDie);
+        if (marked) yield* PubSub.publish(changes, runId);
+      },
+    ),
+    quotaResumePending: Effect.fn("WorkflowStore.quotaResumePending")(
+      function* (runId, generation) {
+        const rows = yield* sql`
+        SELECT 1 FROM workflow_marks
+        WHERE run_id = ${runId} AND count = ${quotaApproved}${
+          generation === undefined ? sql`` : sql` AND name = ${`${generation}/operator`}`
+        }
+        LIMIT 1
+      `.pipe(Effect.orDie);
+        return rows.length > 0;
+      },
+    ),
+    runUnpaused: Effect.fn("WorkflowStore.runUnpaused")(function* (runId, current, operator) {
+      const at = yield* now;
+      const changed = yield* sql
         .withTransaction(
           Effect.gen(function* () {
+            // A positive arrival mark from the old journal only counts as held if its pause committed.
+            const [pending] = yield* sql<{ readonly name: string }>`
+            SELECT m.name FROM workflow_marks m JOIN workflow_runs r ON m.run_id = r.run_id
+            WHERE r.run_id = ${runId} AND r.status = 'paused' AND r.held = 1
+              AND (m.count = ${quotaHeld} OR (
+                m.count = 1 AND m.name GLOB 'quota/*/operator'
+                AND r.detail = substr(m.name, 1, length(m.name) - length('/operator')) || ${`: ${quotaPauseReason}`}
+              ))
+            LIMIT 1
+          `;
+            if (pending !== undefined && operator !== true) return false;
             const rows = yield* sql`
-              UPDATE workflow_runs
-              SET status = 'paused', detail = ${reason}, pauses = pauses + 1,
-                held = ${held === undefined ? sql`held` : held ? 1 : 0}, updated_at = ${at}
-              WHERE run_id = ${runId} AND ended_at IS NULL AND status != 'paused'
-              RETURNING run_id
-            `;
-            // Nothing of a paused run goes on, so the places it holds go to the next in line.
-            if (rows.length > 0) {
+            UPDATE workflow_runs SET status = 'running', detail = NULL, updated_at = ${at}
+            WHERE run_id = ${runId} AND ended_at IS NULL AND status = 'paused'
+              AND (${current === undefined ? 1 : 0} = 1
+                OR (pauses = ${current?.pauses ?? 0} AND updated_at = ${current?.updatedAt ?? ""}))
+              AND (${current?.detail === undefined ? 1 : 0} = 1 OR detail IS ${current?.detail ?? null})
+            RETURNING run_id
+          `;
+            if (rows.length === 0) return false;
+            if (pending !== undefined) {
               yield* sql`
-                UPDATE workflow_pool_places SET state = 'away'
-                WHERE run_id = ${runId} AND state = 'held'
-              `;
+              UPDATE workflow_marks SET count = ${quotaApproved}
+              WHERE run_id = ${runId} AND name = ${pending.name}
+            `;
             }
-            return rows;
+            return true;
           }),
         )
         .pipe(Effect.orDie);
       yield* PubSub.publish(changes, runId);
-      if (paused.length > 0) {
-        yield* tell(runId, `${runId}:${at}`, at, { type: "workflow.run_paused", reason });
-      }
-    }),
-    runUnpaused: Effect.fn("WorkflowStore.runUnpaused")(function* (runId, current) {
-      const at = yield* now;
-      const rows = yield* sql`
-        UPDATE workflow_runs SET status = 'running', detail = NULL, updated_at = ${at}
-        WHERE run_id = ${runId} AND ended_at IS NULL AND status = 'paused'
-          AND (${current === undefined ? 1 : 0} = 1
-            OR (pauses = ${current?.pauses ?? 0} AND updated_at = ${current?.updatedAt ?? ""}))
-        RETURNING run_id
-      `.pipe(Effect.orDie);
-      yield* PubSub.publish(changes, runId);
-      if (rows.length === 0) return false;
+      if (!changed) return false;
       yield* tell(runId, `${runId}:${at}`, at, { type: "workflow.run_resumed" });
       return true;
     }),
@@ -1029,18 +1147,24 @@ export const make = Effect.gen(function* () {
       );
     }),
     quotaWaitClaimed: Effect.fn("WorkflowStore.quotaWaitClaimed")(function* (runId, generation) {
-      const at = yield* now;
-      const [wait] = yield* sql<WaitRow>`
-        UPDATE workflow_waits
-        SET signalled_at = ${at}, woke_json = '{"expired":false,"value":null}'
-        WHERE run_id = ${runId} AND name = ${generation} AND quota_json IS NOT NULL
-          AND signalled_at IS NULL AND quota_deadline > ${at}
-          AND EXISTS (
-            SELECT 1 FROM workflow_runs r
-            WHERE r.run_id = ${runId} AND r.status = 'waiting' AND r.ended_at IS NULL
-          )
-        RETURNING ${waitColumns}
-      `.pipe(Effect.orDie);
+      const [wait] = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const at = yield* now;
+            return yield* sql<WaitRow>`
+            UPDATE workflow_waits
+            SET signalled_at = ${at}, woke_json = '{"expired":false,"value":null}'
+            WHERE run_id = ${runId} AND name = ${generation} AND quota_json IS NOT NULL
+              AND signalled_at IS NULL AND quota_deadline > ${at}
+              AND EXISTS (
+                SELECT 1 FROM workflow_runs r
+                WHERE r.run_id = ${runId} AND r.status = 'waiting' AND r.ended_at IS NULL
+              )
+            RETURNING ${waitColumns}
+          `;
+          }),
+        )
+        .pipe(Effect.orDie);
       if (wait !== undefined) yield* PubSub.publish(changes, runId);
       return wait;
     }),
@@ -1065,7 +1189,7 @@ export const make = Effect.gen(function* () {
         const taken = yield* sql`
           UPDATE workflow_waits SET signalled_at = ${at}, woke_json = ${jsonText(woke)}
           WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL
-            AND (quota_json IS NULL OR (deadline <= ${at} AND ${signalId ?? null} IS NULL))
+            AND quota_json IS NULL
             AND EXISTS (
               SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
             )
@@ -1362,6 +1486,32 @@ export const make = Effect.gen(function* () {
         WHERE deadline IS NOT NULL AND deadline <= ${at} AND signalled_at IS NULL
       `.pipe(Effect.orDie),
     ),
+    waitTimedOut: Effect.fn("WorkflowStore.waitTimedOut")(function* (runId, name) {
+      const claimed = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const at = yield* now;
+            const [wait] = yield* sql<WaitRow>`
+            UPDATE workflow_waits
+            SET signalled_at = ${at}, woke_json = CASE WHEN quota_deadline <= ${at}
+              THEN '{"expired":true,"value":"quota-deadline"}'
+              ELSE '{"expired":true,"value":null}'
+            END
+            WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL AND deadline <= ${at}
+              AND EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL)
+            RETURNING ${waitColumns}
+          `;
+            return wait === undefined ? undefined : { wait, at };
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (claimed === undefined) return;
+      if (claimed.wait.request_json !== null) {
+        yield* questionClaimed(runId, name, { expired: true }, claimed.at);
+      }
+      yield* PubSub.publish(changes, runId);
+      return claimed.wait;
+    }),
     latestThread: Effect.fn("WorkflowStore.latestThread")(function* (runId) {
       const rows = yield* sql<{ thread_id: string; environment_id: string | null }>`
         SELECT thread_id, environment_id FROM workflow_steps

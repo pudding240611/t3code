@@ -40,13 +40,21 @@ export const PrivateThreadIntake = Context.Reference<
 export const canReadPrivateThreads = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
   scopes.includes(AuthMemoryReadScope) && scopes.includes(AuthOrchestrationReadScope);
 
-export const visibleThread = (sql: SqlClient.SqlClient, column: string, allowed: boolean) =>
-  allowed
+export const visibleThread = (
+  sql: SqlClient.SqlClient,
+  column: `${string}.${string}`,
+  allowed: boolean,
+) => {
+  if (!/^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$/iu.test(column)) {
+    throw new Error("Private thread visibility requires a qualified outer column.");
+  }
+  return allowed
     ? sql`1`
     : sql`NOT EXISTS (
         SELECT 1 FROM cross_project_memory_private_threads memory_fence
         WHERE memory_fence.thread_id = ${sql(column)}
       )`;
+};
 
 export class PrivateMemoryThreadError extends Schema.TaggedError<
   PrivateMemoryThreadError,

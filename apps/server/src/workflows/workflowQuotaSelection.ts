@@ -326,6 +326,7 @@ function assessPool(
   assess: (reading: QuotaReading, driver: ProviderDriverKind) => Assessment,
   paceCodex: boolean,
   heavy: boolean,
+  when: QuotaCandidate["when"],
 ): Assessment {
   // hubRoutes only uses the driver and advertised model list. The journal carries anonymous readings.
   const accounts = pool.readings.map((reading) => ({
@@ -351,28 +352,41 @@ function assessPool(
     assessments.push(unknown);
   }
 
-  if (paceCodex && heavy && assessments.some(({ status }) => status !== "exhausted")) {
-    if (assessments.some(({ status, pacing }) => status === "unknown" || pacing === undefined)) {
+  if (paceCodex && heavy) {
+    const readable = assessments.filter((seat) => seat.status !== "exhausted");
+    if (readable.some(({ status, pacing }) => status === "unknown" || pacing === undefined)) {
       return unknown;
     }
-    const worst = [...assessments].sort(
+    const depleted = assessments.filter((seat) => seat.status === "exhausted");
+    const status = readable.some((seat) => seat.status === "near-limit")
+      ? "near-limit"
+      : readable.some((seat) => seat.status === "ahead")
+        ? "ahead"
+        : "available";
+    const surplus = readable.every((seat) => seat.surplus);
+    const heavyHeadroom = readable.every((seat) => seat.pacing?.heavy === true);
+    const budgetAllows =
+      (when !== "paced" || status === "available") && (when !== "surplus" || surplus);
+    if (heavyHeadroom && budgetAllows && depleted.length > 0) {
+      const blocker = depleted.reduce((latest, seat) =>
+        seat.recovery > latest.recovery ? seat : latest,
+      );
+      return blocker;
+    }
+    const worst = readable.toSorted(
       (a, b) =>
         Number(a.pacing?.diagnostics.expiringCreditSoon === true) -
           Number(b.pacing?.diagnostics.expiringCreditSoon === true) ||
         (a.pacing?.diagnostics.score ?? 0) - (b.pacing?.diagnostics.score ?? 0),
     )[0];
-    if (worst?.status !== undefined && worst.status !== "exhausted" && worst.pacing) {
+    if (worst?.pacing) {
       return {
         ...worst,
-        status: assessments.some(({ status }) => status === "near-limit")
-          ? "near-limit"
-          : assessments.some(({ status }) => status === "ahead")
-            ? "ahead"
-            : "available",
-        surplus: assessments.every((seat) => seat.status !== "exhausted" && seat.surplus),
+        status,
+        surplus,
         pacing: {
           ...worst.pacing,
-          heavy: assessments.every((seat) => seat.pacing?.heavy === true),
+          heavy: heavyHeadroom && depleted.length === 0,
         },
       };
     }
@@ -469,7 +483,15 @@ export function selectQuotaCandidate<C extends QuotaCandidate>(
         paceCodex && driver === "codex",
       );
     const result: Assessment = instance.pool
-      ? assessPool(instance.pool, instance.driver, candidate.model, assess, paceCodex, heavy)
+      ? assessPool(
+          instance.pool,
+          instance.driver,
+          candidate.model,
+          assess,
+          paceCodex,
+          heavy,
+          candidate.when,
+        )
       : instance.status === "known"
         ? assess(instance, instance.driver)
         : unknown;

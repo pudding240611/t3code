@@ -145,6 +145,95 @@ it.effect("a key is taken by the first run started under it, whatever its versio
   ),
 );
 
+it.effect("holds quota and records the matching operator receipt across interrupted attempts", () =>
+  withStore(
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      const sql = yield* SqlClient.SqlClient;
+      const runId = "held-quota";
+      const name = "quota/build/3";
+      yield* store.runStarted({
+        runId,
+        workflow: "build",
+        version: 1,
+        engineTag: "build@1",
+        idempotencyKey: "k",
+        input: {},
+      });
+      // The old code could leave an arrival in the journal before persisting the held run.
+      yield* store.mark(runId, `${name}/operator`);
+      yield* sql`CREATE TRIGGER fail_quota_pause BEFORE INSERT ON workflow_steps
+      BEGIN SELECT RAISE(ABORT, 'interrupted quota pause'); END`;
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(store.quotaOperatorReady(runId, name))));
+      assert.equal((yield* store.run(runId))?.status, "running");
+      yield* sql`DROP TRIGGER fail_quota_pause`;
+      assert.isFalse(yield* store.quotaOperatorReady(runId, name));
+      assert.isFalse(yield* store.quotaOperatorReady(runId, name));
+      assert.deepEqual(
+        [(yield* store.run(runId))?.status, Number((yield* store.run(runId))?.held)],
+        ["paused", 1],
+      );
+      assert.isFalse(yield* store.runUnpaused(runId));
+      assert.isFalse(yield* store.quotaResumePending(runId, name));
+      assert.isTrue(yield* store.runUnpaused(runId, undefined, true));
+      assert.isTrue(yield* store.quotaResumePending(runId, name));
+      assert.isFalse(yield* store.quotaResumePending(runId, "quota/build/4"));
+      assert.isTrue(yield* store.quotaOperatorReady(runId, name));
+      assert.isTrue(yield* store.quotaOperatorReady(runId, name));
+      yield* store.quotaOperatorCompleted(runId, name);
+      assert.isFalse(yield* store.quotaResumePending(runId, name));
+      assert.isTrue(yield* store.quotaOperatorReady(runId, name));
+      assert.isFalse(yield* store.quotaOperatorReady(runId, "quota/build/4"));
+      assert.equal((yield* store.run(runId))?.status, "paused");
+    }),
+  ),
+);
+
+it.effect("checks the hard quota deadline when a previously due wait is claimed", () =>
+  withStore(
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      const runId = "due-quota";
+      const generation = "quota/build/0";
+      yield* store.runStarted({
+        runId,
+        workflow: "build",
+        version: 1,
+        engineTag: "build@1",
+        idempotencyKey: "k",
+        input: {},
+      });
+      yield* store.quotaWaitOpened({
+        runId,
+        name: generation,
+        token: "wake",
+        workflow: "build",
+        reason: {
+          kind: "waiting_for_quota",
+          generation,
+          step: "build",
+          attempt: 1,
+          maxAttempts: 3,
+          resumeAt: "1970-01-01T00:01:00.000Z",
+          deadlineAt: "1970-01-01T00:02:00.000Z",
+        },
+      });
+      yield* TestClock.adjust("1 minute");
+      const [due] = yield* store.waitsPastDeadline;
+      assert.equal(due?.name, generation);
+      yield* TestClock.adjust("1 minute");
+      const claimed = yield* store.waitTimedOut(due!.run_id, due!.name);
+      assert.deepEqual(WorkflowStore.jsonValue(claimed!.woke_json!), {
+        expired: true,
+        value: "quota-deadline",
+      });
+      assert.isUndefined(yield* store.quotaWaitClaimed(runId, generation));
+      assert.isUndefined(yield* store.waitTimedOut(runId, generation));
+      assert.equal((yield* store.waitsClaimed(runId))[0]?.woke_json, claimed?.woke_json);
+    }),
+  ),
+);
+
 it.effect("lists of runs leave out what each run was started with", () =>
   withStore(
     Effect.gen(function* () {

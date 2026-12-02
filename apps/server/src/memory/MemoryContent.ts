@@ -35,8 +35,30 @@ const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/iu;
 const jwt = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/u;
 const authHeader =
   /\bauthorization\s*["']?\s*[:=]\s*["']?\s*(?:bearer|basic)\s+(<[^>\n]{1,64}>|[^\s"'\x60,;]+)/giu;
-const assignment =
-  /(?<![\p{L}\p{N}_-])(?:[\p{L}\p{N}]+[_-])*[\p{L}\p{N}]*?(?:password|passwd|pwd|api[_-]?key|client[_-]?secret|secret(?:[_-]?key)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)["']?[\t ]*[:=](?![=>])[\t ]*(?:(\x60([^\x60\n]*)\x60|"([^"\n]*)"|'([^'\n]*)')|(<[^>\n]{1,64}>|\{\{[^}\n]{1,64}\}\}|\$\{[^}\n]{1,64}\}|os\.(?:environ\[['"][A-Z][A-Z0-9_]*['"]\]|getenv\(['"][A-Z][A-Z0-9_]*['"]\))|[^\s"'`;,\]}]+))/giu;
+const credentialKey =
+  /(?:[\p{L}\p{N}]+[_-])*[\p{L}\p{N}]*?(?:password|passwd|pwd|api[_-]?key|client[_-]?secret|secret(?:[_-]?key)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)/u;
+const jsonAssignment = new RegExp(
+  '"' +
+    credentialKey.source +
+    /"[\t \r\n]*:[\t \r\n]*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-f]{4}))*")/u.source,
+  "giu",
+);
+const assignment = new RegExp(
+  /(?<![\p{L}\p{N}_-])/u.source +
+    "(?:" +
+    credentialKey.source +
+    /["']?[\t ]*=(?![=>])/u.source +
+    "|(?:^|\\{)[\t ]*" +
+    credentialKey.source +
+    /[\t ]*:/u.source +
+    "|'" +
+    credentialKey.source +
+    /'[\t ]*:/u.source +
+    ")" +
+    /[\t ]*(?:\x60([^\x60\n]*)\x60|"([^"\n]*)"|'([^'\n]*)'|(<[^>\n]{1,64}>|\{\{[^}\n]{1,64}\}\}|\$\{[^}\n]{1,64}\}|os\.(?:environ\[['"][A-Z][A-Z0-9_]*['"]\]|getenv\(['"][A-Z][A-Z0-9_]*['"]\))|[^\s"'\x60;,\]}]+))/u
+      .source,
+  "gimu",
+);
 const url = /\b([a-z][a-z0-9+.-]*):\/\/([^\s<>"'`]+)/giu;
 const signedParameter =
   /(?:[?&#])(?:access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|token|jwt|key|api[-_]?key|password|sig(?:nature)?|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|googleaccessid|awsaccesskeyid|key-pair-id)=([^&#\s]+)/giu;
@@ -69,7 +91,17 @@ function containsCredential(text: string, encoded: boolean): boolean {
   for (const [, value] of text.matchAll(authHeader)) {
     if (value && !isPlaceholder(value, encoded)) return true;
   }
-  for (const [, , backtickQuoted, doubleQuoted, singleQuoted, bare] of text.matchAll(assignment)) {
+  for (const [, literal] of text.matchAll(jsonAssignment)) {
+    if (literal === undefined) continue;
+    let value: string;
+    try {
+      value = JSON.parse(literal);
+    } catch {
+      value = literal.slice(1, -1);
+    }
+    if (value && !isPlaceholder(value, encoded)) return true;
+  }
+  for (const [, backtickQuoted, doubleQuoted, singleQuoted, bare] of text.matchAll(assignment)) {
     const value = backtickQuoted ?? doubleQuoted ?? singleQuoted ?? bare;
     if (value && !isPlaceholder(value, encoded)) return true;
   }

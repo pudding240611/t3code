@@ -499,3 +499,40 @@ it("requires both fresh windows for heavy work, with recovery at the first seat'
     diagnostics: { observation: "incomplete" },
   });
 });
+
+it("retains the latest exhausted-seat reset when other gateway seats qualify for heavy work", () => {
+  const clear = codexSeat("healthy", 10, 20);
+  const spent = codexSeat("exhausted", 100, 100, { sessionReset: 60, weeklyReset: 180 });
+  const late = codexSeat("late", 100, 20, { sessionReset: 240 });
+  const budget = codexSeat("budget", 81, 30);
+  const gateway = (seats: ReadonlyArray<QuotaSnapshot[number]>, incomplete = false) => ({
+    ...clear,
+    instanceId: "first",
+    pool: {
+      incomplete,
+      readings: seats.map(({ driver, windows, checkedAt }) => ({
+        driver,
+        windows,
+        checkedAt,
+        count: 1,
+      })),
+    },
+  });
+  const select = (snapshot: QuotaSnapshot[number]) =>
+    selectQuotaCandidate(codexCandidates.slice(0, 1), [snapshot], now, heavyPace);
+  expect(select(gateway([clear, spent, late]))).toMatchObject({
+    outcome: "unavailable",
+    code: "quota_exhausted",
+    earliestRecoveryAt: at(240),
+  });
+  expect(select(gateway([clear, spent, budget]))).toMatchObject({
+    outcome: "unavailable",
+    code: "budget_policy",
+    earliestRecoveryAt: null,
+  });
+  expect(select(gateway([clear, spent], true))).toMatchObject({
+    outcome: "unavailable",
+    code: "mixed",
+    earliestRecoveryAt: null,
+  });
+});

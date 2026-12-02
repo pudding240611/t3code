@@ -268,11 +268,13 @@ describe("CrossProjectMemory", () => {
           `https://example.test/a?X-Amz-Signature=${marker}`,
           `password = '${marker}'`,
           `API_KEY=\`${marker}\``,
+          `{\n  "password":\n    "${marker}"\n}`,
+          `{\n  "apiKey"\n    :\n    "${marker}"\n}`,
           `A\u200bPI_KEY%3D${marker}`,
           `%41uthorization%3A%20Bearer%20${marker}`,
         ];
         const safe =
-          "部署检查\nAPI_KEY=<api-key>\nAuthorization: Bearer <token>\nclient_secret=process.env.CLIENT_SECRET\npassword=${DB_PASSWORD}\nSee https://example.test/guides/auth?tab=manual and https://example.test/?sig=%3Ctoken%3E";
+          '部署检查\nThe project has a token: budget.\n{"password":\n "redacted"}\nAPI_KEY=<api-key>\nAuthorization: Bearer <token>\nclient_secret=process.env.CLIENT_SECRET\npassword=${DB_PASSWORD}\nSee https://example.test/guides/auth?tab=manual and https://example.test/?sig=%3Ctoken%3E';
         const { memory } = yield* bank.save({ ...note, content: safe, topics: ["部署"] }, "user");
         for (const content of rejected) {
           const saveError = yield* bank.save({ ...note, content }, "user").pipe(Effect.flip);

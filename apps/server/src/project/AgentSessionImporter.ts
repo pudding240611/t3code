@@ -298,7 +298,23 @@ const make = Effect.gen(function* () {
         ),
       );
     })).flat();
-    const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
+    const outcomes = scanner.recentThreads(
+      project.workspaceRoot,
+      completedSources,
+      privateMemory === undefined
+        ? undefined
+        : (nativeIds) =>
+            Effect.findFirst(nativeIds, (id) =>
+              privateMemory.isPrivateNativeThread(ProviderDriverKind.make("codex"), id),
+            ).pipe(
+              Effect.map(Option.isSome),
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not check Codex rollout ancestry", { cause }).pipe(
+                  Effect.as(true),
+                ),
+              ),
+            ),
+    );
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
     let skippedCount = 0;
@@ -341,13 +357,15 @@ const make = Effect.gen(function* () {
             thread.source === "pi" ? source.filePath : thread.providerSessionId;
           if (
             privateMemory !== undefined &&
-            (yield* privateMemory
-              .isPrivateNativeThread(driver, nativeThreadId)
-              .pipe(
-                Effect.mapError(
-                  (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-                ),
-              ))
+            (yield* Effect.findFirst(
+              new Set([nativeThreadId, ...(outcome.ancestorNativeIds ?? [])]),
+              (id) => privateMemory.isPrivateNativeThread(driver, id),
+            ).pipe(
+              Effect.map(Option.isSome),
+              Effect.mapError(
+                (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+              ),
+            ))
           ) {
             return false;
           }
