@@ -25,14 +25,9 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { readServiceUpdateLedger } from "../serviceLauncher.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
-import {
-  isExactServiceVersion,
-  parseServiceState,
-  SERVICE_STATE_FILE,
-  SERVICE_LEDGER_MARKER,
-  serviceStateHasLedger,
-} from "./serviceProtocol.ts";
+import { isExactServiceVersion, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
@@ -880,26 +875,15 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
 
   const keep = new Set(input.keep);
   const statePath = path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE);
-  const stateText = yield* fs.readFileString(statePath).pipe(
-    Effect.asSome,
-    Effect.catch((error) =>
-      Effect.succeed(error.reason._tag === "NotFound" ? Option.none<string>() : undefined),
-    ),
-  );
-  const recoveryLedgerExists = yield* fs
-    .exists(path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER))
-    .pipe(Effect.orElseSucceed(() => true));
-  if (
-    recoveryLedgerExists &&
-    (stateText === undefined || Option.isNone(stateText) || !serviceStateHasLedger(stateText.value))
-  ) {
-    return new Set<string>();
-  }
+  const selected = yield* Effect.tryPromise({
+    try: () => readServiceUpdateLedger(statePath),
+    catch: (cause) =>
+      new PinnedRuntimeInstallError({ step: "reading the service selection", cause }),
+  }).pipe(Effect.option);
   // State this version cannot read may reference runtimes in ways it does not know.
-  if (stateText === undefined) return pruned;
-  if (Option.isSome(stateText)) {
-    const state = parseServiceState(stateText.value);
-    if (state === undefined) return pruned;
+  if (Option.isNone(selected)) return new Set<string>();
+  const state = selected.value;
+  if (state !== undefined) {
     keep.add(state.activeVersion);
     if (state.launcherVersion !== undefined) keep.add(state.launcherVersion);
     if (state.probation !== undefined) {

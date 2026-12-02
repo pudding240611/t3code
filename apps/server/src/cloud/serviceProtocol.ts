@@ -168,6 +168,7 @@ export interface QuarantinedServiceVersion {
 export interface ServiceState {
   readonly protocol: typeof SERVICE_LAUNCHER_PROTOCOL;
   readonly activeVersion: string;
+  readonly revision?: number;
   readonly update?: ServiceUpdateRecord;
   readonly probation?: ServiceProbation;
   readonly quarantine?: Readonly<Record<string, QuarantinedServiceVersion>>;
@@ -449,7 +450,11 @@ export function decodeServiceState(value: unknown): ServiceState | undefined {
   const quarantine =
     value.quarantine === undefined ? undefined : decodeQuarantine(value.quarantine);
   const launcherVersion = value.launcherVersion;
+  const revision = value.revision;
   if (
+    (revision !== undefined &&
+      (!isCount(revision) ||
+        (value.protocol === SERVICE_STATE_LEDGER_PROTOCOL ? revision === 0 : revision !== 0))) ||
     (value.reconcileLaunchers !== undefined &&
       (value.reconcileLaunchers !== true ||
         update?.status !== "committed" ||
@@ -480,6 +485,7 @@ export function decodeServiceState(value: unknown): ServiceState | undefined {
   return {
     protocol: SERVICE_LAUNCHER_PROTOCOL,
     activeVersion: value.activeVersion,
+    ...(revision === undefined ? {} : { revision }),
     ...(value.reconcileLaunchers === true ? { reconcileLaunchers: true as const } : {}),
     ...(probation === undefined ? {} : { probation }),
     ...(quarantine === undefined ? {} : { quarantine }),

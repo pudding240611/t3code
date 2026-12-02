@@ -16,6 +16,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -657,6 +658,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       Effect.catch((cause) =>
         Effect.logWarning("Failed to load projects for automatic pull", { cause }),
       ),
+      withUpdateAdmission,
     );
     // Status subscriptions only poll roots someone views, so unviewed roots are pulled here.
     const autoPullOnFetchInterval = Effect.gen(function* () {
@@ -665,7 +667,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         Duration.isZero(interval) ? DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL : interval,
       );
       if (!Duration.isZero(interval) && (yield* backgroundPolicy.shouldRunHostWork)) {
-        yield* withUpdateAdmission(autoPullEnabledProjects);
+        yield* autoPullEnabledProjects;
       }
     }).pipe(Effect.forever);
     yield* runStartupPhase("projects.auto-pull", autoPullEnabledProjects).pipe(
@@ -733,11 +735,23 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         ),
       );
       if (workflowsEnabled) {
-        yield* Effect.tryPromise({
-          try: () => import("./workflows/WorkflowEngine.ts"),
-          catch: (cause) =>
-            new ServiceLauncherClient.StartupHealthProbeError({ component: "workflow", cause }),
-        });
+        const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+        const digest = yield* Effect.serviceOption(Digest.Digest);
+        if (Option.isNone(sql) || Option.isNone(digest)) {
+          return yield* new ServiceLauncherClient.StartupHealthProbeError({
+            component: "workflow",
+          });
+        }
+        yield* Effect.promise(() => import("./workflows/WorkflowEngine.ts")).pipe(
+          Effect.flatMap((engine) => engine.probeStorage()),
+          Effect.provideService(SqlClient.SqlClient, sql.value),
+          Effect.provideService(Digest.Digest, digest.value),
+          Effect.sandbox,
+          Effect.mapError(
+            (cause) =>
+              new ServiceLauncherClient.StartupHealthProbeError({ component: "workflow", cause }),
+          ),
+        );
       }
     });
     const probe = checkWorkflowEngine().pipe(

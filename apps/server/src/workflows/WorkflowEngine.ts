@@ -8,8 +8,13 @@ import {
   EntityId,
   EntityType,
   MessageStorage,
+  RunnerStorage,
   Sharding,
+  ShardingConfig,
   SingleRunner,
+  Snowflake,
+  SqlMessageStorage,
+  SqlRunnerStorage,
 } from "effect/cluster";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -1473,6 +1478,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     sweep,
   });
 });
+
+// Build the SQL services used by SingleRunner without starting its sharding or polling fibers.
+export const probeStorage = Effect.fn("WorkflowEngine.probeStorage")(
+  function* () {
+    const messages = yield* MessageStorage.MessageStorage;
+    const runners = yield* RunnerStorage.RunnerStorage;
+    const sql = yield* SqlClient.SqlClient;
+    yield* messages.unprocessedMessagesById([Snowflake.Snowflake(0n)]);
+    yield* runners.getRunners;
+    yield* sql`SELECT shard_id, address, acquired_at FROM cluster_locks LIMIT 1`;
+  },
+  Effect.provide(
+    Layer.merge(SqlMessageStorage.layer, SqlRunnerStorage.layer).pipe(
+      Layer.provide(ShardingConfig.layerFromEnv()),
+      Layer.provide(Layer.succeed(SqlClient.SafeIntegers, true)),
+    ),
+  ),
+);
 
 /**
  * The workflow service with these definitions registered, on the SQLite database provided to it.

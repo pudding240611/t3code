@@ -20,10 +20,11 @@ the main file and its WAL and SHM sidecars. The snapshot is retained across laun
 restarts. Files outside SQLite are outside the rollback boundary.
 
 The new runtime finishes its migrations, binds HTTP, and checks SQLite writes and reads, the
-orchestration and workflow stores, and static app delivery where configured. It also exercises a
-loopback WebSocket upgrade through normal authentication and calls `server.probe` with a short-lived
-credential scoped to that method. The result must identify the expected environment and runtime.
-Provider and relay availability are outside the local health probe.
+orchestration and workflow stores, and static app delivery where configured. With workflows enabled,
+it also opens the engine's durable storage while leaving definition loading, execution, and
+scheduling parked. It exercises a loopback WebSocket upgrade through normal authentication and
+calls `server.probe` with a short-lived credential scoped to that method. The result must identify
+the expected environment and runtime. Provider and relay availability are outside the local health probe.
 
 After `prepared`, the launcher durably selects the candidate and starts a ten-minute soak. Health
 results belong to a single child generation. Two consecutive failed probes retire that child.
@@ -38,10 +39,11 @@ restoring. It keeps the intent and backup until the restored database and previo
 durable. A missing or corrupt backup, insufficient disk space, or conflicting database ownership
 puts recovery on hold. In particular, the previous runtime must never open the candidate's database.
 
-The quarantine ledger survives subsequent selections and pruning. An independent recovery copy prevents a
-missing or replaced ledger from triggering installed-runtime discovery. Use `t3 update quarantine` to
-inspect it and `t3 update --clear-quarantine <version>` to allow a specific version to be tried again
-under managed update policy. A failed retry can quarantine that version again.
+The quarantine ledger survives subsequent selections and pruning. The launcher publishes the recovery
+copy first and uses the latest valid revision to repair a lagging copy before starting a runtime.
+Use `t3 update quarantine` to inspect it and `t3 update --clear-quarantine <version>` to allow a
+specific version to be tried again under managed update policy. A failed retry can quarantine that
+version again.
 
 ## Automatic updates and reconnect
 

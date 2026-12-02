@@ -27,6 +27,7 @@ import {
   type TerminalSummary,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { makeUpdateAdmission, UpdateAdmission } from "./cloud/updateAdmission.ts";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
@@ -2841,6 +2842,30 @@ describe("orphan worktree reports", () => {
 });
 
 describe("storage cleanup reports and local file policies", () => {
+  it.effect("defers automatic update handoff while a cleanup sweep is running", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const admission = makeUpdateAdmission();
+        const fixture = yield* pausedMeasurementFixture().pipe(
+          Effect.provideService(UpdateAdmission, admission),
+        );
+        fixture.setThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, archivedAt: at(-DAY_MS) }),
+        ]);
+        yield* fixture.activate(Stream.empty);
+        yield* Deferred.await(fixture.measuring);
+
+        const handoff = admission.tryHandoff(Effect.succeedSome("accepted"));
+        expect(yield* handoff).toEqual(Option.none());
+
+        yield* Deferred.succeed(fixture.resume, undefined);
+        yield* fixture.service.drain;
+        expect(yield* handoff).toEqual(Option.some("accepted"));
+      }),
+    ),
+  );
+
   it.effect.each([true, false])(
     "sweeps on runtime retirement rather than live error metadata, worktreeOnDelete=%s",
     (worktreeOnDelete) =>

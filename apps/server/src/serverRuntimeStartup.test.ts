@@ -21,6 +21,7 @@ import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 
@@ -39,6 +40,7 @@ import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeReco
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import * as Sqlite from "./persistence/Sqlite.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -54,7 +56,8 @@ it.effect.each([
   "launch-failure",
   "project-failure",
   "project-refused",
-] as const)("keeps bootstrap launch failures separate from project failures: %s", (scenario) =>
+  "workflow-storage-failure",
+] as const)("reports startup readiness and bootstrap outcomes: %s", (scenario) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("bootstrap-project");
     const instanceId = ProviderInstanceId.make(
@@ -69,6 +72,8 @@ it.effect.each([
       requeuedEffects: 0,
     };
     const imports = { importedThreadCount: 0, importedMessageCount: 0 };
+    const brokenWorkflowStorage = scenario === "workflow-storage-failure";
+    let healthFailure: ServiceLauncherClient.StartupHealthProbeError | undefined;
     const dependencies = Layer.mergeAll(
       NodeCrypto.layer,
       Path.layer,
@@ -133,6 +138,7 @@ it.effect.each([
         start: Effect.void,
         getSettings: Effect.succeed({
           ...DEFAULT_SERVER_SETTINGS,
+          workflowsEnabled: brokenWorkflowStorage,
           defaultModelSelection:
             scenario === "disabled-default" ? { instanceId, model: "custom-model" } : null,
           providerInstances: {
@@ -206,9 +212,25 @@ it.effect.each([
         },
       }),
       Layer.mock(ServiceLauncherClient.ServiceLauncherClient)({
-        managed: false,
+        managed: brokenWorkflowStorage,
         protocol: undefined,
-        prepareTrial: () => Effect.undefined,
+        ...(brokenWorkflowStorage
+          ? { probationStatus: Effect.succeed({ updateId: "test-update" }) }
+          : {}),
+        prepareTrial: ({ probe }) =>
+          brokenWorkflowStorage
+            ? probe!.pipe(
+                Effect.tapError((error) => Effect.sync(() => (healthFailure = error))),
+                Effect.mapError(
+                  (cause) =>
+                    new ServiceLauncherClient.ServiceLauncherClientError({
+                      operation: "readiness",
+                      cause,
+                    }),
+                ),
+                Effect.as(undefined),
+              )
+            : Effect.undefined,
       }),
       Layer.mock(GitVcsDriver.GitVcsDriver)({}),
       Layer.mock(AnalyticsService.AnalyticsService)({}),
@@ -223,11 +245,19 @@ it.effect.each([
     );
     yield* Effect.gen(function* () {
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      if (brokenWorkflowStorage) {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE cluster_migrations (invalid_column TEXT)`;
+      }
       yield* startup.markHttpListening;
       const ready = yield* Effect.exit(startup.awaitCommandReady);
-      assert.equal(Exit.isSuccess(ready), scenario !== "project-failure");
+      assert.equal(Exit.isSuccess(ready), scenario !== "project-failure" && !brokenWorkflowStorage);
+      if (brokenWorkflowStorage) {
+        assert.equal(healthFailure?.component, "workflow");
+        assert.isDefined(healthFailure?.cause);
+      }
       const welcome = events.find((event) => event.type === "welcome");
-      if (scenario === "project-failure") {
+      if (scenario === "project-failure" || brokenWorkflowStorage) {
         assert.isUndefined(welcome);
       } else {
         assert.isDefined(welcome);
@@ -242,6 +272,7 @@ it.effect.each([
     }).pipe(
       Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
       Effect.provideService(ServerActivation, Effect.never),
+      Effect.provide(Sqlite.layerMemory),
     );
   }),
 );

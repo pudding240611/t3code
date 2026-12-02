@@ -471,33 +471,49 @@ async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.S
   return stats;
 }
 
-// cp -c silently copies across volumes; require one device matching the APFS system volume's filesystem type.
-async function backupCanClone(dbPath: string, backupRoot: string): Promise<boolean> {
+async function cloneDatabaseFile(source: string, destination: string): Promise<boolean> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
+  if (platform === "linux") return runCp(["--reflink=always", source, destination]);
   if (platform === "darwin") {
-    const [backupDirectory, backupFs, systemFs] = await Promise.all([
-      NodeFSP.stat(backupRoot),
-      NodeFSP.statfs(backupRoot),
+    // cp -c silently copies across volumes. Restrict it to the same APFS volume.
+    const directory = NodePath.dirname(destination);
+    const [file, target, targetFs, systemFs] = await Promise.all([
+      NodeFSP.stat(source),
+      NodeFSP.stat(directory),
+      NodeFSP.statfs(directory),
       NodeFSP.statfs("/"),
     ]);
-    if (backupFs.type !== systemFs.type) return false;
-    return (await statDatabaseFiles(dbPath)).every(
-      (source) => source.dev === backupDirectory.dev && source.nlink === 1,
+    return (
+      targetFs.type === systemFs.type &&
+      file.dev === target.dev &&
+      (await runCp(["-c", source, destination]))
     );
   }
-  if (platform !== "linux") return false;
-  const probe = NodePath.join(backupRoot, `.clone-probe-${NodeCrypto.randomUUID()}`);
+  return false;
+}
+
+async function backupCanClone(dbPath: string, backupRoot: string): Promise<boolean> {
+  const name = `.clone-probe-${NodeCrypto.randomUUID()}`;
+  const probes: string[] = [];
   try {
     for (const suffix of DB_FILE_SUFFIXES) {
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
-      if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`]))) return false;
+      const backup = NodePath.join(backupRoot, `${name}${suffix}`);
+      const restore = NodePath.join(
+        NodePath.dirname(await resolveSqlitePath(source)),
+        `${name}${suffix}`,
+      );
+      probes.push(backup, restore);
+      if (!(await cloneDatabaseFile(source, backup))) return false;
+      // On Btrfs, the restored file inherits the destination directory's copy-on-write mode.
+      if (!(await cloneDatabaseFile(backup, restore))) return false;
     }
     return true;
   } finally {
-    for (const suffix of DB_FILE_SUFFIXES) {
-      await NodeFSP.rm(`${probe}${suffix}`, { force: true }).catch(() => undefined);
+    for (const probe of probes) {
+      await NodeFSP.rm(probe, { force: true }).catch(() => undefined);
     }
   }
 }
@@ -505,6 +521,7 @@ async function backupCanClone(dbPath: string, backupRoot: string): Promise<boole
 export interface BackupSpaceProbe {
   readonly readFreeBytes: (directory: string) => Promise<number>;
   readonly canClone: (dbPath: string, backupRoot: string) => Promise<boolean>;
+  readonly cloneFile: (source: string, destination: string) => Promise<boolean>;
 }
 
 const filesystemBackupSpaceProbe: BackupSpaceProbe = {
@@ -513,6 +530,7 @@ const filesystemBackupSpaceProbe: BackupSpaceProbe = {
     return stats.bavail * stats.bsize;
   },
   canClone: backupCanClone,
+  cloneFile: cloneDatabaseFile,
 };
 
 // A killed launcher skips the backup's cleanup, and retries only clear their own update's copy.
@@ -529,17 +547,37 @@ async function removeAbandonedBackupCopies(backupRoot: string): Promise<void> {
 /** Check before stopping the server so full disks refuse updates without an outage. */
 export async function databaseBackupBlocker(
   baseDir: string,
-  dbPath: string,
+  configuredPath: string,
   probe: Partial<BackupSpaceProbe> = {},
+  requireRestoreSpace = false,
 ): Promise<string | undefined> {
   const { readFreeBytes, canClone } = { ...filesystemBackupSpaceProbe, ...probe };
+  const dbPath = await resolveSqlitePath(configuredPath);
   const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
   await removeAbandonedBackupCopies(backupRoot);
   const [files, free] = await Promise.all([statDatabaseFiles(dbPath), readFreeBytes(backupRoot)]);
   const size = files.reduce((total, file) => total + file.size, 0);
-  const fullCopyBytes = size * 1.05 + ONLINE_BACKUP_WAL_HEADROOM_BYTES;
+  let fullCopyBytes = size * 1.05 + ONLINE_BACKUP_WAL_HEADROOM_BYTES;
+  const gb = (bytes: number) => (bytes / GIB).toFixed(1);
+  if (requireRestoreSpace) {
+    // Restore replaces files one at a time, with the backup still present.
+    const largestFile = Math.max(...files.map((file) => file.size));
+    const databaseDir = NodePath.dirname(dbPath);
+    const [database, backup] = await Promise.all([
+      NodeFSP.stat(databaseDir),
+      NodeFSP.stat(backupRoot),
+    ]);
+    if (database.dev === backup.dev) {
+      fullCopyBytes += largestFile;
+    } else {
+      const restoreFree = await readFreeBytes(databaseDir);
+      if (restoreFree < largestFile) {
+        return `Not enough free disk space to restore the database if the update fails: ${gb(largestFile)} GB needed, ${gb(restoreFree)} GB free. Free up disk space and try again. The server was not stopped.`;
+      }
+    }
+  }
   if (free >= fullCopyBytes) return undefined;
   const clonedBytes = Math.max(
     CLONED_BACKUP_MIN_HEADROOM_BYTES,
@@ -547,7 +585,6 @@ export async function databaseBackupBlocker(
   );
   const needed = (await canClone(dbPath, backupRoot)) ? clonedBytes : fullCopyBytes;
   if (free >= needed) return undefined;
-  const gb = (bytes: number) => (bytes / GIB).toFixed(1);
   return `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
 }
 
@@ -570,8 +607,8 @@ async function startOnlineDatabaseBackup(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) return undefined;
   const { canClone } = { ...filesystemBackupSpaceProbe, ...probe };
-  if (await canClone(pending.dbPath, NodePath.dirname(backupDir)).catch(() => true))
-    return undefined;
+  const dbPath = await resolveSqlitePath(pending.dbPath);
+  if (await canClone(dbPath, NodePath.dirname(backupDir)).catch(() => true)) return undefined;
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
 
@@ -586,8 +623,6 @@ async function startOnlineDatabaseBackup(
     return undefined;
   };
   let snapshot: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
-  // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
-  let dbPath = pending.dbPath;
   const release = () => {
     try {
       snapshot?.close();
@@ -597,7 +632,6 @@ async function startOnlineDatabaseBackup(
   try {
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    dbPath = await NodeFSP.realpath(pending.dbPath);
     snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
     const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
@@ -637,12 +671,15 @@ async function fingerprintDatabaseFile(file: string, signal?: AbortSignal) {
   return hash.digest("hex");
 }
 
-async function verifyDatabaseBackup(baseDir: string, pending: PendingServiceUpdate): Promise<void> {
+async function verifyDatabaseBackup(
+  baseDir: string,
+  pending: PendingServiceUpdate,
+): Promise<string> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
   const manifest: unknown = JSON.parse(
     await NodeFSP.readFile(NodePath.join(backupDir, BACKUP_MANIFEST), "utf8"),
   );
-  const mainTarget = await restoreTarget(pending.dbPath);
+  const mainTarget = await resolveSqlitePath(pending.dbPath);
   if (
     typeof manifest !== "object" ||
     manifest === null ||
@@ -668,6 +705,7 @@ async function verifyDatabaseBackup(baseDir: string, pending: PendingServiceUpda
     )
       throw new Error("A file in the update backup is invalid.");
   }
+  return mainTarget;
 }
 
 async function backupDatabaseOnce(
@@ -683,7 +721,7 @@ async function backupDatabaseOnce(
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
     const strict = pending.capability === PROBATION_CAPABILITY;
-    const dbPath = strict ? await restoreTarget(pending.dbPath) : pending.dbPath;
+    const dbPath = strict ? await resolveSqlitePath(pending.dbPath) : pending.dbPath;
     const files: Array<string | null> = [];
     for (const suffix of DB_FILE_SUFFIXES) {
       signal.throwIfAborted();
@@ -732,8 +770,8 @@ async function markDatabaseRestorePending(backupDir: string): Promise<void> {
   }
 }
 
-// Resolve symlink targets even if a crashed cp -c left the final target missing.
-async function restoreTarget(path: string): Promise<string> {
+// SQLite puts sidecars beside the resolved file. Follow links even if a crashed copy left it missing.
+async function resolveSqlitePath(path: string): Promise<string> {
   let current = path;
   for (let hops = 0; hops < 40; hops++) {
     try {
@@ -746,7 +784,13 @@ async function restoreTarget(path: string): Promise<string> {
       if (code === "ENOENT" || code === "EINVAL") return undefined;
       throw cause;
     });
-    if (link === undefined) return current;
+    if (link === undefined) {
+      const parent = await NodeFSP.realpath(NodePath.dirname(current)).catch((cause: unknown) => {
+        if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+        return undefined;
+      });
+      return parent === undefined ? current : NodePath.join(parent, NodePath.basename(current));
+    }
     // Do not normalize .. before following directory symlinks; match filesystem resolution.
     current = NodePath.isAbsolute(link)
       ? link
@@ -762,32 +806,13 @@ async function restoreDatabaseBackup(
 ): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
   const strict = pending.capability === PROBATION_CAPABILITY;
-  if (strict) await verifyDatabaseBackup(baseDir, pending);
-  else if (!(await pathExists(backupDir))) return;
+  if (!strict && !(await pathExists(backupDir))) return;
 
-  const directories = new Set([NodePath.dirname(pending.dbPath)]);
-  // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
-  const mainTarget = await restoreTarget(pending.dbPath);
-  if (strict) {
-    const readFreeBytes = space.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
-    const freeBytes = await readFreeBytes(NodePath.dirname(mainTarget));
-    const sizes = await Promise.all(
-      DB_FILE_SUFFIXES.map(async (suffix) => {
-        const file = databaseBackupFile(backupDir, suffix);
-        return (
-          (
-            await NodeFSP.stat(file).catch((cause: NodeJS.ErrnoException) => {
-              if (cause.code !== "ENOENT") throw cause;
-              return undefined;
-            })
-          )?.size ?? 0
-        );
-      }),
-    );
-    if (freeBytes < Math.max(...sizes)) {
-      throw new Error("Insufficient disk space to restore the SQLite backup.");
-    }
-  }
+  const mainTarget = strict
+    ? await verifyDatabaseBackup(baseDir, pending)
+    : await resolveSqlitePath(pending.dbPath);
+  const directories = new Set([NodePath.dirname(pending.dbPath), NodePath.dirname(mainTarget)]);
+  const { readFreeBytes, cloneFile } = { ...filesystemBackupSpaceProbe, ...space };
   await markDatabaseRestorePending(backupDir);
   for (const suffix of DB_FILE_SUFFIXES) {
     const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
@@ -797,12 +822,17 @@ async function restoreDatabaseBackup(
     const source = databaseBackupFile(backupDir, suffix);
     if (await pathExists(source)) {
       // Restore into the symlink target; cloning would replace the link.
-      const target = await restoreTarget(livePath);
+      const target = suffix === "" ? mainTarget : await resolveSqlitePath(livePath);
       if (strict) {
         const temporary = `${target}.restore-${pending.id}`;
         try {
           await NodeFSP.rm(temporary, { force: true });
-          await copyDatabaseFile(source, temporary);
+          const size = (await NodeFSP.stat(source)).size;
+          if ((await readFreeBytes(NodePath.dirname(target))) >= size) {
+            await copyDatabaseFile(source, temporary);
+          } else if (!(await cloneFile(source, temporary))) {
+            throw new Error("Insufficient disk space to restore the SQLite backup.");
+          }
           await syncFile(temporary);
           await NodeFSP.rename(temporary, target);
         } finally {
@@ -827,18 +857,76 @@ async function discardDatabaseBackup(baseDir: string, updateId: string): Promise
   await syncDirectory(NodePath.dirname(backupDir));
 }
 
-export async function readServiceState(filePath: string): Promise<ServiceState> {
-  const contents = await NodeFSP.readFile(filePath, "utf8");
-  const state = parseServiceState(contents) ?? adoptLegacyServiceState(contents);
-  if (state === undefined) throw new Error("Service state is invalid or unsupported.");
+const serviceLedgerMarkerPath = (filePath: string) =>
+  NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER);
+
+async function inspectServiceState(filePath: string) {
+  const markerPath = serviceLedgerMarkerPath(filePath);
+  // Read the marker last so read-only observers see decisions published during their read.
+  const primary = await readStateContents(filePath);
+  const marker = await readStateContents(markerPath);
+  const state =
+    primary === undefined
+      ? undefined
+      : (parseServiceState(primary) ?? adoptLegacyServiceState(primary));
+  const ledger =
+    marker !== undefined && serviceStateHasLedger(marker) ? parseServiceState(marker) : undefined;
+  const primaryIsLedger = primary !== undefined && serviceStateHasLedger(primary);
   if (
-    !serviceStateHasLedger(contents) &&
-    (await pathExists(NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER)))
-  )
+    state !== undefined &&
+    !primaryIsLedger &&
+    marker !== undefined &&
+    !(state.revision === 0 && ledger?.revision === 1)
+  ) {
     throw new Error(
       "The service recovery ledger was replaced. Repair it before starting the server.",
     );
-  return state;
+  }
+  // Before revisions, the marker was already published first.
+  if (
+    marker !== undefined &&
+    ledger !== undefined &&
+    (ledger.revision ?? 0) >= (state?.revision ?? 0)
+  ) {
+    return {
+      state: ledger,
+      repair: primary === marker ? undefined : ([filePath, marker] as const),
+    };
+  }
+  if (state !== undefined) {
+    return {
+      state,
+      repair: primaryIsLedger && primary !== marker ? ([markerPath, primary] as const) : undefined,
+    };
+  }
+  if (primary === undefined && marker === undefined) return undefined;
+  throw new Error("Service state is invalid or unsupported.");
+}
+
+async function requireServiceState(
+  filePath: string,
+  selectionLocked = false,
+): Promise<ServiceState> {
+  const copies = await inspectServiceState(filePath);
+  if (copies === undefined) {
+    throw new Error("The service state file is missing.");
+  }
+  if (copies.repair !== undefined) {
+    if (selectionLocked) await replaceFileDurably(...copies.repair);
+    else {
+      const release = await acquireServiceSelectionLock(filePath);
+      try {
+        return await requireServiceState(filePath, true);
+      } finally {
+        release();
+      }
+    }
+  }
+  return copies.state;
+}
+
+export async function readServiceState(filePath: string): Promise<ServiceState> {
+  return requireServiceState(filePath);
 }
 
 // An older coordinator can write protocol 2 beside a newer runtime. Adopt
@@ -849,27 +937,31 @@ function adoptLegacyServiceState(contents: string): ServiceState | undefined {
   return legacy && { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: legacy.activeVersion };
 }
 
+// Runtime writers hold the selection lock through both publications.
 export async function writeServiceState(filePath: string, state: ServiceState): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
-  const serialized = serializeServiceState(state);
+  const { revision: _, ...intent } = state;
+  let serialized = serializeServiceState(intent);
   if (serviceStateHasLedger(serialized)) {
-    const marker = NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER);
-    await replaceFileDurably(marker, serialized);
+    const current = (await inspectServiceState(filePath))?.state;
+    const revision = (current?.revision ?? 0) + 1;
+    if (!Number.isSafeInteger(revision)) throw new Error("Service ledger revision exhausted.");
+    if (
+      revision === 1 &&
+      current !== undefined &&
+      !serviceStateHasLedger(serializeServiceState(current))
+    ) {
+      // Identify the predecessor of the first marker so an old installer overwrite still fails closed.
+      await replaceFileDurably(filePath, serializeServiceState({ ...current, revision: 0 }));
+    }
+    serialized = serializeServiceState({ ...intent, revision });
+    await replaceFileDurably(serviceLedgerMarkerPath(filePath), serialized);
   }
   await replaceFileDurably(filePath, serialized);
 }
 
 export async function readServiceUpdateLedger(filePath: string): Promise<ServiceState | undefined> {
-  try {
-    return await readServiceState(filePath);
-  } catch (error) {
-    if (
-      (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-      (await pathExists(NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER)))
-    )
-      throw error;
-    return undefined;
-  }
+  return (await inspectServiceState(filePath))?.state;
 }
 
 export async function clearServiceQuarantine(filePath: string, version: string): Promise<boolean> {
@@ -959,22 +1051,21 @@ async function recoverServiceState(
   baseDir: string,
   statePath: string,
   serviceUnit: ServiceUnit | undefined,
-): Promise<string> {
+): Promise<ServiceState> {
   const release = await acquireServiceSelectionLock(statePath);
   try {
-    const written = await readStateContents(statePath);
-    if (written !== undefined) return written;
-    if (await pathExists(NodePath.join(NodePath.dirname(statePath), SERVICE_LEDGER_MARKER))) {
-      throw new Error(
-        "The service recovery ledger is missing. Restore it before starting the server.",
-      );
+    const copies = await inspectServiceState(statePath);
+    if (copies !== undefined) {
+      if (copies.repair !== undefined) await replaceFileDurably(...copies.repair);
+      return copies.state;
     }
     const activeVersion = await installedRuntimeVersion(baseDir, serviceUnit);
     if (activeVersion === undefined) {
       throw new Error("Service state is missing and no installed runtime was found.");
     }
-    await writeServiceState(statePath, { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion });
-    return NodeFSP.readFile(statePath, "utf8");
+    const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion } as const;
+    await writeServiceState(statePath, state);
+    return state;
   } finally {
     release();
   }
@@ -1352,7 +1443,7 @@ export class Launcher {
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
         : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
-    const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
+    const resolvedDatabasePath = await resolveSqlitePath(databasePath).catch(() => databasePath);
     const freeBytes = async (directory: string): Promise<number> => {
       try {
         return await filesystemBackupSpaceProbe.readFreeBytes(directory);
@@ -1428,7 +1519,7 @@ export class Launcher {
   async #withSelection(operation: (selected: ServiceState) => Promise<void>): Promise<void> {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
-      const selected = await readServiceState(this.#statePath);
+      const selected = await requireServiceState(this.#statePath, true);
       // Local installs replace the selection and clear its update record. An old
       // launcher must not restore its own selection when asked to update again.
       if (
@@ -1453,7 +1544,7 @@ export class Launcher {
     try {
       const release = await acquireServiceSelectionLock(this.#statePath);
       try {
-        const selected = await readServiceState(this.#statePath);
+        const selected = await requireServiceState(this.#statePath, true);
         const awaitedVersion = await NodeFSP.readFile(restartPending, "utf8").catch(
           () => undefined,
         );
@@ -1790,6 +1881,7 @@ export class Launcher {
       this.#baseDir,
       message.dbPath,
       this.#backupSpaceProbe,
+      message.capability === PROBATION_CAPABILITY,
     ).catch(
       (error: unknown) =>
         `Could not check that the database backup fits before updating: ${error instanceof Error ? error.message : String(error)}. The server was not stopped.`,
@@ -2236,9 +2328,9 @@ export class Launcher {
       try {
         // The installer writes state before the unit under this lease. Do not
         // acquire its state lease here: the installer takes that lease first.
-        const selected = await readServiceState(this.#statePath);
+        const selected = await readServiceUpdateLedger(this.#statePath);
         if (
-          selected.activeVersion !== this.#state.activeVersion ||
+          selected?.activeVersion !== this.#state.activeVersion ||
           selected.update?.id !== this.#state.update?.id ||
           selected.update?.status !== this.#state.update?.status
         ) {
@@ -2508,17 +2600,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const environment = await readServiceEnvironment(baseDir, managerEnvironment);
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     const serviceUnit = await serviceUnitFromEnvironment(managerEnvironment);
-    const contents =
-      (await readStateContents(statePath)) ??
-      (await recoverServiceState(baseDir, statePath, serviceUnit));
-    let state = parseServiceState(contents);
-    if (state === undefined) {
-      state = adoptLegacyServiceState(contents);
-      if (state === undefined) throw new Error("Service state is invalid or unsupported.");
-      if (!(await runtimeExists(baseDir, state.activeVersion))) {
-        throw new Error(`Selected t3@${state.activeVersion} runtime is missing or incomplete.`);
-      }
-    }
+    const state = await recoverServiceState(baseDir, statePath, serviceUnit);
     const logPath = await serviceLogPath(options, serviceUnit);
     if (logPath !== undefined) {
       await boundServiceLog(logPath);

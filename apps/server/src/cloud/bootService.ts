@@ -9,6 +9,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import { CliError } from "effect/cli";
@@ -24,6 +25,7 @@ import {
   serviceLauncherIsRunning,
   serviceLauncherLockPath,
   serviceTaskName,
+  readServiceUpdateLedger,
   waitForServiceLauncherExit,
   writeServiceState,
 } from "../serviceLauncher.ts";
@@ -38,7 +40,6 @@ import {
 import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_LEDGER_MARKER,
-  serviceStateHasLedger,
   serviceStateProtocol,
   isSupportedLauncherProtocol,
   SERVICE_RESTART_PENDING_FILE,
@@ -1316,7 +1317,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         });
       }
     });
-    const checkLedger = Effect.fn("BootService.checkInstallLedger")(function* (stateText?: string) {
+    const checkLedger = Effect.fn("BootService.checkInstallLedger")(function* (
+      stateText?: string,
+      options?: { readonly locked: true },
+    ) {
       const text =
         stateText ??
         (yield* fs.readFileString(statePath).pipe(
@@ -1330,17 +1334,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         .exists(path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER))
         .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
       const protocol = text === undefined ? undefined : serviceStateProtocol(text);
+      const selected =
+        marker ||
+        (protocol !== undefined && protocol !== 2 && !isSupportedLauncherProtocol(protocol))
+          ? yield* Effect.tryPromise({
+              try: () => readServiceUpdateLedger(statePath),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            })
+          : text === undefined
+            ? undefined
+            : parseServiceState(text);
       if (
-        (marker ||
-          (protocol !== undefined && protocol !== 2 && !isSupportedLauncherProtocol(protocol))) &&
-        (text === undefined || !serviceStateHasLedger(text))
+        options?.locked !== true &&
+        selected?.update?.status === "pending" &&
+        selected.update.capability !== undefined
       ) {
-        return yield* new BootServiceInstallError({
-          cause: "The service recovery ledger is missing, invalid or unsupported.",
-        });
-      }
-      const selected = text === undefined ? undefined : parseServiceState(text);
-      if (selected?.update?.status === "pending" && selected.update.capability !== undefined) {
         return yield* new BootServiceUpdatePendingError();
       }
       if (selected?.quarantine?.[input.cliVersion] !== undefined) {
@@ -1470,37 +1478,45 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Effect.gen(function* () {
           const currentlyInstalled = yield* fs.exists(unitPath);
           const previousStateText = yield* fs.readFileString(statePath).pipe(Effect.option);
-          if (Option.isSome(previousStateText)) {
-            const installedVersion = serviceStateActiveVersion(previousStateText.value);
-            if (serviceStateHasPendingUpdate(previousStateText.value)) {
-              const windows = platform === "win32";
-              const quote = (word: string) => `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
-              const launcher = (version: string) =>
-                quote(pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath);
-              return yield* new BootServiceUpdatePendingError(
-                !currentlyInstalled && installedVersion !== undefined
-                  ? {
-                      // PowerShell has no inline variable assignment; the launcher takes a flag.
-                      recoveryCommand: windows
-                        ? `& ${launcher(installedVersion)} __service-launcher --base-dir ${quote(input.baseDir)}`
-                        : `T3CODE_HOME=${quote(input.baseDir)} ${launcher(installedVersion)} __service-launcher`,
-                    }
-                  : {},
-              );
-            }
-            // Read the final version after stopping the launcher; a remote update may finish after the status check.
-            if (
-              installedVersion !== undefined &&
-              options?.allowDowngrade !== true &&
-              compareExactServiceVersions(input.cliVersion, installedVersion) < 0
-            ) {
-              return yield* new BootServiceDowngradeRefusedError({
-                installedVersion,
-                targetVersion: input.cliVersion,
-              });
-            }
+          const previousText = Option.getOrUndefined(previousStateText);
+          const ledger = yield* Effect.result(checkLedger(previousText, { locked: true }));
+          const selected = Result.isSuccess(ledger) ? ledger.success : undefined;
+          const installedVersion =
+            selected?.activeVersion ??
+            (previousText === undefined ? undefined : serviceStateActiveVersion(previousText));
+          if (
+            selected?.update?.status === "pending" ||
+            (selected === undefined &&
+              previousText !== undefined &&
+              serviceStateHasPendingUpdate(previousText))
+          ) {
+            const windows = platform === "win32";
+            const quote = (word: string) => `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
+            const launcher = (version: string) =>
+              quote(pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath);
+            return yield* new BootServiceUpdatePendingError(
+              !currentlyInstalled && installedVersion !== undefined
+                ? {
+                    // PowerShell has no inline variable assignment; the launcher takes a flag.
+                    recoveryCommand: windows
+                      ? `& ${launcher(installedVersion)} __service-launcher --base-dir ${quote(input.baseDir)}`
+                      : `T3CODE_HOME=${quote(input.baseDir)} ${launcher(installedVersion)} __service-launcher`,
+                  }
+                : {},
+            );
           }
-          const selected = yield* checkLedger(Option.getOrUndefined(previousStateText));
+          // A remote update may finish after the initial status check.
+          if (
+            installedVersion !== undefined &&
+            options?.allowDowngrade !== true &&
+            compareExactServiceVersions(input.cliVersion, installedVersion) < 0
+          ) {
+            return yield* new BootServiceDowngradeRefusedError({
+              installedVersion,
+              targetVersion: input.cliVersion,
+            });
+          }
+          if (Result.isFailure(ledger)) return yield* ledger.failure;
           yield* fs
             .makeDirectory(path.dirname(unitPath), { recursive: true })
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));

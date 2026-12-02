@@ -44,6 +44,8 @@ import {
   type ServiceLauncherChildMessage,
   type ServiceLauncherParentMessage,
   isExactServiceVersion,
+  parseServiceState,
+  serializeServiceState,
   decodeServiceUnit,
   disabledServiceTask,
   SERVICE_ENV_FILE,
@@ -2138,12 +2140,17 @@ setInterval(() => {}, 1_000);
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-blocker-" });
       const databasePath = path.join(root, "state.sqlite");
       yield* writeSparseFile(databasePath, 10 * 1024 ** 3);
-      const check = (free: number, cloneable: boolean) =>
+      const check = (free: number, cloneable: boolean, requireRestoreSpace = false) =>
         Effect.promise(() =>
-          databaseBackupBlocker(root, databasePath, {
-            readFreeBytes: () => Promise.resolve(free),
-            canClone: () => Promise.resolve(cloneable),
-          }),
+          databaseBackupBlocker(
+            root,
+            databasePath,
+            {
+              readFreeBytes: () => Promise.resolve(free),
+              canClone: () => Promise.resolve(cloneable),
+            },
+            requireRestoreSpace,
+          ),
         );
 
       assert.isUndefined(yield* check(11 * 1024 ** 3, false));
@@ -2153,6 +2160,34 @@ setInterval(() => {}, 1_000);
       assert.include(blocker ?? "", "Not enough free disk space");
       assert.include(blocker ?? "", "10.8 GB needed, 8.0 GB free");
       assert.include(blocker ?? "", "The server was not stopped");
+      assert.include((yield* check(11 * 1024 ** 3, false, true)) ?? "", "20.8 GB needed");
+      assert.isUndefined(yield* check(1.5 * 1024 ** 3, true, true));
+    }),
+  );
+
+  it.effect("includes the WAL and SHM beside a symlinked SQLite file in backup admission", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-backup-link-" });
+      const database = path.join(root, "storage", "actual.sqlite");
+      const link = path.join(root, "state.sqlite");
+      yield* fs.makeDirectory(path.dirname(database));
+      yield* writeSparseFile(database, 1024 ** 3);
+      yield* writeSparseFile(`${database}-wal`, 2 * 1024 ** 3);
+      yield* writeSparseFile(`${database}-shm`, 1024 ** 3);
+      yield* fs.symlink("storage/actual.sqlite", link);
+
+      const blocker = yield* Effect.promise(() =>
+        databaseBackupBlocker(root, link, {
+          readFreeBytes: async () => 3.7 * 1024 ** 3,
+          canClone: async (source) => {
+            expect(source).toEqual(await NodeFSP.realpath(database));
+            return false;
+          },
+        }),
+      );
+      expect(blocker).toContain("4.5 GB needed, 3.7 GB free");
     }),
   );
 });
@@ -2183,6 +2218,7 @@ const makeProbationFixture = Effect.fn("Test.makeProbationFixture")(function* ()
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-probation-" });
   const dbPath = path.join(root, "userdata", "statev2.sqlite");
   const statePath = path.join(root, "runtime", "service-state.json");
+  const markerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
   yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
   for (const version of [previousVersion, candidateVersion, "1.2.0"]) {
     yield* writeFakeRuntime(fs, path, path.join(root, "runtime", "versions", version), "");
@@ -2280,6 +2316,7 @@ const makeProbationFixture = Effect.fn("Test.makeProbationFixture")(function* ()
     return child;
   }) as typeof NodeChildProcess.spawn;
   let restoreFreeBytes = 1024 ** 3;
+  let cloneFile: BackupSpaceProbe["cloneFile"] = async () => false;
   const launch = async () => {
     const launcher = new Launcher(root, await readServiceState(statePath), {
       launcherVersion: "1.2.0",
@@ -2294,6 +2331,7 @@ const makeProbationFixture = Effect.fn("Test.makeProbationFixture")(function* ()
         retryDelayMs: [5, 15],
       },
       backupSpaceProbe: {
+        cloneFile: (source, target) => cloneFile(source, target),
         readFreeBytes: async (directory) =>
           directory.endsWith("userdata") ? restoreFreeBytes : 1024 ** 3,
       },
@@ -2377,7 +2415,11 @@ const makeProbationFixture = Effect.fn("Test.makeProbationFixture")(function* ()
     },
     expectRestored,
     statePath,
+    markerPath,
     dbPath,
+    useRestoreClone: (clone: BackupSpaceProbe["cloneFile"]) => {
+      cloneFile = clone;
+    },
     limitRestoreSpace: () => {
       restoreFreeBytes = 0;
     },
@@ -2391,7 +2433,6 @@ it.effect("keeps a recovery ledger and rejects an older writer's replacement sta
   Effect.gen(function* () {
     const fixture = yield* makeProbationFixture();
     const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
     const state = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
       activeVersion: previousVersion,
@@ -2405,7 +2446,18 @@ it.effect("keeps a recovery ledger and rejects an older writer's replacement sta
         },
       },
     };
+    const legacyLedger = serializeServiceState(state);
+    yield* fs.writeFileString(fixture.statePath, legacyLedger);
+    expect(yield* Effect.promise(fixture.read)).toEqual(state);
+    expect(yield* fs.readFileString(fixture.markerPath)).toBe(legacyLedger);
+
     yield* Effect.promise(() => writeServiceState(fixture.statePath, state));
+    yield* fs.writeFileString(fixture.markerPath, legacyLedger);
+    expect(yield* Effect.promise(fixture.read)).toEqual({ ...state, revision: 1 });
+    expect(yield* fs.readFileString(fixture.markerPath)).toBe(
+      yield* fs.readFileString(fixture.statePath),
+    );
+
     yield* fs.writeFileString(
       fixture.statePath,
       JSON.stringify({
@@ -2414,12 +2466,86 @@ it.effect("keeps a recovery ledger and rejects an older writer's replacement sta
       }),
     );
     yield* Effect.promise(() => expect(fixture.read()).rejects.toThrow("ledger was replaced"));
-    expect(
-      yield* Effect.promise(() =>
-        readServiceState(path.join(path.dirname(fixture.statePath), SERVICE_LEDGER_MARKER)),
-      ),
-    ).toEqual(state);
+    expect(parseServiceState(yield* fs.readFileString(fixture.markerPath))).toEqual({
+      ...state,
+      revision: 1,
+    });
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("restores a probation snapshot by cloning when a full copy would exceed free space", () =>
+  Effect.gen(function* () {
+    const cloned: string[] = [];
+    const fixture = yield* makeProbationFixture();
+    fixture.useRestoreClone(async (source, target) => {
+      cloned.push(source);
+      await NodeFSP.copyFile(source, target);
+      return true;
+    });
+    yield* Effect.promise(async () => {
+      const launcher = await fixture.launch();
+      try {
+        const { candidate, updateId } = await fixture.begin(await fixture.children.take());
+        fixture.migrate();
+        const { generation } = await fixture.prepared(candidate);
+        fixture.limitRestoreSpace();
+        candidate.receive({ type: "readiness-failed", updateId, generation });
+        expect((await fixture.children.take()).context.childVersion).toBe(previousVersion);
+        expect(cloned).toEqual([
+          `${fixture.backup(updateId)}/database`,
+          `${fixture.backup(updateId)}/database-wal`,
+        ]);
+        await fixture.expectRestored(updateId, "readiness");
+      } finally {
+        await launcher.stop();
+        await launcher.done;
+      }
+    });
+  }),
+);
+
+it.effect("replays hard rollback intent from the marker after a split ledger write", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeProbationFixture();
+    yield* Effect.promise(async () => {
+      const first = await fixture.launch();
+      const { candidate, updateId } = await fixture.begin(await fixture.children.take());
+      let openGeneration: string;
+      try {
+        fixture.migrate();
+        const { generation } = await fixture.prepared(candidate);
+        openGeneration = await NodeFSP.readFile(fixture.statePath, "utf8");
+        fixture.limitRestoreSpace();
+        candidate.receive({ type: "readiness-failed", updateId, generation });
+        await fixture.step(60_000);
+      } finally {
+        await first.stop();
+        await first.done;
+      }
+
+      const published = await NodeFSP.readFile(fixture.markerPath, "utf8");
+      expect(parseServiceState(published)).toMatchObject({
+        probation: { rollbackIntent: true, rollbackReason: "readiness" },
+        quarantine: { [candidateVersion]: { updateId, reason: "readiness" } },
+      });
+      expect(parseServiceState(published)?.revision).toBeGreaterThan(
+        parseServiceState(openGeneration)?.revision ?? 0,
+      );
+      await NodeFSP.writeFile(fixture.statePath, openGeneration);
+      expect(await fixture.read()).toEqual(parseServiceState(published));
+      expect(await NodeFSP.readFile(fixture.statePath, "utf8")).toBe(published);
+
+      fixture.restoreSpace();
+      const restarted = await fixture.launch();
+      try {
+        expect((await fixture.children.take()).context.childVersion).toBe(previousVersion);
+        await fixture.expectRestored(updateId, "readiness");
+      } finally {
+        await restarted.stop();
+        await restarted.done;
+      }
+    });
+  }),
 );
 
 it.effect.each(["crash", "unhealthy", "passed-then-crashed"] as const)(

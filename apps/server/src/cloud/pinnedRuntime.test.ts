@@ -762,6 +762,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
     "retains both probation runtimes and the launcher, then prunes the quarantined runtime",
     () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const { baseDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0"]);
         const statePath = path.join(baseDir, "runtime", "service-state.json");
@@ -772,6 +773,10 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
           launcherVersion: "1.2.0",
           quarantine: {},
         };
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, { ...state, activeVersion: identity.fromVersion }),
+        );
+        const olderPrimary = yield* fs.readFileString(statePath);
         yield* Effect.promise(() =>
           writeServiceState(statePath, {
             ...state,
@@ -796,6 +801,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
             },
           }),
         );
+        yield* fs.writeFileString(statePath, olderPrimary);
         const prune = prunePinnedRuntimes({ baseDir, keep: [] }).pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
           Effect.provideService(HostProcess.Platform, "darwin"),
@@ -819,7 +825,6 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
           }),
         );
         assert.deepEqual(yield* prune, ["1.1.0"]);
-        const fs = yield* FileSystem.FileSystem;
         assert.deepEqual(JSON.parse(yield* fs.readFileString(statePath)).quarantine, quarantine);
       }),
   );

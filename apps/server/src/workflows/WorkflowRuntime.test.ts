@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -29,6 +30,19 @@ import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowRuntime from "./WorkflowRuntime.ts";
 import { engineTag, type WorkflowDefinition } from "./workflow.ts";
 import * as Workflows from "./Workflows.ts";
+
+it.effect("probes workflow storage without registering a runner or acquiring locks", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* WorkflowEngine.probeStorage();
+    assert.deepEqual(yield* sql`SELECT * FROM cluster_runners`, []);
+    assert.deepEqual(yield* sql`SELECT * FROM cluster_locks`, []);
+    yield* sql`DROP TABLE cluster_messages`;
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(WorkflowEngine.probeStorage())));
+  }).pipe(
+    Effect.provide(Layer.merge(NodeSqliteClient.layer({ filename: ":memory:" }), NodeCrypto.layer)),
+  ),
+);
 
 /** Waits to be let go. */
 const hold = `T3.workflow("hold", { version: 1, payload: Schema.Struct({}), returns: Schema.String }, () =>
