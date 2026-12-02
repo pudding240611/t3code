@@ -110,23 +110,22 @@ export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
 
 export const relayUrlConfig = makeRelayUrlConfig();
 
-export const hostedAppUrlConfig = makePublicValueConfig(
-  "T3CODE_HOSTED_APP_URL",
-  DEFAULT_HOSTED_APP_URL,
-).pipe(Config.mapEffect(validateHostedAppUrl));
+/** Optional override for self-hosted web clients. A direct MCP request supplies its own origin. */
+export const hostedAppUrlConfig = Config.NonEmptyString("T3CODE_HOSTED_APP_URL").pipe(
+  Config.mapEffect(validateHostedAppUrl),
+);
 
-const NIGHTLY_HOSTED_APP_URL = "https://nightly.app.t3.codes";
-
-/**
- * Where agent sign-ins on the T3 Connect address are approved. A nightly build defaults to the
- * nightly hosted app, which ships the same approval page; app.t3.codes serves stable.
- */
-export const agentApprovalAppUrlConfig = makePublicValueConfig(
-  "T3CODE_HOSTED_APP_URL",
-  typeof __T3CODE_BUILD_CHANNEL__ !== "undefined" && __T3CODE_BUILD_CHANNEL__ === "nightly"
-    ? NIGHTLY_HOSTED_APP_URL
-    : DEFAULT_HOSTED_APP_URL,
-).pipe(Config.mapEffect(validateHostedAppUrl));
+// T3 Connect's explicit sign-in and linked tunnel approvals use its own identity service by default.
+export const connectLoginAppUrlConfig = hostedAppUrlConfig.pipe(
+  Config.withDefault(DEFAULT_HOSTED_APP_URL),
+);
+export const agentApprovalAppUrlConfig = hostedAppUrlConfig.pipe(
+  Config.withDefault(
+    typeof __T3CODE_BUILD_CHANNEL__ !== "undefined" && __T3CODE_BUILD_CHANNEL__ === "nightly"
+      ? "https://nightly.app.t3.codes"
+      : DEFAULT_HOSTED_APP_URL,
+  ),
+);
 
 function validateHostedAppUrl(value: string) {
   try {
@@ -136,6 +135,8 @@ function validateHostedAppUrl(value: string) {
       (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
     if (
       (url.protocol !== "https:" && !isLoopbackHttp) ||
+      url.username !== "" ||
+      url.password !== "" ||
       url.pathname !== "/" ||
       url.search !== "" ||
       url.hash !== ""

@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import { NotificationSettings } from "./NotificationSettings";
-import { PRIVACY_POLICY_URL } from "../../legalLinks";
+import { TELEMETRY_GUIDE_URL } from "../../legalLinks";
 import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -337,7 +337,9 @@ function AboutVersionSection() {
     action === "download" || action === "install"
       ? gt("Update available.")
       : (getDesktopUpdateDisabledReason(updateState, updatesDenial, messages) ??
-        gt("Current version of the application."));
+        gt(
+          "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+        ));
 
   return (
     <>
@@ -2563,7 +2565,9 @@ export function AboutSettingsPanel() {
             <SettingsRow
               id={setting("app-version").id}
               title={<AboutVersionTitle />}
-              description={gt("Current version of the application.")}
+              description={gt(
+                "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+              )}
             />
           </>
         )}
@@ -2586,22 +2590,24 @@ export function AboutSettingsPanel() {
           {...setting("privacy-policy")}
           description={
             telemetryOff === undefined
-              ? gt("How we handle your data, including the anonymous usage data T3 Code collects.")
+              ? gt("How to configure or disable usage reporting.")
               : gt("How we handle your data. {telemetryOff}", { telemetryOff })
           }
           control={
             <Button
-              render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
+              render={<a href={TELEMETRY_GUIDE_URL} target="_blank" rel="noreferrer noopener" />}
               size="sm"
               variant="outline"
             >
-              <T>View policy</T>
+              <T>View guide</T>
             </Button>
           }
         />
         <SettingsRow
           {...setting("open-source-licenses")}
-          description={gt("Notices for dependencies, assets, and optional tools used by T3 Code.")}
+          description={gt(
+            "Notices for dependencies, assets, and optional tools used by zxcz Code.",
+          )}
           control={
             <Button
               render={<Link to="/settings/open-source-licenses" />}

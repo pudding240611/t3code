@@ -7,9 +7,25 @@ import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
 export const THREAD_LINK_PROTOCOL = "t3-thread";
 const V1_PREFIX = `${THREAD_LINK_PROTOCOL}://v1/`;
 const V2_PREFIX = `${THREAD_LINK_PROTOCOL}://v2/`;
-const HOSTED_PREFIX = `${DEFAULT_HOSTED_APP_URL}/threads/`;
+const NATIVE_PREFIX = "zxcz-code://threads/";
+const HOSTED_PREFIXES = [NATIVE_PREFIX, `${DEFAULT_HOSTED_APP_URL}/threads/`];
+// Existing transcripts can contain upstream links. Self-hosted clients recognize their own origin.
+const runtime: object = globalThis;
+const browserLocation = "location" in runtime ? runtime.location : undefined;
+if (
+  typeof browserLocation === "object" &&
+  browserLocation !== null &&
+  "origin" in browserLocation &&
+  typeof browserLocation.origin === "string" &&
+  /^https?:\/\//.test(browserLocation.origin)
+) {
+  HOSTED_PREFIXES.push(`${browserLocation.origin}/threads/`);
+}
 const HOSTED_SEGMENT = "[A-Za-z0-9_%-]+";
-const HOSTED_LINK = `${HOSTED_PREFIX.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
+const HOSTED_ORIGINS = HOSTED_PREFIXES.map((prefix) =>
+  prefix.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"),
+).join("|");
+const HOSTED_LINK = `(?:${HOSTED_ORIGINS})${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
 const THREAD_HREF = String.raw`t3-thread:\/\/v[12]\/`;
 // Unescaped brackets end a label, so consecutive unclosed brackets cannot restart a long scan.
 const LABEL = String.raw`(?:\\[^\n]|[^\\[\]\n])*`;
@@ -162,16 +178,16 @@ const hostedSegment = (id: string) =>
     (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
-/** Opens the thread from anywhere: the hosted app offers the desktop app, the mobile app, or itself. */
-export function hostedThreadLink(ref: ScopedThreadRef, origin = DEFAULT_HOSTED_APP_URL): string {
-  const path = `/threads/${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`;
-  return new URL(path, origin).toString();
+/** Web clients share their own origin. Native clients hand the link to the installed app. */
+export function hostedThreadLink(ref: ScopedThreadRef, origin?: string): string {
+  const ids = `${hostedSegment(ref.environmentId)}/${hostedSegment(ref.threadId)}`;
+  return origin ? new URL(`/threads/${ids}`, origin).toString() : `${NATIVE_PREFIX}${ids}`;
 }
 
 const HOSTED_PATH = new RegExp(`^(${HOSTED_SEGMENT})/(${HOSTED_SEGMENT})$`);
 
-function parseHostedThreadLink(href: string): ThreadLink | null {
-  const match = HOSTED_PATH.exec(href.slice(HOSTED_PREFIX.length));
+function parseHostedThreadLink(path: string): ThreadLink | null {
+  const match = HOSTED_PATH.exec(path);
   if (!match) return null;
   try {
     const environmentId = Option.getOrNull(decodeEnvironmentId(decodeURIComponent(match[1]!)));
@@ -187,7 +203,8 @@ function parseHostedThreadLink(href: string): ThreadLink | null {
  * except in a hosted link, which escapes them itself.
  */
 export function parseThreadLinkHref(href: string): ThreadLink | null {
-  if (href.startsWith(HOSTED_PREFIX)) return parseHostedThreadLink(href);
+  const hostedPrefix = HOSTED_PREFIXES.find((prefix) => href.startsWith(prefix));
+  if (hostedPrefix) return parseHostedThreadLink(href.slice(hostedPrefix.length));
   if (href.startsWith(V1_PREFIX)) {
     const threadId = Option.getOrNull(decodeThreadId(href.slice(V1_PREFIX.length)));
     return threadId === null ? null : { environmentId: null, threadId };
@@ -260,7 +277,7 @@ export function formatThreadLink(ref: ThreadLink, label?: string): string {
   return cleaned ? `[${cleaned}](${destination})` : `<${href}>`;
 }
 
-/** What a person copies out of T3 Code: a Markdown link that opens the thread anywhere. */
+/** What a person copies out of zxcz Code: a Markdown link that opens the thread anywhere. */
 export function formatHostedThreadLink(
   ref: ScopedThreadRef,
   label: string,
@@ -272,7 +289,10 @@ export function formatHostedThreadLink(
 }
 
 export function hasThreadLinks(markdown: string): boolean {
-  return markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) || markdown.includes(HOSTED_PREFIX);
+  return (
+    markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) ||
+    HOSTED_PREFIXES.some((prefix) => markdown.includes(prefix))
+  );
 }
 
 /** Every thread the markdown's links can name, so their titles are keyed reads. */

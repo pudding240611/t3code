@@ -779,7 +779,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       });
     return {
       skillNames,
-      /** Opens a project OpenCode has not loaded: T3 reads, then OpenCode ends the scan. */
+      /** Opens a project OpenCode has not loaded: zxcz Code reads, then OpenCode ends the scan. */
       open: (cwd: string) =>
         Effect.gen(function* () {
           skillsRead = yield* Deferred.make<void>();

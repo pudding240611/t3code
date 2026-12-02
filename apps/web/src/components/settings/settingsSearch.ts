@@ -994,9 +994,9 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "mobile-app",
-    title: msg("Mobile app"),
+    title: msg("Phone access"),
     to: "/settings/about",
-    searchTerms: [msg("phone tablet iPhone iPad iOS Android App Store Google Play QR")],
+    searchTerms: [msg("phone tablet iPhone iPad iOS Android browser pairing")],
   },
   {
     id: "welcome-page",
@@ -1007,7 +1007,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "privacy-policy",
-    title: msg("Privacy policy"),
+    title: msg("Telemetry"),
     to: "/settings/about",
     searchTerms: [msg("telemetry analytics usage data tracking legal opt out")],
   },
@@ -1032,7 +1032,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     agentFeedbackOnly: true,
     searchTerms: [
-      msg("report bug problem t3 team send feedback agents tools automatic when i ask"),
+      msg("report bug problem configured endpoint send feedback agents tools automatic when i ask"),
     ],
   },
   {
@@ -1232,7 +1232,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "pull-request-links-open-in-app",
-    title: msg("Open pull requests in T3 Code"),
+    title: msg("Open pull requests in zxcz Code"),
     to: "/settings/diffs",
     searchTerms: [
       `pr commit links ${SOURCE_CONTROL_HOST_LABELS} browser external click default pull request view panel`,

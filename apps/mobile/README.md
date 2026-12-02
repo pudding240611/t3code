@@ -1,18 +1,16 @@
-# T3 Code Mobile
+# zxcz Code Mobile
 
-> [!NOTE]
-> To install the released app from the App Store or Google Play, see [Mobile app](../../docs/user/install.md#mobile-app). This guide covers building it from source.
+Build the iOS or Android client from source, or open your server’s pairing link in a phone browser. The project is an unofficial fork based on the T3 Code source. It is maintained independently by zxcz and is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
 ## Quickstart
 
-> [!NOTE]
-> Uses native modules so using Expo Go is not supported. You need to use the Expo Dev Client.
+Use an Expo development client to run native modules. For signed builds, configure `ZXCZ_CODE_EXPO_OWNER` and `ZXCZ_CODE_APPLE_TEAM_ID` for your accounts. To enable EAS over-the-air updates, set `ZXCZ_CODE_EAS_PROJECT_ID` to your Expo project ID.
 
 This app has three variants:
 
-- `development`: Expo dev client, installable side-by-side as `T3 Code Dev`
-- `preview`: persistent internal preview build, installable side-by-side as `T3 Code Preview`
-- `production`: store/release build as `T3 Code`
+- `development`: Expo dev client, installable side-by-side as `zxcz Code Dev`
+- `preview`: persistent internal preview build, installable side-by-side as `zxcz Code Preview`
+- `production`: store/release build as `zxcz Code`
 
 Run commands from `apps/mobile`.
 

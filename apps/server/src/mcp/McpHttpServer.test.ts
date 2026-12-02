@@ -18,6 +18,7 @@ import {
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -28,7 +29,14 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
+import {
+  HttpBody,
+  HttpClient,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+} from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1594,6 +1602,24 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
         peerLink: false,
         client: { deviceType: "bot" },
       });
+      const externalRequest = HttpServerRequest.fromWeb(
+        new Request("http://127.0.0.1/mcp", {
+          headers: {
+            authorization: `Bearer ${oauth.token}`,
+            host: "work.example.test",
+            "x-forwarded-proto": "https",
+          },
+        }),
+      );
+      const externalScope = yield* McpHttpServer.McpClientAuthenticator.pipe(
+        Effect.flatMap((service) => service.authenticate(externalRequest)),
+        Effect.provide(
+          McpOAuth.layerMcpClientAuthenticator.pipe(
+            Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+          ),
+        ),
+      );
+      expect(externalScope?.client?.hostedAppUrl).toBe("https://work.example.test");
       yield* HttpRouter.serve(
         McpHttpServer.layerMcpTransport(Layer.empty).pipe(
           Layer.provide(McpOAuth.layerMcpClientAuthenticator),
@@ -2147,7 +2173,7 @@ it.effect(
           environmentId,
           requestNamespace: "client:linked",
           thread: undefined,
-          client: { sessionId: "linked", label: "T3 Code · laptop", access: "auto" },
+          client: { sessionId: "linked", label: "zxcz Code · laptop", access: "auto" },
           capabilities: new Set(["orchestration"]),
           issuedAt: 1,
         };

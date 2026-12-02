@@ -35,6 +35,12 @@ export function SettingsAboutRouteScreen() {
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <AppSettingsSection />
+        <Text className="text-sm text-foreground-muted">
+          <T>
+            Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not
+            endorse or maintain this project.
+          </T>
+        </Text>
       </ScrollView>
     </SettingsScreen>
   );

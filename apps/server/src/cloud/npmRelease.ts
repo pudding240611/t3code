@@ -3,7 +3,14 @@ import {
   ServerNpmReleaseInput,
   type ServerNpmRelease,
 } from "@t3tools/contracts";
-import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
+import {
+  CliReleaseIndex,
+  cliReleaseIndexPageUrl,
+  cliReleaseTagUrl,
+  newestCliReleaseVersion,
+  npmReleaseDatabaseMigration,
+} from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -26,6 +33,7 @@ const decodeManifest = Schema.decodeUnknownOption(
 const decodeError = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ code: Schema.String }) })),
 );
+const decodeReleaseIndex = Schema.decodeUnknownEffect(CliReleaseIndex);
 const decodeInput = Schema.decodeUnknownEffect(ServerNpmReleaseInput);
 
 export class NpmRelease extends Context.Service<
@@ -58,12 +66,39 @@ function toRelease(spec: string, json: string) {
 export const make = Effect.fn("NpmRelease.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
+  const useNpmRegistry = (yield* HostProcess.Environment).ZXCZ_CODE_NPM_RELEASES === "1";
+  const readGitHub = Effect.fn("NpmRelease.readGitHub")(function* (url: string) {
+    const failure = new ServerNpmReleaseError({
+      reason: "Could not read the zxcz Code GitHub releases.",
+    });
+    const response = yield* http.get(url, { headers: { Accept: "application/vnd.github+json" } });
+    if (response.status === 404) return null;
+    if (response.status !== 200) return yield* failure;
+    return yield* response.json;
+  });
+  const lookupGitHub = Effect.fn("NpmRelease.lookupGitHub")(function* (spec: string) {
+    if (spec !== "latest" && spec !== "nightly") {
+      const json = yield* readGitHub(cliReleaseTagUrl(spec));
+      if (json === null) return null;
+      const [release] = yield* decodeReleaseIndex([json]);
+      return release?.tag_name === `v${spec}` && !release.draft ? { version: spec } : null;
+    }
+    for (let page = 1; page <= 10; page++) {
+      const json = yield* readGitHub(cliReleaseIndexPageUrl(page));
+      if (json === null) return null;
+      const releases = yield* decodeReleaseIndex(json);
+      const version = newestCliReleaseVersion(releases, spec === "latest" ? "stable" : "nightly");
+      if (version !== undefined) return { version };
+      if (releases.length < 100) break;
+    }
+    return null;
+  });
   const lookupPublic = Effect.fn("NpmRelease.lookupPublic")(function* (spec: string) {
     const unreachable = new ServerNpmReleaseError({
       reason: "npm is not installed and the public npm registry could not be reached.",
     });
     const json = yield* Effect.gen(function* () {
-      const response = yield* http.get(`https://registry.npmjs.org/t3/${spec}`);
+      const response = yield* http.get(`https://registry.npmjs.org/zxcz-code/${spec}`);
       if (response.status === 404) return Option.none<string>();
       if (response.status < 200 || response.status >= 300) return yield* unreachable;
       return Option.some(yield* response.text);
@@ -79,6 +114,17 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
     capacity: 32,
     timeToLive: Duration.minutes(1),
     lookup: Effect.fn("NpmRelease.lookup")(function* (spec: string) {
+      if (!useNpmRegistry) {
+        return yield* lookupGitHub(spec).pipe(
+          Effect.timeout(Duration.seconds(15)),
+          Effect.mapError(
+            () =>
+              new ServerNpmReleaseError({
+                reason: "Could not read the zxcz Code GitHub releases.",
+              }),
+          ),
+        );
+      }
       // Without npm there is no configured registry to honor, so use the public one.
       const npmPath = yield* resolveCommandPath("npm");
       if (npmPath === null) return yield* lookupPublic(spec);
@@ -87,7 +133,7 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
           runner.run({
             command: npmPath,
             // Named fields keep the output small; the full package document grows with every release.
-            args: ["view", "--global", "--json", `t3@${spec}`, "version", "t3code"],
+            args: ["view", "--global", "--json", `zxcz-code@${spec}`, "version", "t3code"],
             timeout: Duration.seconds(15),
             maxOutputBytes: 256 * 1024,
           }),

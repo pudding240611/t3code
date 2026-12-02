@@ -167,7 +167,7 @@ export function protoFields(bytes: Uint8Array): ReadonlyArray<readonly [number, 
   return fields;
 }
 
-// Keep a leading byte order mark: T3 stores launch text with it.
+// Keep a leading byte order mark: zxcz Code stores launch text with it.
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const messages = (bytes: Uint8Array, field: number) =>
   protoFields(bytes).flatMap(([number, value]) => (number === field ? [value] : []));

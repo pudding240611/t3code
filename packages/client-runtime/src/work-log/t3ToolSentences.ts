@@ -1,7 +1,7 @@
 import { msg } from "gt-i18n";
 
 /**
- * Whole sentences for each T3 MCP tool row, keyed by the tool's labels from
+ * Whole sentences for each zxcz Code MCP tool row, keyed by the tool's labels from
  * `@t3tools/shared/t3McpToolPresentation`. Resolve with `{ status }`, and for
  * `changeRequest` also `{ changeRequest, number }`.
  */
@@ -245,15 +245,15 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     "Create\nCreating\nCreated\nT3 threads",
     {
       detail: msg(
-        "{status, select, inProgress {Creating T3 threads} completed {Created T3 threads} failed {Failed to create T3 threads} declined {Declined to create T3 threads} stopped {Stopped creating T3 threads} other {Creating T3 threads}}",
+        "{status, select, inProgress {Creating zxcz Code threads} completed {Created zxcz Code threads} failed {Failed to create zxcz Code threads} declined {Declined to create zxcz Code threads} stopped {Stopped creating zxcz Code threads} other {Creating zxcz Code threads}}",
       ),
     },
   ],
   [
-    "Start\nStarting\nStarted\na T3 thread",
+    "Start\nStarting\nStarted\na zxcz Code thread",
     {
       detail: msg(
-        "{status, select, inProgress {Starting a T3 thread} completed {Started a T3 thread} failed {Failed to start a T3 thread} declined {Declined to start a T3 thread} stopped {Stopped starting a T3 thread} other {Starting a T3 thread}}",
+        "{status, select, inProgress {Starting a zxcz Code thread} completed {Started a zxcz Code thread} failed {Failed to start a zxcz Code thread} declined {Declined to start a zxcz Code thread} stopped {Stopped starting a zxcz Code thread} other {Starting a zxcz Code thread}}",
       ),
     },
   ],
@@ -261,31 +261,31 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     "List\nListing\nListed\nT3 threads",
     {
       detail: msg(
-        "{status, select, inProgress {Listing T3 threads} completed {Listed T3 threads} failed {Failed to list T3 threads} declined {Declined to list T3 threads} stopped {Stopped listing T3 threads} other {Listing T3 threads}}",
+        "{status, select, inProgress {Listing zxcz Code threads} completed {Listed zxcz Code threads} failed {Failed to list zxcz Code threads} declined {Declined to list zxcz Code threads} stopped {Stopped listing zxcz Code threads} other {Listing zxcz Code threads}}",
       ),
     },
   ],
   [
-    "Read\nReading\nRead\na T3 thread",
+    "Read\nReading\nRead\na zxcz Code thread",
     {
       detail: msg(
-        "{status, select, inProgress {Reading a T3 thread} completed {Read a T3 thread} failed {Failed to read a T3 thread} declined {Declined to read a T3 thread} stopped {Stopped reading a T3 thread} other {Reading a T3 thread}}",
+        "{status, select, inProgress {Reading a zxcz Code thread} completed {Read a zxcz Code thread} failed {Failed to read a zxcz Code thread} declined {Declined to read a zxcz Code thread} stopped {Stopped reading a zxcz Code thread} other {Reading a zxcz Code thread}}",
       ),
     },
   ],
   [
-    "Send\nSending\nSent\nto a T3 thread",
+    "Send\nSending\nSent\nto a zxcz Code thread",
     {
       detail: msg(
-        "{status, select, inProgress {Sending to a T3 thread} completed {Sent to a T3 thread} failed {Failed to send to a T3 thread} declined {Declined to send to a T3 thread} stopped {Stopped sending to a T3 thread} other {Sending to a T3 thread}}",
+        "{status, select, inProgress {Sending to a zxcz Code thread} completed {Sent to a zxcz Code thread} failed {Failed to send to a zxcz Code thread} declined {Declined to send to a zxcz Code thread} stopped {Stopped sending to a zxcz Code thread} other {Sending to a zxcz Code thread}}",
       ),
     },
   ],
   [
-    "Wait\nWaiting\nWaited\nfor a T3 thread",
+    "Wait\nWaiting\nWaited\nfor a zxcz Code thread",
     {
       detail: msg(
-        "{status, select, inProgress {Waiting for a T3 thread} completed {Waited for a T3 thread} failed {Failed to wait for a T3 thread} declined {Declined to wait for a T3 thread} stopped {Stopped waiting for a T3 thread} other {Waiting for a T3 thread}}",
+        "{status, select, inProgress {Waiting for a zxcz Code thread} completed {Waited for a zxcz Code thread} failed {Failed to wait for a zxcz Code thread} declined {Declined to wait for a zxcz Code thread} stopped {Stopped waiting for a zxcz Code thread} other {Waiting for a zxcz Code thread}}",
       ),
     },
   ],
@@ -306,10 +306,10 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     },
   ],
   [
-    "Interrupt\nInterrupting\nRequested an interrupt of\na T3 thread",
+    "Interrupt\nInterrupting\nRequested an interrupt of\na zxcz Code thread",
     {
       detail: msg(
-        "{status, select, inProgress {Interrupting a T3 thread} completed {Requested an interrupt of a T3 thread} failed {Failed to interrupt a T3 thread} declined {Declined to interrupt a T3 thread} stopped {Stopped interrupting a T3 thread} other {Interrupting a T3 thread}}",
+        "{status, select, inProgress {Interrupting a zxcz Code thread} completed {Requested an interrupt of a zxcz Code thread} failed {Failed to interrupt a zxcz Code thread} declined {Declined to interrupt a zxcz Code thread} stopped {Stopped interrupting a zxcz Code thread} other {Interrupting a zxcz Code thread}}",
       ),
     },
   ],
@@ -685,7 +685,7 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     "Update\nUpdating\nUpdated\nT3 thread metadata",
     {
       detail: msg(
-        "{status, select, inProgress {Updating T3 thread metadata} completed {Updated T3 thread metadata} failed {Failed to update T3 thread metadata} declined {Declined to update T3 thread metadata} stopped {Stopped updating T3 thread metadata} other {Updating T3 thread metadata}}",
+        "{status, select, inProgress {Updating zxcz Code thread metadata} completed {Updated zxcz Code thread metadata} failed {Failed to update zxcz Code thread metadata} declined {Declined to update zxcz Code thread metadata} stopped {Stopped updating zxcz Code thread metadata} other {Updating zxcz Code thread metadata}}",
       ),
     },
   ],

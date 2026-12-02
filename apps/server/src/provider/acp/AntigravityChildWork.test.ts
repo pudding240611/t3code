@@ -140,7 +140,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       expect(
         yield* read(profile, opaque, describeAntigravitySubagentLaunches([LAUNCH]), [twin]),
       ).toEqual([]);
-      // T3 stores the launch from the bounded tool payload, which keeps only a long prompt's tail.
+      // zxcz Code stores the launch from the bounded tool payload, which keeps only a long prompt's tail.
       const stored = antigravitySubagentLaunches(
         sanitizeAntigravityToolPayload({ Subagents: [{ Role: long.role, Prompt: long.prompt }] }),
       );

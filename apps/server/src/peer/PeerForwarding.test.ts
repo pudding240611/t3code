@@ -100,7 +100,10 @@ const boxThreads = (
 ) => {
   const base = { ...liveThreadShell(boxThread, { runtimeMode: "auto" }), projectId: boxProject };
   const linked = Ref.get(linkSession).pipe(
-    Effect.map((sessionId) => ({ ...base, linkOrigin: { sessionId, label: "T3 Code · Laptop" } })),
+    Effect.map((sessionId) => ({
+      ...base,
+      linkOrigin: { sessionId, label: "zxcz Code · Laptop" },
+    })),
   );
   const users = { ...liveThreadShell(usersThread, { runtimeMode: "auto" }), projectId: boxProject };
   const rootNodeId = NodeId.make("node:box-root");
@@ -377,7 +380,7 @@ const makeLaptop = Effect.gen(function* () {
               ? {
                   ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
                   // Work another environment's link started on this laptop.
-                  linkOrigin: { sessionId: "session:desk", label: "T3 Code · Desk" },
+                  linkOrigin: { sessionId: "session:desk", label: "zxcz Code · Desk" },
                 }
               : liveThreadShell(
                   threadId,
@@ -563,7 +566,7 @@ it.effect.each([
         environmentId: box.environmentId,
         requestNamespace: `client:${sessionId}`,
         thread: undefined,
-        client: { sessionId, label: "T3 Code · Laptop", access: "auto" },
+        client: { sessionId, label: "zxcz Code · Laptop", access: "auto" },
         capabilities: new Set(["orchestration"]),
         issuedAt: 1,
       };

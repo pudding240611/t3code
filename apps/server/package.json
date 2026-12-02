@@ -1,10 +1,11 @@
 {
   "name": "t3",
-  "version": "0.1.13",
+  "version": "0.1.14",
+  "private": true,
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pingdotgg/t3code",
+    "url": "https://github.com/pudding240611/t3code",
     "directory": "apps/server"
   },
   "bin": {

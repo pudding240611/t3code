@@ -1,6 +1,6 @@
 # Settings and project overrides
 
-T3 Code separates **device preferences** (saved locally per browser/device, like Appearance and Confirmations) from **server settings** (stored on each environment, like Threads, Worktrees, and Source control).
+zxcz Code separates **device preferences** (saved locally per browser/device, like Appearance and Confirmations) from **server settings** (stored on each environment, like Threads, Worktrees, and Source control).
 
 ## Scope and inheritance
 
@@ -20,7 +20,7 @@ Use the **"Applying settings for …"** selector at the top of Settings (web/des
 
 ## Project icons and multi-repo projects
 
-- **Icons**: In **Settings → Projects**, set an icon, emoji, monogram, or image (applies across checkouts). Without one, T3 Code generates a two-character monogram (or single CJK character) from the project name.
+- **Icons**: In **Settings → Projects**, set an icon, emoji, monogram, or image (applies across checkouts). Without one, zxcz Code generates a two-character monogram (or single CJK character) from the project name.
 - **Multiple repositories**: See [Projects with several repositories](./multi-repo-projects.md).
 
 ## Worktree settings
@@ -70,26 +70,26 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 
 ## WebCodex workspaces
 
-Add a T3 project with a local folder. In Web or Desktop, open **Settings → Projects → WebCodex remote workspace** or choose **WebCodex remote workspace** in the command palette for the current project. In the native mobile app, open **Settings → WebCodex remote workspaces** and select the project in the filter. Save the WebCodex server origin and a personal access token, then bind the project to its `agent:<runner ID>:<WebCodex project ID>` target. Each remote workspace needs its own T3 project. The settings show the active target and a read-only list of remote validation jobs. The WebCodex badge in chat opens the settings for that checkout.
+Add a zxcz Code project with a local folder. In Web or Desktop, open **Settings → Projects → WebCodex remote workspace** or choose **WebCodex remote workspace** in the command palette for the current project. In the native mobile app, open **Settings → WebCodex remote workspaces** and select the project in the filter. Save the WebCodex server origin and a personal access token, then bind the project to its `agent:<runner ID>:<WebCodex project ID>` target. Each remote workspace needs its own zxcz Code project. The settings show the active target and a read-only list of remote validation jobs. The WebCodex badge in chat opens the settings for that checkout.
 
-Unbind the target to return a single checkout to its local folder. Clearing the token pauses remote access while retaining the bindings. Changing the endpoint clears the saved token unless you supply a replacement. Revoking the configuration removes the origin, token, and all bindings on that T3 server.
+Unbind the target to return a single checkout to its local folder. Clearing the token pauses remote access while retaining the bindings. Changing the endpoint clears the saved token unless you supply a replacement. Revoking the configuration removes the origin, token, and all bindings on that zxcz Code server.
 
 Settings saves the token together with the WebCodex server origin. If you edit the origin in the binding file, T3 disables that credential until the origins match again or you save a replacement token.
 
-For manual server setup, find the T3 project ID in the result of `t3 project add`. In the T3 server's `userdata` directory, create `remote-workspace.json`. Set `url` to an HTTPS origin or a loopback HTTP origin, with no path, query, or fragment. In `projects`, map each T3 project ID to its WebCodex project ID. Write the personal access token as one line of at least eight printable ASCII characters with no spaces in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. For a manual origin change, remove the old token before editing the binding file, then save the replacement token. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
+For manual server setup, find the zxcz Code project ID in the result of `t3 project add`. In the zxcz Code server's `userdata` directory, create `remote-workspace.json`. Set `url` to an HTTPS origin or a loopback HTTP origin, with no path, query, or fragment. In `projects`, map each zxcz Code project ID to its WebCodex project ID. Write the personal access token as one line of at least eight printable ASCII characters with no spaces in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. For a manual origin change, remove the old token before editing the binding file, then save the replacement token. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
 
 ```json
 {
   "url": "<WebCodex server origin>",
   "projects": {
-    "<T3 project ID>": "agent:<runner ID>:<WebCodex project ID>"
+    "<zxcz Code project ID>": "agent:<runner ID>:<WebCodex project ID>"
   }
 }
 ```
 
 Binding changes take effect while the server is running. If the binding changes during a turn, send a new message in the project before making edits or starting or stopping a check. The next turn also gives the agent the updated workspace instructions. Native commands such as `/compact` may defer a binding notice until the next conversational turn.
 
-The provider needs access to T3 Code's built-in MCP server to discover and use the remote file and check tools.
+The provider needs access to zxcz Code's built-in MCP server to discover and use the remote file and check tools.
 
 | Provider                                          | Workspace instructions | WebCodex tool discovery                                                  |
 | ------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------ |

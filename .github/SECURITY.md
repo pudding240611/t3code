@@ -1,8 +1,5 @@
-# Security policy
+# Reporting a security issue
 
-Report security vulnerabilities affecting T3 Code or T3 Tools-operated infrastructure to
-[security@t3.codes](mailto:security@t3.codes). Please do not disclose them publicly until we have had
-a reasonable opportunity to investigate and remediate them.
+For zxcz Code issues, contact [zxcz](https://zxcz.de) privately. If you need a private contact channel, open a [repository issue](https://github.com/pudding240611/t3code/issues) requesting one and omit the vulnerability details.
 
-See the [full security policy](https://t3.codes/security-policy) for reporting details, scope,
-and safe harbor terms for good-faith research.
+Reports affecting upstream code or T3 Tools, Inc. infrastructure can also be sent through the [upstream security policy](https://github.com/pingdotgg/t3code/security/policy).

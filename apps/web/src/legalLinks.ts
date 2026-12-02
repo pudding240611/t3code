@@ -1,1 +1,2 @@
-export const PRIVACY_POLICY_URL = "https://t3.codes/privacy-policy";
+export const TELEMETRY_GUIDE_URL =
+  "https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/telemetry.md";

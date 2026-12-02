@@ -323,7 +323,7 @@ export interface SourceControlDefinition {
   /**
    * The references this host's own renderer links in plain text, such as `#12` or a commit SHA,
    * resolved against `repositoryUrl`, in the order they appear. Absent for a host whose grammar
-   * T3 does not apply.
+   * zxcz Code does not apply.
    */
   readonly referenceAutolinks?: (
     text: string,
@@ -680,7 +680,7 @@ export interface SourceControlDefinitionRegistry {
   readonly findByPublicHost: (hostname: string) => SourceControlDefinition | undefined;
   /**
    * The host whose `publicHost` is `hostname` or a parent domain of it, such as GitHub for
-   * `gist.github.com`: which host a link is on, not one T3 can read from.
+   * `gist.github.com`: which host a link is on, not one zxcz Code can read from.
    */
   readonly findByPublicDomain: (hostname: string) => SourceControlDefinition | undefined;
   /** The first host, in registry order, that reads `url` as one of its change requests. */

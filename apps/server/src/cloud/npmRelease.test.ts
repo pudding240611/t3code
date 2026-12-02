@@ -36,6 +36,7 @@ const makeService = Effect.fnUntraced(function* (
   run: ProcessRunner.ProcessRunner["Service"]["run"],
   publicRegistry: HttpClient.HttpClient = noPublicRegistry,
   npmInstalled = true,
+  useNpmRegistry = true,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -48,6 +49,7 @@ const makeService = Effect.fnUntraced(function* (
     Effect.provideService(HttpClient.HttpClient, publicRegistry),
     Effect.provideService(HostProcess.Environment, {
       PATH: npmInstalled ? npmBin : "",
+      ...(useNpmRegistry ? { ZXCZ_CODE_NPM_RELEASES: "1" } : {}),
       PATHEXT: ".CMD",
     }),
   );
@@ -81,7 +83,7 @@ it.effect.each([
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       command: expect.stringMatching(/[/\\]npm(?:\.cmd)?$/i),
-      args: ["view", "--global", "--json", `t3@${fixture.spec}`, "version", "t3code"],
+      args: ["view", "--global", "--json", `zxcz-code@${fixture.spec}`, "version", "t3code"],
       maxOutputBytes: 256 * 1024,
     });
     yield* TestClock.adjust("1 minute");
@@ -153,9 +155,9 @@ it.effect("falls back to public npm only when npm is not installed", () =>
     yield* TestClock.adjust("15 seconds");
     expect(Result.isFailure(yield* Fiber.join(stalled))).toBe(true);
     expect(urls).toEqual([
-      "https://registry.npmjs.org/t3/nightly",
-      "https://registry.npmjs.org/t3/9.9.9",
-      "https://registry.npmjs.org/t3/latest",
+      "https://registry.npmjs.org/zxcz-code/nightly",
+      "https://registry.npmjs.org/zxcz-code/9.9.9",
+      "https://registry.npmjs.org/zxcz-code/latest",
     ]);
   }),
 );
@@ -195,4 +197,38 @@ it.effect.each(["--registry=https://example.com", "../other", "other-package@lat
       const service = yield* makeService(() => Effect.die("invalid specs must not spawn npm"));
       expect(Result.isFailure(yield* service.get({ spec }).pipe(Effect.result))).toBe(true);
     }),
+);
+
+it.effect("reads the fork's releases by default without invoking any npm registry", () =>
+  Effect.gen(function* () {
+    const urls: string[] = [];
+    const releases = [
+      { tag_name: "v1.0.2" },
+      { tag_name: "v2.0.0", draft: true },
+      { tag_name: `v${version}` },
+    ];
+    const service = yield* makeService(
+      () => Effect.die("unexpected npm lookup"),
+      HttpClient.make((request) => {
+        urls.push(request.url);
+        const response = request.url.includes("/releases?")
+          ? Response.json(releases)
+          : request.url.endsWith("/v1.0.2")
+            ? Response.json(releases[0])
+            : new Response(null, { status: 404 });
+        return Effect.succeed(HttpClientResponse.fromWeb(request, response));
+      }),
+      true,
+      false,
+    );
+    expect(yield* service.get({ spec: "latest" })).toEqual({ version: "1.0.2" });
+    expect(yield* service.get({ spec: "nightly" })).toEqual({ version });
+    expect(yield* service.get({ spec: "1.0.2" })).toEqual({ version: "1.0.2" });
+    expect(yield* service.get({ spec: "3.0.0" })).toBeNull();
+    expect(
+      urls.every((url) =>
+        url.startsWith("https://api.github.com/repos/pudding240611/t3code/releases"),
+      ),
+    ).toBe(true);
+  }),
 );

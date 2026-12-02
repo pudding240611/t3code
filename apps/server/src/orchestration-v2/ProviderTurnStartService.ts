@@ -373,7 +373,7 @@ function lastDeliveredRemoteTarget(
 }
 
 const START_GAVE_UP_MESSAGE =
-  "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
+  "zxcz Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
 
 const startFailureMessage = (error: Error): string => {
   const nestedCause = "cause" in error ? error.cause : undefined;
@@ -1097,7 +1097,7 @@ export const layer: Layer.Layer<
         resolvedRuntimePolicy = {
           ...resolvedRuntimePolicy,
           workspaceInstructions: RemoteWorkspace.instructions(remoteTarget.project),
-          workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with T3 Code's MCP server connected.`,
+          workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with zxcz Code's MCP server connected.`,
         };
       } else if (remoteBinding?.status === "unavailable") {
         const bindingNotice =

@@ -5,10 +5,10 @@ import * as Schema from "effect/Schema";
 import { compareSemverVersions } from "./semver.ts";
 
 const CLI_RELEASE_REPOSITORY = "pudding240611/t3code";
+export const CLI_INSTALL_SCRIPT_BASE_URL = `https://raw.githubusercontent.com/${CLI_RELEASE_REPOSITORY}/HEAD/scripts`;
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
-const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "pingdotgg/t3code";
 const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
 
 export function desktopReleasePageUrl(repository: string | undefined): string {
@@ -16,7 +16,7 @@ export function desktopReleasePageUrl(repository: string | undefined): string {
   const valid =
     segments?.length === 2 &&
     segments.every((part) => part !== "." && part !== ".." && GITHUB_REPOSITORY_SEGMENT.test(part));
-  return `https://github.com/${valid ? segments.join("/") : DEFAULT_DESKTOP_RELEASE_REPOSITORY}/releases`;
+  return `https://github.com/${valid ? segments.join("/") : CLI_RELEASE_REPOSITORY}/releases`;
 }
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
@@ -146,6 +146,10 @@ export function acceptsTrackSwitchRelease(
     cliReleaseChannelOf(found) === (channel === "nightly" ? "nightly" : "stable") &&
     compareSemverVersions(found, checked) >= 0
   );
+}
+
+export function cliReleaseTagUrl(version: string): string {
+  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases/tags/v${encodeURIComponent(version)}`;
 }
 
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */

@@ -1,121 +1,40 @@
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
-</p>
+<img src="./.github/readme/zxcz-code.svg" width="80" height="80" alt="zxcz Code logo" />
 
-<h1 align="center">T3 Code</h1>
+# zxcz Code
 
-<p align="center">The open-source control plane for coding agents.</p>
+在自己的 VPS 或 Linux 开发机上运行 Codex、Claude Code 等编程 Agent。你可以在电脑上开一个任务，出门后用手机浏览器打开同一段会话，查看代码改动或批准下一步操作。仓库和命令行工具都留在开发机上。
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+**这是基于 T3 Code 源码的非官方分支，由 [zxcz](https://zxcz.de) 独立维护。** 本项目与 T3 Tools, Inc. 无隶属关系。T3 Tools, Inc. 未参与本分支的维护，也未为其背书。[主页](https://zxcz.de) · [上游源码](https://github.com/pingdotgg/t3code) · [商标与品牌政策](./TRADEMARK.md)
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+zxcz Code is a self-hosted workspace for coding agents. Start a task at your desk and review it from your phone. This unofficial fork of T3 Code is independently maintained by zxcz. T3 Tools, Inc. has no affiliation with the project and does not endorse or maintain it.
 
-T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+## 这个分支加了什么
 
-It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, T3 Code can control it.
+- **把编译和测试交给另一台机器。** 在项目设置里绑定 WebCodex Runner，支持该连接的 Agent 就能在对话里读写远端检出目录、发起检查并查看结果。内置 Git 和终端仍操作开发机上的本地目录。[配置远程工作区](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/project-settings.md#webcodex-workspaces)
+- **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。绑定 WebCodex 的项目支持 `review`，远端实施和验证在项目对话里完成。[工作流示例](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
+- **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/workflows.md#choose-an-agent-by-available-quota)
 
-## What you get
+## 从源码运行 · Run from source
 
-- **Your subscriptions.** T3 Code does not resell tokens. It drives the agents you are already signed in to.
-- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
-- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
-- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
+在开发机上安装 Git 和 [Vite+](https://viteplus.dev/guide/)，并配置至少一个你要使用的 Agent CLI。以下命令会检出包含上述功能的开发分支。
 
-## Install
-
-### Desktop app
-
-[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
-
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
-
-### Command line
-
-This installs the `t3` command. Run `t3` to start the server and open the web app.
-
-```bash
-curl -fsSL https://t3.codes/install.sh | sh
+```sh
+git clone --branch personal/remote-workspace https://github.com/pudding240611/t3code.git zxcz-code
+cd zxcz-code
+vp i
+vp run dev
 ```
 
-On Windows, in PowerShell:
+在浏览器打开终端打印的**配对链接**。如果开发机和手机已加入同一个 Tailscale 网络，将最后一条命令换成 `vp run dev --share`，然后在手机浏览器打开它打印的链接。[开发环境说明](./docs/operations/00_development.md#running-dev-servers)
 
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
+For remote access from a phone on the same Tailscale network, use `vp run dev --share` and open the pairing URL printed in the terminal.
 
-To try it once without an install, run `npx t3@latest`.
+## 构建与反馈
 
-### Phone
+CLI 打包使用专门的 `build/cli` 分支，推送到该分支时默认构建 Linux x64。手动运行 **Build fork CLI** 时，选择 `build/cli`，填写版本，再选择 Linux x64、Linux arm64、macOS arm64 或全部平台。[构建工作流](https://github.com/pudding240611/t3code/actions/workflows/fork-cli.yml)
 
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+使用这个分支碰到问题，请附上提交号、操作系统和复现步骤，方便定位到对应版本。[提交 Issue](https://github.com/pudding240611/t3code/issues)
 
-### Sign in to an agent
+## 许可与署名
 
-T3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
-
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install T3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
-
-## "Wait, what are you selling me?"
-
-Nothing. We built T3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
-
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
-
-## Documentation
-
-- [Install and first run](./docs/user/install.md)
-- [Remote access from a phone or another machine](./docs/user/remote-access.md)
-- [Permission modes](./docs/user/permission-modes.md)
-- [Source control](./docs/user/source-control.md)
-- [Connect outside agents over MCP](./docs/user/outside-agents.md)
-- [FAQ](./docs/user/faq.md)
-
-[All docs](./docs/README.md) has the full list.
-
-## Contributing
-
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
-
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
-
-## License
-
-The source code in this repository is licensed under the [MIT License](./LICENSE).
-
-## Trademarks and forks
-
-The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
-
-If you fork, redistribute, or build on T3 Code's source code:
-
-- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+感谢 T3 Tools, Inc. 和上游贡献者提供项目的代码基础。源码采用 MIT 许可证，保留上游版权与许可声明。上游名称、图标及其他品牌资产受其商标政策约束。[MIT 许可证](./LICENSE) · [商标与品牌政策](./TRADEMARK.md)

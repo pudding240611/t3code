@@ -99,7 +99,7 @@ function writtenContent(item: OrchestrationV2TurnItem): string | undefined {
 
 // Kiro gates the write with its own prompt and, Supervised under the explicit
 // approval policy, then asks the user to review the turn's changes. Its
-// prompts carry the tool call id but no kind, and only the choices T3 can
+// prompts carry the tool call id but no kind, and only the choices zxcz Code can
 // honour (no session-wide "always") reach the card.
 export function assertToolCallReadOnlyOnRequestKiroOutput(
   result: OrchestratorV2ScenarioResult,

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   buildHostedPairingUrl,
+  configuredHostedAppUrl,
+  isHostedStaticApp,
   hasHostedPairingRequest,
   readHostedPairingRequest,
 } from "./hostedPairing";
@@ -9,6 +11,21 @@ import {
 describe("hostedPairing", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps web share links on the self-hosted origin without treating it as a static build", () => {
+    vi.stubGlobal("window", { location: new URL("https://workspace.example/threads") });
+    expect(configuredHostedAppUrl()).toBe("https://workspace.example");
+    expect(isHostedStaticApp()).toBe(false);
+  });
+
+  it("uses direct pairing in a desktop shell with no hosted override", () => {
+    vi.stubGlobal("window", { location: new URL("zxcz-code://app") });
+    expect(configuredHostedAppUrl()).toBeUndefined();
+    expect(buildHostedPairingUrl({ host: "https://dev.example", token: "pair" })).toBe(
+      "https://dev.example/pair#token=pair",
+    );
   });
 
   it("reads hosted pairing host and query token parameters", () => {

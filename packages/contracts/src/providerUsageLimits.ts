@@ -115,7 +115,7 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   checkedAt: IsoDateTime,
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
-  /** Hub provider names of enabled accounts that T3 Code cannot read. */
+  /** Hub provider names of enabled accounts that zxcz Code cannot read. */
   unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   /** Models advertised by those accounts, or null if any of their model lists could not be read. */
   unreadModels: Schema.optional(Schema.NullOr(Schema.Array(TrimmedNonEmptyString))),

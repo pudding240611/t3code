@@ -1,10 +1,13 @@
 import { assert, it } from "@effect/vitest";
+import * as Config from "effect/Config";
+import * as Option from "effect/Option";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import {
   hostedAppUrlConfig,
+  connectLoginAppUrlConfig,
   makeCloudCliOAuthConfig,
   makeRelayUrlConfig,
   resolveRelayClientTracingConfig,
@@ -20,12 +23,22 @@ it.effect("rejects an insecure runtime relay URL override", () =>
   ),
 );
 
+it.effect(
+  "uses the Connect provider only for explicit sign-in when no hosted client is configured",
+  () =>
+    Effect.gen(function* () {
+      assert.isTrue(Option.isNone(yield* hostedAppUrlConfig.pipe(Config.option)));
+      assert.equal(yield* connectLoginAppUrlConfig, "https://app.t3.codes");
+    }).pipe(provideEnv({})),
+);
+
 it.effect("rejects malformed or insecure hosted app URLs", () =>
   Effect.gen(function* () {
     for (const value of [
       "app.t3.codes",
       "http://app.t3.codes",
       "https://app.t3.codes/nested",
+      "https://user:pass@app.t3.codes",
       "https://app.t3.codes?alias=true",
     ]) {
       const result = yield* hostedAppUrlConfig.pipe(

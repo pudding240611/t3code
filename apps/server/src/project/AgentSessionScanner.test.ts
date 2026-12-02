@@ -2132,7 +2132,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             {
               id: "019a5f00-0000-7000-8000-00000000010b",
               cwd: sandboxDir,
-              message: "Started in a T3 worktree",
+              message: "Started in a zxcz Code worktree",
             },
           ];
           const rolloutPaths: Array<string> = [];

@@ -1,7 +1,7 @@
-export const GITHUB_REPOSITORY_URL = "https://github.com/pingdotgg/t3code";
-
-export const IOS_APP_STORE_URL =
-  "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
-
-export const ANDROID_PLAY_STORE_URL =
-  "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
+export const GITHUB_REPOSITORY_URL = "https://github.com/pudding240611/t3code";
+export const SOURCE_URL = GITHUB_REPOSITORY_URL + "/tree/main";
+export const FILE_URL = GITHUB_REPOSITORY_URL + "/blob/main/";
+export const DEVELOPMENT_GUIDE = FILE_URL + "docs/operations/00_development.md";
+export const RUNNER_GUIDE = FILE_URL + "docs/user/project-settings.md#webcodex-workspaces";
+export const WORKFLOW_GUIDE =
+  FILE_URL + "docs/user/workflows.md#run-multi-agent-development-on-one-machine";

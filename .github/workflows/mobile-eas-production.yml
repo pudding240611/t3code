@@ -73,6 +73,10 @@ on:
 permissions:
   contents: read
 
+env:
+  ZXCZ_CODE_EAS_PROJECT_ID: ${{ vars.ZXCZ_CODE_EAS_PROJECT_ID }}
+  ZXCZ_CODE_EXPO_OWNER: ${{ vars.ZXCZ_CODE_EXPO_OWNER }}
+
 jobs:
   production:
     name: EAS ${{ inputs.profile || 'production' }} ${{ github.event_name == 'push' && 'auto' || inputs.mode }}

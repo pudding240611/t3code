@@ -130,7 +130,7 @@ export class McpProviderSessions extends Context.Service<
     // counts for every request of the thread asking `message` that has none yet. For those
     // instances that answer, not the client's reply, is what T3 goes by.
     readonly showsApprovalRequests: (providerInstanceId: ProviderInstanceId) => Effect.Effect<void>;
-    // An adapter that recovers T3 tool results says so for its provider instance, so screenshot
+    // An adapter that recovers zxcz Code tool results says so for its provider instance, so screenshot
     // results are kept only where something will take them back out.
     readonly recoversToolResultImages: (
       providerInstanceId: ProviderInstanceId,

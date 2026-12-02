@@ -97,6 +97,8 @@ export const make = Effect.gen(function* () {
     );
     yield* electronApp.setAboutPanelOptions({
       applicationName: environment.displayName,
+      copyright:
+        "Unofficial fork of T3 Code. Independently maintained by zxcz. Unaffiliated with T3 Tools, Inc.",
       applicationVersion: environment.appVersion,
       version: Option.getOrElse(commitHash, () => "unknown"),
     });
