@@ -11,6 +11,9 @@ const revision = Schema.Int.check(
   Schema.isGreaterThanOrEqualTo(1),
   Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
 );
+export const OptimizationProposalPriority = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 3 }),
+);
 const timestamp = Schema.String.check(Schema.isMaxLength(40));
 const countLimit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }));
 const url = TrimmedNonEmptyString.check(
@@ -66,6 +69,7 @@ export const OptimizationProposalSummary = Schema.Struct({
   projectId,
   title: shortText,
   disposition: OptimizationProposalDisposition,
+  priority: Schema.optionalKey(OptimizationProposalPriority),
   revision,
   createdAt: timestamp,
   updatedAt: timestamp,
@@ -93,6 +97,7 @@ export const OptimizationProposalSubmitInput = Schema.Struct({
   projectId,
   title: shortText,
   body: OptimizationProposalDetail.fields.body,
+  priority: Schema.optionalKey(OptimizationProposalPriority),
   evidence: Schema.optionalKey(evidence),
   externalId: Schema.optionalKey(OptimizationProposalProvenance.fields.externalId),
   sourceUrl: Schema.optionalKey(url),
@@ -128,6 +133,7 @@ export const OptimizationProposalTriageInput = Schema.Struct({
   ...proposalKey,
   expectedRevision: revision,
   disposition: OptimizationProposalDisposition,
+  priority: Schema.optionalKey(OptimizationProposalPriority),
 });
 export type OptimizationProposalTriageInput = typeof OptimizationProposalTriageInput.Type;
 

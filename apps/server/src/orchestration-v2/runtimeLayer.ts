@@ -62,6 +62,10 @@ import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import * as MuseBotProposalSource from "../proposals/MuseBotProposalSource.ts";
+import * as IterationSteps from "../workflows/IterationSteps.ts";
+import * as IterationWorkspace from "../workflows/IterationWorkspace.ts";
+import * as RevisionVerification from "../workflows/RevisionVerification.ts";
+import * as WorkflowLessons from "../workflows/WorkflowLessons.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
@@ -327,14 +331,23 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerProposals = MuseBotProposalSource.layer.pipe(
   Layer.provideMerge(OptimizationProposals.layer),
 );
+const layerIterationSteps = IterationSteps.layer.pipe(
+  Layer.provide(Layer.merge(IterationWorkspace.layer, WorkflowLessons.layer)),
+  Layer.provide(RevisionVerification.layer),
+  Layer.provide(ProjectStore.layer),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
+  Layer.provide(layerIterationSteps),
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       ThreadIssueService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
       EffectOutbox.layer,
-    ).pipe(Layer.provideMerge(layerProjectService)),
+    ).pipe(
+      Layer.provideMerge(layerProjectService),
+      Layer.provideMerge(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+    ),
   ),
   // Layers memoize by reference, so these are the links Settings and agents use.
   Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),

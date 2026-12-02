@@ -42,6 +42,7 @@ import * as WorkflowQuota from "./WorkflowQuota.ts";
 import * as Workflows from "./Workflows.ts";
 
 /** A folder of definition files, or one file, in place of the folder in the zxcz Code home. */
+import { IterationSteps } from "./IterationSteps.ts";
 import { layerProposals, ProposalSteps } from "./stepServices.ts";
 
 const definitionsOverride = Config.String("T3CODE_WORKFLOWS").pipe(Config.option);
@@ -964,6 +965,7 @@ export const layer = Layer.effectContext(
     const forge = Layer.succeed(WorkflowForge.WorkflowForge, yield* WorkflowForge.WorkflowForge);
     const quota = Layer.succeed(WorkflowQuota.WorkflowQuota, yield* WorkflowQuota.WorkflowQuota);
     const proposals = Layer.succeed(ProposalSteps, yield* ProposalSteps);
+    const iteration = Layer.succeed(IterationSteps, yield* IterationSteps);
     const sql = yield* SqlClient.SqlClient;
     const settings = yield* ServerSettings.ServerSettingsService;
     const where = Option.getOrElse(override, () => config.workflowsDir);
@@ -976,8 +978,8 @@ export const layer = Layer.effectContext(
             engine
               .layer(definitions)
               .pipe(
-                Layer.provide(WorkflowAgentThreads.layer),
-                Layer.provide(Layer.mergeAll(forge, quota, proposals)),
+                Layer.provide(WorkflowAgentThreads.layer.pipe(Layer.provide(iteration))),
+                Layer.provide(Layer.mergeAll(forge, quota, proposals, iteration)),
               ),
         ),
         where,

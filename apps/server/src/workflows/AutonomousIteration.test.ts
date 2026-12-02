@@ -1,0 +1,533 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ProviderDriverKind } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
+import { assertIsolatedTestDbPath } from "../testUtils/assertIsolatedTestDbPath.ts";
+import * as TestClock from "effect/testing/TestClock";
+import * as ServerConfig from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
+import * as IterationSteps from "./IterationSteps.ts";
+import * as IterationWorkspace from "./IterationWorkspace.ts";
+import * as RevisionVerification from "./RevisionVerification.ts";
+import { WorkflowAgents } from "./WorkflowAgents.ts";
+import * as WorkflowEngine from "./WorkflowEngine.ts";
+import * as WorkflowLessons from "./WorkflowLessons.ts";
+import * as WorkflowQuota from "./WorkflowQuota.ts";
+import { loadDefinitions } from "./WorkflowRuntime.ts";
+import * as Workflows from "./Workflows.ts";
+
+const projectId = ProjectId.make("iteration-test");
+const testHome = ServerConfig.layerTest(process.cwd(), { prefix: "t3-autonomous-iteration-" });
+const dependencies = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+const data = Layer.mergeAll(
+  OptimizationProposals.layer,
+  CrossProjectMemory.layer,
+  ProjectStore.layer,
+).pipe(Layer.provideMerge(Sqlite.layerMemory), Layer.provide(dependencies));
+const gitLayer = GitVcsDriver.layer.pipe(
+  Layer.provideMerge(VcsProcess.layer),
+  Layer.provideMerge(testHome),
+  Layer.provide(dependencies),
+);
+const bank = WorkflowLessons.layer.pipe(Layer.provideMerge(data));
+const source = { kind: "workflow", identity: "test" } as const;
+const accepted = Effect.fn("AutonomousIterationTest.accepted")(function* (
+  title: string,
+  priority = 0,
+) {
+  const proposals = yield* OptimizationProposals.OptimizationProposals;
+  const { proposal } = yield* proposals.submit(
+    {
+      projectId,
+      title,
+      body: `Add a regression check for ${title}.`,
+      priority,
+    },
+    source,
+  );
+  const { revision } = yield* proposals.triage({
+    projectId,
+    proposalId: proposal.id,
+    expectedRevision: 1,
+    disposition: "accepted",
+  });
+  return { id: proposal.id, revision };
+});
+
+const seed = Effect.fn("AutonomousIterationTest.seed")(function* (cwd: string) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+    VALUES (${projectId}, 'Iteration', ${cwd}, '[]', '', '')
+  `;
+  const memory = yield* CrossProjectMemory.CrossProjectMemory;
+  yield* memory.setPolicy({
+    scope: "project",
+    projectId,
+    expectedRevision: 0,
+    patch: { allowAgentWrites: true, recallMode: "project-only" },
+  });
+});
+const owner = (runId: string, version = 1) => ({
+  runId,
+  workflow: "autonomous-iteration",
+  version,
+});
+const beginAt = "0123456789012345678901234567890123456789";
+
+it.effect("claims accepted proposals by priority and fences competing runs across versions", () =>
+  Effect.gen(function* () {
+    yield* seed("/fixture/repo");
+    const proposals = yield* OptimizationProposals.OptimizationProposals;
+    const low = yield* accepted("lower", 1);
+    const high = yield* accepted("highest", 3);
+    const next = yield* proposals.claimNextAccepted(
+      { projectId, baseRevision: beginAt },
+      owner("run-1"),
+    );
+    assert.equal(next?.proposalId, high.id);
+    const replay = yield* proposals.claimNextAccepted(
+      { projectId, baseRevision: beginAt },
+      owner("run-1"),
+    );
+    assert.deepEqual(replay, next);
+    const explicit = { projectId, proposal: low, baseRevision: beginAt };
+    const [a, b] = yield* Effect.all(
+      [
+        proposals.claimNextAccepted(explicit, owner("run-2")),
+        proposals.claimNextAccepted(explicit, owner("run-3", 2)),
+      ],
+      { concurrency: "unbounded" },
+    );
+    assert.lengthOf(
+      [a, b].filter((claim) => claim !== null),
+      1,
+    );
+    assert.isNull(yield* proposals.getClaim({ projectId, proposal: high }, owner("run-1", 2)));
+    const finished = { projectId, proposal: high, outcome: "reverted" } as const;
+    yield* proposals.finishClaim(finished, owner("run-1"));
+    yield* proposals.finishClaim(finished, owner("run-1"));
+    assert.isNull(
+      yield* proposals.claimNextAccepted({ ...finished, baseRevision: beginAt }, owner("run-4", 2)),
+    );
+    assert.isTrue(yield* Effect.isFailure(proposals.finishClaim(finished, owner("run-4", 2))));
+  }).pipe(Effect.provide(data)),
+);
+
+it.effect("promotes exactly one project lesson after three distinct UTC days", () =>
+  Effect.gen(function* () {
+    yield* seed("/fixture/repo");
+    const proposals = yield* OptimizationProposals.OptimizationProposals;
+    const lessons = yield* WorkflowLessons.WorkflowLessons;
+    const observe = Effect.fnUntraced(function* (sequence: number, operational = false) {
+      const proposal = yield* accepted(`candidate ${sequence}`);
+      const run = owner(`lesson-run-${sequence}`);
+      const request = { projectId, proposal };
+      yield* proposals.claimNextAccepted({ ...request, baseRevision: beginAt }, run);
+      yield* proposals.finishClaim({ ...request, outcome: "reverted" }, run);
+      const input = {
+        ...request,
+        category: operational ? "operational" : "audit-rejected",
+      } as const;
+      const result = yield* lessons.recordLesson(input, run);
+      assert.deepEqual(yield* lessons.recordLesson(input, run), result);
+      return result;
+    });
+    for (const sequence of [1, 2, 3])
+      assert.deepEqual(yield* observe(sequence), { distinctDays: 1, promotedProposalId: null });
+    yield* TestClock.adjust("1 day");
+    assert.deepEqual(yield* observe(4), { distinctDays: 2, promotedProposalId: null });
+    yield* TestClock.adjust("1 day");
+    assert.isNull(yield* observe(5, true));
+    yield* TestClock.adjust("1 day");
+    const thirdDay = yield* observe(6);
+    assert.equal(thirdDay?.distinctDays, 3);
+    assert.isString(thirdDay?.promotedProposalId);
+    assert.deepEqual(yield* observe(7), thirdDay);
+    const sql = yield* SqlClient.SqlClient;
+    assert.deepEqual(
+      yield* sql`
+      SELECT external_id FROM optimization_proposal_provenance
+      WHERE external_id LIKE 'lesson-promotion/v1/%'
+    `,
+      [{ external_id: "lesson-promotion/v1/audit-rejected" }],
+    );
+    assert.deepEqual(yield* sql`SELECT count(*) AS count FROM workflow_lesson_observations`, [
+      { count: 6 },
+    ]);
+  }).pipe(Effect.provide(bank)),
+);
+
+type Binding = Effect.Success<
+  ReturnType<RemoteWorkspace.RemoteWorkspace["Service"]["bindingStateForProject"]>
+>;
+
+const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
+  behavior: "approve" | "reject" | "drift" | "red" | "hold" | "quota",
+  binding: Binding = { status: "unbound" },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const vcs = yield* VcsProcess.VcsProcess;
+  const { baseDir, worktreesDir } = yield* ServerConfig.ServerConfig;
+  const cwd = path.join(baseDir, "registered");
+  yield* fs.makeDirectory(cwd);
+  const git = (args: ReadonlyArray<string>, checkout = cwd) =>
+    vcs
+      .run({
+        operation: "AutonomousIterationTest.git",
+        command: "git",
+        args,
+        cwd: checkout,
+      })
+      .pipe(Effect.map(({ stdout }) => stdout.trim()));
+  yield* git(["init", "-q"]);
+  yield* git(["config", "user.name", "Workflow Test"]);
+  yield* git(["config", "user.email", "workflow@example.test"]);
+  yield* fs.writeFileString(path.join(cwd, "code.txt"), "base\n");
+  yield* git(["add", "code.txt"]);
+  yield* git(["commit", "-qm", "initial"]);
+  const base = yield* git(["rev-parse", "HEAD"]);
+  const rootBranch = yield* git(["symbolic-ref", "HEAD"]);
+  yield* seed(cwd);
+  const proposal = yield* accepted("Fix the behavior");
+  const input = {
+    projectId,
+    proposal,
+    planner: [{ instanceId: "planner", model: "model" }],
+    writer: [{ instanceId: "writer", model: "model" }],
+    auditor: [{ instanceId: "auditor", model: "model" }],
+    recipe: "git-diff-check",
+  };
+  const launches: Array<Parameters<WorkflowAgents["Service"]["start"]>[0]> = [];
+  const held = yield* Deferred.make<void>();
+  const continueHeld = yield* Deferred.make<void>();
+  let holdWriter = behavior === "hold";
+  let overQuota = behavior === "quota";
+  const agents = Layer.succeed(WorkflowAgents, {
+    isWebCodexBound: () => Effect.succeed(binding.status !== "unbound"),
+    isSettled: () => Effect.succeed(!holdWriter),
+    interrupt: () => Effect.succeed("stopped"),
+    start: (request) =>
+      Effect.gen(function* () {
+        launches.push(request);
+        assert.isTrue(request.localWorkspaceOnly);
+        const workspace = request.launch?.workspace;
+        assert.equal(workspace?.type, "existing_worktree");
+        if (workspace?.type !== "existing_worktree")
+          return yield* Effect.die("Expected existing worktree.");
+        const worktreeFile = path.join(workspace.worktreePath, "code.txt");
+        assert.notEqual(workspace.worktreePath, cwd);
+        if (request.origin.step.startsWith("write")) {
+          yield* fs
+            .writeFileString(worktreeFile, behavior === "red" ? "candidate \n" : "candidate\n")
+            .pipe(Effect.orDie);
+        }
+        if (behavior === "drift" && request.origin.step.startsWith("audit")) {
+          yield* fs.writeFileString(worktreeFile, "changed during audit\n").pipe(Effect.orDie);
+        }
+        return { threadId: request.key, turnId: request.key };
+      }),
+    result: ({ turnId }) =>
+      Effect.gen(function* () {
+        const name = turnId.split("/").at(-2);
+        if (name === "write-1" && holdWriter) {
+          yield* Deferred.succeed(held, undefined);
+          yield* Deferred.await(continueHeld);
+        }
+        return {
+          ending: "completed",
+          reply: "",
+          detail: "",
+          output:
+            name === "plan"
+              ? { steps: "Improve code", acceptance: "Candidate is clean" }
+              : name?.startsWith("audit")
+                ? { verdict: behavior === "reject" ? "revise" : "approve", findings: "Reviewed" }
+                : { summary: "Updated code" },
+        };
+      }),
+  });
+  const quota = Layer.succeed(WorkflowQuota.WorkflowQuota, {
+    eligible: (_project, candidates) => Effect.succeed(candidates),
+    read: (options) =>
+      Effect.map(DateTime.now, (now) =>
+        (options?.instanceIds ?? []).map((instanceId) => ({
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          status: "known" as const,
+          checkedAt: DateTime.formatIso(now),
+          windows: [{ id: "session", kind: "session" as const, usedPercent: overQuota ? 100 : 10 }],
+        })),
+      ),
+  });
+  const remote = Layer.mock(RemoteWorkspace.RemoteWorkspace)({
+    bindingStateForProject: () => Effect.succeed(binding),
+  });
+  const scoped = Layer.succeedContext(
+    yield* Effect.context<
+      | SqlClient.SqlClient
+      | OptimizationProposals.OptimizationProposals
+      | CrossProjectMemory.CrossProjectMemory
+      | WorkflowLessons.WorkflowLessons
+      | ProjectStore.ProjectStoreV2
+      | VcsProcess.VcsProcess
+      | GitVcsDriver.GitVcsDriver
+      | ServerConfig.ServerConfig
+    >(),
+  );
+  const steps = IterationSteps.layer.pipe(
+    Layer.provide(IterationWorkspace.layer),
+    Layer.provide(RevisionVerification.layer),
+    Layer.provide(
+      Layer.mergeAll(
+        scoped,
+        remote,
+        Layer.mock(ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("test")),
+        }),
+      ),
+    ),
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: { T3CODE_WORKFLOW_PROJECTS: '{"autonomous-iteration@1":["iteration-test"]}' },
+        }),
+      ),
+    ),
+  );
+  const definitions = yield* loadDefinitions(
+    path.resolve(import.meta.dirname, "../../examples/workflows/autonomous-iteration.ts"),
+  );
+  const engine = WorkflowEngine.layer(definitions).pipe(
+    Layer.provide(Layer.mergeAll(agents, quota, steps, scoped, NodeCrypto.layer)),
+  );
+  const boot = <A, E>(use: Effect.Effect<A, E, Workflows.Workflows>) =>
+    Effect.scoped(Effect.provide(use, engine));
+  const start = Workflows.Workflows.use((workflows) =>
+    workflows.start("autonomous-iteration", input, { idempotencyKey: "test" }),
+  );
+  const ended = (runId: string) =>
+    Workflows.Workflows.use((workflows) =>
+      workflows.waitFor(runId, ({ status }) =>
+        ["completed", "stopped", "paused", "cancelled"].includes(status),
+      ),
+    );
+  const sql = yield* SqlClient.SqlClient;
+  const receipt = sql<{
+    outcome: string;
+    candidateHead: string | null;
+    finalHead: string | null;
+    record: string | null;
+  }>`
+    SELECT outcome, candidate_head AS candidateHead, final_head AS finalHead,
+      verification_record_json AS record FROM optimization_proposal_iteration_receipts
+    WHERE project_id = ${projectId} AND proposal_id = ${proposal.id}
+  `;
+  const unchanged = Effect.gen(function* () {
+    assert.equal(yield* git(["rev-parse", "HEAD"]), base);
+    assert.equal(yield* git(["symbolic-ref", "HEAD"]), rootBranch);
+    assert.equal(yield* git(["status", "--porcelain"]), "");
+    assert.equal(yield* fs.readFileString(path.join(cwd, "code.txt")), "base\n");
+  });
+  return {
+    boot,
+    start,
+    ended,
+    receipt,
+    launches,
+    unchanged,
+    git,
+    worktreesDir,
+    base,
+    held,
+    recoverQuota: Effect.sync(() => {
+      overQuota = false;
+    }),
+    allowWriterToSettle: Effect.sync(() => {
+      holdWriter = false;
+    }),
+    interruptAndObserveCleanup: (runId: string) =>
+      Workflows.Workflows.use((workflows) =>
+        workflows
+          .cancel(runId)
+          .pipe(Effect.andThen(workflows.waitFor(runId, ({ status }) => status === "cancelled"))),
+      ),
+  };
+});
+const onDiskDatabase = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    yield* Effect.promise(() =>
+      assertIsolatedTestDbPath(config.dbPath, { fixtureRoot: config.baseDir }),
+    );
+    return Sqlite.layerFromPath(config.dbPath);
+  }),
+);
+const integrationData = WorkflowLessons.layer.pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(OptimizationProposals.layer, CrossProjectMemory.layer, ProjectStore.layer),
+  ),
+  Layer.provideMerge(onDiskDatabase),
+);
+const integration = integrationData.pipe(
+  Layer.provideMerge(gitLayer),
+  Layer.provideMerge(dependencies),
+);
+const exercise = (behavior: "approve" | "reject" | "drift" | "red", outcome: "kept" | "reverted") =>
+  Effect.gen(function* () {
+    const test = yield* fixture(behavior);
+    const run = yield* test.boot(Effect.flatMap(test.start, ({ runId }) => test.ended(runId)));
+    assert.equal(run.status, outcome === "kept" ? "completed" : "stopped", run.detail ?? "");
+    const [receipt] = yield* test.receipt;
+    assert.equal(receipt?.outcome, outcome);
+    assert.equal(receipt?.candidateHead, test.base);
+    const models = test.launches.map(({ model }) => model?.instanceId);
+    assert.deepEqual(
+      models.slice(0, 3),
+      behavior === "red" ? ["planner", "writer"] : ["planner", "writer", "auditor"],
+    );
+    yield* test.unchanged;
+    const sql = yield* SqlClient.SqlClient;
+    if (outcome === "reverted") {
+      assert.equal(
+        yield* test.git(["for-each-ref", "--format=%(refname)", "refs/heads/t3/iteration"]),
+        "",
+      );
+      assert.lengthOf(yield* sql`SELECT 1 FROM workflow_lesson_observations`, 1);
+      return;
+    }
+    assert.isString(receipt?.finalHead);
+    assert.match(receipt?.record ?? "", /"audit":"approve"/u);
+    assert.match(receipt?.record ?? "", /"final":\{/u);
+    const tree = yield* test.git(["show", "-s", "--format=%T", receipt?.finalHead ?? "HEAD"]);
+    assert.include(receipt?.record ?? "", `"tree":"${tree}"`);
+    assert.equal(
+      yield* test.git(["rev-list", "--count", `${test.base}..${receipt?.finalHead}`]),
+      "1",
+    );
+    assert.equal(yield* test.git(["show", `${receipt?.finalHead}:code.txt`]), "candidate");
+    assert.include(
+      yield* test.git(["show", "-s", "--format=%B", receipt?.finalHead ?? "HEAD"]),
+      "Verification record: ",
+    );
+  }).pipe(Effect.provide(integration));
+
+it.live("keeps the exact independently audited tree in a single local commit", () =>
+  exercise("approve", "kept"),
+);
+it.live("rolls back after a rejected audit and its single revision pass", () =>
+  exercise("reject", "reverted"),
+);
+it.live("rolls back when the checkout changes during audit", () => exercise("drift", "reverted"));
+it.live("rolls back a real failed verification and records the lesson", () =>
+  exercise("red", "reverted"),
+);
+
+it.live.each<Binding>([
+  { status: "active", target: { project: "remote", originFingerprint: "fingerprint" } },
+  { status: "unavailable", project: "remote", reason: "offline" },
+])("stops before launching or creating a worktree for a $status binding", (binding) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const test = yield* fixture("approve", binding);
+    const run = yield* test.boot(Effect.flatMap(test.start, ({ runId }) => test.ended(runId)));
+    assert.equal(run.status, "stopped", run.detail ?? "");
+    assert.isEmpty(test.launches);
+    assert.isEmpty(yield* fs.readDirectory(test.worktreesDir));
+    assert.isEmpty(yield* test.receipt);
+    yield* test.unchanged;
+  }).pipe(Effect.provide(integration)),
+);
+
+it.live("cleans up a stopped workflow after restoring its SQLite journal", () =>
+  Effect.gen(function* () {
+    const test = yield* fixture("hold");
+    const runId = yield* test.boot(
+      Effect.gen(function* () {
+        const { runId } = yield* test.start;
+        yield* Deferred.await(test.held);
+        return runId;
+      }),
+    );
+    assert.equal((yield* test.receipt)[0]?.outcome, "claimed");
+    yield* test.allowWriterToSettle;
+    yield* test.boot(test.interruptAndObserveCleanup(runId));
+    assert.equal((yield* test.receipt)[0]?.outcome, "reverted");
+    assert.equal(
+      yield* test.git(["for-each-ref", "--format=%(refname)", "refs/heads/t3/iteration"]),
+      "",
+    );
+    const sql = yield* SqlClient.SqlClient;
+    assert.isEmpty(yield* sql`SELECT 1 FROM workflow_lesson_observations`);
+    yield* test.unchanged;
+  }).pipe(Effect.provide(integration)),
+);
+
+it.live("preserves the checkout when it cannot establish that a cancelled writer stopped", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const test = yield* fixture("hold");
+    yield* test.boot(
+      Effect.gen(function* () {
+        const { runId } = yield* test.start;
+        yield* Deferred.await(test.held);
+        yield* test.interruptAndObserveCleanup(runId);
+      }),
+    );
+    assert.equal((yield* test.receipt)[0]?.outcome, "needs_attention");
+    assert.lengthOf(yield* fs.readDirectory(test.worktreesDir), 1);
+    yield* test.unchanged;
+  }).pipe(Effect.provide(integration)),
+);
+
+it.live("parks quota durably before reserving a worktree and resumes with the same claim", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const test = yield* fixture("quota");
+    const parked = yield* test.boot(
+      Effect.gen(function* () {
+        const { runId } = yield* test.start;
+        const workflows = yield* Workflows.Workflows;
+        return yield* workflows.waitFor(
+          runId,
+          ({ waitReason, status }) =>
+            waitReason !== undefined || status === "stopped" || status === "paused",
+        );
+      }),
+    );
+    assert.equal(parked.status, "waiting", parked.detail ?? "");
+    assert.isDefined(parked.waitReason);
+    assert.isEmpty(yield* fs.readDirectory(test.worktreesDir));
+    assert.isEmpty(test.launches);
+    assert.equal((yield* test.receipt)[0]?.outcome, "claimed");
+    yield* test.recoverQuota;
+    const final = yield* test.boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const restored = yield* workflows.get(parked.runId);
+        assert.deepEqual(restored.run.waitReason, parked.waitReason);
+        yield* workflows.resume(parked.runId, parked.waitReason?.generation);
+        return yield* test.ended(parked.runId);
+      }),
+    );
+    assert.equal(final.status, "completed", final.detail ?? "");
+    assert.equal((yield* test.receipt)[0]?.outcome, "kept");
+    yield* test.unchanged;
+  }).pipe(Effect.provide(integration)),
+);

@@ -12,6 +12,8 @@ export { issues, pullRequests } from "./forgeApi.ts";
 export { quota } from "./quotaApi.ts";
 export {
   cancel,
+  iteration,
+  memory,
   project,
   proposals,
   runs,
@@ -20,6 +22,7 @@ export {
   start,
   store,
   withdraw,
+  verification,
 } from "./stepServices.ts";
 export { Issue, IssueDetail, PullRequest, PullRequestStanding } from "./WorkflowForge.ts";
 export {

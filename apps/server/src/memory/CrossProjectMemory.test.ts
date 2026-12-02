@@ -42,6 +42,7 @@ const withMemory = <A, E, R>(program: Effect.Effect<A, E, R>, from121 = false) =
         assert.deepEqual(yield* runMigrations(), [
           [122, "CrossProjectMemory"],
           [123, "CrossProjectMemoryContainment"],
+          [124, "AutonomousIteration"],
         ]);
       } else {
         yield* runMigrations();

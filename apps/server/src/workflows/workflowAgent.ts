@@ -267,6 +267,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     agents
       .start({
         key: `${run.runId}/${name}/${key}`,
+        workflowVersion: run.version,
         origin: { runId: run.runId, workflow: run.workflow, step: name },
         title: options.title ?? `${run.workflow}: ${name}`,
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.

@@ -84,6 +84,26 @@ export class CrossProjectMemory extends Context.Service<
       input: Pick<MemorySaveInput, "kind" | "title" | "content">,
       authorize: Effect.Effect<unknown, PrivateMemoryThreadError>,
     ) => Effect.Effect<MemorySaveResult, MemoryError>;
+    readonly saveWorkflowLesson: (
+      projectId: ProjectId,
+      input: {
+        readonly runId: string;
+        readonly observationId: string;
+        readonly title: string;
+        readonly content: string;
+      },
+    ) => Effect.Effect<MemoryId | null, MemoryError>;
+    readonly selectLessonRefs: (
+      projectId: ProjectId,
+      query: string,
+    ) => Effect.Effect<
+      {
+        readonly memoryIds: ReadonlyArray<MemoryId>;
+        readonly count: number;
+        readonly effectiveRecallMode: MemoryRecallMode;
+      },
+      MemoryError
+    >;
     readonly forgetForAgent: (
       projectId: ProjectId,
       threadId: ThreadId,
@@ -336,8 +356,9 @@ const make = Effect.gen(function* () {
   const save = Effect.fn("CrossProjectMemory.save")(
     function* (
       input: MemorySaveInput,
-      source: Extract<MemorySourceKind, "user" | "cli" | "mcp">,
+      source: MemorySourceKind,
       authorThreadId?: ThreadId,
+      observation?: { readonly runId: string; readonly observationId: string },
     ) {
       const prepared = prepareMemoryContent({ ...input, topics: input.topics ?? [] });
       if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
@@ -387,6 +408,8 @@ const make = Effect.gen(function* () {
         source_project_id: projectId,
         source_thread_id: authorThreadId ?? null,
         author_thread_id: authorThreadId ?? null,
+        source_workflow_run_id: observation?.runId ?? null,
+        workflow_observation_id: observation?.observationId ?? null,
         owner_edited: Number(input.pinned ?? false),
       })}
     `;
@@ -741,6 +764,54 @@ const make = Effect.gen(function* () {
     `;
   });
 
+  const saveWorkflowLesson: CrossProjectMemory["Service"]["saveWorkflowLesson"] = Effect.fn(
+    "CrossProjectMemory.saveWorkflowLesson",
+  )(
+    function* (projectId, input) {
+      const { project } = yield* readPolicy({ scope: "project", projectId });
+      if (
+        project?.allowAgentWrites !== true ||
+        (yield* checkProject(projectId)).archivedAt !== null
+      )
+        return null;
+      const { memory } = yield* save(
+        { scope: "project", projectId, kind: "lesson", title: input.title, content: input.content },
+        "workflow",
+        undefined,
+        input,
+      );
+      return memory.id;
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
+  const selectLessonRefs: CrossProjectMemory["Service"]["selectLessonRefs"] = Effect.fn(
+    "CrossProjectMemory.selectLessonRefs",
+  )(
+    function* (projectId, query) {
+      const target = { scope: "project", projectId } as const;
+      const { effectiveRecallMode } = yield* readPolicy(target);
+      if (effectiveRecallMode === "off") return { memoryIds: [], count: 0, effectiveRecallMode };
+      const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
+      const matches = yield* matchRows(target, { kind: "lesson" }, terms, true);
+      const global =
+        effectiveRecallMode === "project-and-global"
+          ? yield* matchRows({ scope: "global" }, { kind: "lesson" }, terms, true)
+          : [];
+      const memoryIds = [...matches, ...global]
+        .filter(
+          (entry) =>
+            !hasSensitiveMemoryContent(entry.title) && !hasSensitiveMemoryContent(entry.content),
+        )
+        .slice(0, 5)
+        .map((entry) => entry.id);
+      return { memoryIds, count: memoryIds.length, effectiveRecallMode };
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
   const buildPromptDigest = Effect.fn("CrossProjectMemory.buildPromptDigest")(
     function* (
       { projectId, recallMode }: RecallAuthority,
@@ -780,6 +851,8 @@ const make = Effect.gen(function* () {
   return CrossProjectMemory.of({
     save,
     saveForAgent,
+    saveWorkflowLesson,
+    selectLessonRefs,
     forgetForAgent,
     searchForAgent,
     list,

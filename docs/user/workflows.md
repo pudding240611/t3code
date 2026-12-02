@@ -183,3 +183,19 @@ Open **Open workflows** from the command palette (web/desktop) to filter **Needs
 - **Retries & pausing**: Failed code steps auto-retry after 5, 20, and 80 minutes (or immediately on **Resume**). Failed or timed-out agent steps pause for manual resume (offline-start failures auto-retry). Cancelling stops active agent turns and child runs permanently.
 - **Skipped runs**: Up to 500 skipped top-level runs are kept per workflow (configurable via **Settings → Labs → Skipped runs kept** or `"workflowSkippedRunsKept"` in `settings.json`).
 - **Always-on requirement**: Runs only advance while the server that started them is online.
+
+## Iterate on accepted proposals
+
+Install [`autonomous-iteration.ts`](../../apps/server/examples/workflows/autonomous-iteration.ts)
+in the server's workflows directory. Set `T3CODE_WORKFLOW_PROJECTS` on the server to enroll
+the project's ID for this version, for example `{"autonomous-iteration@1":["my-project-id"]}`.
+
+Run it with the enrolled `projectId`, separate `planner`, `writer`, and `auditor` candidate lists
+(each containing `instanceId` and `model`), and an optional verification `recipe` (defaults to `git-diff-check`). To hand off from proposal settings, add the candidate lists to `defaultModelsByProject` in the installed workflow.
+To target a particular accepted revision, pass `proposal` with its `id` and `revision`. Otherwise
+the workflow selects one accepted revision by priority. It parks when quota has a known reset,
+works in a separate local worktree on Linux or macOS, and keeps a passing, independently approved change as one
+local commit for you to review. Use a single Git checkout and Plan-capable providers for planning and audit.
+Projects bound to WebCodex stop before a worktree is created.
+With project memory writes enabled, recurring failure lessons create a proposal for triage
+after three distinct UTC reporting days.

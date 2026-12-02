@@ -1,6 +1,7 @@
 import {
   ThreadId,
   type OrchestrationV2LinkOrigin,
+  type OrchestrationV2WorkflowOrigin,
   type Project,
   type ProjectId,
   type TerminalCwdNotFoundError,
@@ -59,6 +60,7 @@ interface WorktreeThread {
   readonly worktreePath: string | null;
   readonly branch: string | null;
   readonly linkOrigin?: OrchestrationV2LinkOrigin | undefined;
+  readonly workflowRun?: OrchestrationV2WorkflowOrigin | undefined;
 }
 
 export const makeRestoreMissingWorktree = Effect.gen(function* () {
@@ -197,6 +199,19 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     const { worktreePath, branch } = thread;
     if (worktreePath === null) return;
     if (branch === null) return yield* recreateScratchFolder(thread, worktreePath);
+    if (thread.workflowRun?.workflow === "autonomous-iteration") {
+      const registered = yield* fileSystem
+        .exists(path.join(worktreePath, ".git"))
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!registered) {
+        return yield* new WorktreeRecreateError({
+          worktreePath,
+          branch,
+          cause: "This workflow checkout can only be created by its owning run.",
+        });
+      }
+      return;
+    }
     // A task folder can miss one repository's worktree while the thread's own folder is there.
     const taskFolder = yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null));
     if (taskFolder !== null) {

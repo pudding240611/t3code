@@ -6,6 +6,9 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import ProjectsMigration from "../persistence/Migrations/005_Projections.ts";
+import ProjectArchiveMigration from "../persistence/Migrations/076_ProjectionProjectsPinArchive.ts";
+import MemoryMigration from "../persistence/Migrations/122_CrossProjectMemory.ts";
+import IterationMigration from "../persistence/Migrations/124_AutonomousIteration.ts";
 import ProposalsMigration from "../persistence/Migrations/120_OptimizationProposals.ts";
 import * as OptimizationProposals from "./OptimizationProposals.ts";
 
@@ -17,7 +20,10 @@ export const layerDatabase = Layer.effectDiscard(
     const sql = yield* SqlClient.SqlClient;
     yield* sql`PRAGMA foreign_keys = ON`;
     yield* ProjectsMigration;
+    yield* ProjectArchiveMigration;
     yield* ProposalsMigration;
+    yield* MemoryMigration;
+    yield* IterationMigration;
     for (const id of [projectId, otherProjectId]) {
       yield* sql`
         INSERT INTO projection_projects

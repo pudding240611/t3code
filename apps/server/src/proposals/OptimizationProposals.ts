@@ -32,6 +32,16 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
+import { GitRevision } from "../workflows/verificationRecord.ts";
+import {
+  type ClaimKey,
+  type ClaimOwner,
+  type ClaimRequest,
+  type ClaimResult,
+  FinishRequest,
+  type OwnedIteration,
+} from "./iterationClaim.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Workflows from "../workflows/Workflows.ts";
 
@@ -87,6 +97,22 @@ export class OptimizationProposals extends Context.Service<
       sessionId: string,
       projectId: ProjectId,
     ) => Effect.Effect<void, OptimizationProposalError>;
+    readonly claimNextAccepted: (
+      input: typeof ClaimRequest.Type & { readonly baseRevision: string },
+      owner: ClaimOwner,
+    ) => Effect.Effect<ClaimResult | null, OptimizationProposalError>;
+    readonly getClaim: (
+      input: typeof ClaimKey.Type,
+      owner: ClaimOwner,
+    ) => Effect.Effect<ClaimResult | null, OptimizationProposalError>;
+    readonly ownedIteration: (
+      projectId: ProjectId,
+      owner: ClaimOwner,
+    ) => Effect.Effect<typeof OwnedIteration.Type | null, OptimizationProposalError>;
+    readonly finishClaim: (
+      input: typeof FinishRequest.Type,
+      owner: ClaimOwner,
+    ) => Effect.Effect<void, OptimizationProposalError>;
     readonly historyCursor: (
       projectId: ProjectId,
       thread: string,
@@ -98,6 +124,8 @@ export class OptimizationProposals extends Context.Service<
 export const isOptimizationProposalError = Schema.is(OptimizationProposalError);
 const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 const evidenceJson = Schema.fromJsonString(Schema.Array(OptimizationProposalEvidenceRef));
+const decodeFinish = Schema.decodeEffect(FinishRequest);
+const isGitRevision = Schema.is(GitRevision);
 const decodeEvidence = Schema.decodeEffect(evidenceJson);
 const encodeEvidence = Schema.encodeEffect(evidenceJson);
 const decodeEnrollments = Schema.decodeUnknownOption(
@@ -106,6 +134,7 @@ const decodeEnrollments = Schema.decodeUnknownOption(
 
 type Key = Pick<OptimizationProposalGetInput, "projectId" | "proposalId">;
 type ProposalRow = OptimizationProposalSummary & {
+  readonly priority: number;
   readonly workspaceRoot: string;
   readonly body: string;
   readonly evidenceJson: string;
@@ -126,6 +155,10 @@ const summarize = ({
   ...summary
 }: ProposalRow) => summary;
 const normalizeTitle = (text: string) => text.normalize("NFC").replace(/\s+/gu, " ").trim();
+const safeBrief = (text: string, limit: number) => {
+  const normalized = normalizeTitle(text.replace(/[\p{Cc}\p{Cf}]/gu, " ")).slice(0, limit);
+  return hasSensitiveMemoryContent(text) ? "" : normalized;
+};
 const normalizeBody = (text: string) => text.normalize("NFC").replace(/\r\n?/gu, "\n").trim();
 
 const resolveDestination = (destination: OptimizationProposalHandoffInput["destination"]) => {
@@ -170,7 +203,7 @@ const make = Effect.gen(function* () {
   const enrollments = Option.flatMap(configuredEnrollments, decodeEnrollments);
 
   const summaryFields = sql`
-    proposal_id AS id, project_id AS projectId, title, disposition, revision,
+    proposal_id AS id, project_id AS projectId, title, disposition, revision, priority,
     created_at AS createdAt, updated_at AS updatedAt
   `;
   const handoffFields = sql`
@@ -261,10 +294,10 @@ const make = Effect.gen(function* () {
           yield* sql`
             INSERT INTO optimization_proposals
               (project_id, proposal_id, title, body, evidence_json, fingerprint, disposition,
-               revision, created_at, updated_at)
+               revision, priority, created_at, updated_at)
             VALUES
               (${projectId}, ${id}, ${title}, ${body}, ${evidence},
-               ${fingerprint}, 'new', 1, ${at}, ${at})
+               ${fingerprint}, 'new', 1, ${input.priority ?? 0}, ${at}, ${at})
           `;
         }
         yield* sql`
@@ -354,17 +387,158 @@ const make = Effect.gen(function* () {
         if (row.revision !== expectedRevision) {
           return yield* new OptimizationProposalError({ reason: "revision_conflict" });
         }
-        if (row.disposition === disposition) return summarize(row);
+        const priority = input.priority ?? row.priority;
+        if (row.disposition === disposition && row.priority === priority) return summarize(row);
 
         const updatedAt = yield* now;
-        yield* sql`
+        const [updated] = yield* sql`
           UPDATE optimization_proposals
-          SET disposition = ${disposition}, revision = revision + 1, updated_at = ${updatedAt}
-          WHERE project_id = ${projectId} AND proposal_id = ${proposalId}
+          SET disposition = ${disposition}, priority = ${priority}, revision = revision + 1, updated_at = ${updatedAt}
+          WHERE project_id = ${projectId} AND proposal_id = ${proposalId} AND revision = ${expectedRevision}
+          RETURNING proposal_id
         `;
-        return { ...summarize(row), disposition, revision: expectedRevision + 1, updatedAt };
+        if (updated === undefined)
+          return yield* new OptimizationProposalError({ reason: "revision_conflict" });
+        return {
+          ...summarize(row),
+          disposition,
+          priority,
+          revision: expectedRevision + 1,
+          updatedAt,
+        };
       }),
     );
+  }, mapStorage);
+
+  const getClaim: OptimizationProposals["Service"]["getClaim"] = Effect.fn(
+    "OptimizationProposals.getClaim",
+  )(function* ({ projectId, proposal }, owner) {
+    const [row] = yield* sql<Omit<ClaimResult, "summary" | "kind"> & { body: string }>`
+      SELECT p.proposal_id AS proposalId, p.revision, p.priority, p.title, p.body,
+        r.attempt_count AS attemptCount, r.base_revision AS baseRevision,
+        COALESCE((SELECT source_kind FROM optimization_proposal_provenance AS source
+          WHERE source.project_id = p.project_id AND source.proposal_id = p.proposal_id
+          ORDER BY observed_at DESC, source_id, external_id LIMIT 1), 'workflow') AS sourceKind
+      FROM optimization_proposal_iteration_receipts r
+      JOIN optimization_proposals p USING (project_id, proposal_id)
+      JOIN projection_projects project USING (project_id)
+      WHERE r.project_id = ${projectId} AND r.proposal_id = ${proposal.id}
+        AND r.proposal_revision = ${proposal.revision} AND r.claiming_run_id = ${owner.runId}
+        AND r.workflow_name = ${owner.workflow} AND r.workflow_version = ${owner.version}
+        AND r.outcome = 'claimed' AND p.revision = r.proposal_revision
+        AND p.disposition = 'accepted' AND project.deleted_at IS NULL
+        AND project.archived_at IS NULL
+    `;
+    if (row === undefined) return null;
+    const { body, ...metadata } = row;
+    const title = safeBrief(metadata.title, 200) || "Optimization proposal";
+    return { ...metadata, kind: "optimization" as const, title, summary: safeBrief(body, 500) };
+  }, mapStorage);
+
+  const ownedIteration: OptimizationProposals["Service"]["ownedIteration"] = Effect.fn(
+    "OptimizationProposals.ownedIteration",
+  )(function* (projectId, owner) {
+    const [row] = yield* sql<typeof OwnedIteration.Type>`
+      SELECT proposal_id AS id, proposal_revision AS revision, base_revision AS baseRevision, outcome
+      FROM optimization_proposal_iteration_receipts
+      WHERE project_id = ${projectId} AND claiming_run_id = ${owner.runId}
+        AND workflow_name = ${owner.workflow} AND workflow_version = ${owner.version}
+    `;
+    return row ?? null;
+  }, mapStorage);
+
+  const claimNextAccepted: OptimizationProposals["Service"]["claimNextAccepted"] = Effect.fn(
+    "OptimizationProposals.claimNextAccepted",
+  )(function* ({ projectId, proposal, baseRevision }, owner) {
+    if (!isGitRevision(baseRevision))
+      return yield* new OptimizationProposalError({ reason: "invalid_input" });
+    const at = yield* now;
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const owned = yield* ownedIteration(projectId, owner);
+        if (owned !== null) {
+          if (
+            proposal !== undefined &&
+            (proposal.id !== owned.id || proposal.revision !== owned.revision)
+          )
+            return null;
+          return yield* getClaim({ projectId, proposal: owned }, owner);
+        }
+        const explicit =
+          proposal === undefined
+            ? sql``
+            : sql`
+        AND p.proposal_id = ${proposal.id} AND p.revision = ${proposal.revision}
+      `;
+        const [claimed] = yield* sql<{ id: OptimizationProposalId; revision: number }>`
+        INSERT INTO optimization_proposal_iteration_receipts
+          (project_id, proposal_id, proposal_revision, workflow_name, workflow_version,
+           claiming_run_id, base_revision, attempt_count, outcome, created_at, updated_at)
+        SELECT p.project_id, p.proposal_id, p.revision, ${owner.workflow}, ${owner.version},
+          ${owner.runId}, ${baseRevision}, 1 + (
+            SELECT COUNT(*) FROM optimization_proposal_iteration_receipts previous
+            WHERE previous.project_id = p.project_id AND previous.proposal_id = p.proposal_id
+          ), 'claimed', ${at}, ${at}
+        FROM optimization_proposals p JOIN projection_projects project USING (project_id)
+        WHERE p.project_id = ${projectId} AND p.disposition = 'accepted'
+          AND project.deleted_at IS NULL AND project.archived_at IS NULL ${explicit}
+          AND NOT EXISTS (
+            SELECT 1 FROM optimization_proposal_iteration_receipts r
+            WHERE r.project_id = p.project_id AND r.proposal_id = p.proposal_id
+              AND r.proposal_revision = p.revision
+          )
+        ORDER BY p.priority DESC, p.updated_at ASC, p.proposal_id ASC
+        LIMIT 1 ON CONFLICT DO NOTHING
+        RETURNING proposal_id AS id, proposal_revision AS revision
+      `;
+        return claimed === undefined
+          ? null
+          : yield* getClaim({ projectId, proposal: claimed }, owner);
+      }),
+    );
+  }, mapStorage);
+
+  const finishClaim: OptimizationProposals["Service"]["finishClaim"] = Effect.fn(
+    "OptimizationProposals.finishClaim",
+  )(function* (raw, owner) {
+    const { projectId, proposal, outcome, candidateHead, finalHead, verificationRecord } =
+      yield* decodeFinish(raw).pipe(
+        Effect.mapError(() => new OptimizationProposalError({ reason: "invalid_input" })),
+      );
+    if (
+      outcome === "kept" &&
+      (candidateHead === undefined ||
+        finalHead === undefined ||
+        verificationRecord?.candidate.outcome !== "passed" ||
+        verificationRecord.final?.outcome !== "passed" ||
+        verificationRecord.audit !== "approve")
+    ) {
+      return yield* new OptimizationProposalError({ reason: "invalid_input" });
+    }
+    const record = verificationRecord === undefined ? null : stableStringify(verificationRecord);
+    const at = yield* now;
+    const [changed] = yield* sql`
+      UPDATE optimization_proposal_iteration_receipts
+      SET outcome = ${outcome}, candidate_head = ${candidateHead ?? null},
+        final_head = ${finalHead ?? null}, verification_record_json = ${record},
+        updated_at = CASE WHEN outcome = 'claimed' THEN ${at} ELSE updated_at END
+      WHERE project_id = ${projectId} AND proposal_id = ${proposal.id}
+        AND proposal_revision = ${proposal.revision} AND claiming_run_id = ${owner.runId}
+        AND workflow_name = ${owner.workflow} AND workflow_version = ${owner.version}
+        AND (
+          (outcome = 'claimed' AND (${outcome} != 'kept' OR EXISTS (
+            SELECT 1 FROM optimization_proposals p JOIN projection_projects project USING (project_id)
+            WHERE p.project_id = ${projectId} AND p.proposal_id = ${proposal.id}
+              AND p.revision = ${proposal.revision} AND p.disposition = 'accepted'
+              AND project.deleted_at IS NULL AND project.archived_at IS NULL
+          )))
+          OR (outcome = ${outcome} AND candidate_head IS ${candidateHead ?? null}
+              AND final_head IS ${finalHead ?? null} AND verification_record_json IS ${record})
+        )
+      RETURNING proposal_id
+    `;
+    if (changed === undefined)
+      return yield* new OptimizationProposalError({ reason: "revision_conflict" });
   }, mapStorage);
 
   const historyCursor = Effect.fn("OptimizationProposals.historyCursor")(function* (
@@ -426,6 +600,25 @@ const make = Effect.gen(function* () {
     proposal: ProposalRow,
     dispatchKey: string,
   ) {
+    if (destination.kind === "workflow" && destination.workflow === "autonomous-iteration") {
+      const workflows = yield* Workflows.Workflows;
+      const { runId } = yield* workflows
+        .start(
+          destination.workflow,
+          {
+            ...destination.inputOverrides,
+            projectId: proposal.projectId,
+            proposal: { id: proposal.id, revision: proposal.revision },
+          },
+          { idempotencyKey: dispatchKey },
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) => new OptimizationProposalError({ reason: "destination_unavailable", cause }),
+          ),
+        );
+      return runId;
+    }
     const evidence = yield* decodeEvidence(proposal.evidenceJson).pipe(mapStorage);
     const boundary = `proposal-evidence-${yield* hash([proposal.title, proposal.body, evidence])}`;
     const brief = [
@@ -518,6 +711,10 @@ const make = Effect.gen(function* () {
     handoff,
     checkEnrollment,
     historyCursor,
+    claimNextAccepted,
+    getClaim,
+    ownedIteration,
+    finishClaim,
     checkProject,
   });
 });

@@ -74,6 +74,7 @@ import {
   unavailable,
   WorkflowForge,
 } from "./WorkflowForge.ts";
+import { IterationSteps } from "./IterationSteps.ts";
 import * as WorkflowQuota from "./WorkflowQuota.ts";
 import {
   hookId as hookIdOf,
@@ -131,6 +132,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const keyValues = yield* KeyValues;
   const link = yield* EngineLink;
   const proposals = Option.getOrUndefined(yield* Effect.serviceOption(ProposalSteps));
+  const iteration = Option.getOrUndefined(yield* Effect.serviceOption(IterationSteps));
   const trackers = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
   const quota = Option.getOrElse(
     yield* Effect.serviceOption(WorkflowQuota.WorkflowQuota),
@@ -816,7 +818,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           quota,
           agents,
           proposals,
+          iteration,
           row.workflow,
+          Number(row.version),
           row.run_id,
           END_STEP,
         ),

@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
+import { assertIsolatedTestDbPath } from "./testUtils/assertIsolatedTestDbPath.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
   DEFAULT_SIGNAL_EXPORT,
@@ -236,6 +237,10 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
         // symlink guards compare resolved paths, so generated test dirs must be real paths.
         yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: baseDirOrPrefix.prefix }));
   const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
+  // The guard checks Antigravity's per-run TMPDIR scope for both fixture forms.
+  yield* Effect.promise(() =>
+    assertIsolatedTestDbPath(derivedPaths.dbPath, { fixtureRoot: baseDir }),
+  );
   yield* ensureServerDirectories(derivedPaths);
 
   return ServerConfig.of({

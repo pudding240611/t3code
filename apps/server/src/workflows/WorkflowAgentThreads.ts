@@ -28,6 +28,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { IterationSteps } from "./IterationSteps.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import {
@@ -131,6 +133,10 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const linked = yield* WorkflowAgentLinks.make;
   const forge = yield* WorkflowForge;
+  const iteration = Option.getOrUndefined(yield* Effect.serviceOption(IterationSteps));
+  const adapters = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2),
+  );
   const threadIssues = yield* ThreadIssueService.ThreadIssueService;
   // A tracker that is down must not cost the step its agent.
   const showIssue = (issue: IssueAddress | undefined, threadId: string) =>
@@ -262,6 +268,40 @@ const make = Effect.gen(function* () {
         return yield* linked.start(input, environment, id, here);
       }
       const commandId = CommandId.make(id);
+      const autonomous = input.origin.workflow === "autonomous-iteration";
+      const authorizeIteration = (
+        projectId: ProjectId,
+        path: string | null,
+        branch: string | undefined,
+      ) => {
+        if (!autonomous) return Effect.void;
+        if (
+          iteration === undefined ||
+          path === null ||
+          input.workflowVersion === undefined ||
+          !input.localWorkspaceOnly
+        )
+          return Effect.fail(
+            new WorkflowAgentError({
+              reason: "Autonomous iteration requires its owned local worktree.",
+            }),
+          );
+        return iteration
+          .authorizeAgent(
+            { ...input.origin, version: input.workflowVersion },
+            projectId,
+            path,
+            branch,
+          )
+          .pipe(
+            Effect.mapError(
+              () =>
+                new WorkflowAgentError({
+                  reason: "The iteration no longer owns this proposal or worktree.",
+                }),
+            ),
+          );
+      };
       const messageId = MessageId.make(id);
       const outputSchema =
         input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema };
@@ -282,6 +322,7 @@ const make = Effect.gen(function* () {
         if (input.localWorkspaceOnly && (yield* isBound(shell.projectId))) {
           return yield* remoteWorkspaceUnsupported;
         }
+        yield* authorizeIteration(shell.projectId, shell.worktreePath, shell.branch ?? undefined);
         const sent = yield* threads
           .sendToThread({
             projectId: shell.projectId,
@@ -310,6 +351,12 @@ const make = Effect.gen(function* () {
       const projectId = yield* projectIdOf(input.project);
       if (input.localWorkspaceOnly && (yield* isBound(projectId)))
         return yield* remoteWorkspaceUnsupported;
+      const workspace = input.launch?.workspace;
+      yield* authorizeIteration(
+        projectId,
+        workspace?.type === "existing_worktree" ? workspace.worktreePath : null,
+        workspace?.type === "existing_worktree" ? workspace.branch : undefined,
+      );
       const defaults = yield* projectDefaults(projectId);
       const modelSelection: ModelSelection | undefined =
         input.model === undefined
@@ -330,6 +377,20 @@ const make = Effect.gen(function* () {
         return yield* new WorkflowAgentError({
           reason: `Project ${input.project} has no default model. Give the agent step a \`model\`.`,
         });
+      }
+      if (autonomous && input.launch?.interactionMode === "plan") {
+        if (adapters === undefined)
+          return yield* new WorkflowAgentError({
+            reason: "The review provider could not be verified.",
+          });
+        const capabilities = yield* adapters.get(modelSelection.instanceId).pipe(
+          Effect.flatMap((adapter) => adapter.getCapabilities()),
+          Effect.mapError(failed("Could not check the review provider")),
+        );
+        if (!capabilities.planning.supportsPlanInteractionMode)
+          return yield* new WorkflowAgentError({
+            reason: "This review provider cannot enforce Plan mode.",
+          });
       }
       const launched = yield* launches
         .launch({

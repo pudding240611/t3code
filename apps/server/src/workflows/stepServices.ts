@@ -19,6 +19,25 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as MuseBotProposalSource from "../proposals/MuseBotProposalSource.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
+import { ClaimResult, OwnedIteration } from "../proposals/iterationClaim.ts";
+import {
+  IterationSteps,
+  StepIteration,
+  iterationCall,
+  unavailableIteration,
+} from "./IterationSteps.ts";
+import { IterationCandidate, IterationCheckout } from "./IterationWorkspace.ts";
+import { LessonObservation, LessonRefs, RecordLesson } from "./WorkflowLessons.ts";
+import {
+  IterationVerification,
+  VerificationRecipe,
+  VerificationRecord,
+} from "./verificationRecord.ts";
+import {
+  isSameRevision,
+  legacyWorkspaceRevision,
+  runLegacyRecipe,
+} from "./RevisionVerification.ts";
 import { checkOptions } from "./options.ts";
 import { type StepReferences, stepReferences } from "./runReferences.ts";
 import type { WorkflowDefinition } from "./workflow.ts";
@@ -209,10 +228,44 @@ class StepProposals extends Context.Service<
 export const proposals = {
   SubmitResult: OptimizationProposalSubmitResult,
   PullMuseResult: OptimizationProposalPullMuseResult,
+  Claim: ClaimResult,
+  OwnedClaim: OwnedIteration,
+  claimNextAccepted: iterationCall((steps) => steps.claimNextAccepted),
+  getClaim: iterationCall((steps) => steps.getClaim),
+  ownedClaim: iterationCall((steps) => steps.ownedClaim),
+  finishClaim: iterationCall((steps) => steps.finishClaim),
   submit: (input: typeof OptimizationProposalSubmitInput.Encoded) =>
     Effect.flatMap(StepProposals, (steps) => steps.submit(input)),
   pullMuse: (input: typeof WorkflowMusePullInput.Encoded) =>
     Effect.flatMap(StepProposals, (steps) => steps.pullMuse(input)),
+};
+
+export const memory = {
+  LessonRefs,
+  LessonObservation,
+  LessonCategory: RecordLesson.fields.category,
+  selectLessonRefs: iterationCall((steps) => steps.selectLessonRefs),
+  recordLesson: iterationCall((steps) => steps.recordLesson),
+};
+
+export const verification = {
+  Recipe: VerificationRecipe,
+  Record: VerificationRecord,
+  IterationRecord: IterationVerification,
+  run: iterationCall((steps) => steps.verify),
+  sameRevision: isSameRevision,
+  workspaceRevision: legacyWorkspaceRevision,
+  runLegacyRecipe,
+};
+
+export const iteration = {
+  Checkout: IterationCheckout,
+  Candidate: IterationCandidate,
+  prepare: iterationCall((steps) => steps.prepare),
+  stage: iterationCall((steps) => steps.stage),
+  inspect: iterationCall((steps) => steps.inspect),
+  finalize: iterationCall((steps) => steps.finalize),
+  rollback: iterationCall((steps) => steps.rollback),
 };
 
 export type InStep =
@@ -224,7 +277,8 @@ export type InStep =
   | WorkflowForge
   | WorkflowQuota.WorkflowQuota
   | StepReferences
-  | StepProposals;
+  | StepProposals
+  | StepIteration;
 
 /**
  * What a step needs of the engine, which exists only once the engine does, while the workflows
@@ -325,7 +379,9 @@ export const forStep = (
   quota: WorkflowQuota.WorkflowQuota["Service"],
   agents: WorkflowAgents["Service"],
   proposalSteps: ProposalSteps["Service"] | undefined,
+  iterationSteps: IterationSteps["Service"] | undefined,
   workflow: string,
+  version: number,
   runId: string,
   name: string,
 ): Context.Context<InStep> => {
@@ -334,6 +390,10 @@ export const forStep = (
   return Context.make(KeyValues, keyValues).pipe(
     Context.add(WorkflowForge, forge),
     Context.add(WorkflowQuota.WorkflowQuota, quota),
+    Context.add(
+      StepIteration,
+      iterationSteps?.forRun({ workflow, version, runId }) ?? unavailableIteration,
+    ),
     Context.add(StepProposals, {
       submit: (input) => proposalSteps?.submit(workflow, input) ?? unavailable,
       pullMuse: (input) => proposalSteps?.pullMuse(input) ?? unavailable,

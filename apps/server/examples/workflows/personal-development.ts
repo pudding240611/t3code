@@ -1,11 +1,6 @@
-import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeStreamPromises from "node:stream/promises";
-import * as NodeTimers from "node:timers";
 import type { Success } from "effect/Effect";
 
 const { workflow, agent, ask, project, quota, step, stop, store, title } = T3;
@@ -34,19 +29,6 @@ const Audit = Schema.Struct({
   findings: Text,
 });
 const Recipe = Schema.Literals(["git-diff-check", "workflow-tests", "server-typecheck"]);
-const recipes = {
-  "git-diff-check": [
-    "git",
-    "-c",
-    "core.fsmonitor=false",
-    "diff",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--check",
-  ],
-  "workflow-tests": ["vp", "test", "run", "apps/server/src/workflows/Workflows.test.ts"],
-  "server-typecheck": ["vp", "run", "--filter", "t3", "typecheck"],
-} satisfies Record<typeof Recipe.Type, readonly [string, ...Array<string>]>;
 const Verification = Schema.Struct({
   recipe: Recipe,
   headCommit: Schema.NullOr(Schema.String),
@@ -224,92 +206,7 @@ const logTail = async (logPath: string) => {
   return buffer.toString("utf8", 0, bytesRead).trimEnd().split(/\r?\n/).slice(-8).join("\n");
 };
 
-const workspaceRevision = Effect.fn("personal-development.workspaceRevision")(function* (
-  cwd: string,
-) {
-  return yield* Effect.tryPromise(async (signal) => {
-    const root = await NodeFSP.realpath(cwd);
-    const workspace = await NodeFSP.stat(root, { bigint: true });
-    const hash = NodeCrypto.createHash("sha256").update(
-      `${root}\0${workspace.dev}\0${workspace.ino}\0`,
-    );
-    const git = async (args: string[], read: (stdout: NodeJS.ReadableStream) => Promise<void>) => {
-      const child = NodeChildProcess.spawn(
-        "git",
-        ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args],
-        {
-          cwd: root,
-          signal,
-          stdio: ["ignore", "pipe", "ignore"],
-        },
-      );
-      const closed = new Promise<number | null>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", resolve);
-      });
-      const [code] = await Promise.all([closed, read(child.stdout)]);
-      return code;
-    };
-    let head = "";
-    const status = await git(["rev-parse", "--verify", "--quiet", "HEAD"], async (stdout) => {
-      for await (const chunk of stdout) head += chunk.toString();
-    });
-    if (status !== 0 && status !== 1) throw new Error("Could not read the workspace HEAD.");
-    for (const args of [[], ["--cached"]]) {
-      const diff = NodeCrypto.createHash("sha256");
-      const code = await git(
-        [
-          "diff",
-          "--binary",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--ignore-submodules=none",
-          "--submodule=diff",
-          ...args,
-          "--",
-        ],
-        async (stdout) => {
-          for await (const chunk of stdout) diff.update(chunk);
-        },
-      );
-      if (code !== 0) throw new Error("Could not read the workspace diff.");
-      hash.update(diff.digest());
-    }
-    const code = await git(["ls-files", "-z", "--others", "--exclude-standard"], async (stdout) => {
-      let pending = Buffer.alloc(0);
-      for await (const chunk of stdout) {
-        pending = Buffer.concat([pending, chunk]);
-        for (let end = pending.indexOf(0); end !== -1; end = pending.indexOf(0)) {
-          signal.throwIfAborted();
-          const name = pending.subarray(0, end);
-          pending = pending.subarray(end + 1);
-          const file = Buffer.concat([Buffer.from(root + NodePath.sep), name]);
-          const content = NodeCrypto.createHash("sha256");
-          const info = await NodeFSP.lstat(file);
-          if (info.isSymbolicLink())
-            content.update(await NodeFSP.readlink(file, { encoding: "buffer" }));
-          else if (info.isFile()) {
-            await using opened = await NodeFSP.open(
-              file,
-              NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
-            );
-            if (!(await opened.stat()).isFile())
-              throw new Error("Untracked workspace entry changed type.");
-            for await (const data of opened.createReadStream({ autoClose: false, signal }))
-              content.update(data);
-          } else throw new Error("Could not fingerprint an untracked workspace entry.");
-          hash.update(name).update(`\0${info.mode}\0`).update(content.digest());
-        }
-      }
-    });
-    if (code !== 0) throw new Error("Could not list untracked workspace files.");
-    return { headCommit: head.trim() || null, dirtyFingerprint: hash.digest("hex") };
-  }).pipe(
-    Effect.timeout("30 seconds"),
-    Effect.orElseSucceed(() => ({ headCommit: null, dirtyFingerprint: null })),
-  );
-});
+const workspaceRevision = T3.verification.workspaceRevision;
 
 const sameRevision = (
   expected: Pick<typeof Verification.Type, "headCommit" | "dirtyFingerprint">,
@@ -326,72 +223,8 @@ const verify = Effect.fn("personal-development.verify")(function* (
   attempt: number,
 ) {
   const revision = yield* workspaceRevision(cwd);
-  const logPath = yield* Effect.tryPromise(async () =>
-    NodePath.join(
-      await NodeFSP.mkdtemp(NodePath.join(tempRoot, "t3-personal-development-")),
-      "verification.log",
-    ),
-  );
-  const [command, ...args] = recipes[recipe];
-  const result = yield* Effect.callback<Pick<typeof Verification.Type, "exitCode" | "summary">>(
-    (resume) => {
-      const child = NodeChildProcess.spawn(command, args, {
-        cwd,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const pid = child.pid;
-      let childClosed = false;
-      const terminate = () => {
-        if (pid === undefined || childClosed) return;
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
-        }
-      };
-      const log = NodeFS.createWriteStream(logPath, { flags: "wx", mode: 0o600 });
-      const written = NodeStreamPromises.finished(log, { cleanup: true }).catch(
-        (error: unknown) => {
-          terminate();
-          return { error };
-        },
-      );
-      child.stdout.pipe(log, { end: false });
-      child.stderr.pipe(log, { end: false });
-
-      let summary = "";
-      // Use real time for the subprocess deadline, independent of the workflow engine's clock.
-      const timer = NodeTimers.setTimeout(() => {
-        summary = "Verification timed out after five minutes.";
-        terminate();
-      }, 300_000);
-      child.once("error", (error) => {
-        summary = `Could not start ${command} (${"code" in error ? error.code : "unknown"}).`;
-      });
-      const closed = new Promise<Pick<typeof Verification.Type, "exitCode" | "summary">>(
-        (resolve) => {
-          child.once("close", (exitCode, signal) => {
-            childClosed = true;
-            NodeTimers.clearTimeout(timer);
-            log.end();
-            resolve({
-              exitCode,
-              summary: summary || (signal === null ? "" : `Verification ended with ${signal}.`),
-            });
-          });
-        },
-      );
-      const completed = Promise.all([closed, written]);
-      void completed.then(([result, logFailure]) => {
-        resume(logFailure === undefined ? Effect.succeed(result) : Effect.die(logFailure.error));
-      });
-      return Effect.promise(async () => {
-        terminate();
-        await completed;
-      });
-    },
-  );
+  const result = yield* T3.verification.runLegacyRecipe(cwd, tempRoot, recipe);
+  const logPath = result.logPath;
   const evidence = { ...revision, recipe, attempt, exitCode: result.exitCode, logPath };
   const after = yield* workspaceRevision(cwd);
   const matched = sameRevision(revision, after);

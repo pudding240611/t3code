@@ -255,3 +255,70 @@ it.effect("recovers a pending handoff when the response was interrupted after di
     assert.strictEqual(runs.size, 1);
   }).pipe(Effect.provide(layerCollector)),
 );
+
+it.effect("updates priority by revision and hands off only the accepted proposal identity", () =>
+  Effect.gen(function* () {
+    const collector = yield* OptimizationProposals.OptimizationProposals;
+    const {
+      proposal: { id },
+    } = yield* collector.submit(
+      {
+        ...proposal,
+        priority: 1,
+        evidence: [{ kind: "file", reference: "private-evidence.log" }],
+      },
+      rpc,
+    );
+    const key = { projectId, proposalId: id };
+    const accepted = yield* collector.triage({
+      ...key,
+      expectedRevision: 1,
+      disposition: "accepted",
+    });
+    assert.equal(accepted.priority, 1);
+    const prioritized = yield* collector.triage({
+      ...key,
+      expectedRevision: 2,
+      disposition: "accepted",
+      priority: 3,
+    });
+    assert.equal(prioritized.priority, 3);
+    assert.equal(prioritized.disposition, "accepted");
+    assert.equal(prioritized.revision, 3);
+    assert.equal(
+      (yield* Effect.flip(
+        collector.triage({ ...key, expectedRevision: 2, disposition: "accepted", priority: 0 }),
+      )).reason,
+      "revision_conflict",
+    );
+    const result = yield* collector
+      .handoff({
+        ...key,
+        expectedRevision: 3,
+        destination: {
+          kind: "workflow",
+          workflow: "autonomous-iteration",
+          inputOverrides: {
+            projectId: "ignored",
+            proposal: { id: "ignored", evidence: "ignored" },
+          },
+        },
+      })
+      .pipe(
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+            Layer.mock(Workflows.Workflows)({
+              start: (name, input) =>
+                Effect.sync(() => {
+                  assert.equal(name, "autonomous-iteration");
+                  assert.deepEqual(input, { projectId, proposal: { id, revision: 3 } });
+                  return { runId: "iteration-workflow-run" };
+                }),
+            }),
+          ),
+        ),
+      );
+    assert.equal(result.targetReference, "iteration-workflow-run");
+  }).pipe(Effect.provide(layerCollector)),
+);

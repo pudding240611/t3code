@@ -16,6 +16,7 @@ import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow";
 
+import { IterationSteps } from "./IterationSteps.ts";
 import { checkOptions, durationOf } from "./options.ts";
 import {
   EngineLink,
@@ -72,6 +73,7 @@ export class RunContext extends Context.Service<
   {
     readonly runId: string;
     readonly workflow: string;
+    readonly version: number;
     readonly store: WorkflowStore.WorkflowStore["Service"];
     /** Names used so far in this pass over the body: two steps with one name would share a result. */
     readonly names: Set<string>;
@@ -1194,6 +1196,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
       const keyValues = yield* KeyValues;
       const link = yield* EngineLink;
       const proposals = Option.getOrUndefined(yield* Effect.serviceOption(ProposalSteps));
+      const iteration = Option.getOrUndefined(yield* Effect.serviceOption(IterationSteps));
       const agents = yield* WorkflowAgents;
       const forge = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
       const quota = Option.getOrElse(
@@ -1270,6 +1273,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
           RunContext.of({
             runId,
             workflow: definition.name,
+            version: definition.version,
             store,
             names: new Set(),
             forStep: (name) =>
@@ -1281,7 +1285,9 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
                 quota,
                 agents,
                 proposals,
+                iteration,
                 definition.name,
+                definition.version,
                 runId,
                 name,
               ),

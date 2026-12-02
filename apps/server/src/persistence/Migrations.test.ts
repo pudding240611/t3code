@@ -211,6 +211,7 @@ describe("runMigrations", () => {
       assert.deepEqual(yield* runMigrations(), [
         [122, "CrossProjectMemory"],
         [123, "CrossProjectMemoryContainment"],
+        [124, "AutonomousIteration"],
       ]);
       for (const table of [
         "cross_project_memories",
@@ -225,8 +226,51 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [123, "CrossProjectMemoryContainment"]);
+      assert.deepEqual((yield* history).at(-1), [124, "AutonomousIteration"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect.each(["fresh", "upgrade"] as const)(
+    "creates iteration storage on a %s database",
+    (mode) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA foreign_keys = ON`;
+        const proposal = Effect.gen(function* () {
+          yield* sql`
+          INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES ('iteration', 'Project', '/fixture', '[]', '', '')
+        `;
+          yield* sql`
+          INSERT INTO optimization_proposals
+            (project_id, proposal_id, title, body, evidence_json, fingerprint, disposition, revision, created_at, updated_at)
+          VALUES ('iteration', 'candidate', 'Proposal', '', '[]', 'hash', 'accepted', 1, '', '')
+        `;
+        });
+        if (mode === "upgrade") {
+          yield* runMigrations({ toMigrationInclusive: 123 });
+          yield* proposal;
+          assert.deepEqual(yield* runMigrations(), [[124, "AutonomousIteration"]]);
+        } else {
+          yield* runMigrations();
+          yield* proposal;
+        }
+        assert.deepEqual(yield* sql`SELECT priority FROM optimization_proposals`, [
+          { priority: 0 },
+        ]);
+        assert.isTrue(yield* Effect.isFailure(sql`UPDATE optimization_proposals SET priority = 4`));
+        assert.isEmpty(yield* sql`SELECT 1 FROM workflow_lesson_observations`);
+        const receipt = sql`
+        INSERT INTO optimization_proposal_iteration_receipts
+          (project_id, proposal_id, proposal_revision, workflow_name, workflow_version, claiming_run_id,
+          base_revision, attempt_count, outcome, created_at, updated_at)
+        VALUES ('iteration', 'candidate', 1, 'iteration', 1, 'run-id', 'sha', 1, 'claimed', '', '')
+      `;
+        yield* receipt;
+        assert.isTrue(yield* Effect.isFailure(receipt));
+        yield* sql`DELETE FROM projection_projects WHERE project_id = 'iteration'`;
+        assert.isEmpty(yield* sql`SELECT 1 FROM optimization_proposal_iteration_receipts`);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("keeps the migrations that finished before a later one failed", () =>
