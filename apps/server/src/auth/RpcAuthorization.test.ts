@@ -1,5 +1,9 @@
 import {
   AuthEnvironmentMaintainScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
+  AuthStandardClientScopes,
+  clientRpcRequiredScopes,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
@@ -1215,5 +1219,116 @@ it.effect("permits ingest-only proposal receipts and guards shell-backed destina
         }),
       ),
     ).toMatchObject({ requiredPermission: AuthTerminalOperateScope });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("enforces exact memory grants before running handlers", () =>
+  Effect.gen(function* () {
+    const methods = [
+      WS_METHODS.memoryList,
+      WS_METHODS.memorySave,
+      WS_METHODS.memorySetPolicy,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+          !methods.some((method) => method === tag),
+      ),
+    );
+    const calls: string[] = [];
+    const handlers = group.toLayer({
+      [WS_METHODS.memoryList]: () =>
+        Effect.sync(() => {
+          calls.push("list");
+          return { memories: [], nextCursor: null };
+        }),
+      [WS_METHODS.memorySave]: () => Effect.die("unexpected save"),
+      [WS_METHODS.memorySetPolicy]: () =>
+        Effect.sync(() => {
+          calls.push("setPolicy");
+          return {
+            environment: { agentsEnabled: true, strictProjectIsolation: true, revision: 1 },
+            project: null,
+            effectiveRecallMode: "off" as const,
+          };
+        }),
+    });
+    const listInput = { scope: "global" } as const;
+    const saveInput = {
+      ...listInput,
+      kind: "lesson",
+      title: "Example",
+      content: "A note.",
+    } as const;
+    const policyInput = {
+      scope: "environment",
+      expectedRevision: 0,
+      patch: { agentsEnabled: true },
+    } as const;
+    for (const [method, scopes] of [
+      [WS_METHODS.memoryList, [AuthMemoryReadScope]],
+      [WS_METHODS.memorySearch, [AuthMemoryReadScope]],
+      [WS_METHODS.memoryGet, [AuthMemoryReadScope]],
+      [WS_METHODS.memoryGetPolicy, [AuthMemoryReadScope]],
+      [WS_METHODS.memorySave, [AuthMemoryReadScope, AuthMemoryWriteScope]],
+      [WS_METHODS.memoryUpdate, [AuthMemoryReadScope, AuthMemoryWriteScope]],
+      [WS_METHODS.memoryArchive, [AuthMemoryReadScope, AuthMemoryWriteScope]],
+      [WS_METHODS.memoryRestore, [AuthMemoryReadScope, AuthMemoryWriteScope]],
+      [
+        WS_METHODS.memorySetPolicy,
+        [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope],
+      ],
+    ] as const) {
+      expect(clientRpcRequiredScopes(method, undefined)).toEqual(scopes);
+    }
+
+    const legacy = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(AuthStandardClientScopes))),
+    );
+    expect(yield* legacy[WS_METHODS.memoryList](listInput).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthMemoryReadScope,
+    });
+    const reader = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthMemoryReadScope]))),
+    );
+    expect(yield* reader[WS_METHODS.memoryList](listInput)).toEqual({
+      memories: [],
+      nextCursor: null,
+    });
+    expect(yield* reader[WS_METHODS.memorySave](saveInput).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthMemoryWriteScope,
+    });
+    const writeOnly = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthMemoryWriteScope]))),
+    );
+    expect(yield* writeOnly[WS_METHODS.memorySave](saveInput).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthMemoryReadScope,
+    });
+    const recordEditor = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(handlers, RpcAuthorization.layer([AuthMemoryReadScope, AuthMemoryWriteScope])),
+      ),
+    );
+    expect(
+      yield* recordEditor[WS_METHODS.memorySetPolicy](policyInput).pipe(Effect.flip),
+    ).toMatchObject({
+      requiredPermission: AuthSettingsWriteScope,
+    });
+    const administrator = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handlers,
+          RpcAuthorization.layer([
+            AuthMemoryReadScope,
+            AuthMemoryWriteScope,
+            AuthSettingsWriteScope,
+          ]),
+        ),
+      ),
+    );
+    expect(
+      (yield* administrator[WS_METHODS.memorySetPolicy](policyInput)).environment.revision,
+    ).toBe(1);
+    expect(calls).toEqual(["list", "setPolicy"]);
   }).pipe(Effect.scoped),
 );

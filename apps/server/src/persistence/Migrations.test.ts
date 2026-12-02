@@ -204,6 +204,25 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("creates an empty memory bank when upgrading 121 and records the migration once", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 121 });
+      assert.deepEqual(yield* runMigrations(), [[122, "CrossProjectMemory"]]);
+      for (const table of [
+        "cross_project_memories",
+        "cross_project_memory_terms",
+        "cross_project_memory_topics",
+        "cross_project_memory_environment_settings",
+        "cross_project_memory_project_settings",
+      ]) {
+        assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
+      }
+      assert.deepEqual(yield* runMigrations(), []);
+      assert.deepEqual((yield* history).at(-1), [122, "CrossProjectMemory"]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("keeps the migrations that finished before a later one failed", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

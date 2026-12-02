@@ -4,6 +4,8 @@ import {
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   AuthProposalsSubmitScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
@@ -54,6 +56,15 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // A tracker credential and a project's binding are settings, saved under the same grant.
   [WS_METHODS.issueTrackersConnect]: AuthSettingsWriteScope,
   [WS_METHODS.issueTrackersBindProject]: AuthSettingsWriteScope,
+  [WS_METHODS.memoryList]: AuthMemoryReadScope,
+  [WS_METHODS.memorySearch]: AuthMemoryReadScope,
+  [WS_METHODS.memoryGet]: AuthMemoryReadScope,
+  [WS_METHODS.memorySave]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryUpdate]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryArchive]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryRestore]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryGetPolicy]: AuthMemoryReadScope,
+  [WS_METHODS.memorySetPolicy]: AuthSettingsWriteScope,
   [WS_METHODS.optimizationProposalsSubmit]: AuthProposalsSubmitScope,
   [WS_METHODS.optimizationProposalsTriage]: AuthOrchestrationOperateScope,
   [WS_METHODS.optimizationProposalsHandoff]: AuthOrchestrationOperateScope,
@@ -123,6 +134,15 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  switch (method) {
+    case WS_METHODS.memorySave:
+    case WS_METHODS.memoryUpdate:
+    case WS_METHODS.memoryArchive:
+    case WS_METHODS.memoryRestore:
+      return [AuthMemoryReadScope, AuthMemoryWriteScope];
+    case WS_METHODS.memorySetPolicy:
+      return [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope];
+  }
   if (
     method === WS_METHODS.optimizationProposalsHandoff &&
     typeof input === "object" &&

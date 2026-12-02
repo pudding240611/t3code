@@ -29,6 +29,8 @@ export const ServerAuthSessionMethod = Schema.Literals([
 export type ServerAuthSessionMethod = typeof ServerAuthSessionMethod.Type;
 
 export const AuthOrchestrationReadScope = "orchestration:read" as const;
+export const AuthMemoryReadScope = "memory:read" as const;
+export const AuthMemoryWriteScope = "memory:write" as const;
 export const AuthProposalsSubmitScope = "proposals:submit" as const;
 export const AuthOrchestrationOperateScope = "orchestration:operate" as const;
 export const AuthSettingsWriteScope = "settings:write" as const;
@@ -50,6 +52,8 @@ export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
 export const AuthEnvironmentScope = Schema.Literals([
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthProposalsSubmitScope,
@@ -117,13 +121,19 @@ const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>>
 
 /** Keep permission denials decodable by clients with the original scope enum. */
 export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentScope) {
-  return {
-    requiredScope:
-      requiredPermission === AuthRelayConfigureScope
-        ? AuthRelayWriteScope
-        : (legacyParents[requiredPermission] ?? requiredPermission),
-    requiredPermission,
-  };
+  switch (requiredPermission) {
+    case AuthMemoryReadScope:
+      return { requiredScope: AuthOrchestrationReadScope, requiredPermission };
+    case AuthMemoryWriteScope:
+      return { requiredScope: AuthOrchestrationOperateScope, requiredPermission };
+    case AuthRelayConfigureScope:
+      return { requiredScope: AuthRelayWriteScope, requiredPermission };
+    default:
+      return {
+        requiredScope: legacyParents[requiredPermission] ?? requiredPermission,
+        requiredPermission,
+      };
+  }
 }
 
 export interface SessionGrantInput {
@@ -179,6 +189,8 @@ export const AuthStandardClientScopes = [
 export const AuthAdministrativeClientScopes = [
   ...AuthStandardClientScopes,
   AuthRelayConfigureScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
 ] as const;
 
 export const AuthTokenExchangeGrantType =

@@ -2,6 +2,9 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import {
+  AuthAdministrativeClientScopes,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   AuthEnvironmentScopes,
   AuthEnvironmentScope,
   authScopeRequiredResponse,
@@ -53,6 +56,25 @@ describe("authorization grants", () => {
     expect(decodeOldScopes(response.scopes)).toEqual(response.scopes);
     expect(response.permissions).toEqual(AuthStandardClientScopes);
     expect(response.scopes).not.toContain("filesystem:read");
+  });
+
+  it("adds memory only to new administrative grants and never infers it from older scopes", () => {
+    for (const scope of [AuthMemoryReadScope, AuthMemoryWriteScope]) {
+      expect(AuthAdministrativeClientScopes).toContain(scope);
+      expect(AuthStandardClientScopes).not.toContain(scope);
+      expect(
+        sessionGrantsScope({ authenticated: true, scopes: AuthStandardClientScopes }, scope),
+      ).toBe(false);
+      expect(
+        sessionGrantsScope(
+          {
+            authenticated: true,
+            ...authScopeResponse(AuthStandardClientScopes),
+          },
+          scope,
+        ),
+      ).toBe(false);
+    }
   });
 
   it("ignores unknown response permissions without falling back to broader scopes", () => {

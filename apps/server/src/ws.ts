@@ -279,6 +279,7 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
 import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
@@ -1544,6 +1545,7 @@ export const layerWsRpc = (
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
       const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const memory = yield* CrossProjectMemory.CrossProjectMemory;
       const proposals = yield* OptimizationProposals.OptimizationProposals;
       const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
@@ -2437,6 +2439,26 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
           providerSessionManager.subscribePromptSuggestion(input.threadId),
+        [WS_METHODS.memoryList]: (input) =>
+          memory.list(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memorySearch]: (input) =>
+          memory.search(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryGet]: (input) =>
+          memory.get(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memorySave]: (input) =>
+          memory
+            .save(input, currentSession.subject === "memory-cli" ? "cli" : "user")
+            .pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryUpdate]: (input) =>
+          memory.update(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryArchive]: (input) =>
+          memory.archive(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryRestore]: (input) =>
+          memory.restore(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryGetPolicy]: (input) =>
+          memory.getPolicy(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memorySetPolicy]: (input) =>
+          memory.setPolicy(input).pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.optimizationProposalsSubmit]: (input) =>
           proposals
             .submit(input, {
@@ -3889,6 +3911,7 @@ export const layer = Layer.unwrap(
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+    const memory = yield* CrossProjectMemory.CrossProjectMemory;
     const proposals = yield* OptimizationProposals.OptimizationProposals;
     const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
@@ -4022,7 +4045,12 @@ export const layer = Layer.unwrap(
               Layer.provide(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
-              Layer.provide(Layer.succeed(RemoteWorkspace.RemoteWorkspace, remoteWorkspace)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(CrossProjectMemory.CrossProjectMemory, memory),
+                  Layer.succeed(RemoteWorkspace.RemoteWorkspace, remoteWorkspace),
+                ),
+              ),
               Layer.provide(
                 Layer.merge(
                   Layer.succeed(OptimizationProposals.OptimizationProposals, proposals),

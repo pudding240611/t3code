@@ -58,6 +58,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import * as MuseBotProposalSource from "../proposals/MuseBotProposalSource.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
@@ -466,6 +467,7 @@ export const layerProduction = Layer.mergeAll(
     ),
   ),
   layerProviderContinuationWorkerProvided,
+  CrossProjectMemory.layer,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),

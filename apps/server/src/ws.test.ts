@@ -8,6 +8,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthProposalsSubmitScope,
@@ -131,6 +133,7 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
 import {
   layerCollector,
@@ -898,6 +901,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(RemoteWorkspace.RemoteWorkspace)({}),
+  Layer.mock(CrossProjectMemory.CrossProjectMemory)({}),
   Layer.mock(OptimizationProposals.OptimizationProposals)({}),
   Layer.mock(MuseBotProposalSource.MuseBotProposalSource)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
@@ -3266,6 +3270,80 @@ it.effect("restricts ingest-only WebSocket clients to their enrolled project", (
               }),
             ),
           ),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("routes memory intake through the shared service and returns safe typed errors", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.memorySave | typeof WS_METHODS.memoryGet
+        > => tag !== WS_METHODS.memorySave && tag !== WS_METHODS.memoryGet,
+      ),
+    );
+    const bank = yield* CrossProjectMemory.CrossProjectMemory;
+    const scopes = [AuthMemoryReadScope, AuthMemoryWriteScope];
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+    );
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("memory-test"),
+            subject: "memory-cli",
+            method: "bearer-access-token",
+            scopes,
+          },
+          {},
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(
+          Layer.provide(Layer.succeed(CrossProjectMemory.CrossProjectMemory, bank)),
+          Layer.provide(services),
+          Layer.merge(RpcAuthorization.layer(scopes)),
+        ),
+      ),
+    );
+    const input = {
+      scope: "global",
+      kind: "lesson",
+      title: "Remember builds",
+      content: "Prefer incremental builds.",
+    } as const;
+    const rejected = yield* client[WS_METHODS.memorySave]({
+      ...input,
+      content: "api_key=syntheticwssecretmarker",
+    }).pipe(Effect.flip);
+    assert.deepInclude(rejected, { _tag: "MemoryRpcError", reason: "sensitive_content" });
+    assert.notInclude(JSON.stringify(rejected), "syntheticwssecretmarker");
+    const result = yield* client[WS_METHODS.memorySave](input);
+    assert.equal(result.memory.source.kind, "cli");
+    assert.deepEqual(yield* client[WS_METHODS.memoryGet]({ id: result.memory.id }), result.memory);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.merge(
+        layerWorkflowRpcTest,
+        CrossProjectMemory.layer.pipe(
+          Layer.provide(Layer.mergeAll(SqlitePersistence.layerMemory, NodeCrypto.layer)),
         ),
       ),
     ),

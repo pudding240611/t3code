@@ -56,6 +56,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("CLI deferred imp
         ["project", "--help"],
         ["thread", "--help"],
         ["proposals", "triage", "--help"],
+        ["memory", "save", "--help"],
+        ["memory", "policy", "set", "--help"],
       ]) {
         yield* runCli(args);
       }

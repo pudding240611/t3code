@@ -242,6 +242,7 @@ import {
   RemoteWorkspaceSetProjectBindingInput,
   RemoteWorkspaceStatus,
 } from "./remoteWorkspace.ts";
+import * as Memory from "./memory.ts";
 import * as OptimizationProposals from "./optimizationProposals.ts";
 import {
   PullRequestActionInput,
@@ -734,6 +735,15 @@ export const WS_METHODS = {
   issueTrackersList: "issueTrackers.list",
   issueTrackersConnect: "issueTrackers.connect",
   issueTrackersBindProject: "issueTrackers.bindProject",
+  memoryList: "memory.list",
+  memorySearch: "memory.search",
+  memoryGet: "memory.get",
+  memorySave: "memory.save",
+  memoryUpdate: "memory.update",
+  memoryArchive: "memory.archive",
+  memoryRestore: "memory.restore",
+  memoryGetPolicy: "memory.getPolicy",
+  memorySetPolicy: "memory.setPolicy",
   optimizationProposalsSubmit: "optimizationProposals.submit",
   optimizationProposalsList: "optimizationProposals.list",
   optimizationProposalsGet: "optimizationProposals.get",
@@ -1579,6 +1589,62 @@ const WsIssueTrackersBindProjectRpc = Rpc.make(WS_METHODS.issueTrackersBindProje
   success: Schema.Void,
   error: IssueTrackerRpcError,
 });
+
+const MemoryError = Schema.Union([Memory.MemoryRpcError, EnvironmentAuthorizationError]);
+
+const WsMemoryListRpc = Rpc.make(WS_METHODS.memoryList, {
+  payload: Memory.MemoryListInput,
+  success: Memory.MemoryListResult,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemorySearchRpc = Rpc.make(WS_METHODS.memorySearch, {
+  payload: Memory.MemorySearchInput,
+  success: Memory.MemorySearchResult,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemoryGetRpc = Rpc.make(WS_METHODS.memoryGet, {
+  payload: Memory.MemoryGetInput,
+  success: Memory.MemoryDetail,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemorySaveRpc = Rpc.make(WS_METHODS.memorySave, {
+  payload: Memory.MemorySaveInput,
+  success: Memory.MemorySaveResult,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemoryUpdateRpc = Rpc.make(WS_METHODS.memoryUpdate, {
+  payload: Memory.MemoryUpdateInput,
+  success: Memory.MemoryDetail,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemoryArchiveRpc = Rpc.make(WS_METHODS.memoryArchive, {
+  payload: Memory.MemoryArchiveInput,
+  success: Memory.MemoryDetail,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemoryRestoreRpc = Rpc.make(WS_METHODS.memoryRestore, {
+  payload: Memory.MemoryRestoreInput,
+  success: Memory.MemoryDetail,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemoryGetPolicyRpc = Rpc.make(WS_METHODS.memoryGetPolicy, {
+  payload: Memory.MemoryGetPolicyInput,
+  success: Memory.MemoryPolicy,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
+const WsMemorySetPolicyRpc = Rpc.make(WS_METHODS.memorySetPolicy, {
+  payload: Memory.MemorySetPolicyInput,
+  success: Memory.MemoryPolicy,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
 
 const OptimizationProposalError = Schema.Union([
   OptimizationProposals.OptimizationProposalRpcError,
@@ -2607,6 +2673,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersListRpc,
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
+  WsMemoryListRpc,
+  WsMemorySearchRpc,
+  WsMemoryGetRpc,
+  WsMemorySaveRpc,
+  WsMemoryUpdateRpc,
+  WsMemoryArchiveRpc,
+  WsMemoryRestoreRpc,
+  WsMemoryGetPolicyRpc,
+  WsMemorySetPolicyRpc,
   WsOptimizationProposalsSubmitRpc,
   WsOptimizationProposalsListRpc,
   WsOptimizationProposalsGetRpc,
