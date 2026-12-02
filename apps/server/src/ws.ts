@@ -105,6 +105,7 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  OptimizationProposalRpcError,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -273,6 +274,8 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
+import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
 import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
@@ -1525,6 +1528,8 @@ export const layerWsRpc = (
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
       const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const proposals = yield* OptimizationProposals.OptimizationProposals;
+      const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
       const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
       const deviceService = yield* DeviceService.DeviceService;
@@ -2416,6 +2421,42 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
           providerSessionManager.subscribePromptSuggestion(input.threadId),
+        [WS_METHODS.optimizationProposalsSubmit]: (input) =>
+          proposals
+            .submit(input, {
+              kind: currentSession.subject === "proposals-cli" ? "cli" : "rpc",
+              identity:
+                currentSession.subject === "proposals-cli" ? "local" : currentSession.sessionId,
+              ...(currentSession.scopes.includes(AuthOrchestrationOperateScope)
+                ? {}
+                : { enrollment: currentSession.sessionId }),
+            })
+            .pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.optimizationProposalsList]: (input) =>
+          proposals.list(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.optimizationProposalsGet]: (input) =>
+          proposals.get(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.optimizationProposalsTriage]: (input) =>
+          proposals.triage(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.optimizationProposalsHandoff]: (input) =>
+          startup
+            .enqueueCommand(
+              proposals
+                .handoff(input)
+                .pipe(
+                  Effect.provideService(Workflows.Workflows, workflows),
+                  Effect.provideService(ThreadLaunchService.ThreadLaunchService, threadLaunch),
+                ),
+            )
+            .pipe(
+              Effect.mapError((error) =>
+                OptimizationProposals.isOptimizationProposalError(error)
+                  ? error.toRpcError()
+                  : new OptimizationProposalRpcError({ reason: "destination_unavailable" }),
+              ),
+            ),
+        [WS_METHODS.optimizationProposalsPullMuse]: (input) =>
+          museProposals.pull(input).pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.workflowsSubscribe]: (input) =>
           input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
         [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,
@@ -3830,6 +3871,8 @@ export const layer = Layer.unwrap(
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+    const proposals = yield* OptimizationProposals.OptimizationProposals;
+    const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -3933,6 +3976,12 @@ export const layer = Layer.unwrap(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
               Layer.provide(Layer.succeed(RemoteWorkspace.RemoteWorkspace, remoteWorkspace)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(OptimizationProposals.OptimizationProposals, proposals),
+                  Layer.succeed(MuseBotProposalSource.MuseBotProposalSource, museProposals),
+                ),
+              ),
               Layer.provide(OtlpEndpointCheck.layer),
               Layer.provide(
                 Layer.succeed(

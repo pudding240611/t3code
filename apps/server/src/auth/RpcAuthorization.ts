@@ -19,6 +19,7 @@ import {
   AuthFilesystemWriteScope,
   AuthDiagnosticsReadScope,
   AuthOrchestrationOperateScope,
+  AuthProposalsSubmitScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   AuthRelayReadScope,
@@ -161,6 +162,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.issueTrackersList]: AuthOrchestrationReadScope,
   [WS_METHODS.issueTrackersConnect]: AuthSettingsWriteScope,
   [WS_METHODS.issueTrackersBindProject]: AuthSettingsWriteScope,
+  [WS_METHODS.optimizationProposalsList]: AuthOrchestrationReadScope,
+  [WS_METHODS.optimizationProposalsGet]: AuthOrchestrationReadScope,
   [WS_METHODS.remoteWorkspaceGetStatus]: AuthOrchestrationReadScope,
   [WS_METHODS.remoteWorkspaceConfigure]: AuthSettingsWriteScope,
   [WS_METHODS.remoteWorkspaceSetProjectBinding]: AuthSettingsWriteScope,
@@ -377,7 +380,11 @@ export const layer = (
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
-    const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
+    const requiredScope = requiredScopes.find(
+      (scope) =>
+        !scopes.includes(scope) &&
+        !(scope === AuthProposalsSubmitScope && scopes.includes(AuthOrchestrationOperateScope)),
+    );
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
     return onAuthorized === undefined
       ? effect

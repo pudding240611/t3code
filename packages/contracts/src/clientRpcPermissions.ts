@@ -4,6 +4,7 @@ import {
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
+  AuthProposalsSubmitScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   AuthProvidersManageScope,
@@ -53,6 +54,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // A tracker credential and a project's binding are settings, saved under the same grant.
   [WS_METHODS.issueTrackersConnect]: AuthSettingsWriteScope,
   [WS_METHODS.issueTrackersBindProject]: AuthSettingsWriteScope,
+  [WS_METHODS.optimizationProposalsSubmit]: AuthProposalsSubmitScope,
+  [WS_METHODS.optimizationProposalsTriage]: AuthOrchestrationOperateScope,
+  [WS_METHODS.optimizationProposalsHandoff]: AuthOrchestrationOperateScope,
+  [WS_METHODS.optimizationProposalsPullMuse]: AuthTerminalOperateScope,
   [WS_METHODS.remoteWorkspaceConfigure]: AuthSettingsWriteScope,
   [WS_METHODS.remoteWorkspaceSetProjectBinding]: AuthSettingsWriteScope,
   // Writing a guide runs a model on this environment's providers, which reading one does not.
@@ -118,6 +123,18 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (
+    method === WS_METHODS.optimizationProposalsHandoff &&
+    typeof input === "object" &&
+    input !== null &&
+    "destination" in input &&
+    typeof input.destination === "object" &&
+    input.destination !== null &&
+    "kind" in input.destination &&
+    input.destination.kind === "workflow"
+  ) {
+    return [AuthOrchestrationOperateScope, AuthTerminalOperateScope];
+  }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)

@@ -16,6 +16,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
+import { OptimizationProposals } from "../proposals/OptimizationProposals.ts";
 import { RemoteWorkspace } from "../workspace/RemoteWorkspace.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { RemoteWorkspaceToolkit } from "../mcp/toolkits/remoteWorkspace/tools.ts";
@@ -72,6 +73,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
   Layer.mock(McpProviderSessions)({}),
   Layer.mock(OrchestratorV2)({}),
+  Layer.mock(OptimizationProposals)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(PeerLinkRequests)({}),
   Layer.mock(PeerLinks)({}),

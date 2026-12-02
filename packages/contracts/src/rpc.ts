@@ -237,6 +237,7 @@ import {
   RemoteWorkspaceSetProjectBindingInput,
   RemoteWorkspaceStatus,
 } from "./remoteWorkspace.ts";
+import * as OptimizationProposals from "./optimizationProposals.ts";
 import {
   PullRequestActionInput,
   PullRequestActivity,
@@ -728,6 +729,12 @@ export const WS_METHODS = {
   issueTrackersList: "issueTrackers.list",
   issueTrackersConnect: "issueTrackers.connect",
   issueTrackersBindProject: "issueTrackers.bindProject",
+  optimizationProposalsSubmit: "optimizationProposals.submit",
+  optimizationProposalsList: "optimizationProposals.list",
+  optimizationProposalsGet: "optimizationProposals.get",
+  optimizationProposalsTriage: "optimizationProposals.triage",
+  optimizationProposalsHandoff: "optimizationProposals.handoff",
+  optimizationProposalsPullMuse: "optimizationProposals.pullMuse",
   remoteWorkspaceGetStatus: "remoteWorkspace.getStatus",
   remoteWorkspaceConfigure: "remoteWorkspace.configure",
   remoteWorkspaceSetProjectBinding: "remoteWorkspace.setProjectBinding",
@@ -1564,6 +1571,47 @@ const WsIssueTrackersBindProjectRpc = Rpc.make(WS_METHODS.issueTrackersBindProje
   payload: IssueTrackerBindProjectInput,
   success: Schema.Void,
   error: IssueTrackerRpcError,
+});
+
+const OptimizationProposalError = Schema.Union([
+  OptimizationProposals.OptimizationProposalRpcError,
+  EnvironmentAuthorizationError,
+]);
+
+const WsOptimizationProposalsSubmitRpc = Rpc.make(WS_METHODS.optimizationProposalsSubmit, {
+  payload: OptimizationProposals.OptimizationProposalSubmitInput,
+  success: OptimizationProposals.OptimizationProposalSubmitResult,
+  error: OptimizationProposalError,
+});
+
+const WsOptimizationProposalsListRpc = Rpc.make(WS_METHODS.optimizationProposalsList, {
+  payload: OptimizationProposals.OptimizationProposalListInput,
+  success: OptimizationProposals.OptimizationProposalListResult,
+  error: OptimizationProposalError,
+});
+
+const WsOptimizationProposalsGetRpc = Rpc.make(WS_METHODS.optimizationProposalsGet, {
+  payload: OptimizationProposals.OptimizationProposalGetInput,
+  success: OptimizationProposals.OptimizationProposalDetail,
+  error: OptimizationProposalError,
+});
+
+const WsOptimizationProposalsTriageRpc = Rpc.make(WS_METHODS.optimizationProposalsTriage, {
+  payload: OptimizationProposals.OptimizationProposalTriageInput,
+  success: OptimizationProposals.OptimizationProposalSummary,
+  error: OptimizationProposalError,
+});
+
+const WsOptimizationProposalsHandoffRpc = Rpc.make(WS_METHODS.optimizationProposalsHandoff, {
+  payload: OptimizationProposals.OptimizationProposalHandoffInput,
+  success: OptimizationProposals.OptimizationProposalHandoff,
+  error: OptimizationProposalError,
+});
+
+const WsOptimizationProposalsPullMuseRpc = Rpc.make(WS_METHODS.optimizationProposalsPullMuse, {
+  payload: OptimizationProposals.OptimizationProposalPullMuseInput,
+  success: OptimizationProposals.OptimizationProposalPullMuseResult,
+  error: OptimizationProposalError,
 });
 
 const RemoteWorkspaceError = Schema.Union([RemoteWorkspaceRpcError, EnvironmentAuthorizationError]);
@@ -2552,6 +2600,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersListRpc,
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
+  WsOptimizationProposalsSubmitRpc,
+  WsOptimizationProposalsListRpc,
+  WsOptimizationProposalsGetRpc,
+  WsOptimizationProposalsTriageRpc,
+  WsOptimizationProposalsHandoffRpc,
+  WsOptimizationProposalsPullMuseRpc,
   WsRemoteWorkspaceGetStatusRpc,
   WsRemoteWorkspaceConfigureRpc,
   WsRemoteWorkspaceSetProjectBindingRpc,

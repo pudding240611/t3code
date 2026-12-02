@@ -10,6 +10,7 @@ import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
+  AuthProposalsSubmitScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   type ManagedPolicySummary,
@@ -130,6 +131,14 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
+import {
+  layerCollector,
+  projectId as proposalProjectId,
+  otherProjectId as anotherProposalProject,
+} from "./proposals/OptimizationProposals.testkit.ts";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -889,6 +898,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(RemoteWorkspace.RemoteWorkspace)({}),
+  Layer.mock(OptimizationProposals.OptimizationProposals)({}),
+  Layer.mock(MuseBotProposalSource.MuseBotProposalSource)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
   Layer.mock(RelayClient.RelayClient)({}),
   Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
@@ -3189,4 +3200,74 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect("restricts ingest-only WebSocket clients to their enrolled project", () =>
+  Effect.gen(function* () {
+    const method = WS_METHODS.optimizationProposalsSubmit;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES, typeof method> =>
+          tag !== method,
+      ),
+    );
+    const sessionId = AuthSessionId.make("proposal-ingest-test");
+    const scopes = [AuthProposalsSubmitScope];
+    const collector = yield* OptimizationProposals.OptimizationProposals;
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+    );
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        layerWsRpc(
+          { sessionId, subject: "ingest", method: "bearer-access-token", scopes },
+          {},
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(
+          Layer.provide(Layer.succeed(OptimizationProposals.OptimizationProposals, collector)),
+          Layer.provide(services),
+          Layer.merge(RpcAuthorization.layer(scopes)),
+        ),
+      ),
+    );
+    const input = { title: "Share CI outputs", body: "Avoid repeating the same build." };
+    const denied = yield* Effect.flip(
+      client[method]({ ...input, projectId: anotherProposalProject }),
+    );
+    assert.deepInclude(denied, { reason: "source_not_enrolled" });
+    const receipt = yield* client[method]({ ...input, projectId: proposalProjectId });
+    assert.strictEqual(receipt.outcome, "created");
+    assert.hasAllKeys(receipt.proposal, ["id", "projectId"]);
+    const replay = yield* client[method]({ ...input, projectId: proposalProjectId });
+    assert.deepStrictEqual(replay, { ...receipt, outcome: "duplicate" });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.merge(
+        layerWorkflowRpcTest,
+        layerCollector.pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                T3CODE_PROPOSAL_SOURCE_PROJECTS: JSON.stringify({
+                  "proposal-ingest-test": [proposalProjectId],
+                }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  ),
 );

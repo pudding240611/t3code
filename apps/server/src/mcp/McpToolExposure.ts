@@ -1,6 +1,9 @@
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+
+import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
@@ -14,6 +17,18 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 const PROXY_DIRECT_TOOLS: ReadonlySet<string> = new Set([...DIRECT_TOOLS, TOOL_CALL]);
+
+export const proposalsVisible = () => {
+  const fiber = Fiber.getCurrent();
+  const scope =
+    fiber && Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
+  if (scope === undefined) return true;
+  if (!scope.capabilities.has("orchestration")) return false;
+  return (
+    scope.thread !== undefined ||
+    (scope.client !== undefined && !scope.client.linked && scope.client.access !== "read-only")
+  );
+};
 
 const MAX_RESULTS = 10;
 // Antigravity caps inline MCP tool results around 10 KB; stay comfortably under it so JSON schemas never truncate.

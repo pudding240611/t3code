@@ -132,6 +132,20 @@ model.
   than an MCP tool. The same route mints a code that links another environment at a chosen access
   level, and the linking side's RPC requires the caller to hold that level's scopes.
 
+### Optimization proposal sources
+
+A WebSocket session scoped only for `proposals:submit` receives a submission receipt for its
+enrolled projects. An outside MCP client also needs approval for write access and enrollment.
+The server owner configures `T3CODE_PROPOSAL_SOURCE_PROJECTS` as a JSON object keyed by session ID,
+with an array of project IDs for each session. Session revocation still takes effect through
+the existing auth paths. In-app MCP agents derive the project from the calling thread.
+
+The Muse pull runs a server-side executable and may accept a binary or credential path override.
+WebSocket pulls require terminal operate access. Handing a proposal to a workflow also requires
+terminal operate access because the workflow definition chooses its own side effects and modes.
+Scheduled pulls use the server's `T3CODE_MUSE_BOT_BINARY`, `MUSE_COOKIES`, and `MUSE_VM_ID`
+configuration.
+
 ### Reusable dev credential
 
 Web development servers can accept a fixed `T3CODE_DEV_AUTH_TOKEN` across worktrees and ports on one

@@ -87,6 +87,8 @@ import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import { ProposalsToolkit } from "./toolkits/proposals/tools.ts";
+import * as ProposalsHandlers from "./toolkits/proposals/handlers.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as RemoteWorkspaceHandlers from "./toolkits/remoteWorkspace/handlers.ts";
 import { RemoteWorkspaceToolkit } from "./toolkits/remoteWorkspace/tools.ts";
@@ -1560,6 +1562,7 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 ).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
+export const layerProposalsToolkit = toolkitRegistration(ProposalsToolkit, ProposalsHandlers.layer);
 const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
 export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
@@ -1671,6 +1674,7 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
+  layerProposalsToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,

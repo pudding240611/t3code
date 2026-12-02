@@ -1,6 +1,12 @@
 // What a step's own code may use besides plain Effect: state shared between runs, and a way to
 // wake a run that waits. Both touch the world, so they are for inside `step` and `onEnd`.
-import type { WorkflowRunSubject } from "@t3tools/contracts";
+import {
+  OptimizationProposalPullMuseInput,
+  OptimizationProposalPullMuseResult,
+  OptimizationProposalSubmitInput,
+  OptimizationProposalSubmitResult,
+  type WorkflowRunSubject,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -11,6 +17,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as MuseBotProposalSource from "../proposals/MuseBotProposalSource.ts";
+import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import { checkOptions } from "./options.ts";
 import { type StepReferences, stepReferences } from "./runReferences.ts";
 import type { WorkflowDefinition } from "./workflow.ts";
@@ -138,6 +146,75 @@ class AgentSteps extends Context.Service<
 export const isAgentStepSettled = (step: string) =>
   Effect.flatMap(AgentSteps, (agents) => agents.isSettled(step));
 
+const { projectId, sources, limit, threadId } = OptimizationProposalPullMuseInput.fields;
+const WorkflowMusePullInput = Schema.Struct({ projectId, sources, limit, threadId });
+
+export class ProposalSteps extends Context.Service<
+  ProposalSteps,
+  {
+    readonly submit: (
+      workflow: string,
+      input: typeof OptimizationProposalSubmitInput.Encoded,
+    ) => Effect.Effect<
+      OptimizationProposalSubmitResult,
+      OptimizationProposals.OptimizationProposalError
+    >;
+    readonly pullMuse: (
+      input: typeof WorkflowMusePullInput.Encoded,
+    ) => Effect.Effect<
+      OptimizationProposalPullMuseResult,
+      OptimizationProposals.OptimizationProposalError
+    >;
+  }
+>()("t3/workflows/stepServices/ProposalSteps") {}
+
+const decodeProposal = Schema.decodeEffect(OptimizationProposalSubmitInput);
+const decodeMusePull = Schema.decodeEffect(WorkflowMusePullInput);
+
+const invalidProposalInput = (cause: unknown) =>
+  new OptimizationProposals.OptimizationProposalError({ reason: "invalid_input", cause });
+
+export const layerProposals = Layer.effect(
+  ProposalSteps,
+  Effect.gen(function* () {
+    const collector = yield* OptimizationProposals.OptimizationProposals;
+    const source = yield* MuseBotProposalSource.MuseBotProposalSource;
+    return ProposalSteps.of({
+      submit: Effect.fn("ProposalSteps.submit")(function* (workflow, input) {
+        const proposal = yield* decodeProposal(input).pipe(Effect.mapError(invalidProposalInput));
+        return yield* collector.submit(proposal, { kind: "workflow", identity: workflow });
+      }),
+      pullMuse: Effect.fn("ProposalSteps.pullMuse")(function* (input) {
+        const request = yield* decodeMusePull(input).pipe(Effect.mapError(invalidProposalInput));
+        return yield* source.pull(request);
+      }),
+    });
+  }),
+);
+
+const unavailable = Effect.fail(
+  new OptimizationProposals.OptimizationProposalError({ reason: "muse_unavailable" }),
+);
+
+class StepProposals extends Context.Service<
+  StepProposals,
+  {
+    readonly submit: (
+      input: typeof OptimizationProposalSubmitInput.Encoded,
+    ) => ReturnType<ProposalSteps["Service"]["submit"]>;
+    readonly pullMuse: ProposalSteps["Service"]["pullMuse"];
+  }
+>()("t3/workflows/stepServices/StepProposals") {}
+
+export const proposals = {
+  SubmitResult: OptimizationProposalSubmitResult,
+  PullMuseResult: OptimizationProposalPullMuseResult,
+  submit: (input: typeof OptimizationProposalSubmitInput.Encoded) =>
+    Effect.flatMap(StepProposals, (steps) => steps.submit(input)),
+  pullMuse: (input: typeof WorkflowMusePullInput.Encoded) =>
+    Effect.flatMap(StepProposals, (steps) => steps.pullMuse(input)),
+};
+
 export type InStep =
   | KeyValues
   | AgentSteps
@@ -146,7 +223,8 @@ export type InStep =
   | ProjectBindings
   | WorkflowForge
   | WorkflowQuota.WorkflowQuota
-  | StepReferences;
+  | StepReferences
+  | StepProposals;
 
 /**
  * What a step needs of the engine, which exists only once the engine does, while the workflows
@@ -246,6 +324,8 @@ export const forStep = (
   forge: WorkflowForge["Service"],
   quota: WorkflowQuota.WorkflowQuota["Service"],
   agents: WorkflowAgents["Service"],
+  proposalSteps: ProposalSteps["Service"] | undefined,
+  workflow: string,
   runId: string,
   name: string,
 ): Context.Context<InStep> => {
@@ -254,6 +334,10 @@ export const forStep = (
   return Context.make(KeyValues, keyValues).pipe(
     Context.add(WorkflowForge, forge),
     Context.add(WorkflowQuota.WorkflowQuota, quota),
+    Context.add(StepProposals, {
+      submit: (input) => proposalSteps?.submit(workflow, input) ?? unavailable,
+      pullMuse: (input) => proposalSteps?.pullMuse(input) ?? unavailable,
+    }),
     Context.add(ProjectBindings, { isWebCodexBound: agents.isWebCodexBound }),
     Context.add(AgentSteps, {
       isSettled: Effect.fn("AgentSteps.isSettled")(function* (step) {

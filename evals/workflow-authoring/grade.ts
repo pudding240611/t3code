@@ -9,9 +9,19 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
+import ProjectsMigration from "../../apps/server/src/persistence/Migrations/005_Projections.ts";
+import ProposalsMigration from "../../apps/server/src/persistence/Migrations/120_OptimizationProposals.ts";
+import * as ProcessRunner from "../../apps/server/src/processRunner.ts";
+import * as MuseBotProposalSource from "../../apps/server/src/proposals/MuseBotProposalSource.ts";
+import * as OptimizationProposals from "../../apps/server/src/proposals/OptimizationProposals.ts";
+import { layerProposals } from "../../apps/server/src/workflows/stepServices.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import WorkflowsMigration from "../../apps/server/src/persistence/Migrations/110_Workflows.ts";
+import WorkflowSkippedRunsMigration from "../../apps/server/src/persistence/Migrations/113_WorkflowSkippedRuns.ts";
+import WorkflowRunIndexesMigration from "../../apps/server/src/persistence/Migrations/114_WorkflowRunIndexes.ts";
 import WorkflowRunTagsMigration from "../../apps/server/src/persistence/Migrations/115_WorkflowRunTags.ts";
 import WorkflowMailSenderMigration from "../../apps/server/src/persistence/Migrations/117_WorkflowMailSender.ts";
 import WorkflowPoolsMigration from "../../apps/server/src/persistence/Migrations/118_WorkflowPools.ts";
@@ -80,10 +90,23 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const database = NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") });
   yield* Effect.provide(
     WorkflowsMigration.pipe(
+      Effect.andThen(WorkflowSkippedRunsMigration),
+      Effect.andThen(WorkflowRunIndexesMigration),
       Effect.andThen(WorkflowRunTagsMigration),
       Effect.andThen(WorkflowMailSenderMigration),
       Effect.andThen(WorkflowPoolsMigration),
       Effect.andThen(WorkflowRunSubjectMigration),
+      Effect.andThen(ProjectsMigration),
+      Effect.andThen(ProposalsMigration),
+      Effect.andThen(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+          INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES ('eval-project', 'Eval project', '/work/eval', '[]', '', '')
+        `;
+        }),
+      ),
     ),
     database,
   );
@@ -117,9 +140,31 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       return yield* Effect.succeed("ended" as const);
     }),
   });
+  const proposalSources = layerProposals.pipe(
+    Layer.provide(
+      MuseBotProposalSource.layer.pipe(Layer.provideMerge(OptimizationProposals.layer)),
+    ),
+    Layer.provide(
+      Layer.mock(ProcessRunner.ProcessRunner)({
+        run: ({ args }) =>
+          Effect.succeed({
+            code: ChildProcessSpawner.ExitCode(0),
+            stdout:
+              args[1] === "ideas" ? '[{"id":"eval-idea","title":"Share build output"}]' : "[]",
+            stderr: "",
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          }),
+      }),
+    ),
+  );
   const engine = (loaded: ReadonlyArray<WorkflowDefinition>) =>
     WorkflowEngine.layer(loaded).pipe(
       Layer.provide(Layer.succeed(WorkflowAgents, agents)),
+      Layer.provide(proposalSources),
       Layer.provide(database),
       Layer.provide(NodeCrypto.layer),
       Layer.orDie,

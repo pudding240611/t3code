@@ -15,6 +15,8 @@ import {
   ThreadId,
   TurnItemId,
   AuthOrchestrationOperateScope,
+  AuthProposalsSubmitScope,
+  OptimizationProposalId,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
@@ -1089,5 +1091,85 @@ it.effect("requires provider management to send /logout through chat", () =>
       "kept-attachments-edit",
       "manager",
     ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("permits ingest-only proposal receipts and guards shell-backed destinations", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("example-project");
+    const proposalId = OptimizationProposalId.make("example-proposal");
+    const methods = [
+      WS_METHODS.optimizationProposalsSubmit,
+      WS_METHODS.optimizationProposalsList,
+      WS_METHODS.optimizationProposalsHandoff,
+      WS_METHODS.optimizationProposalsPullMuse,
+    ] as const;
+    const selected: ReadonlySet<string> = new Set(methods);
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (method): method is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+          !selected.has(method),
+      ),
+    );
+    const handler = group.toLayer({
+      [WS_METHODS.optimizationProposalsSubmit]: () =>
+        Effect.succeed({ proposal: { id: proposalId, projectId }, outcome: "created" as const }),
+      [WS_METHODS.optimizationProposalsList]: () => Effect.succeed({ proposals: [] }),
+      [WS_METHODS.optimizationProposalsHandoff]: () =>
+        Effect.succeed({
+          destination: "workflow" as const,
+          dispatchKey: "proposal-dispatch",
+          targetReference: "the-run",
+          status: "dispatched" as const,
+          revision: 2,
+          createdAt: "2026-12-02T00:00:00Z",
+        }),
+      [WS_METHODS.optimizationProposalsPullMuse]: () =>
+        Effect.succeed({ sources: {}, authRequired: false }),
+    });
+    const clientWith = (...scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer(scopes))),
+      );
+
+    const ingest = yield* clientWith(AuthProposalsSubmitScope);
+    expect(
+      yield* ingest[WS_METHODS.optimizationProposalsSubmit]({
+        projectId,
+        title: "Share build artifacts",
+        body: "Reuse between checks",
+      }),
+    ).toEqual({ proposal: { id: proposalId, projectId }, outcome: "created" });
+    expect(
+      yield* Effect.flip(ingest[WS_METHODS.optimizationProposalsList]({ projectId })),
+    ).toMatchObject({ requiredPermission: AuthOrchestrationReadScope });
+
+    const operator = yield* clientWith(AuthOrchestrationOperateScope);
+    expect(
+      yield* operator[WS_METHODS.optimizationProposalsSubmit]({
+        projectId,
+        title: "Share build artifacts",
+        body: "Reuse between checks",
+      }),
+    ).toMatchObject({ outcome: "created" });
+    expect(
+      yield* Effect.flip(
+        operator[WS_METHODS.optimizationProposalsPullMuse]({
+          projectId,
+          sources: ["ideas"],
+          binaryPath: "/fixture/muse-bot",
+        }),
+      ),
+    ).toMatchObject({ requiredPermission: AuthTerminalOperateScope });
+    expect(
+      yield* Effect.flip(
+        operator[WS_METHODS.optimizationProposalsHandoff]({
+          projectId,
+          proposalId,
+          expectedRevision: 2,
+          destination: { kind: "workflow", workflow: "review" },
+        }),
+      ),
+    ).toMatchObject({ requiredPermission: AuthTerminalOperateScope });
   }).pipe(Effect.scoped),
 );

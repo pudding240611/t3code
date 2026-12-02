@@ -13,6 +13,7 @@ export { quota } from "./quotaApi.ts";
 export {
   cancel,
   project,
+  proposals,
   runs,
   signal,
   signalAll,

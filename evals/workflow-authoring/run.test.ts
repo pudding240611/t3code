@@ -2,6 +2,8 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { expect, it } from "vite-plus/test";
 
 import { cases } from "./cases.ts";
@@ -34,4 +36,96 @@ it("an answer to another task fails with the reason", async () => {
   expect(
     await grade(fixture("webhook-filter-and-dedupe"), entry("replay-keeps-what-it-read")),
   ).toEqual(["restart while waiting: No workflow named stamp is defined."]);
+});
+
+it("executes both proposal operations inside journaled workflow steps", async () => {
+  expect(
+    await grade(fixture("collect-proposals"), {
+      id: "collect-proposals",
+      source: "Wave 5A proposal collector",
+      task: "Collect Muse ideas and submit a proposal inside a step.",
+      scenarios: [
+        {
+          name: "manual",
+          agent: () => ({}),
+          check: (world) =>
+            world.server((workflows) =>
+              Effect.gen(function* () {
+                const { runId } = yield* workflows.start(
+                  "collect-proposals",
+                  {},
+                  { idempotencyKey: "test" },
+                );
+                const ended = yield* world.reaches(
+                  workflows,
+                  runId,
+                  "completed",
+                  "stopped",
+                  "paused",
+                );
+                if (Option.isNone(ended)) return ["The run did not end."];
+                if (ended.value.status !== "completed")
+                  return [ended.value.detail ?? ended.value.status];
+                const result = ended.value.result;
+                return result === "created:1"
+                  ? []
+                  : ["Expected a submitted proposal and one imported idea."];
+              }),
+            ),
+        },
+      ],
+    }),
+  ).toEqual([]);
+});
+
+it("loads the scheduled collector example and runs it manually for a configured project", async () => {
+  const example = NodePath.resolve(
+    import.meta.dirname,
+    "../../apps/server/examples/workflows/collect-proposals.ts",
+  );
+  expect(
+    await grade(example, {
+      id: "collect-proposals-example",
+      source: "Wave 5A scheduled collector example",
+      task: "Run an hourly Muse pull for the configured project.",
+      scenarios: [
+        {
+          name: "manual run of the scheduled workflow",
+          agent: () => ({}),
+          check: (world) =>
+            world.server((workflows) =>
+              Effect.gen(function* () {
+                if (
+                  !world.definitions.some((definition) =>
+                    definition.triggers.some((trigger) => trigger.kind === "schedule"),
+                  )
+                )
+                  return ["The workflow has no schedule."];
+                const { runId } = yield* workflows.start(
+                  "collect-proposals",
+                  { scheduledAt: "manual", projectId: "eval-project" },
+                  { idempotencyKey: "example" },
+                );
+                const ended = yield* world.reaches(
+                  workflows,
+                  runId,
+                  "completed",
+                  "stopped",
+                  "paused",
+                );
+                if (Option.isNone(ended)) return ["The run did not end."];
+                if (ended.value.status !== "completed")
+                  return [ended.value.detail ?? ended.value.status];
+                const result = ended.value.result as {
+                  readonly sources: { readonly ideas: { readonly inserted: number } };
+                };
+                return result.sources.ideas.inserted === 1
+                  ? []
+                  : ["The example did not import the idea."];
+              }),
+            ),
+        },
+      ],
+    }),
+  ).toEqual([]);
 });

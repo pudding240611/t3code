@@ -199,6 +199,18 @@ export const writes = <P, A, E, R>(
     () => orchestratingCaller,
   );
 
+/** Writes project-scoped data for a thread or an approved client. The handler resolves the project. */
+export const writesForCaller = <P, A, E, R>(
+  what: string,
+  handle: (caller: Caller, params: P) => Effect.Effect<A, E, R>,
+) => {
+  const check = orchestratingCaller.pipe(Effect.tap((caller) => assertNotLinked(caller, what)));
+  return declare(
+    (params: P) => check.pipe(Effect.flatMap((caller) => handle(caller, params))),
+    () => check,
+  );
+};
+
 /**
  * Drives work that runs for this environment's owner in modes its definition picks, such as a
  * workflow run. `what` names it in a refusal, after "can" or "cannot".

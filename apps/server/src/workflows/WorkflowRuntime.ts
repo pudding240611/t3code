@@ -40,6 +40,8 @@ import * as WorkflowQuota from "./WorkflowQuota.ts";
 import * as Workflows from "./Workflows.ts";
 
 /** A folder of definition files, or one file, in place of the folder in the zxcz Code home. */
+import { layerProposals, ProposalSteps } from "./stepServices.ts";
+
 const definitionsOverride = Config.String("T3CODE_WORKFLOWS").pipe(Config.option);
 
 // An editor saves in several writes, and a save from here is followed by its own file event.
@@ -959,6 +961,7 @@ export const layer = Layer.effectContext(
     const config = yield* ServerConfig.ServerConfig;
     const forge = Layer.succeed(WorkflowForge.WorkflowForge, yield* WorkflowForge.WorkflowForge);
     const quota = Layer.succeed(WorkflowQuota.WorkflowQuota, yield* WorkflowQuota.WorkflowQuota);
+    const proposals = Layer.succeed(ProposalSteps, yield* ProposalSteps);
     const sql = yield* SqlClient.SqlClient;
     const settings = yield* ServerSettings.ServerSettingsService;
     const where = Option.getOrElse(override, () => config.workflowsDir);
@@ -972,7 +975,7 @@ export const layer = Layer.effectContext(
               .layer(definitions)
               .pipe(
                 Layer.provide(WorkflowAgentThreads.layer),
-                Layer.provide(Layer.merge(forge, quota)),
+                Layer.provide(Layer.mergeAll(forge, quota, proposals)),
               ),
         ),
         where,
@@ -995,4 +998,4 @@ export const layer = Layer.effectContext(
     );
     return gated.context;
   }),
-);
+).pipe(Layer.provide(layerProposals));

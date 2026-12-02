@@ -51,7 +51,14 @@ import {
   type WorkflowDefinition,
 } from "./workflow.ts";
 import { issueReference, noteFor, stepReferences, subjectSet } from "./runReferences.ts";
-import { forStep, KeyValues, layerKeyValues, EngineLink, layerEngineLink } from "./stepServices.ts";
+import {
+  forStep,
+  KeyValues,
+  layerKeyValues,
+  EngineLink,
+  layerEngineLink,
+  ProposalSteps,
+} from "./stepServices.ts";
 import { WorkflowAgents } from "./WorkflowAgents.ts";
 import { answerProblem, settleTurn, TurnEnd, TurnWatch } from "./workflowAgent.ts";
 import {
@@ -120,6 +127,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const store = yield* WorkflowStore.WorkflowStore;
   const keyValues = yield* KeyValues;
   const link = yield* EngineLink;
+  const proposals = Option.getOrUndefined(yield* Effect.serviceOption(ProposalSteps));
   const trackers = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
   const quota = Option.getOrElse(
     yield* Effect.serviceOption(WorkflowQuota.WorkflowQuota),
@@ -776,7 +784,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         ),
       ),
       Effect.provideContext(
-        forStep(store, keyValues, link, forge, quota, agents, row.run_id, END_STEP),
+        forStep(
+          store,
+          keyValues,
+          link,
+          forge,
+          quota,
+          agents,
+          proposals,
+          row.workflow,
+          row.run_id,
+          END_STEP,
+        ),
       ),
       // The sweep that runs it reads the engine's BigInts; the cleanup's own code must not.
       Effect.provideService(SqlClient.SafeIntegers, false),
