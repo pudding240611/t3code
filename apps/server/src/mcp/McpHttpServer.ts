@@ -58,6 +58,9 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
+import * as MemoryHandlers from "./toolkits/memory/handlers.ts";
+import { MemoryToolkit, isMemoryTool } from "./toolkits/memory/tools.ts";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
@@ -323,6 +326,8 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
+  const providerSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -398,21 +403,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const workspace = Option.getOrUndefined(remoteWorkspace);
     const projectionStore = Option.getOrUndefined(projections);
     const activeAttempt =
-      thread === undefined || projectionStore === undefined || workspace === undefined
+      thread === undefined || projectionStore === undefined
         ? Effect.undefined
         : yield* Effect.cached(
             projectionStore.getActiveTurnAuthority(thread.threadId, thread.providerInstanceId).pipe(
+              Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, true),
               Effect.map((turn) => turn.attemptId),
               Effect.orElseSucceed(() => null),
             ),
           );
     const attemptId =
-      workspace !== undefined &&
-      request.method === "POST" &&
-      (method === undefined || method === "tools/call") &&
-      (toolName === undefined ||
-        toolName === McpToolExposure.TOOL_CALL ||
-        RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined)
+      Option.isSome(privateMemory) ||
+      (workspace !== undefined &&
+        request.method === "POST" &&
+        (method === undefined || method === "tools/call") &&
+        (toolName === undefined ||
+          toolName === McpToolExposure.TOOL_CALL ||
+          RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined))
         ? ((yield* activeAttempt) ?? undefined)
         : undefined;
     const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
@@ -451,11 +458,35 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               })
               .pipe(Effect.isSuccess);
           });
-    return {
+    const admitted = {
       ...limited,
-      ...(limited.thread === undefined || attemptId === undefined
+      ...(thread === undefined || attemptId === undefined
         ? {}
-        : { thread: { ...limited.thread, attemptId } }),
+        : { thread: { ...thread, attemptId } }),
+    };
+    const memoryToolVisible =
+      thread === undefined ||
+      admitted.client !== undefined ||
+      Option.isNone(privateMemory) ||
+      Option.isNone(providerSessions) ||
+      projectionStore === undefined ||
+      workspace === undefined
+        ? undefined
+        : Effect.fn("McpHttpServer.memoryToolVisible")((name: string) =>
+            MemoryHandlers.authorize(admitted, name !== "memory_search").pipe(
+              Effect.provideService(PrivateMemoryThreads.PrivateMemoryThreads, privateMemory.value),
+              Effect.provideService(
+                McpProviderSessions.McpProviderSessions,
+                providerSessions.value,
+              ),
+              Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore),
+              Effect.provideService(RemoteWorkspace.RemoteWorkspace, workspace),
+              Effect.isSuccess,
+            ),
+          );
+    return {
+      ...admitted,
+      ...(memoryToolVisible === undefined ? {} : { memoryToolVisible }),
       linkedEnvironments,
       agentFeedback,
       workflows,
@@ -477,6 +508,8 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+      Effect.provideService(Toolkit.RecordToolArguments, false),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>
@@ -1343,7 +1376,7 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
       const toolName = options.tool.name;
       // html_render tracks its own path/hash recovery with publish cleanup in HtmlRender.
-      if (toolName === HTML_RENDER_TOOL_NAME) {
+      if (toolName === HTML_RENDER_TOOL_NAME || isMemoryTool(toolName)) {
         return server.addTool(options);
       }
       return server.addTool({
@@ -1418,7 +1451,15 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              isMemoryTool(name)
+                ? options
+                    .handle(payload)
+                    .pipe(
+                      Effect.provideService(Toolkit.RecordToolArguments, false),
+                      Effect.withTracerEnabled(false),
+                    )
+                : options.handle(payload),
           ),
       });
     }),
@@ -1562,6 +1603,18 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 ).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
+export const layerMemoryToolkit = toolkitRegistration(MemoryToolkit, MemoryHandlers.layer).pipe(
+  Layer.provide(
+    McpServer.visibility(({ target }) =>
+      Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+        Effect.flatMap(
+          (scope) =>
+            Option.getOrUndefined(scope)?.memoryToolVisible?.(target) ?? Effect.succeed(false),
+        ),
+      ),
+    ).layer,
+  ),
+);
 export const layerProposalsToolkit = toolkitRegistration(ProposalsToolkit, ProposalsHandlers.layer);
 const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
@@ -1675,6 +1728,7 @@ export const layerTools = Layer.mergeAll(
   layerThreadToolkit,
   layerWorkflowToolkit,
   layerProposalsToolkit,
+  layerMemoryToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -1721,6 +1775,7 @@ const layerToolExposure = Layer.effect(
           description: tool.description ?? "",
           inputSchema: tool.inputSchema,
           isEnabled: () => isToolRegistrationEnabled(annotations),
+          requiresPrivateMemory: isMemoryTool(tool.name),
           requiresRemoteWorkspace: Object.hasOwn(RemoteWorkspaceToolkit.tools, tool.name),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
@@ -1810,50 +1865,57 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             },
             getClient: Effect.die("Stateless MCP requests do not expose a client RPC handle."),
           });
-        return server
-          .callTool({
-            name,
-            arguments: (rawArgs as Record<string, unknown> | undefined) ?? {},
-          })
-          .pipe(
-            Effect.provideService(McpSchema.McpServerClient, client),
-            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-            Effect.catch(
-              (
-                error,
-              ): Effect.Effect<
-                McpSchema.CallToolResult,
-                McpSchema.InternalError | McpSchema.InvalidParams
-              > => {
-                if (isMcpInvalidParams(error)) {
-                  const entry = server.tools.find(
-                    (candidate) =>
-                      candidate.tool.name === name &&
-                      isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
-                  );
-                  if (entry !== undefined) {
-                    return Effect.succeed(
-                      new McpSchema.CallToolResult({
-                        isError: true,
-                        content: [
-                          {
-                            type: "text",
-                            text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
-                          },
-                        ],
-                      }),
-                    );
-                  }
-                  return Effect.fail(error);
-                }
-                return Effect.fail(
-                  isMcpInternalError(error)
-                    ? error
-                    : new McpSchema.InternalError({ message: error.message }),
+        const permitted = isMemoryTool(name)
+          ? (invocation.memoryToolVisible?.(name) ?? Effect.succeed(false))
+          : Effect.succeed(true);
+        return permitted.pipe(
+          Effect.flatMap((visible) =>
+            visible
+              ? server.callTool({
+                  name,
+                  arguments: (rawArgs as Record<string, unknown> | undefined) ?? {},
+                })
+              : Effect.fail(new McpSchema.InvalidParams({ message: "Tool is unavailable." })),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.catch(
+            (
+              error,
+            ): Effect.Effect<
+              McpSchema.CallToolResult,
+              McpSchema.InternalError | McpSchema.InvalidParams
+            > => {
+              if (isMcpInvalidParams(error)) {
+                if (isMemoryTool(name)) return Effect.fail(error);
+                const entry = server.tools.find(
+                  (candidate) =>
+                    candidate.tool.name === name &&
+                    isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
                 );
-              },
-            ),
-          );
+                if (entry !== undefined) {
+                  return Effect.succeed(
+                    new McpSchema.CallToolResult({
+                      isError: true,
+                      content: [
+                        {
+                          type: "text",
+                          text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
+                        },
+                      ],
+                    }),
+                  );
+                }
+                return Effect.fail(error);
+              }
+              return Effect.fail(
+                isMcpInternalError(error)
+                  ? error
+                  : new McpSchema.InternalError({ message: error.message }),
+              );
+            },
+          ),
+        );
       }),
   });
 });

@@ -53,6 +53,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -803,6 +804,7 @@ const make = Effect.gen(function* () {
       return transcript;
     },
     transcriptExportPermits.withPermits(1),
+    Effect.provideService(PrivateThreadAudience, false),
   );
   const getThreadSnapshotWindow: ThreadManagementServiceShape["getThreadSnapshotWindow"] = (
     threadId,

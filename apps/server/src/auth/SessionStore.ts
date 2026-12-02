@@ -467,6 +467,9 @@ export class SessionStore extends Context.Service<
     readonly verifyWebSocketToken: (
       token: string,
     ) => Effect.Effect<VerifiedWebSocketTicket, SessionCredentialError>;
+    readonly firstPartyScopes: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<ReadonlyArray<AuthEnvironmentScope>, SessionCredentialInternalError>;
     readonly listActive: () => Effect.Effect<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
@@ -1213,6 +1216,23 @@ const make = Effect.gen(function* () {
     } satisfies VerifiedWebSocketTicket;
   });
 
+  const firstPartyScopes = Effect.fn("SessionStore.firstPartyScopes")(
+    function* (sessionId: AuthSessionId) {
+      const row = yield* authSessions.getById({ sessionId });
+      const now = yield* DateTime.now;
+      return Option.isSome(row) &&
+        row.value.subject !== "mcp-client" &&
+        row.value.revokedAt === null &&
+        DateTime.isGreaterThan(row.value.expiresAt, now)
+        ? row.value.scopes
+        : [];
+    },
+    (effect, sessionId) =>
+      effect.pipe(
+        Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
+      ),
+  );
+
   const listActive: SessionStore["Service"]["listActive"] = Effect.fn("SessionStore.listActive")(
     function* () {
       const now = yield* DateTime.now;
@@ -1408,6 +1428,7 @@ const make = Effect.gen(function* () {
     verify,
     issueWebSocketToken,
     verifyWebSocketToken,
+    firstPartyScopes,
     listActive,
     awaitInvalidation,
     get streamChanges() {

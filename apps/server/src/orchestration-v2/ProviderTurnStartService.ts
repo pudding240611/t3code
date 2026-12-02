@@ -54,6 +54,8 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
+import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeRestoreMissingWorktree,
@@ -70,6 +72,7 @@ import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
   handoffBudget,
+  historyCost,
   attachmentTokenAllowance,
   estimateTextTokens,
   contextUsageForHandoff,
@@ -278,6 +281,8 @@ const PROMPT_REFUSAL_TAGS = [
   "ClaudeSettingsLaunchArgError",
   "ClaudeMcpRegistrationTimeoutError",
 ] as const;
+
+const promptByteLength = (text: string) => Buffer.byteLength(JSON.stringify(text));
 
 const refusedBeforePrompt = (error: unknown): boolean =>
   PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
@@ -511,6 +516,12 @@ export const layer: Layer.Layer<
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
+    const privateMemory = Option.getOrUndefined(
+      yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+    );
+    const memoryBank = Option.getOrUndefined(
+      yield* Effect.serviceOption(CrossProjectMemory.CrossProjectMemory),
+    );
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -1160,6 +1171,18 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const canContinue = privateMemory?.checkContinuation(threadId) ?? Effect.succeed(false);
+      const continuation = yield* Effect.result(canContinue);
+      if (continuation._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "private-memory-continuation-denied",
+          title: "Private memory thread cannot continue",
+          error: continuation.failure,
+          message: continuation.failure.message,
+        });
+        return;
+      }
+      const privateThread = continuation.success;
       const readRemoteBinding =
         Option.getOrUndefined(remoteWorkspace)?.bindingStateForProject(
           projection.thread.projectId,
@@ -1170,6 +1193,14 @@ export const layer: Layer.Layer<
         error: new LocalWorkspaceRequiredError({}),
       });
       const remoteBinding = yield* readRemoteBinding;
+      if (
+        privateThread &&
+        privateMemory !== undefined &&
+        remoteBinding !== undefined &&
+        remoteBinding.status !== "unbound"
+      ) {
+        yield* privateMemory.clearRun(runId).pipe(Effect.ignore);
+      }
       if (
         run.localWorkspaceOnly &&
         remoteBinding !== undefined &&
@@ -1616,6 +1647,7 @@ export const layer: Layer.Layer<
           legacyInputRunIds,
           missedRuns,
           missedRunIds,
+          modelContextWindow,
           budget: Effect.gen(function* () {
             return handoffBudget({
               tokenCap,
@@ -2548,6 +2580,32 @@ export const layer: Layer.Layer<
       });
       let inlineDeliveredHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
       let promptDroppedOnTerminal = false;
+      const memoryRun = {
+        threadId,
+        runId,
+        attemptId: attempt.id,
+        projectId: projection.thread.projectId,
+      };
+      const recallEligible =
+        privateThread &&
+        privateMemory !== undefined &&
+        memoryBank !== undefined &&
+        (handoffContext.modelContextWindow !== undefined ||
+          handoffUsage?.maxTokens !== undefined) &&
+        !manualResume &&
+        !resume &&
+        !slashCommand &&
+        !goalCommand &&
+        !compactCommand &&
+        !isProviderCommand(providerMessage) &&
+        !noteContinuation &&
+        attempt.reason !== "steering_restart" &&
+        run.freshContext !== true &&
+        run.restartContinuationOfRunId === undefined &&
+        providerMessage.role === "user" &&
+        providerMessage.createdBy === "user" &&
+        (remoteBinding === undefined || remoteBinding.status === "unbound") &&
+        (yield* privateMemory.hasRunGrant(runId).pipe(Effect.orElseSucceed(() => false)));
       const inlineDeliveryLock = yield* Semaphore.make(1);
       const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
@@ -2617,7 +2675,70 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && turnUserText === "" ? RESUME_PROMPT : turnUserText;
-          const text = slashCommand ? turnUserText : withInlineContext(context, requestText);
+          const baseText = slashCommand ? turnUserText : withInlineContext(context, requestText);
+          let text = baseText;
+          if (recallEligible && !compact && !turnInput.resume && requestText.trim() !== "") {
+            const promptDelimiterCost = Buffer.byteLength(withInlineContext(" ", "")) - 1;
+            const joinBytes = context === "" ? promptDelimiterCost : 2;
+            const requiredExtra =
+              attachmentTokenAllowance(missedAttachments) +
+              (sideChatContext === "" ? 0 : historyCost([], sideChatContext)) +
+              (context === ""
+                ? 0
+                : promptDelimiterCost + (restartNote !== "" && delivery.context !== "" ? 2 : 0));
+            const remainingWindowBytes =
+              (yield* budget) - delivery.historyCost - requiredExtra - joinBytes;
+            const remainingPromptBytes =
+              PROVIDER_SEND_TURN_MAX_INPUT_CHARS - Buffer.byteLength(text) - joinBytes;
+            const byteBudget = Math.max(
+              0,
+              Math.min(2_048 - joinBytes, remainingWindowBytes, remainingPromptBytes),
+            );
+            if (byteBudget > 0) {
+              const recalled = yield* Effect.gen(function* () {
+                const binding = yield* readRemoteBinding;
+                if (binding !== undefined && binding.status !== "unbound") return undefined;
+                const recallMode = yield* privateMemory.authorizeRun(memoryRun);
+                const digest = yield* memoryBank.buildPromptDigest(
+                  { projectId: memoryRun.projectId, recallMode },
+                  { query: messageText, byteBudget },
+                );
+                if (digest.bytes === 0) return undefined;
+                const combined = withInlineContext(
+                  context === "" ? digest.text : [context, digest.text].join("\n\n"),
+                  requestText,
+                );
+                if (
+                  combined.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
+                  promptByteLength(combined) - promptByteLength(baseText) >
+                    Math.min(2_048, remainingWindowBytes + joinBytes)
+                )
+                  return undefined;
+                const currentBinding = yield* readRemoteBinding;
+                if (currentBinding !== undefined && currentBinding.status !== "unbound")
+                  return undefined;
+                yield* privateMemory.admitRecall(memoryRun, recallMode);
+                return combined;
+              }).pipe(
+                Effect.timeoutOption("80 millis"),
+                Effect.map(Option.getOrUndefined),
+                Effect.orElseSucceed(() => undefined),
+              );
+              if (recalled !== undefined) text = recalled;
+            }
+          }
+          const allowed = yield* Effect.result(canContinue);
+          if (allowed._tag === "Failure") {
+            yield* delivery.unsent.pipe(Effect.ignore);
+            return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId,
+              providerThreadId: providerThread.id,
+              runId,
+              cause: allowed.failure,
+            });
+          }
+          if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2640,7 +2761,23 @@ export const layer: Layer.Layer<
                     ? {}
                     : { inlineContextLength: text.length - turnUserText.length }),
                 });
-          yield* operation.pipe(
+          const safeOperation =
+            text === baseText
+              ? operation
+              : operation.pipe(
+                  Effect.withTracerEnabled(false),
+                  Effect.mapError(
+                    (error) =>
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: session.driver,
+                        threadId,
+                        providerThreadId: providerThread.id,
+                        runId,
+                        refusedBeforePrompt: refusedBeforePrompt(error),
+                      }),
+                  ),
+                );
+          yield* safeOperation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
             Effect.tapError((error) =>
               refusedBeforePrompt(error)
@@ -2701,9 +2838,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+      const deliverySession =
+        carriesPendingContext || privateThread
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

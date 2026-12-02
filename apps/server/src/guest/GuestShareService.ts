@@ -26,6 +26,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -326,9 +327,10 @@ const make = Effect.gen(function* () {
     if (Option.isNone(claims)) {
       return yield* new GuestShareAccessError({ reason: "invalid" });
     }
-    const { thread } = yield* orchestrator
-      .getThreadRecords(claims.value.threadId, [])
-      .pipe(Effect.mapError(() => inactive));
+    const { thread } = yield* orchestrator.getThreadRecords(claims.value.threadId, []).pipe(
+      Effect.provideService(PrivateThreadAudience, false),
+      Effect.mapError(() => inactive),
+    );
     const share = thread.guestShare;
     const now = yield* DateTime.now;
     if (

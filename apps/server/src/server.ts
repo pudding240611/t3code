@@ -28,6 +28,7 @@ import {
   WS_METHODS,
   WsServerProbeRpc,
   type RepositoryIdentity,
+  type ThreadId,
   type EnvironmentId,
 } from "@t3tools/contracts";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -35,6 +36,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
+import * as Cache from "effect/Cache";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -305,8 +309,22 @@ const layerProviderEventLoggers = Layer.effect(
   Effect.gen(function* () {
     const { providerEventLogPath } = yield* ServerConfig.ServerConfig;
     const attribution = yield* ResourceAttribution.ResourceAttribution;
+    const sql = yield* SqlClient.SqlClient;
+    const privateThreads = yield* Cache.make({
+      capacity: 1024,
+      timeToLive: "1 minute",
+      lookup: (threadId: ThreadId) =>
+        sql`
+        SELECT 1 FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}
+      `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => rows.length !== 0),
+          Effect.orElseSucceed(() => true),
+        ),
+    });
     const store = yield* EventNdjsonLogger.makeEventNdjsonLogStore(providerEventLogPath, {
       attribution,
+      excludeThread: (threadId) => Cache.get(privateThreads, threadId),
     }).pipe(
       Effect.catch((error) =>
         Effect.logWarning(error.message, { error }).pipe(
@@ -319,7 +337,7 @@ const layerProviderEventLoggers = Layer.effect(
     yield* Effect.addFinalizer(() => store.close());
     return { native: store.logger("native"), canonical: store.logger("canonical") };
   }),
-);
+).pipe(Layer.provide(SqlitePersistence.layerConfig));
 
 const layerPtyAdapter = NodePtyAdapter.layer;
 

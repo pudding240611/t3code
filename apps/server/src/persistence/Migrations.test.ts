@@ -208,18 +208,24 @@ describe("runMigrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations({ toMigrationInclusive: 121 });
-      assert.deepEqual(yield* runMigrations(), [[122, "CrossProjectMemory"]]);
+      assert.deepEqual(yield* runMigrations(), [
+        [122, "CrossProjectMemory"],
+        [123, "CrossProjectMemoryContainment"],
+      ]);
       for (const table of [
         "cross_project_memories",
         "cross_project_memory_terms",
         "cross_project_memory_topics",
         "cross_project_memory_environment_settings",
         "cross_project_memory_project_settings",
+        "cross_project_memory_private_threads",
+        "cross_project_memory_private_native_threads",
+        "cross_project_memory_run_grants",
       ]) {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [122, "CrossProjectMemory"]);
+      assert.deepEqual((yield* history).at(-1), [123, "CrossProjectMemoryContainment"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 

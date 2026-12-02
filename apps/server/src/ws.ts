@@ -279,6 +279,7 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as PrivateMemoryThreads from "./memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
 import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
@@ -961,6 +962,27 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptCompactIds?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const privateAudience = yield* PrivateMemoryThreads.PrivateThreadAudience;
+    const privateMemory = Option.getOrUndefined(
+      yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+    );
+    const assertVisible =
+      privateAudience || privateMemory === undefined
+        ? Effect.void
+        : privateMemory.isPrivate(input.threadId).pipe(
+            Effect.filterOrFail(
+              (fenced) => !fenced,
+              () => undefined,
+            ),
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2GetThreadProjectionError({
+                  threadId: input.threadId,
+                  message: "Thread history is unavailable.",
+                  cause,
+                }),
+            ),
+          );
     const dedupeBodies = input.acceptDedupedBodies === true;
     // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) =>
@@ -970,6 +992,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.thread_id": input.threadId,
     });
+    yield* assertVisible;
     yield* threadManagement.ensureLegacyTranscript(input.threadId).pipe(
       Effect.mapError(
         (cause) =>
@@ -998,6 +1021,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 cause,
               }),
           ),
+          Stream.mapArrayEffect((items) => assertVisible.pipe(Effect.as(items))),
         );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
@@ -1053,6 +1077,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             }),
         ),
       );
+      yield* assertVisible;
       const { snapshotSequence } = snapshot;
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
@@ -1144,6 +1169,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         if (shell !== null) return yield* snapshotThenLive();
       }
       const replayed = yield* loadReplayThrough(input.afterSequence, highWater);
+      // A cursor can subscribe before the thread exists. Check again after reading its events.
+      yield* assertVisible;
       // Pruning publishes its boundary before deleting, so a pass during the read shows up here.
       if (
         input.afterSequence < highWater &&
@@ -1201,6 +1228,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projects = yield* ProjectStore.ProjectStoreV2;
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const privateAudience = yield* PrivateMemoryThreads.PrivateThreadAudience;
+    const privateMemory = Option.getOrUndefined(
+      yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+    );
     let subagentThreadIds = new Set<string>();
     const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
       shouldPublishShellApplicationEvent(stored, subagentThreadIds);
@@ -1275,7 +1306,23 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems")(function* (
       events: ReadonlyArray<ShellApplicationEvent>,
     ) {
-      const coalesced = coalesceShellApplicationEvents(events);
+      const visible =
+        privateAudience || privateMemory === undefined
+          ? undefined
+          : yield* privateMemory
+              .filterVisible(
+                events.flatMap((stored) =>
+                  "aggregateKind" in stored ? [] : [stored.event.threadId],
+                ),
+              )
+              .pipe(Effect.orElseSucceed(() => new Set<ThreadId>()));
+      const coalesced = coalesceShellApplicationEvents(
+        visible === undefined
+          ? events
+          : events.filter(
+              (stored) => "aggregateKind" in stored || visible.has(stored.event.threadId),
+            ),
+      );
       const threadIds = coalesced.flatMap((stored) =>
         "aggregateKind" in stored ? [] : [stored.event.threadId],
       );
@@ -1487,6 +1534,9 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const privateMemory = Option.getOrUndefined(
+        yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+      );
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -1705,8 +1755,20 @@ export const layerWsRpc = (
           cwd: project.workspaceRoot,
           ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
         });
+        const visibleSessions =
+          privateMemory === undefined
+            ? listed.sessions
+            : yield* Effect.filter(
+                listed.sessions,
+                (session) =>
+                  privateMemory.isPrivateNativeThread(instance.driverKind, session.sessionId).pipe(
+                    Effect.map((fenced) => !fenced),
+                    Effect.orElseSucceed(() => false),
+                  ),
+                { concurrency: 8 },
+              );
         const sessions = yield* Effect.forEach(
-          listed.sessions,
+          visibleSessions,
           (session) => {
             const idInput = {
               driver: instance.driverKind,
@@ -1759,6 +1821,17 @@ export const layerWsRpc = (
               return yield* new AcpRegistryOperationError({
                 reason: "session_delete_unsupported",
                 message: "The ACP agent does not advertise session deletion.",
+              });
+            }
+            if (
+              privateMemory !== undefined &&
+              (yield* privateMemory
+                .isPrivateNativeThread(instance.driverKind, input.sessionId)
+                .pipe(Effect.orElseSucceed(() => true)))
+            ) {
+              return yield* new AcpRegistryOperationError({
+                reason: "session_delete_failed",
+                message: "Private memory sessions are managed in their thread.",
               });
             }
             const idInput = {
@@ -2067,6 +2140,18 @@ export const layerWsRpc = (
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
       });
 
+      const threadStartup = {
+        enqueueCommand: <A, E>(effect: Effect.Effect<A, E>) =>
+          PrivateMemoryThreads.PrivateThreadAudience.pipe(
+            Effect.flatMap((audience) =>
+              startup.enqueueCommand(
+                effect.pipe(
+                  Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, audience),
+                ),
+              ),
+            ),
+          ),
+      };
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -2107,7 +2192,7 @@ export const layerWsRpc = (
               : {}),
           }).pipe(
             Effect.andThen(
-              startup
+              threadStartup
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
@@ -2122,7 +2207,12 @@ export const layerWsRpc = (
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
                       )
-                  ).pipe(Effect.provide(intakeContext)),
+                  ).pipe(
+                    Effect.provide(intakeContext),
+                    Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, {
+                      sessionId: currentSessionId,
+                    }),
+                  ),
                 )
                 .pipe(
                   Effect.tap((result) =>
@@ -2285,7 +2375,7 @@ export const layerWsRpc = (
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
             Effect.andThen(
-              startup
+              threadStartup
                 .enqueueCommand(
                   threadLaunch
                     .checkWorktreeBase({
@@ -2301,6 +2391,9 @@ export const layerWsRpc = (
                           ...(input.reuseExistingThread === undefined
                             ? {}
                             : { reuseExistingThread: input.reuseExistingThread }),
+                          ...(input.memoryRecall === undefined
+                            ? {}
+                            : { memoryRecall: input.memoryRecall }),
                           projectId: input.projectId,
                           title: input.title,
                           ...(input.generateTitle === undefined
@@ -2329,6 +2422,9 @@ export const layerWsRpc = (
                         }),
                       ),
                       Effect.provide(intakeContext),
+                      Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, {
+                        sessionId: currentSessionId,
+                      }),
                     ),
                 )
                 .pipe(
@@ -3920,6 +4016,9 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
+    const privateMemory = Option.getOrUndefined(
+      yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+    );
     const launcher = yield* Effect.serviceOption(ServiceLauncherClient.ServiceLauncherClient);
     return HttpRouter.add(
       "GET",
@@ -3979,6 +4078,56 @@ export const layer = Layer.unwrap(
             failEnvironmentInternal("internal_error", error),
           ),
         );
+        const privateAudience =
+          session.subject !== "mcp-client" &&
+          PrivateMemoryThreads.canReadPrivateThreads(session.scopes);
+        const authorizePrivateThreads = Effect.fn("ws.authorizePrivateThreads")(function* (
+          payload: unknown,
+        ) {
+          if (privateAudience) {
+            const scopes = yield* sessions
+              .firstPartyScopes(session.sessionId)
+              .pipe(Effect.orElseSucceed(() => []));
+            if (PrivateMemoryThreads.canReadPrivateThreads(scopes)) return true;
+          }
+          if (privateMemory === undefined || typeof payload !== "object" || payload === null)
+            return false;
+          const input = payload as Record<string, unknown>;
+          const nested = (value: unknown) =>
+            typeof value === "object" && value !== null && "threadId" in value
+              ? value.threadId
+              : undefined;
+          const ids = [
+            input.threadId,
+            input.sourceThreadId,
+            input.targetThreadId,
+            input.parentThreadId,
+            input.anchorThreadId,
+            nested(input.resource),
+            nested(input.ref),
+          ]
+            .filter((id): id is string => typeof id === "string")
+            .map((id) => ThreadId.make(id));
+          const resource = input.resource;
+          if (
+            typeof resource === "object" &&
+            resource !== null &&
+            "attachmentId" in resource &&
+            typeof resource.attachmentId === "string" &&
+            (yield* privateMemory
+              .isPrivateAttachment(resource.attachmentId)
+              .pipe(Effect.mapError(() => RpcAuthorization.rpcAuthorizationError("memory:read"))))
+          ) {
+            return yield* RpcAuthorization.rpcAuthorizationError("memory:read");
+          }
+          const visible = yield* privateMemory
+            .filterVisible(ids)
+            .pipe(Effect.mapError(() => RpcAuthorization.rpcAuthorizationError("memory:read")));
+          if (ids.some((id) => !visible.has(id))) {
+            return yield* RpcAuthorization.rpcAuthorizationError("memory:read");
+          }
+          return false;
+        });
         // Desktop bootstrap sessions connect to their own backend, including same-machine WSL.
         if (session.subject === "desktop-bootstrap") {
           delete NodeHttpServerRequest.toIncomingMessage(request).headers[
@@ -3994,21 +4143,25 @@ export const layer = Layer.unwrap(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
-                RpcAuthorization.layer(session.scopes, (method, payload) => {
-                  // Anonymous product signal: the feature and its enum variant,
-                  // credited to the connecting client's surface only.
-                  const usage = featureUsage(method, payload);
-                  return usage === undefined
-                    ? Effect.void
-                    : analytics
-                        .record("feature.used", {
-                          ...usage,
-                          ...(clientAnalyticsProps.surface === undefined
-                            ? {}
-                            : { surface: clientAnalyticsProps.surface }),
-                        })
-                        .pipe(Effect.ignore);
-                }),
+                RpcAuthorization.layer(
+                  session.scopes,
+                  (method, payload) => {
+                    // Anonymous product signal: the feature and its enum variant,
+                    // credited to the connecting client's surface only.
+                    const usage = featureUsage(method, payload);
+                    return usage === undefined
+                      ? Effect.void
+                      : analytics
+                          .record("feature.used", {
+                            ...usage,
+                            ...(clientAnalyticsProps.surface === undefined
+                              ? {}
+                              : { surface: clientAnalyticsProps.surface }),
+                          })
+                          .pipe(Effect.ignore);
+                  },
+                  authorizePrivateThreads,
+                ),
                 rpcInstrumentationLayer,
               ),
             ),
@@ -4028,7 +4181,14 @@ export const layer = Layer.unwrap(
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
-              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(SqlClient.SqlClient, sql),
+                  privateMemory === undefined
+                    ? Layer.empty
+                    : Layer.succeed(PrivateMemoryThreads.PrivateMemoryThreads, privateMemory),
+                ),
+              ),
               // Installs outlive the connection that started them and lock across clients.
               Layer.provide(
                 Layer.succeed(

@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { removeMemoryDigest } from "../memory/MemoryContent.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -600,23 +601,30 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "message.updated",
                   threadId: input.event.message.threadId,
-                  payload: input.event.message,
+                  payload: {
+                    ...input.event.message,
+                    text: removeMemoryDigest(input.event.message.text),
+                  },
                   runId: input.event.message.runId,
                   nodeId: input.event.message.nodeId,
                 }),
               ];
-            case "turn_item.updated":
+            case "turn_item.updated": {
+              const item = input.event.turnItem;
+              const filtered =
+                item.type === "assistant_message" || item.type === "user_message"
+                  ? { ...item, text: removeMemoryDigest(item.text) }
+                  : item;
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
-                  payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
-                  ),
+                  payload: boundFileChangeForStorage(stripUnservedToolOutputImageBytes(filtered)),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,
                 }),
               ];
+            }
             case "runtime_request.updated":
               return [
                 yield* makeDomainEvent(input, {

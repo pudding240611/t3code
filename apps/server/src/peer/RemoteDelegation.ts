@@ -24,6 +24,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -269,6 +270,7 @@ const make = Effect.gen(function* () {
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
+        Effect.provideService(PrivateThreadAudience, false),
         Effect.mapError(
           () =>
             new OrchestratorMcpFailure({

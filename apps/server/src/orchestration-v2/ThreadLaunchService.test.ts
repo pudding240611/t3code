@@ -8,11 +8,20 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
-import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import {
+  createDeterministicAttachmentId,
+  createPendingAttachmentId,
+  resolveAttachmentPath,
+} from "../attachmentStore.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  AuthMemoryReadScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  GuestShareId,
+  NodeId,
   ChatAttachmentId,
   ComposerContextId,
   type ChatAttachment,
@@ -22,6 +31,7 @@ import {
   GitCommandError,
   MessageId,
   RunId,
+  RuntimeRequestId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -75,6 +85,10 @@ import {
   layerTaskFoldersWithGit,
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
+import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as ThreadSearch from "./ThreadSearch.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -142,6 +156,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly memoryScopes?: SessionStore.SessionStore["Service"]["firstPartyScopes"];
   readonly closeTerminal?: TerminalManager.TerminalManager["Service"]["close"];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
@@ -168,11 +183,33 @@ interface HarnessOptions {
 
 function makeHarness(options: HarnessOptions = {}) {
   const layerDatabase = SqlitePersistence.layerMemory;
+  const layerMemory = CrossProjectMemory.layer.pipe(
+    Layer.provide(layerDatabase),
+    Layer.provide(NodeCrypto.layer),
+  );
+  const privateMemoryLayer = PrivateMemoryThreads.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerMemory,
+        layerDatabase,
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "memory-test",
+          legacyCookieName: undefined,
+          firstPartyScopes: options.memoryScopes ?? (() => Effect.succeed([])),
+        }),
+      ),
+    ),
+    Layer.orDie,
+  );
   const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [adapter]);
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-launch" },
     layerRegistry,
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      ...(options.memoryScopes === undefined ? {} : { privateMemoryLayer }),
+    },
   );
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
@@ -348,6 +385,9 @@ function makeHarness(options: HarnessOptions = {}) {
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
+      privateMemoryLayer,
+      layerMemory,
+      ThreadSearch.layer.pipe(Layer.provide(layerDatabase)),
       layerOutbox,
       layerDatabase,
       layerExternalServices,
@@ -4413,4 +4453,184 @@ it.effect("replays an accepted send after the project disables the instance", ()
       assert.fail(`expected ThreadManagementProviderInstanceDisabledError, got ${fresh._tag}`);
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
+});
+
+it.effect("fences an opted-in launch with its first run before it can be shared or copied", () => {
+  const sessionId = AuthSessionId.make("private-memory-operator");
+  const harness = makeHarness({
+    memoryScopes: (id) =>
+      Effect.succeed(id === sessionId ? [AuthMemoryReadScope, AuthOrchestrationReadScope] : []),
+  });
+  return Effect.gen(function* () {
+    const bank = yield* CrossProjectMemory.CrossProjectMemory;
+    const launch = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sql = yield* SqlClient.SqlClient;
+    const search = yield* ThreadSearch.ThreadSearch;
+    yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES (${projectId}, 'Private memory project', '/repo', '[]', '', '')
+    `;
+    yield* bank.setPolicy({
+      scope: "environment",
+      expectedRevision: 0,
+      patch: {
+        agentsEnabled: true,
+        strictProjectIsolation: false,
+      },
+    });
+    yield* bank.setPolicy({
+      scope: "project",
+      projectId,
+      expectedRevision: 0,
+      patch: {
+        recallMode: "project-and-global",
+      },
+    });
+    const request = {
+      ...launchInput({
+        command: "launch:private-memory",
+        thread: "thread:private-memory",
+        message: "Searchable contained marker",
+      }),
+      memoryRecall: true,
+    };
+    const unauthorized = yield* launch.launch(request).pipe(
+      Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, {
+        sessionId: AuthSessionId.make("unknown-session"),
+      }),
+      Effect.result,
+    );
+    assert.equal(unauthorized._tag, "Failure");
+    const first = yield* launch
+      .launch(request)
+      .pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, { sessionId }));
+    const threadId = first.threadId;
+    const [run] = first.projection.runs;
+    assert.isDefined(run);
+    assert.deepEqual(
+      yield* sql`SELECT run_id, thread_id, session_id FROM cross_project_memory_run_grants`,
+      [{ run_id: run!.id, thread_id: threadId, session_id: sessionId }],
+    );
+    const replay = yield* launch
+      .launch(request)
+      .pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, { sessionId }));
+    assert.isTrue(replay.resumed);
+    assert.deepEqual(
+      yield* threads
+        .getThreadShell(threadId)
+        .pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false)),
+      null,
+    );
+    assert.equal(
+      (yield* threads
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+          Effect.result,
+        ))._tag,
+      "Failure",
+    );
+    assert.isEmpty(
+      (yield* threads
+        .readShellSnapshot({ location: "active" })
+        .pipe(
+          Effect.flatten,
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        )).threads,
+    );
+    assert.isEmpty(
+      (yield* search
+        .search({ query: "contained marker" })
+        .pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false))).matches,
+    );
+    const now = yield* DateTime.now;
+    const share = yield* threads
+      .dispatch({
+        type: "thread.guest-share.open",
+        commandId: CommandId.make("private:share"),
+        threadId,
+        shareId: GuestShareId.make("share-private"),
+        host: "example.test",
+        expiresAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+      })
+      .pipe(Effect.result);
+    assert.equal(share._tag, "Failure");
+    assert.equal(
+      (yield* forkSideChat(threads, threadId, "private-memory").pipe(Effect.result))._tag,
+      "Failure",
+    );
+    const delegated = yield* threads
+      .dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("private:delegate"),
+        parentThreadId: threadId,
+        parentRunId: run!.id,
+        parentNodeId: NodeId.make("private:node"),
+        task: "Delegated work",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      })
+      .pipe(Effect.result);
+    assert.equal(delegated._tag, "Failure");
+    const ordinary = yield* launch.launch(
+      launchInput({ command: "launch:ordinary-memory", thread: "thread:ordinary-memory" }),
+    );
+    const answerWithPrivateAttachment = yield* threads
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("private:answer"),
+        threadId: ordinary.threadId,
+        requestId: RuntimeRequestId.make("question"),
+        attachmentsByQuestionId: {
+          question: [
+            {
+              id: ChatAttachmentId.make(createDeterministicAttachmentId(threadId, "file")!),
+              type: "file",
+              mimeType: "text/plain",
+              name: "private.txt",
+              sizeBytes: 1,
+            },
+          ],
+        },
+      })
+      .pipe(Effect.result);
+    assert.equal(answerWithPrivateAttachment._tag, "Failure");
+    if (answerWithPrivateAttachment._tag === "Failure") {
+      assert.instanceOf(
+        answerWithPrivateAttachment.failure.cause,
+        PrivateMemoryThreads.PrivateMemoryThreadError,
+      );
+    }
+    yield* sql`UPDATE cross_project_memory_private_threads SET admitted_combined = 1 WHERE thread_id = ${threadId}`;
+    yield* bank.setPolicy({
+      scope: "project",
+      projectId,
+      expectedRevision: 1,
+      patch: { recallMode: "project-only" },
+    });
+    const send = yield* threads
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("private:after-policy"),
+        threadId,
+        messageId: MessageId.make("private:message"),
+        text: "Continue",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "queue_after_active" },
+      })
+      .pipe(Effect.result);
+    assert.equal(send._tag, "Failure");
+    if (send._tag === "Failure")
+      assert.include(
+        String("cause" in send.failure ? send.failure.cause : send.failure),
+        "Start a fresh thread",
+      );
+    assert.isNotNull(yield* threads.getThreadShell(threadId));
+  }).pipe(Effect.provide(harness.layer));
 });

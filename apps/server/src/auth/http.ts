@@ -35,6 +35,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
@@ -271,6 +272,11 @@ export const layerAuthenticatedAuth = Layer.effect(
         );
         const endTime = yield* Clock.currentTimeNanos;
         const handler = httpEffect.pipe(
+          Effect.provideService(
+            PrivateMemoryThreads.PrivateThreadAudience,
+            session.subject !== "mcp-client" &&
+              PrivateMemoryThreads.canReadPrivateThreads(session.scopes),
+          ),
           Effect.provideService(EnvironmentAuthenticatedPrincipal, {
             ...session,
             scopes: new Set(session.scopes),

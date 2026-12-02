@@ -21,6 +21,7 @@ import {
   type MemoryTarget,
   type MemoryUpdateInput,
   type ProjectId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
@@ -36,8 +37,10 @@ import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import type { PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
+  hasSensitiveMemoryContent,
   indexMemoryTerms,
   memoryExcerpt,
   memoryQueryTerms,
@@ -52,13 +55,13 @@ type RecallAuthority = {
   readonly recallMode: Exclude<MemoryRecallMode, "off">;
 };
 
-class MemoryError extends Schema.TaggedError<MemoryError, { readonly brand: unique symbol }>()(
-  "MemoryError",
-  {
-    reason: MemoryRpcError.fields.reason,
-    cause: Schema.optionalKey(Schema.Defect()),
-  },
-) {
+export class MemoryError extends Schema.TaggedError<
+  MemoryError,
+  { readonly brand: unique symbol }
+>()("MemoryError", {
+  reason: MemoryRpcError.fields.reason,
+  cause: Schema.optionalKey(Schema.Defect()),
+}) {
   override get message(): string {
     return this.toRpcError().message;
   }
@@ -75,6 +78,27 @@ export class CrossProjectMemory extends Context.Service<
       input: MemorySaveInput,
       source: Extract<MemorySourceKind, "user" | "cli">,
     ) => Effect.Effect<MemorySaveResult, MemoryError>;
+    readonly saveForAgent: (
+      projectId: ProjectId,
+      threadId: ThreadId,
+      input: Pick<MemorySaveInput, "kind" | "title" | "content">,
+      authorize: Effect.Effect<unknown, PrivateMemoryThreadError>,
+    ) => Effect.Effect<MemorySaveResult, MemoryError>;
+    readonly forgetForAgent: (
+      projectId: ProjectId,
+      threadId: ThreadId,
+      input: MemoryArchiveInput,
+      authorize: Effect.Effect<unknown, PrivateMemoryThreadError>,
+    ) => Effect.Effect<void, MemoryError>;
+    readonly searchForAgent: (
+      authority: RecallAuthority,
+      query: string,
+    ) => Effect.Effect<
+      ReadonlyArray<
+        Pick<MemorySummary, "id" | "scope" | "kind" | "title" | "excerpt" | "revision">
+      >,
+      MemoryError
+    >;
     readonly list: (input: MemoryListInput) => Effect.Effect<MemoryListResult, MemoryError>;
     readonly search: (input: MemorySearchInput) => Effect.Effect<MemorySearchResult, MemoryError>;
     readonly get: (input: MemoryGetInput) => Effect.Effect<MemoryDetail, MemoryError>;
@@ -310,7 +334,11 @@ const make = Effect.gen(function* () {
   });
 
   const save = Effect.fn("CrossProjectMemory.save")(
-    function* (input: MemorySaveInput, source: Extract<MemorySourceKind, "user" | "cli">) {
+    function* (
+      input: MemorySaveInput,
+      source: Extract<MemorySourceKind, "user" | "cli" | "mcp">,
+      authorThreadId?: ThreadId,
+    ) {
       const prepared = prepareMemoryContent({ ...input, topics: input.topics ?? [] });
       if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
       const fingerprint = yield* hashContent(prepared.content);
@@ -357,11 +385,48 @@ const make = Effect.gen(function* () {
         updated_at: at,
         source_kind: source,
         source_project_id: projectId,
+        source_thread_id: authorThreadId ?? null,
+        author_thread_id: authorThreadId ?? null,
         owner_edited: Number(input.pinned ?? false),
       })}
     `;
       yield* writeIndex(id, input, prepared);
       return { memory: rowDetail(yield* readRow(id, input)), outcome: "created" } as const;
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
+  const saveForAgent: CrossProjectMemory["Service"]["saveForAgent"] = Effect.fn(
+    "CrossProjectMemory.saveForAgent",
+  )(
+    function* (projectId, threadId, input, authorize) {
+      yield* authorize.pipe(Effect.mapError(() => new MemoryError({ reason: "denied" })));
+      return yield* save(
+        { ...input, scope: "project", projectId, confidence: "low" },
+        "mcp",
+        threadId,
+      );
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
+  const forgetForAgent: CrossProjectMemory["Service"]["forgetForAgent"] = Effect.fn(
+    "CrossProjectMemory.forgetForAgent",
+  )(
+    function* (projectId, threadId, { id, expectedRevision }, authorize) {
+      yield* authorize.pipe(Effect.mapError(() => new MemoryError({ reason: "denied" })));
+      const [owned] = yield* sql`
+      SELECT 1 FROM cross_project_memories
+      WHERE memory_id = ${id} AND project_id = ${projectId}
+        AND source_kind = 'mcp' AND author_thread_id = ${threadId}
+        AND pinned = 0 AND owner_edited = 0 AND status = 'active'
+    `;
+      if (owned === undefined) return yield* new MemoryError({ reason: "not_found" });
+      const row = yield* readRow(id, { scope: "project", projectId });
+      yield* verifyRevision(row, expectedRevision);
+      yield* changeStatus(row, "archived", expectedRevision, yield* now);
     },
     sql.withTransaction,
     mapStorage,
@@ -638,6 +703,33 @@ const make = Effect.gen(function* () {
     mapStorage,
   );
 
+  const searchForAgent: CrossProjectMemory["Service"]["searchForAgent"] = Effect.fn(
+    "CrossProjectMemory.searchForAgent",
+  )(
+    function* ({ projectId, recallMode }, query) {
+      const terms = memoryQueryTerms(query);
+      if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
+      const project = yield* matchRows({ scope: "project", projectId }, {}, terms);
+      const global =
+        recallMode === "project-and-global" ? yield* matchRows({ scope: "global" }, {}, terms) : [];
+      return [...project, ...global]
+        .filter(
+          (row) => !hasSensitiveMemoryContent(row.title) && !hasSensitiveMemoryContent(row.content),
+        )
+        .slice(0, 5)
+        .map(({ id, kind, title, content, revision, projectId }) => ({
+          id,
+          kind,
+          title,
+          excerpt: memoryExcerpt(content),
+          revision,
+          scope: projectId === null ? ("global" as const) : ("project" as const),
+        }));
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
   const pinnedReferences = Effect.fn("CrossProjectMemory.pinnedReferences")(function* (
     target: MemoryTarget,
   ) {
@@ -687,6 +779,9 @@ const make = Effect.gen(function* () {
 
   return CrossProjectMemory.of({
     save,
+    saveForAgent,
+    forgetForAgent,
+    searchForAgent,
     list,
     search,
     get,

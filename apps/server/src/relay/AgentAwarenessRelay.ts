@@ -27,6 +27,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -728,9 +729,10 @@ export const make = Effect.gen(function* () {
   });
 
   const readAwarenessThread = (threadId: ThreadId) =>
-    threads
-      .getAgentAwarenessSnapshot(threadId)
-      .pipe(Effect.map((snapshot) => snapshot.threads[0] ?? null));
+    threads.getAgentAwarenessSnapshot(threadId).pipe(
+      Effect.provideService(PrivateThreadAudience, false),
+      Effect.map((snapshot) => snapshot.threads[0] ?? null),
+    );
 
   // The subagent helpers below are untraced: they run per event inside
   // publishThreadUnsafe, whose span already covers them.
@@ -877,7 +879,9 @@ export const make = Effect.gen(function* () {
     }
     const environmentId = yield* serverEnvironment.getEnvironmentId;
     const projectSnapshot = yield* projects.snapshot;
-    const activitySnapshot = yield* threads.getAgentAwarenessSnapshot();
+    const activitySnapshot = yield* threads
+      .getAgentAwarenessSnapshot()
+      .pipe(Effect.provideService(PrivateThreadAudience, false));
     // Live children aren't listed, but a waiting one makes its top-level thread wait.
     const liveChildren = yield* Effect.forEach(
       (yield* threads.listActiveShellIndex()).filter(

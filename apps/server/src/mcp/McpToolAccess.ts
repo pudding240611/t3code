@@ -145,7 +145,12 @@ const orchestratingCaller = refuseReadOnlyClient.pipe(
 );
 
 const requireThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
-  Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "This tool")),
+  Effect.flatMap((scope) =>
+    McpInvocationContext.requireThreadScope(
+      scope.client === undefined ? scope : { ...scope, thread: undefined },
+      "This tool",
+    ),
+  ),
 );
 
 export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>

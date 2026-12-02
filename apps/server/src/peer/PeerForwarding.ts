@@ -14,6 +14,7 @@ import {
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
@@ -174,6 +175,20 @@ const make = Effect.gen(function* () {
     params: unknown,
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
+    if (
+      caller !== undefined &&
+      (yield* threads
+        .getThreadShell(caller.id)
+        .pipe(
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+          Effect.mapError(unavailable),
+        )) === null
+    ) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "A private memory thread cannot forward tools to a linked environment.",
+      });
+    }
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
       params,
     ).pipe(Effect.mapError(unavailable))) as Record<string, unknown>;

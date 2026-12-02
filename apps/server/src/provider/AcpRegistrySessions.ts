@@ -14,6 +14,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
+import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
@@ -75,6 +77,9 @@ const make = Effect.gen(function* () {
   const agentSessionImporter = yield* AgentSessionImporter.AgentSessionImporter;
   const random = yield* SecureRandom.SecureRandom;
   const sql = yield* SqlClient.SqlClient;
+  const privateMemory = Option.getOrUndefined(
+    yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+  );
 
   const findOwner = Effect.fn("AcpRegistrySessions.findOwner")(function* (input: {
     readonly driver: ProviderDriverKind;
@@ -164,6 +169,24 @@ const make = Effect.gen(function* () {
       instanceId: input.instanceId,
       sessionId: input.sessionId,
     });
+    if (
+      privateMemory !== undefined &&
+      (yield* privateMemory.isPrivateNativeThread(instance.driverKind, input.sessionId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new AcpRegistryOperationError({
+              reason: "session_import_failed",
+              message: "Could not inspect ACP session ownership.",
+              cause,
+            }),
+        ),
+      ))
+    ) {
+      return yield* new AcpRegistryOperationError({
+        reason: "session_import_failed",
+        message: "Private memory sessions cannot be imported.",
+      });
+    }
     const owner = yield* findOwner({
       driver: instance.driverKind,
       instanceId: input.instanceId,

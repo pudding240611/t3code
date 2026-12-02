@@ -94,7 +94,10 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import {
+  collectAssistantCitations,
+  expandAssistantCitationsForProvider,
+} from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
   contextBoundaryOrdinal,
@@ -113,6 +116,7 @@ import {
   hasPendingBackgroundSubagent,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -1687,6 +1691,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
   const eventSink = yield* EventSinkV2;
+  const privateMemory = Option.getOrUndefined(
+    yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+  );
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -16688,6 +16695,110 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  const checkPrivateMemoryCommand = Effect.fn("Orchestrator.checkPrivateMemoryCommand")(function* (
+    command: OrchestrationV2ServerCommand,
+  ) {
+    if (privateMemory === undefined) return;
+    const target = commandThreadId(command);
+    const audience = yield* PrivateMemoryThreads.PrivateThreadAudience;
+    const denied = () => new PrivateMemoryThreads.PrivateMemoryThreadError({ reason: "denied" });
+    const checkAttachments = Effect.fn("Orchestrator.checkPrivateMemoryAttachments")(function* (
+      attachments: Iterable<string>,
+    ) {
+      for (const id of new Set(attachments)) {
+        if (yield* privateMemory.isPrivateAttachment(id, target)) return yield* denied();
+      }
+    });
+    if (!audience && (yield* privateMemory.isPrivate(target))) return yield* denied();
+    switch (command.type) {
+      case "thread.fork":
+      case "thread.merge_back":
+        if (
+          (yield* privateMemory.isPrivate(command.sourceThreadId)) ||
+          (yield* privateMemory.isPrivate(target))
+        ) {
+          return yield* denied();
+        }
+        return;
+      case "thread.guest-share.open":
+      case "thread.guest-share.redeem":
+      case "thread.guest-message.submit":
+      case "thread.project.adopt-folder":
+      case "delegated_task.request":
+      case "delegated_task.remote.request":
+      case "thread.created.record":
+        if (
+          (yield* privateMemory.isPrivate(target)) ||
+          (command.type === "thread.created.record" &&
+            (yield* privateMemory.isPrivate(command.targetThreadId)))
+        ) {
+          return yield* denied();
+        }
+        return;
+      case "thread.create":
+      case "queued-run.edit":
+      case "message.dispatch": {
+        const prompt = command.type === "thread.create" ? command.initialMessage : command;
+        if (prompt === undefined) return;
+        const sourceIds = [
+          "senderThreadId" in prompt ? prompt.senderThreadId : undefined,
+          command.type === "message.dispatch" ? command.sourcePlanRef?.threadId : undefined,
+          command.type === "message.dispatch" ? command.linkedSender?.threadId : undefined,
+          ...collectAssistantCitations(prompt.text).map(({ citation }) => citation.threadId),
+          ...(prompt.context?.records.flatMap((record) =>
+            record.kind === "thread" && "threadId" in record
+              ? [record.threadId]
+              : record.kind === "response" && "citation" in record
+                ? [
+                    record.citation.threadId,
+                    ...(record.subagents ?? []).map((child) => child.threadId),
+                  ]
+                : [],
+          ) ?? []),
+        ];
+        const sources = sourceIds.filter((id): id is ThreadId => id !== undefined && id !== target);
+        const visibleSources = yield* privateMemory.filterVisible(sources);
+        if (sources.some((id) => !visibleSources.has(id))) return yield* denied();
+        yield* checkAttachments([
+          ...(prompt.attachments ?? []).map(({ id }) => id),
+          ...(prompt.context?.records.flatMap((record) =>
+            "attachmentId" in record ? [record.attachmentId] : [],
+          ) ?? []),
+        ]);
+        if (command.type !== "message.dispatch") return;
+        if (
+          (command.senderThreadId !== undefined ||
+            command.linkedSender !== undefined ||
+            command.scheduledTaskId !== undefined ||
+            command.workflowOwner !== undefined ||
+            command.guestMessageId !== undefined ||
+            command.createdBy === "agent") &&
+          (yield* privateMemory.isPrivate(target))
+        )
+          return yield* denied();
+        yield* privateMemory.checkContinuation(target);
+        return;
+      }
+      case "thread.metadata.update":
+        if (command.continuation !== undefined) yield* privateMemory.checkContinuation(target);
+        return;
+      case "runtime-request.respond":
+        yield* checkAttachments(
+          Object.values(command.attachmentsByQuestionId ?? {}).flatMap((attachments) =>
+            attachments.map(({ id }) => id),
+          ),
+        );
+        yield* privateMemory.checkContinuation(target);
+        return;
+      case "queue.resume":
+      case "queued-run.start":
+      case "prepared-run.retry":
+      case "queued-message.promote-to-steer":
+        yield* privateMemory.checkContinuation(target);
+        return;
+    }
+  });
+
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
@@ -16700,6 +16811,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.thread_id": commandThreadId(command),
     });
 
+    const checkMemory = checkPrivateMemoryCommand(command);
+    yield* checkMemory.pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          }),
+      ),
+    );
+    const intake = yield* PrivateMemoryThreads.PrivateThreadIntake;
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
       Effect.mapError(
         (cause) =>
@@ -16870,12 +16993,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    const initialRecall = command.type === "thread.create" && intake?.optIn === true;
+    const ordinarySend =
+      command.type === "message.dispatch" &&
+      !isSlashCommand(command) &&
+      command.guestMessageId === undefined &&
+      command.scheduledTaskId === undefined &&
+      command.senderThreadId === undefined &&
+      command.linkedSender === undefined &&
+      command.notification === undefined &&
+      command.idleCompaction === undefined &&
+      command.restartContinuationOfRunId === undefined &&
+      command.manualContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.steerFollowUpOfRunId === undefined &&
+      command.delegatedCompletion === undefined &&
+      command.freshContext !== true &&
+      (command.dispatchMode.type === "start_immediately" ||
+        command.dispatchMode.type === "queue_after_active") &&
+      command.createdBy === "user";
+    const ordinaryInitial =
+      initialRecall &&
+      command.initialMessage !== undefined &&
+      !isSlashCommand(command.initialMessage);
+    const newRun =
+      intake !== undefined && (ordinaryInitial || ordinarySend)
+        ? plan.events.find(
+            (event) => event.type === "run.created" && event.threadId === commandThreadId(command),
+          )
+        : undefined;
+    const privateMemoryIntake = {
+      validate: checkMemory,
+      ...(intake === undefined ? {} : { sessionId: intake.sessionId }),
+      ...(initialRecall ? { fenceProjectId: command.projectId } : {}),
+      ...(newRun?.type !== "run.created" ? {} : { runId: newRun.payload.id }),
+      ...(command.type === "queued-run.edit" || command.type === "queued-message.promote-to-steer"
+        ? { clearRunId: command.type === "queued-run.edit" ? command.runId : command.queuedRunId }
+        : {}),
+    };
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
         threadId: commandThreadId(command),
         commandType: command.type,
         acceptedAt,
+        privateMemory: privateMemoryIntake,
         events:
           cancelledTask === undefined
             ? plan.events

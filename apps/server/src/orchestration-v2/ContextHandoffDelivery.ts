@@ -7,7 +7,7 @@ import { ContextHandoffBudgetError } from "@t3tools/provider-core/server/failure
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
-  historyCost,
+  historyCost as measureHistoryCost,
   renderHistory,
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
@@ -46,7 +46,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         handoff.delivery.status === "pending",
     );
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
-      return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
+      return {
+        context: "",
+        historyCost: 0,
+        delivered: Effect.void,
+        unsent: Effect.void,
+        inlineHandoffs: [],
+      };
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
     let coverage = pending
       .map(
@@ -57,7 +63,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
           }`,
       )
       .join("\n");
-    if (historyCost([], coverage) > Math.min(4_000, budget / 2)) {
+    if (measureHistoryCost([], coverage) > Math.min(4_000, budget / 2)) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
       coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
     }
@@ -74,7 +80,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       .map((handoff) => handoff.summaryText)
       .join("\n\n");
     const fullCoverage =
-      oldContext && historyCost([], `${coverage}\n${oldContext}`) + 512 <= budget
+      oldContext && measureHistoryCost([], `${coverage}\n${oldContext}`) + 512 <= budget
         ? `${coverage}\n${oldContext}`
         : coverage;
     const selected = selectHistory({
@@ -84,9 +90,16 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
       budget,
     });
-    if (historyCost(selected.messages, selected.context) > budget) {
+    const historyCost = measureHistoryCost(selected.messages, selected.context);
+    if (historyCost > budget) {
       if (input.deferInline)
-        return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
+        return {
+          context: "",
+          historyCost: 0,
+          delivered: Effect.void,
+          unsent: Effect.void,
+          inlineHandoffs: [],
+        };
       return yield* new ContextHandoffBudgetError();
     }
     const omittedItemIds = new Set(selected.omittedItemIds);
@@ -137,7 +150,13 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       });
       if (injected) {
         yield* persist("injected");
-        return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
+        return {
+          context: "",
+          historyCost,
+          delivered: Effect.void,
+          unsent: Effect.void,
+          inlineHandoffs: [],
+        };
       }
     } else {
       yield* persist("pending");
@@ -145,10 +164,17 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (input.deferInline) {
       // Compaction cannot carry inline transcripts; retain for the next turn if native injection is unsupported.
       yield* Effect.forEach(pending, input.persist, { discard: true });
-      return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
+      return {
+        context: "",
+        historyCost: 0,
+        delivered: Effect.void,
+        unsent: Effect.void,
+        inlineHandoffs: [],
+      };
     }
     return {
       context: renderHistory(selected.messages, selected.context),
+      historyCost,
       delivered: persist("inline"),
       unsent: Effect.forEach(pending, input.persist, { discard: true }),
       inlineHandoffs: pending,

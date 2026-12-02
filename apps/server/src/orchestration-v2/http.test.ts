@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -123,6 +124,7 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 const serveOrchestrationHttp = (
   allowed: () => boolean,
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
+  privateAudience: () => boolean = () => false,
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
@@ -165,11 +167,18 @@ const serveOrchestrationHttp = (
         Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
           Effect.suspend(() =>
             effect.pipe(
+              Effect.provideService(PrivateThreadAudience, privateAudience()),
               Effect.provideService(EnvironmentAuthenticatedPrincipal, {
                 sessionId: AuthSessionId.make("test-session"),
                 subject: "test",
                 method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
+                scopes: new Set<AuthEnvironmentScope>(
+                  allowed()
+                    ? privateAudience()
+                      ? ["orchestration:read", "memory:read"]
+                      : ["orchestration:read"]
+                    : [],
+                ),
               }),
             ),
           ),
@@ -481,5 +490,35 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
     for (const cursor of [full.snapshotSequence + 1, "x"]) {
       expect((yield* shell(`?omitOlderSettled=1&resumeFrom=${cursor}`)).threads).toHaveLength(26);
     }
+  }),
+);
+
+it.effect("protects private thread HTTP reads and refuses transcript export", () =>
+  Effect.gen(function* () {
+    let authorized = false;
+    const { services, handler } = yield* serveOrchestrationHttp(
+      () => true,
+      undefined,
+      () => authorized,
+    );
+    const sql = Context.get(services, SqlClient.SqlClient);
+    yield* sql`
+      INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+      VALUES (${thread.id}, ${thread.projectId}, '')
+    `;
+    const get = (suffix = "") =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}${suffix}`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+    expect((yield* get()).status).toBe(404);
+    authorized = true;
+    const response = yield* get();
+    expect(response.status).toBe(200);
+    yield* Effect.promise(() => response.text());
+    expect((yield* get("/transcript")).status).toBe(404);
   }),
 );

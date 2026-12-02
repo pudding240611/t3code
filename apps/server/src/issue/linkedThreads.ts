@@ -5,6 +5,7 @@ import {
   type ThreadIssueKey,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { PrivateThreadAudience, visibleThread } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -40,6 +41,7 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
       FROM orchestration_v2_projection_threads AS t
       JOIN json_each(t.payload_json, '$.issues') AS link
       WHERE t.deleted_at IS NULL
+        AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
         AND CASE WHEN json_extract(link.value, '$.key') = ${key.key.trim()}
           THEN json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
           ELSE 0

@@ -173,6 +173,7 @@ export interface McpInvocationScope {
   /** False when the calling thread's project is on no forge zxcz Code reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
   readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
+  readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
   readonly remoteMutationVisible?: (name: string) => Effect.Effect<boolean>;
   /** Set from `t3-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;

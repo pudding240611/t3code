@@ -7,6 +7,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import { PrivateThreadAudience } from "../../../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
@@ -151,7 +152,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const { matches } = yield* threadSearch
         .searchThreads({ ...input, projectId: input.projectId ?? caller?.projectId })
-        .pipe(Effect.mapError(unavailable));
+        .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.mapError(unavailable));
       return {
         currentThreadId: scope.thread?.threadId ?? null,
         matches: matches.map((match) => ({

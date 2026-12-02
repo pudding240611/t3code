@@ -81,6 +81,7 @@ import { vi } from "vite-plus/test";
 import * as AssetSigner from "./assets/AssetSigner.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
@@ -203,6 +204,7 @@ import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { projectIdentitiesDigest } from "./orchestration-v2/ShellStream.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
+import * as PrivateMemoryThreads from "./memory/PrivateMemoryThreads.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
@@ -2420,6 +2422,119 @@ it.effect("thread resume replays a deleted thread's deletion and nothing recorde
       ["thread.deleted"],
     );
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("blocks live events when a resumed subscription predates the private thread fence", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:private-resume-race");
+    const now = "2026-10-13T00:00:00.000Z";
+    const eventStore = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const tail = Stream.unwrap(
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+            INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+            VALUES (${threadId}, 'project:private-resume-race', ${now})
+          `;
+            yield* sql`
+            INSERT INTO orchestration_events (
+              event_id, aggregate_kind, stream_id, stream_version, event_type,
+              occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+            ) VALUES (
+              'private-resume-event', 'thread', ${threadId}, 1, 'provider-session.detached',
+              ${now}, 'server', ${JSON.stringify({ providerSessionId: "private-session", detachedAt: now })}, '{}', 2
+            )
+          `;
+          }),
+        )
+        .pipe(Effect.as(eventStore.readAgentEvents({ threadId }))),
+    );
+    const subscription = yield* subscribeOrchestrationV2Thread({ threadId, afterSequence: 0 }).pipe(
+      Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(PrivateMemoryThreads.PrivateMemoryThreads)({
+            isPrivate: (id) =>
+              sql`SELECT 1 FROM cross_project_memory_private_threads WHERE thread_id = ${id}`.pipe(
+                Effect.map((rows) => rows.length > 0),
+                Effect.orDie,
+              ),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            ensureLegacyTranscript: () => Effect.void,
+            streamStoredEventsFrom: () => tail.pipe(Stream.orDie),
+          }),
+        ),
+      ),
+    );
+    const result = yield* Stream.runHead(subscription).pipe(Effect.result);
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure") {
+      assert.equal(result.failure.message, "Thread history is unavailable.");
+    }
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect.each(["full", "bounded"] as const)(
+  "blocks a %s snapshot when the private thread fence appears during the load",
+  (snapshotKind) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:private-snapshot-race");
+      const projection = idleThreadProjection(liveThreadShell(threadId));
+      const loadSnapshot = sql`
+        INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at)
+        VALUES (${threadId}, ${projection.thread.projectId}, ${DateTime.formatIso(projection.updatedAt)})
+      `.pipe(Effect.orDie, Effect.as({ schemaVersion: 1, snapshotSequence: 1, projection }));
+      const emitted: Array<string> = [];
+      const result = yield* subscribeOrchestrationV2Thread({
+        threadId,
+        acceptBoundedSnapshot: snapshotKind === "bounded",
+      }).pipe(
+        Effect.flatMap(
+          Stream.runForEach((item) =>
+            Effect.sync(() => {
+              emitted.push(item.kind);
+            }),
+          ),
+        ),
+        Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        Effect.provide(
+          Layer.mergeAll(
+            PrivateMemoryThreads.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(CrossProjectMemory.CrossProjectMemory)({}),
+                  Layer.mock(SessionStore.SessionStore)({
+                    cookieName: "snapshot-test",
+                    legacyCookieName: undefined,
+                  }),
+                ),
+              ),
+            ),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              ensureLegacyTranscript: () => Effect.void,
+              ...(snapshotKind === "bounded"
+                ? { getThreadSnapshotWindow: () => loadSnapshot }
+                : { getThreadSnapshot: () => loadSnapshot }),
+              streamStoredEventsFrom: () => Stream.empty,
+            }),
+          ),
+        ),
+        Effect.result,
+      );
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}`,
+        1,
+      );
+      assert.deepEqual(emitted, []);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") {
+        assert.equal(result.failure.message, "Thread history is unavailable.");
+      }
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 // A prune pass can delete replayed rows after the boundary check; the read must not be trusted.

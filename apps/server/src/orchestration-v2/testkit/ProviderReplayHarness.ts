@@ -34,6 +34,7 @@ import * as CheckpointService from "../CheckpointService.ts";
 import * as CheckpointRollbackService from "../CheckpointRollbackService.ts";
 import * as CommandPolicy from "../CommandPolicy.ts";
 import * as CommandReceiptStore from "../CommandReceiptStore.ts";
+import * as PrivateMemoryThreads from "../../memory/PrivateMemoryThreads.ts";
 import * as ContextHandoffService from "../ContextHandoffService.ts";
 import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
@@ -293,6 +294,7 @@ export function layerWithRegistry<Error>(
       MigrationError | PlatformError.PlatformError | SqlError
     >;
     readonly runEffectWorker?: boolean;
+    readonly privateMemoryLayer?: Layer.Layer<PrivateMemoryThreads.PrivateMemoryThreads>;
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
@@ -384,7 +386,14 @@ export function layerWithRegistry<Error>(
     TurnItemPositionStore.layer,
   ).pipe(Layer.provide(layerDatabase));
   const layerEventSinkProvided = EventSink.layerFromStores.pipe(
-    Layer.provide(Layer.mergeAll(layerStores, layerDatabase, ThreadViewers.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        layerStores,
+        layerDatabase,
+        ThreadViewers.layer,
+        options.privateMemoryLayer ?? Layer.empty,
+      ),
+    ),
   );
   const layerRuntime = RuntimePolicy.layerEnforcingCeiling.pipe(
     Layer.provide(Layer.merge(layerRuntimeBase, layerServerSettings)),
@@ -548,6 +557,7 @@ export function layerWithRegistry<Error>(
     }),
   );
   const layerOrchestratorProvided = Orchestrator.layer.pipe(
+    Layer.provide(options.privateMemoryLayer ?? Layer.empty),
     Layer.provide(
       Layer.mergeAll(
         layerCheckpointServiceProvided,

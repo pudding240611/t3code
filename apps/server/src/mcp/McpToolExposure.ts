@@ -47,6 +47,7 @@ export interface SearchableTool {
   readonly description: string;
   readonly inputSchema: unknown;
   readonly isEnabled?: () => boolean;
+  readonly requiresPrivateMemory?: boolean;
   readonly requiresRemoteWorkspace?: boolean;
 }
 
@@ -59,6 +60,7 @@ export class McpToolExposure extends Context.Service<
       query: string,
       options?: {
         readonly mode?: McpToolExposureMode | undefined;
+        readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
         readonly remoteToolVisible?: (name: string) => Effect.Effect<boolean>;
       },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
@@ -132,6 +134,11 @@ export const make = (
         .sort((a, b) => b.score - a.score);
       const found: SearchableTool[] = [];
       for (const { tool } of matches) {
+        if (
+          tool.requiresPrivateMemory &&
+          !(yield* options?.memoryToolVisible?.(tool.name) ?? Effect.succeed(false))
+        )
+          continue;
         if (
           tool.requiresRemoteWorkspace &&
           !(yield* options?.remoteToolVisible?.(tool.name) ?? Effect.succeed(false))

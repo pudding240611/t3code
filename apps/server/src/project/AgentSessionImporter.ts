@@ -26,6 +26,7 @@ import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -236,6 +237,9 @@ const make = Effect.gen(function* () {
   const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const settingsService = yield* ServerSettings.ServerSettingsService;
+  const privateMemory = Option.getOrUndefined(
+    yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+  );
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
@@ -335,6 +339,18 @@ const make = Effect.gen(function* () {
           // Pi resumes by session file path; its session UUID only names the thread.
           const nativeThreadId =
             thread.source === "pi" ? source.filePath : thread.providerSessionId;
+          if (
+            privateMemory !== undefined &&
+            (yield* privateMemory
+              .isPrivateNativeThread(driver, nativeThreadId)
+              .pipe(
+                Effect.mapError(
+                  (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+                ),
+              ))
+          ) {
+            return false;
+          }
           const persistRuntime = runtimes.upsert(
             {
               threadId,

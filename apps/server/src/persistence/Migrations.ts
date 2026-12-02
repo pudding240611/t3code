@@ -133,6 +133,7 @@ import Migration0119 from "./Migrations/119_WorkflowRunSubject.ts";
 import Migration0120 from "./Migrations/120_OptimizationProposals.ts";
 import Migration0121 from "./Migrations/121_WorkflowQuotaWaits.ts";
 import Migration0122 from "./Migrations/122_CrossProjectMemory.ts";
+import Migration0123 from "./Migrations/123_CrossProjectMemoryContainment.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -258,6 +259,7 @@ const migrationEntries = [
   [120, "OptimizationProposals", Migration0120],
   [121, "WorkflowQuotaWaits", Migration0121],
   [122, "CrossProjectMemory", Migration0122],
+  [123, "CrossProjectMemoryContainment", Migration0123],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

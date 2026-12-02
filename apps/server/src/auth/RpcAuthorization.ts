@@ -41,6 +41,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as RpcSchema from "effect/rpc/RpcSchema";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
@@ -406,14 +407,25 @@ const MUTATING_STREAMS = new Set<string>([
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  authorizePrivateThreads?: (
+    payload: unknown,
+  ) => Effect.Effect<boolean, EnvironmentAuthorizationError>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const denied = deniedRpcScope(scopes, rpc._tag, payload);
     if (denied !== undefined) return Effect.fail(rpcAuthorizationError(denied));
+    const guarded =
+      authorizePrivateThreads === undefined
+        ? effect
+        : authorizePrivateThreads(payload).pipe(
+            Effect.flatMap((visible) =>
+              Effect.provideService(effect, PrivateThreadAudience, visible),
+            ),
+          );
     const response =
       onAuthorized === undefined
-        ? effect
-        : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+        ? guarded
+        : Effect.tap(guarded, () => onAuthorized(rpc._tag, payload));
     return RpcSchema.isStreamSchema(rpc.successSchema) && !MUTATING_STREAMS.has(rpc._tag)
       ? response
       : withUpdateAdmission(response);

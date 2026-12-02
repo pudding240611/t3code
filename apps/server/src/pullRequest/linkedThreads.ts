@@ -14,6 +14,7 @@ import {
   type ThreadPullRequestKey,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { PrivateThreadAudience, visibleThread } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Schema from "effect/Schema";
@@ -50,6 +51,7 @@ export const listLinkedPullRequestThreads = Effect.fn("listLinkedPullRequestThre
       WHERE json_extract(link.value, '$.number') = ${key.number}
         AND json_extract(link.value, '$.source') != 'stack-dismissed'
         AND t.deleted_at IS NULL
+        AND ${visibleThread(sql, "t.thread_id", yield* PrivateThreadAudience)}
         AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
       ORDER BY "updatedAt" DESC, id ASC
     `.pipe(NodeSqliteClient.readOnly);

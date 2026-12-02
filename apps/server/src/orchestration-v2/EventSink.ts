@@ -18,6 +18,7 @@ import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -211,6 +212,13 @@ export interface EventSinkV2Shape {
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
+    readonly privateMemory?: {
+      readonly validate: Effect.Effect<void, PrivateMemoryThreads.PrivateMemoryThreadError>;
+      readonly sessionId?: import("@t3tools/contracts").AuthSessionId;
+      readonly fenceProjectId?: ProjectId;
+      readonly clearRunId?: RunId;
+      readonly runId?: RunId;
+    };
     readonly cancelUnsettledEffects?: {
       readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
       readonly reason: string;
@@ -284,6 +292,9 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const privateMemory = Option.getOrUndefined(
+      yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
+    );
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -450,9 +461,35 @@ const layerBase: Layer.Layer<
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
-        yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
-          concurrency: 1,
-        });
+        for (const { event } of storedEvents) {
+          yield* projectionStore.apply(event);
+          if (
+            privateMemory !== undefined &&
+            event.type === "provider-thread.updated" &&
+            event.payload.nativeThreadRef !== null
+          ) {
+            const native = event.payload.nativeThreadRef;
+            if (native.nativeId !== null) {
+              yield* privateMemory.recordNativeThread(
+                event.payload.appThreadId ?? event.threadId,
+                native.driver,
+                native.nativeId,
+              );
+            }
+          }
+          if (
+            privateMemory !== undefined &&
+            event.type === "thread.created" &&
+            event.payload.lineage.parentThreadId !== null
+          ) {
+            yield* privateMemory.inheritFence(
+              event.threadId,
+              event.payload.lineage.parentThreadId,
+              event.payload.projectId,
+              event.occurredAt,
+            );
+          }
+        }
         const sequence = storedEvents.at(-1)?.sequence;
         if (sequence !== undefined) {
           const batch = yield* CurrentProviderBatch;
@@ -837,6 +874,7 @@ const layerBase: Layer.Layer<
             }
           }
 
+          if (input.privateMemory !== undefined) yield* input.privateMemory.validate;
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined
@@ -859,6 +897,35 @@ const layerBase: Layer.Layer<
             );
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
+          const intake = input.privateMemory;
+          if (intake?.fenceProjectId !== undefined && intake.sessionId !== undefined) {
+            if (privateMemory === undefined) {
+              return yield* new PrivateMemoryThreads.PrivateMemoryThreadError({
+                reason: "unavailable",
+              });
+            }
+            yield* privateMemory.createFence(
+              input.threadId,
+              intake.fenceProjectId,
+              intake.sessionId,
+              input.acceptedAt,
+            );
+          }
+          if (
+            privateMemory !== undefined &&
+            intake?.runId !== undefined &&
+            intake.sessionId !== undefined
+          ) {
+            yield* privateMemory.recordRun({
+              threadId: input.threadId,
+              runId: intake.runId,
+              sessionId: intake.sessionId,
+              at: input.acceptedAt,
+            });
+          }
+          if (privateMemory !== undefined && intake?.clearRunId !== undefined) {
+            yield* privateMemory.clearRun(intake.clearRunId);
+          }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,

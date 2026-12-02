@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -62,6 +63,7 @@ const make = Effect.gen(function* () {
     "ScratchThreadPromotion.promote",
   )(function* (input) {
     const thread = yield* threads.getThreadShell(input.threadId).pipe(
+      Effect.provideService(PrivateThreadAudience, false),
       Effect.mapError(fail("Could not read the thread.")),
       Effect.filterOrFail(
         (shell) => shell !== null,
@@ -89,7 +91,9 @@ const make = Effect.gen(function* () {
     }
 
     const snapshot = yield* Effect.flatten(
-      threads.readShellSnapshot({ worktreePath: folder }),
+      threads
+        .readShellSnapshot({ worktreePath: folder })
+        .pipe(Effect.provideService(PrivateThreadAudience, false)),
     ).pipe(Effect.mapError(fail("Could not read the threads in this folder.")));
     const moveSet = new Map<ThreadId, OrchestrationV2ThreadShell>();
     if (isScratch) moveSet.set(thread.id, thread);

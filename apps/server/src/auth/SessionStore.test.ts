@@ -619,6 +619,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
     }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
+  it.effect("rechecks first-party scopes by session ID through revocation and expiry", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const scopes = ["orchestration:read", "memory:read", "memory:write"] as const;
+      const owner = yield* sessions.issue({ subject: "desktop-bootstrap", scopes });
+      const external = yield* sessions.issue({ subject: "mcp-client", scopes });
+      const expiring = yield* sessions.issue({
+        subject: "one-time-token",
+        scopes,
+        ttl: Duration.minutes(1),
+      });
+      expect(yield* sessions.firstPartyScopes(owner.sessionId)).toEqual(scopes);
+      expect(yield* sessions.firstPartyScopes(external.sessionId)).toEqual([]);
+      yield* sessions.revoke(owner.sessionId);
+      expect(yield* sessions.firstPartyScopes(owner.sessionId)).toEqual([]);
+      yield* TestClock.adjust(Duration.minutes(1));
+      expect(yield* sessions.firstPartyScopes(expiring.sessionId)).toEqual([]);
+    }).pipe(Effect.provide(layerSessionStore())),
+  );
+
   it.effect("lists active sessions, tracks connectivity, and revokes other sessions", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;

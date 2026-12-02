@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
@@ -61,7 +62,9 @@ const admitLink = Effect.gen(function* () {
   const threadId = params.get("thread");
   if (!threadId) return refusal(400, "invalid_request");
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const shell = yield* threads.getThreadShell(ThreadId.make(threadId)).pipe(Effect.option);
+  const shell = yield* threads
+    .getThreadShell(ThreadId.make(threadId))
+    .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.option);
   if (shell._tag === "None") return refusal(500, "thread_read_failed");
   if (shell.value === null || shell.value.deletedAt !== null) {
     return refusal(404, "thread_not_found");

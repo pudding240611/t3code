@@ -84,6 +84,7 @@ export interface EventNdjsonLogStoreOptions {
   readonly maxFiles?: number;
   readonly batchWindowMs?: number;
   readonly attribution?: ResourceAttribution.ResourceAttribution["Service"];
+  readonly excludeThread?: (threadId: ThreadId) => Effect.Effect<boolean>;
 }
 
 export class EventNdjsonLogDirectoryError extends Schema.TaggedError<EventNdjsonLogDirectoryError>()(
@@ -315,6 +316,8 @@ function summarizeProviderEvent(event: unknown): unknown {
       if (value.length > Math.min(1_024, remainingCharacters)) {
         return { omittedCharacters: value.length };
       }
+      if (value.includes("<memory_digest>") || value.includes("</memory_digest>"))
+        return { omittedCharacters: value.length };
       remainingCharacters -= value.length;
       return value;
     }
@@ -345,6 +348,7 @@ export function boundProviderEventForLogging(event: unknown): unknown {
   const ancestors = new WeakSet<object>();
   const fits = (value: unknown, depth: number): boolean => {
     if (typeof value === "string") {
+      if (value.includes("<memory_digest>") || value.includes("</memory_digest>")) return false;
       remainingCharacters -= value.length;
       return remainingCharacters >= 0;
     }
@@ -742,6 +746,12 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
 
     const write = Effect.fnUntraced(function* (event: unknown, threadId: ThreadId | null) {
       if (!shouldPersistProviderEvent(stream, event)) return;
+      if (
+        threadId !== null &&
+        options.excludeThread !== undefined &&
+        (yield* options.excludeThread(threadId))
+      )
+        return;
       let payload = yield* serializeEvent(boundProviderEventForLogging(event));
       if (payload === undefined) return;
       // Escaping can expand strings beyond their input size.

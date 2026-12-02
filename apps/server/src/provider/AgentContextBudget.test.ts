@@ -57,11 +57,18 @@ import { buildCodexAdditionalContext } from "./CodexDeveloperInstructions.ts";
 import { DocumentText } from "./DocumentText.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
+import { MemoryToolkit } from "../mcp/toolkits/memory/tools.ts";
+import { CrossProjectMemory } from "../memory/CrossProjectMemory.ts";
+import { PrivateMemoryThreads } from "../memory/PrivateMemoryThreads.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(AnalyticsService)({}),
+  Layer.mock(CrossProjectMemory)({}),
+  Layer.mock(PrivateMemoryThreads)({}),
+  Layer.mock(ProjectionStoreV2)({}),
   Layer.mock(AssetSigner)({}),
   Layer.mock(DeviceService)({}),
   Layer.mock(DocumentText)({}),
@@ -164,6 +171,9 @@ it.effect("agent context matches the committed budget", () =>
       description: tool.description,
       inputSchema: tool.inputSchema,
     }));
+    const memoryTools = modelTools.filter(({ name }) => Object.hasOwn(MemoryToolkit.tools, name));
+    expect(memoryTools).toHaveLength(3);
+    expect(utf8Bytes(JSON.stringify(memoryTools)) - 1).toBeLessThanOrEqual(1_200);
     const remoteWorkspaceNames = new Set(Object.keys(RemoteWorkspaceToolkit.tools));
     const measured = {
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),

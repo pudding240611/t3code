@@ -94,7 +94,7 @@ function containsCredential(text: string, encoded: boolean): boolean {
   return false;
 }
 
-function hasSensitiveMemoryContent(text: string): boolean {
+export function hasSensitiveMemoryContent(text: string): boolean {
   const visible = text.normalize("NFKC").replace(invisible, "");
   if (containsCredential(visible, true)) return true;
   const decoded = decodePercent(visible);
@@ -187,6 +187,12 @@ export function memoryExcerpt(text: string) {
     scalars += 1;
   }
   return excerpt;
+}
+
+export function removeMemoryDigest(text: string) {
+  return text.includes("<memory_digest>")
+    ? text.replace(/<memory_digest>[\s\S]*?(?:<\/memory_digest>|$)/gu, "")
+    : text;
 }
 
 const jsonEscapes: Readonly<Record<string, string>> = {

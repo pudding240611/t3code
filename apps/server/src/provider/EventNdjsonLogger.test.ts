@@ -51,6 +51,35 @@ function parseLogLine(line: string) {
 }
 
 it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
+  it.effect("omits private thread packets and digest-bearing payloads from provider logs", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const basePath = NodePath.join(tempDir, "provider-native.ndjson");
+      const privateThread = ThreadId.make("private-thread");
+      const publicThread = ThreadId.make("public-thread");
+      try {
+        const store = yield* makeEventNdjsonLogStore(basePath, {
+          excludeThread: (threadId) => Effect.succeed(threadId === privateThread),
+        });
+        const logger = store.logger("native");
+        yield* logger.write({ content: "private packet" }, privateThread);
+        yield* logger.write(
+          { text: "<memory_digest>recall log marker</memory_digest>" },
+          publicThread,
+        );
+        yield* logger.write({ text: "public packet" }, publicThread);
+        yield* store.close();
+        assert.isFalse(NodeFS.existsSync(ownedLogPath(basePath, privateThread)));
+        const contents = NodeFS.readFileSync(ownedLogPath(basePath, publicThread), "utf8");
+        assert.include(contents, "public packet");
+        assert.notInclude(contents, "recall log marker");
+        assert.notInclude(contents, "<memory_digest>");
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
   it.effect("summarizes circular events without exposing their contents in diagnostics", () => {
     const messages: Array<unknown> = [];
     const logCapture = Logger.make<unknown, void>(({ message }) => {

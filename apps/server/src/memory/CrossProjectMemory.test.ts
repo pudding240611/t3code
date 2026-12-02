@@ -39,7 +39,10 @@ const withMemory = <A, E, R>(program: Effect.Effect<A, E, R>, from121 = false) =
       if (from121) {
         yield* runMigrations({ toMigrationInclusive: 121 });
         yield* insertProject(projectId);
-        assert.deepEqual(yield* runMigrations(), [[122, "CrossProjectMemory"]]);
+        assert.deepEqual(yield* runMigrations(), [
+          [122, "CrossProjectMemory"],
+          [123, "CrossProjectMemoryContainment"],
+        ]);
       } else {
         yield* runMigrations();
         yield* insertProject(projectId);

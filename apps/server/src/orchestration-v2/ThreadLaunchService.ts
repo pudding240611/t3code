@@ -60,6 +60,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -107,6 +108,7 @@ export interface ThreadLaunchInput {
   readonly commandId: CommandId;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
+  readonly memoryRecall?: boolean;
   readonly projectId: ProjectId;
   readonly title: string;
   readonly generateTitle?: boolean;
@@ -1477,6 +1479,25 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
+      const memoryIntake = yield* PrivateMemoryThreads.PrivateThreadIntake;
+      if (
+        input.memoryRecall === true &&
+        Option.isNone(launchReceipt) &&
+        (memoryIntake === undefined ||
+          input.reuseExistingThread === true ||
+          input.createdBy !== "user" ||
+          input.importedNativeThread !== undefined ||
+          input.linkOrigin !== undefined ||
+          input.delegatedFrom !== undefined ||
+          input.workflowRun !== undefined ||
+          input.initialMessage?.senderThreadId !== undefined ||
+          input.initialMessage?.scheduledTaskId !== undefined)
+      ) {
+        return yield* mapError(
+          input,
+          "create-thread",
+        )(new PrivateMemoryThreads.PrivateMemoryThreadError({ reason: "denied" }));
+      }
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
@@ -1623,6 +1644,12 @@ const make = Effect.gen(function* () {
                   : { initialMessage: { ...initialMessage, workspaceStrategy } }),
               });
         const claimed = yield* claimDispatch.pipe(
+          Effect.provideService(
+            PrivateMemoryThreads.PrivateThreadIntake,
+            memoryIntake !== undefined && input.memoryRecall === true
+              ? { ...memoryIntake, optIn: true }
+              : memoryIntake,
+          ),
           Effect.mapError(
             mapError(
               input,
