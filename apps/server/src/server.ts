@@ -2,6 +2,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as Random from "effect/Random";
+import * as Clock from "effect/Clock";
 import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
@@ -17,9 +18,18 @@ import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.t
 import * as NodeHttp from "node:http";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import {
+  EnvironmentHttpApi,
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  WS_METHODS,
+  WsServerProbeRpc,
+  type RepositoryIdentity,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -30,7 +40,16 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
+import { RpcClient, RpcGroup, RpcSerialization } from "effect/rpc";
+import packageJson from "../package.json" with { type: "json" };
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -212,8 +231,15 @@ import {
 import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
 import * as CloudCliState from "./cloud/CliState.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
+import {
+  makeUpdateAdmission,
+  UpdateAdmission,
+  withUpdateAdmission,
+} from "./cloud/updateAdmission.ts";
+import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
+import { SERVICE_HEALTH_PROBE_HEADER } from "./cloud/serviceProtocol.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -791,7 +817,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,
   ReplayMarkers.layer,
-  Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
+  Layer.effectDiscard(
+    ServerActivation.forkParked(withUpdateAdmission(ProjectSettingsOverrideSweep.sweep)),
+  ),
 ).pipe(
   Layer.provideMerge(layerOrchestrationApplication),
   // One hub, which the feeders above and the workflow store inside the runtime publish to.
@@ -899,15 +927,49 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provide(NetService.layer),
 );
 
+const SERVICE_UPDATE_STATUS_PATH = "/api/server/update-status";
+
 const layerCommandReadiness = HttpRouter.middleware(
   (httpEffect) =>
-    Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
-      startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
-    ),
+    Effect.gen(function* () {
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const pathname = HttpServerRequest.toURL(request);
+      const route = Option.isSome(pathname) ? pathname.value.pathname : undefined;
+      const probation = yield* launcher.probationStatus ?? Effect.undefined;
+      if (request.method === "GET" && route === SERVICE_UPDATE_STATUS_PATH) {
+        return HttpServerResponse.jsonUnsafe(
+          probation === undefined ? { status: "available" } : { status: "probation", ...probation },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      if (probation !== undefined) {
+        if (
+          request.method === "GET" &&
+          (route === "/" || route === "/ws" || route?.startsWith("/assets/"))
+        ) {
+          return yield* httpEffect;
+        }
+        return HttpServerResponse.empty({
+          status: 503,
+          headers: { "Cache-Control": "no-store", "Retry-After": "15" },
+        });
+      }
+      const handle =
+        request.method === "GET" ||
+        request.method === "HEAD" ||
+        route === "/mcp" ||
+        route?.startsWith("/mcp/")
+          ? httpEffect
+          : withUpdateAdmission(httpEffect);
+      return yield* startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(handle));
+    }),
   { global: true },
 );
 
 const layerMakeRoutes = Layer.mergeAll(
+  HttpRouter.add("GET", SERVICE_UPDATE_STATUS_PATH, Effect.succeed(HttpServerResponse.empty())),
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
       Layer.provide(AuthHttp.layer),
@@ -980,9 +1042,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
-  Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
   Layer.provide(ProviderMaintenanceRunner.layer),
-  Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
 );
@@ -991,10 +1051,16 @@ const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     // Before anything opens the database: one server per zxcz Code home.
-    const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    const ownership = yield* ServerOwnership.acquireServerOwnership(
+      config.serverRuntimeStatePath,
+      config.baseDir,
+    );
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
-    const layerActivation = Layer.succeed(ServerActivation.ServerActivation, awaitActivation);
+    const layerActivation = Layer.merge(
+      Layer.succeed(ServerActivation.ServerActivation, awaitActivation),
+      Layer.succeed(UpdateAdmission, makeUpdateAdmission()),
+    );
     const runtimeStateParked = yield* Deferred.make<void>();
     const tailscaleParked = yield* Deferred.make<void>();
     const cloudLinkParked = yield* Deferred.make<void>();
@@ -1007,8 +1073,94 @@ const layerMakeServer = Layer.unwrap(
 
     const layerHttpListening = Layer.effectDiscard(
       Effect.gen(function* () {
-        yield* HttpServer.HttpServer;
+        const server = yield* HttpServer.HttpServer;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+        const address = server.address;
+        if (
+          launcher.probationStatus !== undefined &&
+          typeof address !== "string" &&
+          "port" in address
+        ) {
+          const authority = `${loopbackUrlHostForAddress(address)}:${address.port}`;
+          const http = yield* HttpClient.HttpClient;
+          const probe = Effect.fn("Server.probeLocalHttp")(function* (
+            token: string,
+            environmentId: EnvironmentId,
+          ) {
+            const probeUrl = new URL(`ws://${authority}/ws`);
+            probeUrl.searchParams.set(
+              ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+              String(ORCHESTRATION_PROTOCOL_VERSION),
+            );
+            const result = yield* Effect.gen(function* () {
+              const client = yield* RpcClient.make(RpcGroup.make(WsServerProbeRpc), {
+                disableTracing: true,
+              });
+              return yield* client[WS_METHODS.serverProbe]({});
+            }).pipe(
+              Effect.scoped,
+              Effect.provide(
+                RpcClient.layerProtocolSocket().pipe(
+                  Layer.provide(RpcSerialization.layerJson),
+                  Layer.provide(
+                    NodeSocket.layerWebSocket(probeUrl.href, {
+                      headers: {
+                        Authorization: `Bearer ${token}`,
+                        [SERVICE_HEALTH_PROBE_HEADER]: "1",
+                      },
+                    }),
+                  ),
+                ),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new ServiceLauncherClient.StartupHealthProbeError({
+                    component: "websocket",
+                    cause,
+                  }),
+              ),
+            );
+            if (
+              result.environmentId !== environmentId ||
+              result.serverVersion !== packageJson.version
+            ) {
+              return yield* new ServiceLauncherClient.StartupHealthProbeError({
+                component: "environment",
+              });
+            }
+            if (config.staticDir !== undefined && config.devUrl === undefined) {
+              const index = yield* http.get(`http://${authority}/`).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServiceLauncherClient.StartupHealthProbeError({
+                      component: "static",
+                      cause,
+                    }),
+                ),
+              );
+              const html = yield* index.text.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServiceLauncherClient.StartupHealthProbeError({
+                      component: "static",
+                      cause,
+                    }),
+                ),
+              );
+              if (
+                html.length === 0 ||
+                index.status !== 200 ||
+                !index.headers["content-type"]?.includes("text/html")
+              ) {
+                return yield* new ServiceLauncherClient.StartupHealthProbeError({
+                  component: "static",
+                });
+              }
+            }
+          });
+          yield* startup.attachHttpHealthProbe(probe);
+        }
         yield* startup.markHttpListening;
       }),
     );
@@ -1038,6 +1190,7 @@ const layerMakeServer = Layer.unwrap(
           config,
           port: address.port,
           serviceManaged: launcher.managed,
+          serviceUpdateProbation: launcher.supportsProbation === true,
           managedPolicy: yield* ManagedPolicy.loadedPolicy(yield* ManagedPolicy.ManagedPolicy),
         });
         yield* ownership
@@ -1413,19 +1566,48 @@ const layerMakeServer = Layer.unwrap(
         ],
         { concurrency: "unbounded" },
       ).pipe(Effect.asVoid),
-    }).pipe(Layer.provideMerge(layerRuntimeDependencies), Layer.provide(layerLauncher));
-
-    const layerRoutes = HttpRouter.serve(layerMakeRoutes.pipe(Layer.provide(layerLauncher)), {
-      disableLogger: !config.logWebSocketEvents,
-      routerConfig: HTTP_ROUTER_CONFIG,
     }).pipe(
+      Layer.provideMerge(
+        ServerSelfUpdate.layer.pipe(
+          Layer.provide(layerDesktopAppUpdate),
+          Layer.provideMerge(layerRuntimeDependencies),
+        ),
+      ),
+      Layer.provide(layerLauncher),
+    );
+
+    const layerAutomaticUpdates = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const scheduler = yield* Scheduler.Scheduler;
+        const updater = yield* ServerSelfUpdate.ServerSelfUpdate;
+        let nextCheck =
+          (yield* Clock.currentTimeMillis) + (yield* Random.nextIntBetween(60_000, 300_000));
+        const check = Effect.fn("Server.checkAutomaticUpdate")(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          if (now < nextCheck) return;
+          nextCheck = now + 30 * 60_000;
+          if ((yield* updater.checkAutomaticUpdate) === "deferred") nextCheck = now + 5 * 60_000;
+        });
+        yield* scheduler.register("automatic-server-update", check(), { admission: false });
+      }),
+    ).pipe(Layer.provide(Scheduler.layer));
+
+    const layerRoutes = HttpRouter.serve(
+      layerMakeRoutes.pipe(Layer.provide(layerCommandReadiness)),
+      {
+        disableLogger: !config.logWebSocketEvents,
+        routerConfig: HTTP_ROUTER_CONFIG,
+      },
+    ).pipe(
+      Layer.provide(layerLauncher),
       withUntracedRequests,
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );
     const layerServerApplication = Layer.mergeAll(
       layerRoutes,
-      layerHttpListening,
+      layerAutomaticUpdates,
+      layerHttpListening.pipe(Layer.provide(layerLauncher)),
       layerDesktopReadySignal,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerTailscaleServe,

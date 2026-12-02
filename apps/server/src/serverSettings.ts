@@ -445,6 +445,7 @@ function decodeSettingsFile(
       : // The file may hold choices we can no longer read, so opt-in behaviour stays off.
         {
           ...managed.defaults,
+          autoUpdateServer: false,
           continueThreadsAfterServerUpdate: false,
           usageHistoryRetentionDays: "unlimited",
           requireConnectDeviceApproval: true,

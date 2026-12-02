@@ -10,8 +10,10 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
 }).pipe(
   Command.unlisted,
   Command.withHandler(({ databasePath, launcherProtocol }) =>
-    Console.log(JSON.stringify(runServicePreflight({ databasePath, launcherProtocol }))).pipe(
-      Effect.asVoid,
-    ),
+    Console.log(
+      JSON.stringify(
+        runServicePreflight({ databasePath, launcherProtocol, advertiseProbation: true }),
+      ),
+    ).pipe(Effect.asVoid),
   ),
 );

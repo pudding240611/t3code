@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import { forkParked, withoutParentSpan } from "../serverActivation.ts";
 
 export class Scheduler extends Context.Service<
@@ -14,6 +15,7 @@ export class Scheduler extends Context.Service<
     readonly register: <E, R>(
       name: string,
       runDueWork: Effect.Effect<void, E, R>,
+      options?: { readonly admission: false },
     ) => Effect.Effect<void, never, R | Scope.Scope>;
   }
 >()("t3/scheduling/Scheduler") {}
@@ -23,11 +25,12 @@ const make = Effect.gen(function* () {
   const register: Scheduler["Service"]["register"] = Effect.fnUntraced(function* <E, R>(
     name: string,
     runDueWork: Effect.Effect<void, E, R>,
+    options?: { readonly admission: false },
   ) {
     const scope = yield* Effect.scope;
     const context = yield* Effect.context<R>();
     const permit = yield* Semaphore.make(1);
-    const run = runDueWork.pipe(
+    const run = (options?.admission === false ? runDueWork : withUpdateAdmission(runDueWork)).pipe(
       withoutParentSpan,
       Effect.provideContext(context),
       Effect.catchCause((cause) =>

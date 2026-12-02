@@ -111,6 +111,8 @@ import {
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
+  WsServerProbeRpc,
+  RpcScopeAuthorization,
 } from "@t3tools/contracts";
 import {
   HttpRouter,
@@ -250,6 +252,9 @@ import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
+import { SERVICE_HEALTH_PROBE_HEADER } from "./cloud/serviceProtocol.ts";
+import packageJson from "../package.json" with { type: "json" };
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
@@ -737,6 +742,17 @@ const PROVIDER_STATUS_DEBOUNCE_MS = 200;
 
 // Middleware added later wraps middleware added earlier, so instrumentation wraps authorization.
 const ServerWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation);
+const HealthProbeRpcGroup = RpcGroup.make(WsServerProbeRpc).middleware(RpcScopeAuthorization);
+const layerHealthProbeRpc = HealthProbeRpcGroup.toLayer({
+  [WS_METHODS.serverProbe]: Effect.fn("Server.probeProbation")(function* () {
+    const environment = yield* ServerEnvironment.ServerEnvironment;
+    return {
+      serverTime: DateTime.formatIso(yield* DateTime.now),
+      environmentId: yield* environment.getEnvironmentId,
+      serverVersion: packageJson.version,
+    };
+  }),
+});
 
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
 // the group, so its type cost grows with handlers × RPCs. Near 200 methods that
@@ -3879,6 +3895,7 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
+    const launcher = yield* Effect.serviceOption(ServiceLauncherClient.ServiceLauncherClient);
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3898,6 +3915,34 @@ export const layer = Layer.unwrap(
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const sessions = yield* SessionStore.SessionStore;
         const analytics = yield* AnalyticsService.AnalyticsService;
+        const probation = yield* (
+          Option.getOrUndefined(launcher)?.probationStatus ?? Effect.undefined
+        );
+        if (probation !== undefined) {
+          const unavailable = HttpServerResponse.empty({
+            status: 503,
+            headers: { "Retry-After": "15" },
+          });
+          if (request.headers[SERVICE_HEALTH_PROBE_HEADER] !== "1") return unavailable;
+          const probe = yield* serverAuth
+            .authenticateWebSocketUpgrade(request, "rpc", true)
+            .pipe(Effect.option);
+          if (Option.isNone(probe)) return unavailable;
+          return yield* Effect.gen(function* () {
+            const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+            yield* RpcServer.make(HealthProbeRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+              Effect.provideService(RpcServer.Protocol, protocol),
+              Effect.provide(RpcAuthorization.layer(probe.value.scopes)),
+              Effect.forkScoped,
+            );
+            return yield* httpEffect.pipe(
+              Effect.timeoutOrElse({
+                duration: "5 seconds",
+                orElse: () => Effect.succeed(unavailable),
+              }),
+            );
+          }).pipe(Effect.provide(Layer.merge(layerHealthProbeRpc, RpcSerialization.layerJson)));
+        }
         const session = yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc").pipe(
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(

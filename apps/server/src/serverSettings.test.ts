@@ -2782,6 +2782,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         assert.isTrue(stored.enableAgentDeviceAccess);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
+    it.effect("honors a managed lock on the automatic server update opt-in", () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsModule.ServerSettingsService;
+        assert.isFalse((yield* settings.getSettings).autoUpdateServer);
+        const error = yield* settings.updateSettings({ autoUpdateServer: true }).pipe(Effect.flip);
+        assert.equal(error.managedSetting, "autoUpdateServer");
+        assert.isFalse((yield* settings.getSettings).autoUpdateServer);
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: { autoUpdateServer: { value: false, locked: true } },
+          }),
+        ),
+      ),
+    );
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>
       Effect.gen(function* () {
         const service = yield* ServerSettingsModule.ServerSettingsService;

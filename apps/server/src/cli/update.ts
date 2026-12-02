@@ -1,30 +1,38 @@
+import * as NodeSocket from "@effect/platform-node/NodeSocket";
+import {
+  AuthEnvironmentMaintainScope,
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHANNELS,
-  CliReleaseIndex,
   cliArchivePlatformKey,
-  cliReleaseIndexPageUrl,
   cliReleaseChannelOf,
-  newestCliReleaseVersion,
-  releaseAssetUrl,
-  updateFeedFileName,
   type CliReleaseChannel,
   type CliArchivePlatformKey,
 } from "@t3tools/shared/cliRelease";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag, Prompt } from "effect/cli";
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import { RpcClient, RpcSerialization } from "effect/rpc";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
+import * as ReleaseSelection from "../cloud/releaseSelection.ts";
 import {
   ensurePinnedRuntimeInstalled,
   findPosixLauncher,
@@ -44,16 +52,23 @@ import {
   compareExactServiceVersions,
   decodeServiceUnit,
   isExactServiceVersion,
+  PROBATION_CAPABILITY,
   SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_STATE_FILE,
 } from "../cloud/serviceProtocol.ts";
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
+import {
+  isProcessAlive,
+  readLiveServerRuntimeState,
+  readPersistedServerRuntimeState,
+} from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
 import * as CliService from "./service.ts";
+import { clearServiceQuarantine, readServiceUpdateLedger } from "../serviceLauncher.ts";
 
 export class CliUpdateError extends Schema.TaggedError<CliUpdateError>()("CliUpdateError", {
   reason: Schema.String,
@@ -64,87 +79,25 @@ export class CliUpdateError extends Schema.TaggedError<CliUpdateError>()("CliUpd
   }
 }
 
-const decodeReleaseIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(CliReleaseIndex));
+const releaseSelectionError = (cause: { readonly reason: string }) =>
+  new CliUpdateError({ reason: cause.reason, cause });
 
-const RELEASE_INDEX_TIMEOUT = Duration.seconds(30);
-const RELEASE_INDEX_MAX_PAGES = 10;
+export const resolveNewestVersion = Effect.fn("CliUpdate.resolveNewestVersion")(
+  (channel: CliReleaseChannel, platform?: CliArchivePlatformKey) =>
+    ReleaseSelection.resolveNewestVersion(channel, platform).pipe(
+      Effect.mapError(releaseSelectionError),
+    ),
+);
 
-export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(function* (
-  channel: CliReleaseChannel,
-  platformKey?: CliArchivePlatformKey,
-) {
-  const httpClient = yield* HttpClient.HttpClient;
-  const environment = yield* HostProcess.Environment;
-  const githubToken = environment.GH_TOKEN?.trim() || environment.GITHUB_TOKEN?.trim() || undefined;
-  for (let page = 1; page <= RELEASE_INDEX_MAX_PAGES; page += 1) {
-    const request = HttpClientRequest.get(cliReleaseIndexPageUrl(page)).pipe(
-      HttpClientRequest.setHeader("Accept", "application/vnd.github+json"),
-    );
-    const authenticatedRequest =
-      githubToken === undefined
-        ? request
-        : HttpClientRequest.setHeader(request, "Authorization", `Bearer ${githubToken}`);
-    const body = yield* httpClient.execute(authenticatedRequest).pipe(
-      Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap((response) => response.text),
-      Effect.mapError(() => new CliUpdateError({ reason: "Could not list t3 releases." })),
-      Effect.timeoutOrElse({
-        duration: RELEASE_INDEX_TIMEOUT,
-        orElse: () => Effect.fail(new CliUpdateError({ reason: "Timed out listing t3 releases." })),
-      }),
-    );
-    const releases = yield* decodeReleaseIndex(body).pipe(
-      Effect.mapError(
-        () => new CliUpdateError({ reason: "The t3 release index had an unexpected shape." }),
-      ),
-    );
-    const version = newestCliReleaseVersion(releases, channel, platformKey);
-    if (version !== undefined) return version;
-    if (releases.length === 0) break;
-  }
-  return yield* new CliUpdateError({ reason: `No published ${channel} release was found.` });
-});
-
-/** The version an update mirror's feed file for this platform offers on `channel`. */
-export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(function* (
-  mirror: { readonly organization: string; readonly feedUrl: string },
-  channel: CliReleaseChannel,
-) {
-  if (channel === "preview") {
-    return yield* new CliUpdateError({
-      reason: `${mirror.organization}'s update mirror has no preview builds.`,
-    });
-  }
-  const httpClient = yield* HttpClient.HttpClient;
-  const fileName = updateFeedFileName(
-    channel === "nightly" ? "nightly" : "latest",
-    yield* HostProcess.Platform,
-    yield* HostProcess.Architecture,
-  );
-  const url = releaseAssetUrl(mirror.feedUrl, fileName);
-  // Not the URL, whose query can hold the mirror's access token.
-  const unreadable = new CliUpdateError({
-    reason: `Could not read ${fileName} from ${mirror.organization}'s update mirror.`,
-  });
-  const body = yield* httpClient.get(url).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap((response) => response.text),
-    Effect.mapError(() => unreadable),
-    Effect.timeoutOrElse({
-      duration: RELEASE_INDEX_TIMEOUT,
-      orElse: () => Effect.fail(unreadable),
-    }),
-  );
-  const version = /^version:\s*["']?([^"'\s]+)/m.exec(body)?.[1];
-  if (
-    version === undefined ||
-    !isExactServiceVersion(version) ||
-    cliReleaseChannelOf(version) !== channel
-  ) {
-    return yield* unreadable;
-  }
-  return version;
-});
+export const resolveMirrorVersion = Effect.fn("CliUpdate.resolveMirrorVersion")(
+  (
+    mirror: { readonly organization: string; readonly feedUrl: string },
+    channel: CliReleaseChannel,
+  ) =>
+    ReleaseSelection.resolveMirrorVersion(mirror, channel).pipe(
+      Effect.mapError(releaseSelectionError),
+    ),
+);
 
 /**
  * Only a launcher that already points into this home's `runtime/versions` tree is touched; a
@@ -255,6 +208,10 @@ const updateFlags = {
     Flag.withDescription("Allow moving to an older version than the one running."),
     Flag.withDefault(false),
   ),
+  clearQuarantine: Flag.String("clear-quarantine").pipe(
+    Flag.withDescription("Clear one exact version from the service update quarantine."),
+    Flag.optional,
+  ),
   yes: Flag.Boolean("yes").pipe(
     Flag.withAlias("y"),
     Flag.withDescription(
@@ -265,9 +222,7 @@ const updateFlags = {
 };
 
 const versionArgument = Argument.String("version").pipe(
-  Argument.withDescription(
-    "Exact version to install. Defaults to the newest release on the channel.",
-  ),
+  Argument.withDescription("Exact version to install, or quarantine to list blocked versions."),
   Argument.optional,
 );
 
@@ -281,6 +236,19 @@ export const updateCommand = Command.make("update", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const logLevel = yield* GlobalFlag.LogLevel;
+      const requestedVersion = Option.getOrUndefined(flags.version);
+      const clearQuarantine = Option.getOrUndefined(flags.clearQuarantine);
+      if (clearQuarantine !== undefined && requestedVersion !== undefined) {
+        return yield* new CliUpdateError({
+          reason: "--clear-quarantine takes the exact version without a positional argument.",
+        });
+      }
+      if (clearQuarantine !== undefined || requestedVersion === "quarantine") {
+        const config = yield* resolveCliAuthConfig(flags, logLevel, { prepareDirectories: false });
+        return yield* manageUpdateQuarantine(config.baseDir, clearQuarantine).pipe(
+          Effect.provide(ManagedPolicy.layer),
+        );
+      }
       const config = yield* resolveCliAuthConfig(flags, logLevel);
       return yield* runUpdate({
         baseDir: config.baseDir,
@@ -288,9 +256,22 @@ export const updateCommand = Command.make("update", {
         databasePath: config.dbPath,
         serverRuntimeStatePath: config.serverRuntimeStatePath,
         channel: Option.getOrUndefined(flags.channel),
-        requestedVersion: Option.getOrUndefined(flags.version),
+        requestedVersion,
         allowDowngrade: flags.allowDowngrade,
         assumeYes: flags.yes,
+        requestGuardedHandoff: (origin, targetVersion) =>
+          requestGuardedHandoff(origin, targetVersion).pipe(
+            Effect.provide(EnvironmentAuth.layerRuntime),
+            Effect.provideService(ServerConfig.ServerConfig, config),
+            Effect.mapError((cause) =>
+              cause._tag === "CliUpdateError"
+                ? cause
+                : new CliUpdateError({
+                    reason: "Could not authorize the service update handoff.",
+                    cause,
+                  }),
+            ),
+          ),
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -304,6 +285,102 @@ export const updateCommand = Command.make("update", {
     }),
   ),
 );
+
+const requestGuardedHandoff = Effect.fn("CliUpdate.requestGuardedHandoff")(function* (
+  origin: string,
+  targetVersion: string,
+) {
+  return yield* Effect.gen(function* () {
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const session = yield* Effect.acquireRelease(
+      auth.issueSession({
+        scopes: [AuthEnvironmentMaintainScope],
+        subject: "cli-update",
+        ttl: Duration.minutes(2),
+      }),
+      ({ sessionId }) => auth.revokeSession(sessionId).pipe(Effect.ignore({ log: true })),
+    );
+    const url = new URL("/ws", origin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set(
+      ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+      String(ORCHESTRATION_PROTOCOL_VERSION),
+    );
+    const protocol = RpcClient.layerProtocolSocket({ retryTransientErrors: false }).pipe(
+      Layer.provide(RpcSerialization.layerJson),
+      Layer.provide(
+        NodeSocket.layerWebSocket(url.href, {
+          headers: { Authorization: `Bearer ${session.token}` },
+        }),
+      ),
+    );
+    const result = yield* RpcClient.make(WsRpcGroup).pipe(
+      Effect.flatMap((client) => client[WS_METHODS.serverUpdateServer]({ targetVersion })),
+      Effect.provide(protocol),
+    );
+    if (result.updateId === undefined) {
+      return yield* new CliUpdateError({
+        reason: "The launcher did not acknowledge a probation update ID.",
+      });
+    }
+    return result.updateId;
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout("60 seconds"),
+    Effect.mapError(
+      (cause) =>
+        new CliUpdateError({
+          reason:
+            cause._tag === "ServerSelfUpdateError"
+              ? cause.reason
+              : "Could not confirm the service update handoff. Inspect the service status before retrying.",
+          cause,
+        }),
+    ),
+  );
+});
+
+export const manageUpdateQuarantine = Effect.fn("CliUpdate.manageQuarantine")(function* (
+  baseDir: string,
+  version: string | undefined,
+) {
+  const path = yield* Path.Path;
+  const statePath = path.join(baseDir, "runtime", SERVICE_STATE_FILE);
+  if (version === undefined) {
+    const state = yield* Effect.tryPromise({
+      try: () => readServiceUpdateLedger(statePath),
+      catch: (cause) =>
+        new CliUpdateError({ reason: "Could not read the service update quarantine.", cause }),
+    });
+    const entries = Object.entries(state?.quarantine ?? {}).sort(([a], [b]) =>
+      compareExactServiceVersions(a, b),
+    );
+    if (entries.length === 0) return yield* Console.log("No quarantined server versions.");
+    for (const [target, entry] of entries) {
+      yield* Console.log(
+        `${target}  ${entry.reason}  ${DateTime.formatIso(DateTime.makeUnsafe(entry.lastFailedAt))}  ${entry.updateId}`,
+      );
+    }
+    return;
+  }
+  if (!isExactServiceVersion(version)) {
+    return yield* new CliUpdateError({ reason: `'${version}' is not an exact t3 version.` });
+  }
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const refusal = managedUpdateRefusal(policy.document, cliReleaseChannelOf(version));
+  if (refusal !== undefined) return yield* new CliUpdateError({ reason: refusal });
+  const removed = yield* Effect.tryPromise({
+    try: () => clearServiceQuarantine(statePath, version),
+    catch: (cause) =>
+      new CliUpdateError({
+        reason: "Could not clear quarantine. Resolve any pending server update and try again.",
+        cause,
+      }),
+  });
+  yield* Console.log(
+    removed ? `Cleared quarantine for t3@${version}.` : `t3@${version} is not quarantined.`,
+  );
+});
 
 const findForegroundServer = Effect.fn("cli.update.find_foreground_server")(function* (input: {
   readonly serverRuntimeStatePath: string;
@@ -348,7 +425,7 @@ const belongsToBootService = Effect.fn("cli.update.belongs_to_boot_service")(fun
   return false;
 });
 
-export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
+export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input: {
   readonly baseDir: string;
   readonly logsDir: string;
   readonly databasePath: string;
@@ -357,6 +434,10 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   readonly requestedVersion: string | undefined;
   readonly allowDowngrade: boolean;
   readonly assumeYes: boolean;
+  readonly requestGuardedHandoff?: (
+    origin: string,
+    targetVersion: string,
+  ) => Effect.Effect<string, CliUpdateError, R>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -393,6 +474,21 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         : resolveMirrorVersion(mirror, channel)
   ).pipe(Effect.ensuring(Effect.sync(progress.finish)));
   const targetChannel = cliReleaseChannelOf(targetVersion);
+  const selection = yield* Effect.tryPromise({
+    try: () => readServiceUpdateLedger(path.join(input.baseDir, "runtime", SERVICE_STATE_FILE)),
+    catch: (cause) =>
+      new CliUpdateError({ reason: "Could not read the service update ledger.", cause }),
+  });
+  if (selection?.update?.status === "pending") {
+    return yield* new CliUpdateError({
+      reason: "Resolve the pending server update before installing another version.",
+    });
+  }
+  if (selection?.quarantine?.[targetVersion] !== undefined) {
+    return yield* new CliUpdateError({
+      reason: `t3@${targetVersion} is quarantined. Run t3 update --clear-quarantine ${targetVersion} to retry it.`,
+    });
+  }
 
   const currentChannel = cliReleaseChannelOf(currentVersion);
   if (targetChannel === "preview" && currentChannel !== "preview") {
@@ -493,6 +589,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     }
   }
 
+  let targetCapability: typeof PROBATION_CAPABILITY | undefined;
   const runtime = yield* ensurePinnedRuntimeInstalled({
     onProgress: progress.report,
     baseDir: input.baseDir,
@@ -505,8 +602,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     arch,
     releaseBaseUrl: mirror?.feedUrl ?? (environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined),
     requirePublishedRelease: mirror !== undefined,
-    validate: (runtime) =>
-      runStagedServicePreflight({
+    validate: Effect.fn("CliUpdate.preflightRuntime")(function* (runtime) {
+      targetCapability = yield* runStagedServicePreflight({
         runner,
         runtime,
         targetVersion,
@@ -529,7 +626,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
                   }),
             ),
         }),
-      ),
+      );
+    }),
   }).pipe(
     Effect.ensuring(Effect.sync(progress.finish)),
     Effect.catchTags({
@@ -548,12 +646,27 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     ),
   );
 
-  const launchedAs = (yield* HostProcess.IsExecutable) ? yield* resolveLauncherPath : undefined;
-  const repointed = yield* repointLauncher({
-    launchedAs,
-    baseDir: input.baseDir,
-    targetEntryPath: runtime.entryPath,
-  });
+  if (
+    restartService &&
+    targetCapability === PROBATION_CAPABILITY &&
+    input.requestGuardedHandoff !== undefined
+  ) {
+    const running = yield* readLiveServerRuntimeState(input.serverRuntimeStatePath);
+    if (
+      Option.isSome(running) &&
+      running.value.serviceUpdateProbation === true &&
+      running.value.serverVersion !== undefined &&
+      isExactServiceVersion(running.value.serverVersion) &&
+      cliReleaseChannelOf(running.value.serverVersion) === targetChannel &&
+      compareExactServiceVersions(targetVersion, running.value.serverVersion) > 0
+    ) {
+      const updateId = yield* input.requestGuardedHandoff(running.value.origin, targetVersion);
+      yield* Console.log(
+        `Accepted server update ${updateId} for t3@${targetVersion}. The launcher will activate it after probation.`,
+      );
+      return;
+    }
+  }
 
   // Use today's service manager for the target version. Inside the service it hands off to
   // the target CLI, so stopping this process cannot interrupt the switch.
@@ -566,7 +679,11 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     );
     servicePlan = yield* BootService.BootService.pipe(
       Effect.flatMap((target) =>
-        target.install({ allowDowngrade: input.allowDowngrade, start: restartService }),
+        target.install({
+          allowDowngrade: input.allowDowngrade,
+          start: restartService,
+          replaceLauncher: targetCapability === PROBATION_CAPABILITY,
+        }),
       ),
       Effect.provide(
         BootService.layer({
@@ -583,6 +700,13 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       ),
     );
   }
+
+  const launchedAs = (yield* HostProcess.IsExecutable) ? yield* resolveLauncherPath : undefined;
+  const repointed = yield* repointLauncher({
+    launchedAs,
+    baseDir: input.baseDir,
+    targetEntryPath: runtime.entryPath,
+  });
 
   // A handed-off service install rewrites the unit later, while the old launcher may be stopped.
   if (servicePlan?.handedOff !== true) {

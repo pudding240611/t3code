@@ -1,3 +1,4 @@
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync hash keeps historyPath a plain function.
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- an aborted executable probe must not wait for the child to exit a stalled mount.
@@ -255,6 +256,7 @@ export class TerminalManager extends Context.Service<
       readonly terminalId?: string;
     }) => Effect.Effect<void>;
 
+    readonly hasOpenSessions?: Effect.Effect<boolean>;
     readonly hasActiveSubprocess: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
 
     readonly subscribe: (
@@ -3795,7 +3797,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           ? { cols: input.cols, rows: input.rows }
           : null,
       );
-      return openOrAttachForStream(input);
+      return withUpdateAdmission(openOrAttachForStream(input));
     });
     return streamSession(
       input,
@@ -4282,7 +4284,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
 
   return TerminalManager.of({
-    open,
+    hasOpenSessions: readManagerState.pipe(
+      Effect.map((state) =>
+        [...state.sessions.values()].some(
+          (session) => session.status === "starting" || session.status === "running",
+        ),
+      ),
+    ),
+    open: Effect.fn("TerminalManager.admitOpen")((input) => withUpdateAdmission(open(input))),
     getShell,
     attachStream,
     attachOutputStream,

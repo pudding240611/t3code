@@ -1,3 +1,5 @@
+import { writeServiceState } from "../serviceLauncher.ts";
+import { PROBATION_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -11,6 +13,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -231,6 +234,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
         assert.instanceOf(opened.failure, SqlitePersistence.ServerOwnsDatabaseError);
       }
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+  );
+
+  it.effect("blocks direct CLI database access while the service is on probation", () =>
+    Effect.gen(function* () {
+      const { baseDir, dbPath } = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          launcherVersion: "1.0.0",
+          quarantine: {},
+          update: {
+            id: "trial",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath,
+            status: "pending",
+            capability: PROBATION_CAPABILITY,
+          },
+        }),
+      );
+      const opened = yield* Effect.void.pipe(
+        Effect.provide(SqlitePersistence.layerCliConfig),
+        Effect.flip,
+      );
+      assert.equal(opened._tag, "CliDatabaseUpdateError");
+      const fs = yield* FileSystem.FileSystem;
+      assert.isFalse(yield* fs.exists(dbPath));
+    }).pipe(Effect.provide(layerT3Home)),
   );
 
   it.effect("opens a current zxcz Code home while a running server owns it", () =>

@@ -38,6 +38,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
+import * as RpcSchema from "effect/rpc/RpcSchema";
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 
@@ -369,6 +371,22 @@ const requiredScopesForRpcCall = (
     : scopes;
 };
 
+const deniedRpcScope = (
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  method: string,
+  payload: unknown,
+): AuthEnvironmentScope | undefined =>
+  requiredScopesForRpcCall(method, payload).find(
+    (scope) =>
+      !scopes.includes(scope) &&
+      !(scope === AuthProposalsSubmitScope && scopes.includes(AuthOrchestrationOperateScope)),
+  );
+
+const MUTATING_STREAMS = new Set<string>([
+  WS_METHODS.gitRunStackedAction,
+  WS_METHODS.cloudInstallRelayClient,
+]);
+
 /**
  * `onAuthorized` runs once after an authorized request succeeds; for a stream
  * RPC, that is when the stream completes. Every RPC passes through here, so it
@@ -379,16 +397,15 @@ export const layer = (
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
-    const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
-    const requiredScope = requiredScopes.find(
-      (scope) =>
-        !scopes.includes(scope) &&
-        !(scope === AuthProposalsSubmitScope && scopes.includes(AuthOrchestrationOperateScope)),
-    );
-    if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
-    return onAuthorized === undefined
-      ? effect
-      : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+    const denied = deniedRpcScope(scopes, rpc._tag, payload);
+    if (denied !== undefined) return Effect.fail(rpcAuthorizationError(denied));
+    const response =
+      onAuthorized === undefined
+        ? effect
+        : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+    return RpcSchema.isStreamSchema(rpc.successSchema) && !MUTATING_STREAMS.has(rpc._tag)
+      ? response
+      : withUpdateAdmission(response);
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
@@ -216,7 +217,7 @@ export const journaled = <A, I, E>(
     name: action,
     success: returns,
     error: StepFailed,
-    execute: run.inFlight.track(run.runId, execute).pipe(
+    execute: run.inFlight.track(run.runId, withUpdateAdmission(execute)).pipe(
       // A result the journal cannot store is this step's failure, found before it is journaled.
       Effect.tap((value) => Effect.catch(encodable(value), (error) => unstorable(error, value))),
       // The engine reads its own 64-bit ids as BigInt. What a step calls must not inherit that.

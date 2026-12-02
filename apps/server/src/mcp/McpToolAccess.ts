@@ -7,6 +7,7 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -169,7 +170,7 @@ export const actsAsCaller = <P, A, E, R>(
             ? Effect.void
             : assertNotLinked(caller, changesSharedState),
         ),
-        Effect.flatMap(() => handle(params)),
+        Effect.flatMap(() => withUpdateAdmission(handle(params))),
       ),
     undefined,
   );
@@ -194,7 +195,7 @@ export const writes = <P, A, E, R>(
             ? Effect.void
             : assertNotLinked(caller, "change this environment's scheduled tasks"),
         ),
-        Effect.flatMap(() => handle(params)),
+        Effect.flatMap(() => withUpdateAdmission(handle(params))),
       ),
     () => orchestratingCaller,
   );
@@ -206,7 +207,8 @@ export const writesForCaller = <P, A, E, R>(
 ) => {
   const check = orchestratingCaller.pipe(Effect.tap((caller) => assertNotLinked(caller, what)));
   return declare(
-    (params: P) => check.pipe(Effect.flatMap((caller) => handle(caller, params))),
+    (params: P) =>
+      check.pipe(Effect.flatMap((caller) => withUpdateAdmission(handle(caller, params)))),
     () => check,
   );
 };
@@ -224,7 +226,7 @@ export const writesOwnerWork = <P, A, E, R>(
     Effect.tap((caller) => assertBroadestAccess(caller, what)),
   );
   return declare(
-    (params: P) => check.pipe(Effect.flatMap(() => handle(params))),
+    (params: P) => check.pipe(Effect.flatMap(() => withUpdateAdmission(handle(params)))),
     () => check,
   );
 };
@@ -235,7 +237,7 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
     (params: P) =>
       writingCaller.pipe(
         Effect.tap((caller) => assertNotLinked(caller, "start work here that is not its link's")),
-        Effect.flatMap(() => handle(params)),
+        Effect.flatMap(() => withUpdateAdmission(handle(params))),
       ),
     () => writingCaller,
   );
@@ -260,7 +262,7 @@ export const writesThreads = <P, A, E, R>(
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
         const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-        return yield* handle(params).pipe(
+        return yield* withUpdateAdmission(handle(params)).pipe(
           Effect.provideService(DispatchModeLimit, { ...caller.limits, refused }),
           Effect.catch((error) =>
             Effect.flatMap(Ref.get(refused), (refusal) =>
@@ -319,7 +321,7 @@ export const startsThreads = <P, A, E, R>(
       Effect.gen(function* () {
         const caller = yield* writingCaller;
         if (linked !== "stamped") yield* assertNotLinked(caller, linked.refused);
-        return yield* handle(params, yield* started(caller, params));
+        return yield* withUpdateAdmission(handle(params, yield* started(caller, params)));
       }),
     (params: P) => Effect.flatMap(writingCaller, (caller) => started(caller, params)),
   );

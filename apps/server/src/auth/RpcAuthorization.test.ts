@@ -29,7 +29,11 @@ import {
   WsRpcGroup,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import { makeUpdateAdmission, UpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -133,6 +137,46 @@ describe("RPC scope middleware", () => {
       (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
         !(tested as ReadonlyArray<string>).includes(tag),
     ),
+  );
+
+  it.effect(
+    "keeps an authorized RPC out of the handoff and releases it when handoff is refused",
+    () =>
+      Effect.gen(function* () {
+        const admission = makeUpdateAdmission();
+        const fenced = yield* Deferred.make<void>();
+        const refuse = yield* Deferred.make<void>();
+        const handled = yield* Deferred.make<void>();
+        const waiting = yield* admission
+          .tryHandoff(
+            Deferred.succeed(fenced, undefined).pipe(
+              Effect.andThen(Deferred.await(refuse)),
+              Effect.as(Option.none()),
+            ),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(fenced);
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(WS_METHODS.serverProbe, () =>
+                Deferred.succeed(handled, undefined).pipe(Effect.as({})),
+              ),
+              group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () => Effect.never),
+              RpcAuthorization.layer([AuthOrchestrationReadScope]),
+            ),
+          ),
+          Effect.provideService(UpdateAdmission, admission),
+        );
+        const rpc = yield* client[WS_METHODS.serverProbe]({}).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* Deferred.isDone(handled)).toBe(false);
+        yield* Deferred.succeed(refuse, undefined);
+        expect(yield* Fiber.join(waiting)).toEqual(Option.none());
+        expect(yield* Fiber.join(rpc)).toEqual({});
+        expect(yield* Deferred.isDone(handled)).toBe(true);
+      }),
   );
 
   it.effect.each([

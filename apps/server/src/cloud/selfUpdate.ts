@@ -22,6 +22,7 @@ import { HttpClient } from "effect/http";
 
 import {
   CLI_RELEASE_BASE_URL_ENV,
+  cliArchivePlatformKey,
   cliReleaseChannelOf,
   crossesReleaseTrack,
 } from "@t3tools/shared/cliRelease";
@@ -36,6 +37,7 @@ import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpda
 import * as ProcessRunner from "../processRunner.ts";
 import {
   ensurePinnedRuntimeInstalled,
+  PinnedRuntimePreflightBlockedError,
   isUnpublishedRelease,
   pinnedRuntimePaths,
   prunePinnedRuntimes,
@@ -43,7 +45,19 @@ import {
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import {
+  compareExactServiceVersions,
+  decodeServiceUnit,
+  isExactServiceVersion,
+  PROBATION_CAPABILITY,
+  SERVICE_STATE_FILE,
+} from "./serviceProtocol.ts";
+import * as ReleaseSelection from "./releaseSelection.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TerminalManager from "../terminal/Manager.ts";
+import { readServiceUpdateLedger } from "../serviceLauncher.ts";
+import { UpdateAdmission } from "./updateAdmission.ts";
 
 export function resolveServerSelfUpdateCapability(input: {
   readonly desktopManaged: boolean;
@@ -63,6 +77,10 @@ export class ServerSelfUpdate extends Context.Service<
       ) => Effect.Effect<void, ServerSelfUpdateError>,
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
+    readonly checkAutomaticUpdate: Effect.Effect<
+      "disabled" | "current" | "quarantined" | "deferred" | "accepted",
+      ServerSelfUpdateError
+    >;
     readonly commitDesktopUpdate: (
       requestId: string,
       onHandoffAccepted?: () => Effect.Effect<void>,
@@ -149,6 +167,16 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     mirror?.feedUrl ??
     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
   const inFlight = yield* Ref.make(false);
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const terminalManager = yield* Effect.serviceOption(TerminalManager.TerminalManager);
+  const admission = yield* UpdateAdmission;
+  const statePath = path.join(serverConfig.baseDir, "runtime", SERVICE_STATE_FILE);
+  const readSelection = Effect.tryPromise({
+    try: () => readServiceUpdateLedger(statePath),
+    catch: (cause) =>
+      new ServerSelfUpdateError({ reason: "Could not read the service update ledger.", cause }),
+  });
 
   yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
     Effect.forkScoped,
@@ -171,9 +199,59 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
     });
 
-  const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
-    "cloud.server_self_update.update",
-  )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
+  const automaticChannel = cliReleaseChannelOf(packageJson.version);
+  const automaticEnabled = Effect.fn("ServerSelfUpdate.automaticEnabled")(function* () {
+    if (
+      capability !== "boot-service" ||
+      launcher.supportsProbation !== true ||
+      Option.isNone(settings) ||
+      admission === undefined ||
+      Option.isNone(sql) ||
+      Option.isNone(terminalManager) ||
+      automaticChannel === "preview" ||
+      managedUpdateRefusal(policy.document, automaticChannel) !== undefined
+    )
+      return false;
+    return yield* settings.value.getSettings.pipe(
+      Effect.map((current) => current.autoUpdateServer),
+      Effect.orElseSucceed(() => false),
+    );
+  });
+
+  const busy = Effect.fn("ServerSelfUpdate.isBusy")(function* () {
+    if (Option.isNone(sql) || Option.isNone(terminalManager)) return true;
+    if (yield* terminalManager.value.hasOpenSessions ?? Effect.succeed(true)) return true;
+    const db = sql.value;
+    const rows = yield* db`
+      SELECT 1 WHERE
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns WHERE status IN ('running', 'waiting', 'starting'))
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending')
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads WHERE json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
+        OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox WHERE status IN ('pending', 'running'))
+        OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE last_run_status = 'running')
+        OR EXISTS (SELECT 1 FROM scheduled_task_webhook_pending WHERE state IN ('pending', 'running'))
+        OR EXISTS (
+          SELECT 1 FROM workflow_runs r
+          WHERE r.ended_at IS NULL AND (
+            r.status = 'running' OR
+            (r.status = 'waiting' AND NOT EXISTS (
+              SELECT 1 FROM workflow_waits w WHERE w.run_id = r.run_id AND w.signalled_at IS NULL AND w.request_json IS NULL
+            ))
+          )
+        )
+        OR EXISTS (SELECT 1 FROM workflow_waits WHERE request_json IS NOT NULL AND signalled_at IS NULL)
+        OR EXISTS (SELECT 1 FROM workflow_steps WHERE status = 'running' AND kind NOT IN ('wait', 'sleep', 'queue'))
+    `.pipe(Effect.mapError((cause) => failWith("Could not check for active server work.", cause)));
+    return rows.length > 0;
+  });
+
+  const applyUpdate = Effect.fn("ServerSelfUpdate.applyUpdate")(function* (
+    input: ServerSelfUpdateInput,
+    reportProgress: Parameters<ServerSelfUpdate["Service"]["update"]>[1] = () => Effect.void,
+    onHandoffAccepted: Parameters<ServerSelfUpdate["Service"]["update"]>[2] = () => Effect.void,
+    automatic = false,
+  ) {
     const policyRefusal = managedUpdateRefusal(
       policy.document,
       capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,
@@ -210,12 +288,25 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     if (!isExactServiceVersion(targetVersion)) {
       return yield* failWith(`'${targetVersion}' is not an exact t3 version.`);
     }
+    const selection = yield* readSelection;
+    if (selection?.update?.status === "pending") {
+      if (automatic) return "deferred" as const;
+      return yield* failWith("Another server update is already pending.");
+    }
+    if (selection?.quarantine?.[targetVersion] !== undefined) {
+      if (automatic) return "quarantined" as const;
+      return yield* failWith(
+        `t3@${targetVersion} is quarantined. Clear quarantine on the server to retry it.`,
+      );
+    }
     if (yield* Ref.getAndSet(inFlight, true)) {
+      if (automatic) return "deferred" as const;
       return yield* failWith("A server update is already in progress.");
     }
 
     return yield* Effect.gen(function* () {
       yield* reportProgress("downloading");
+      let targetCapability: typeof PROBATION_CAPABILITY | undefined;
       const paths = yield* ensurePinnedRuntimeInstalled({
         baseDir: serverConfig.baseDir,
         version: targetVersion,
@@ -227,14 +318,21 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         arch,
         releaseBaseUrl,
         requirePublishedRelease: mirror !== undefined,
-        validate: (runtime) =>
-          runStagedServicePreflight({
+        validate: Effect.fn("ServerSelfUpdate.validateRuntime")(function* (runtime) {
+          targetCapability = yield* runStagedServicePreflight({
             runner,
             runtime,
             targetVersion,
             databasePath: serverConfig.dbPath,
             launcherProtocol,
-          }),
+          });
+          if (automatic && targetCapability !== PROBATION_CAPABILITY) {
+            return yield* new PinnedRuntimePreflightBlockedError({
+              version: targetVersion,
+              reason: "The target version does not support automatic update probation.",
+            });
+          }
+        }),
       }).pipe(
         Effect.mapError((error) => {
           if (error._tag === "PinnedRuntimePreflightBlockedError") {
@@ -264,26 +362,66 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         return { targetVersion, method: "boot-service" as const };
       }
       yield* reportProgress("installing");
-      const updateId = yield* Effect.uninterruptible(
-        launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
-          Effect.mapError((error) =>
-            failWith(
-              error._tag === "ServiceLauncherRejectedError"
-                ? error.reason
-                : "Could not ask the service launcher to activate the prepared update.",
-              error,
+      const handoff = Effect.uninterruptible(
+        launcher
+          .requestUpdate({
+            targetVersion,
+            dbPath: serverConfig.dbPath,
+            ...(launcher.supportsProbation === true && targetCapability !== undefined
+              ? { capability: targetCapability }
+              : {}),
+            ...(automatic ? { automatic: true as const } : {}),
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              failWith(
+                error._tag === "ServiceLauncherRejectedError"
+                  ? error.reason
+                  : "Could not ask the service launcher to activate the prepared update.",
+                error,
+              ),
             ),
+            // The launcher stops this server next; one from before its serving lock holds nothing
+            // until the new server starts, so this marker is what an SSH launch waits on.
+            Effect.tap(() =>
+              DesktopUpdateMarker.publish(
+                path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
+              ).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.ignore({ log: true }),
+              ),
+            ),
+            Effect.tap(() => onHandoffAccepted()),
           ),
-          // The launcher stops this server next; one from before its serving lock holds nothing
-          // until the new server starts, so this marker is what an SSH launch waits on.
-          Effect.tap(() =>
-            DesktopUpdateMarker.publish(
-              path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
-            ).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.ignore({ log: true })),
-          ),
-          Effect.tap(() => onHandoffAccepted()),
-        ),
       );
+
+      let updateId: string;
+      if (automatic) {
+        if (admission === undefined) {
+          yield* Ref.set(inFlight, false);
+          return "deferred" as const;
+        }
+        const result = yield* admission.tryHandoff(
+          Effect.gen(function* () {
+            if (!(yield* automaticEnabled()) || (yield* busy())) return Option.none<string>();
+            const selected = yield* readSelection;
+            if (
+              selected?.update?.status === "pending" ||
+              selected?.quarantine?.[targetVersion] !== undefined ||
+              (selected !== undefined && selected.activeVersion !== packageJson.version)
+            )
+              return Option.none<string>();
+            return Option.some(yield* handoff);
+          }),
+        );
+        if (Option.isNone(result)) {
+          yield* Ref.set(inFlight, false);
+          return "deferred" as const;
+        }
+        updateId = result.value;
+      } else {
+        updateId = yield* handoff;
+      }
 
       yield* Effect.logInfo("Server update prepared; handing off to the service launcher.", {
         updateId,
@@ -294,8 +432,46 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     }).pipe(Effect.onError(() => Ref.set(inFlight, false)));
   });
 
+  const checkAutomaticUpdate = Effect.fn("ServerSelfUpdate.checkAutomaticUpdate")(function* () {
+    if (!(yield* automaticEnabled())) return "disabled" as const;
+    const selected = yield* readSelection;
+    if (
+      selected?.update?.status === "pending" ||
+      (selected !== undefined && selected.activeVersion !== packageJson.version)
+    )
+      return "deferred" as const;
+    const targetVersion = yield* (
+      mirror === undefined
+        ? ReleaseSelection.resolveNewestVersion(
+            automaticChannel,
+            cliArchivePlatformKey(platform, arch),
+          )
+        : ReleaseSelection.resolveMirrorVersion(mirror, automaticChannel)
+    ).pipe(
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.provideService(HostProcess.Architecture, arch),
+      Effect.provideService(HostProcess.Environment, yield* HostProcess.Environment),
+      Effect.mapError((cause) => failWith(cause.reason, cause)),
+    );
+    if (
+      cliReleaseChannelOf(targetVersion) !== automaticChannel ||
+      compareExactServiceVersions(targetVersion, packageJson.version) <= 0
+    )
+      return "current" as const;
+    if (selected?.quarantine?.[targetVersion] !== undefined) return "quarantined" as const;
+    const result = yield* applyUpdate({ targetVersion }, undefined, undefined, true);
+    return typeof result === "string" ? result : ("accepted" as const);
+  });
+
   return ServerSelfUpdate.of({
-    update,
+    checkAutomaticUpdate: checkAutomaticUpdate(),
+    update: Effect.fn("ServerSelfUpdate.update")(function* (input, progress, accepted) {
+      const result = yield* applyUpdate(input, progress, accepted);
+      if (typeof result === "string")
+        return yield* Effect.die("An explicit update returned an automatic status.");
+      return result;
+    }),
     commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(
       function (requestId, onHandoffAccepted) {
         return desktopAppUpdate.commit(requestId, onHandoffAccepted);

@@ -12,6 +12,8 @@ import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { readServiceUpdateLedger } from "../serviceLauncher.ts";
+import { PROBATION_CAPABILITY, SERVICE_STATE_FILE } from "../cloud/serviceProtocol.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 
@@ -21,6 +23,21 @@ export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDataba
 ) {
   override get message(): string {
     return `Another zxcz Code process, usually a running server, owns ${this.stateDir}, and this CLI would change its database schema. Use the \`t3\` that matches the running server, or stop that server, then retry. The database was not changed.`;
+  }
+}
+
+class CliDatabaseUpdateError extends Schema.TaggedError<CliDatabaseUpdateError>()(
+  "CliDatabaseUpdateError",
+  {
+    stateDir: Schema.String,
+    reason: Schema.Literals(["pending-update", "unreadable-ledger"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.reason === "pending-update"
+      ? `The database at ${this.stateDir} is reserved for a server update. Retry after it stabilizes or rolls back.`
+      : `Could not verify the service update ledger for ${this.stateDir}.`;
   }
 }
 
@@ -152,7 +169,23 @@ const makeLayerConfig = <E, R>(
 
 export const layerConfig = makeLayerConfig(layerFromPath);
 
-/** For CLI commands: pending migrations run only while no server owns the zxcz Code home. */
-export const layerCliConfig = makeLayerConfig(
+const openCliDatabase = makeLayerConfig(
   makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+);
+
+/** Direct CLI access is blocked before opening SQLite while a probation update owns the database. */
+export const layerCliConfig = Layer.unwrap(
+  Effect.gen(function* () {
+    const { baseDir, stateDir } = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const ledger = yield* Effect.tryPromise({
+      try: () => readServiceUpdateLedger(path.join(baseDir, "runtime", SERVICE_STATE_FILE)),
+      catch: (cause) =>
+        new CliDatabaseUpdateError({ stateDir, reason: "unreadable-ledger", cause }),
+    });
+    if (ledger?.update?.status === "pending" && ledger.update.capability === PROBATION_CAPABILITY) {
+      return yield* new CliDatabaseUpdateError({ stateDir, reason: "pending-update" });
+    }
+    return openCliDatabase;
+  }),
 );

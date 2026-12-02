@@ -20,12 +20,15 @@ import {
   BOOT_SERVICE_UNIT_FILE,
   bootServiceBaseDirOf,
 } from "./cloud/bootService.ts";
+import { readServiceUpdateLedger } from "./serviceLauncher.ts";
 import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   compareExactServiceVersions,
+  decodeServiceLauncherContext,
+  PROBATION_CAPABILITY,
   serviceStateActiveVersion,
 } from "./cloud/serviceProtocol.ts";
 import {
@@ -237,6 +240,7 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
 /** Hold an exclusive lock on the state directory until the scope closes. */
 export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(function* (
   statePath: string,
+  baseDir?: string,
 ) {
   const stateDir = NodePath.dirname(statePath);
   const random = yield* SecureRandom.SecureRandom;
@@ -255,6 +259,34 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
       Effect.ensuring(Effect.sync(() => db.close())),
     ),
   );
+
+  if (baseDir !== undefined) {
+    const selected = yield* Effect.tryPromise({
+      try: () => readServiceUpdateLedger(NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE)),
+      catch: (cause) => new ServerOwnershipError({ stateDir, cause }),
+    });
+    const pending = selected?.update;
+    if (pending?.status === "pending" && pending.capability === PROBATION_CAPABILITY) {
+      const host = yield* ServiceLauncherHostProcess;
+      const environment = yield* HostProcess.Environment;
+      const context = host.connected
+        ? decodeServiceLauncherContext(environment[SERVICE_LAUNCHER_CONTEXT_ENV] ?? "")
+        : undefined;
+      const probation = selected?.probation;
+      if (
+        context?.update?.id !== pending.id ||
+        context.childVersion !== pending.targetVersion ||
+        pending.trialStarted !== true ||
+        pending.ownershipHold === true ||
+        pending.rollbackReason !== undefined ||
+        probation?.ownershipHold === true ||
+        probation?.rollbackIntent === true ||
+        context.generation !== (probation?.generation ?? 1)
+      ) {
+        return yield* new ServerAlreadyRunningError({ stateDir });
+      }
+    }
+  }
 
   const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
     Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),

@@ -14,6 +14,10 @@ export const isSupportedLauncherProtocol = (
 export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";
 export const SERVICE_ENV_FILE = "service.env";
 export const SERVICE_STATE_FILE = "service-state.json";
+export const SERVICE_LEDGER_MARKER = ".service-ledger-v5";
+export const SERVICE_STATE_LEDGER_PROTOCOL = 5;
+export const PROBATION_CAPABILITY = "probation-v1";
+export const SERVICE_HEALTH_PROBE_HEADER = "x-t3-service-health-probe";
 /** Set by the unit or launch agent to its own file name, so the launcher can
     find the definition that started it. */
 export const SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
@@ -116,20 +120,69 @@ export interface PendingServiceUpdate {
   readonly targetVersion: string;
   readonly dbPath: string;
   readonly status: "pending";
+  readonly capability?: typeof PROBATION_CAPABILITY;
+  readonly automatic?: true;
+  readonly trialStarted?: true;
+  readonly ownershipHold?: true;
+  readonly rollbackReason?: string;
 }
 
 export type ServiceUpdateRecord = PendingServiceUpdate | ServerSelfUpdateOutcome;
+
+const probationFailureReasons = [
+  "candidate-exited",
+  "candidate-start-failed",
+  "prepared-timeout",
+  "readiness",
+  "probe-failed",
+  "launcher-interrupted",
+  "deadline",
+] as const;
+
+export type ProbationFailureReason = (typeof probationFailureReasons)[number];
+
+export interface ServiceProbation {
+  readonly updateId: string;
+  readonly fromVersion: string;
+  readonly targetVersion: string;
+  readonly dbPath: string;
+  readonly selectedAt: number;
+  readonly deadlineAt: number;
+  readonly failureCount: number;
+  readonly generation: number;
+  readonly generationOpen: boolean;
+  readonly childPid?: number;
+  readonly stoppedAt?: number;
+  readonly rollbackIntent?: true;
+  readonly rollbackReason?: ProbationFailureReason;
+  readonly ownershipHold?: true;
+}
+
+export interface QuarantinedServiceVersion {
+  readonly firstFailedAt: number;
+  readonly lastFailedAt: number;
+  readonly updateId: string;
+  readonly reason: ProbationFailureReason;
+}
 
 export interface ServiceState {
   readonly protocol: typeof SERVICE_LAUNCHER_PROTOCOL;
   readonly activeVersion: string;
   readonly update?: ServiceUpdateRecord;
+  readonly probation?: ServiceProbation;
+  readonly quarantine?: Readonly<Record<string, QuarantinedServiceVersion>>;
+  readonly launcherVersion?: string;
+  readonly reconcileLaunchers?: true;
 }
 
 export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
+  readonly capability?: typeof PROBATION_CAPABILITY;
+  readonly generation?: number;
+  readonly deadlineAt?: number;
+  readonly reconcileLaunchers?: true;
 }
 
 export type ServiceLauncherChildMessage =
@@ -137,10 +190,29 @@ export type ServiceLauncherChildMessage =
       readonly type: "request-update";
       readonly targetVersion: string;
       readonly dbPath: string;
+      readonly capability?: typeof PROBATION_CAPABILITY;
+      readonly automatic?: true;
     }
   | {
       readonly type: "prepared";
       readonly updateId: string;
+      readonly generation?: number;
+    }
+  | {
+      readonly type: "launchers-reconciled";
+      readonly updateId: string;
+    }
+  | {
+      readonly type: "readiness-failed";
+      readonly updateId: string;
+      readonly generation: number;
+    }
+  | {
+      readonly type: "health-result";
+      readonly updateId: string;
+      readonly generation: number;
+      readonly probeId: number;
+      readonly healthy: boolean;
     };
 
 export type ServiceLauncherParentMessage =
@@ -155,6 +227,23 @@ export type ServiceLauncherParentMessage =
   | {
       readonly type: "committed";
       readonly updateId: string;
+    }
+  | {
+      readonly type: "selected";
+      readonly updateId: string;
+      readonly generation: number;
+      readonly deadlineAt: number;
+    }
+  | {
+      readonly type: "stabilized";
+      readonly updateId: string;
+      readonly generation: number;
+    }
+  | {
+      readonly type: "health-probe";
+      readonly updateId: string;
+      readonly generation: number;
+      readonly probeId: number;
     }
   | {
       /** Shut down as on SIGTERM, which Windows cannot deliver. */
@@ -178,7 +267,7 @@ function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
   const { id, fromVersion, targetVersion, status } = value;
   if (
     typeof id !== "string" ||
-    id.trim() === "" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ||
     typeof fromVersion !== "string" ||
     !isExactServiceVersion(fromVersion) ||
     typeof targetVersion !== "string" ||
@@ -187,8 +276,30 @@ function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
     return undefined;
   }
   if (status === "pending") {
-    return typeof value.dbPath === "string" && value.dbPath.trim() !== ""
-      ? { id, fromVersion, targetVersion, dbPath: value.dbPath, status }
+    return typeof value.dbPath === "string" &&
+      value.dbPath.trim() !== "" &&
+      (value.capability === undefined || value.capability === PROBATION_CAPABILITY) &&
+      (value.trialStarted === undefined || value.trialStarted === true) &&
+      (value.ownershipHold === undefined || value.ownershipHold === true) &&
+      (value.rollbackReason === undefined ||
+        (typeof value.rollbackReason === "string" &&
+          /^[a-z0-9:-]{1,70}$/i.test(value.rollbackReason)))
+      ? {
+          id,
+          fromVersion,
+          targetVersion,
+          dbPath: value.dbPath,
+          status,
+          ...(value.capability === PROBATION_CAPABILITY
+            ? { capability: PROBATION_CAPABILITY }
+            : {}),
+          ...(value.automatic === true ? { automatic: true as const } : {}),
+          ...(value.trialStarted === true ? { trialStarted: true as const } : {}),
+          ...(value.ownershipHold === true ? { ownershipHold: true as const } : {}),
+          ...(typeof value.rollbackReason === "string"
+            ? { rollbackReason: value.rollbackReason }
+            : {}),
+        }
       : undefined;
   }
   if (
@@ -243,18 +354,123 @@ export function compareExactServiceVersions(left: string, right: string): number
   return 0;
 }
 
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const isFailureReason = (value: unknown): value is ProbationFailureReason =>
+  probationFailureReasons.some((reason) => reason === value);
+
+function decodeProbation(
+  value: unknown,
+  update: ServiceUpdateRecord | undefined,
+): ServiceProbation | undefined {
+  if (
+    !isRecord(value) ||
+    update?.status !== "pending" ||
+    update.capability !== PROBATION_CAPABILITY
+  )
+    return undefined;
+  const {
+    selectedAt,
+    deadlineAt,
+    failureCount,
+    generation,
+    generationOpen,
+    childPid,
+    stoppedAt,
+    rollbackIntent,
+    rollbackReason,
+    ownershipHold,
+  } = value;
+  if (
+    value.updateId !== update.id ||
+    value.fromVersion !== update.fromVersion ||
+    value.targetVersion !== update.targetVersion ||
+    value.dbPath !== update.dbPath ||
+    !isCount(selectedAt) ||
+    !isCount(deadlineAt) ||
+    deadlineAt <= selectedAt ||
+    !isCount(failureCount) ||
+    failureCount > 3 ||
+    !isCount(generation) ||
+    generation === 0 ||
+    typeof generationOpen !== "boolean" ||
+    (childPid !== undefined && (!isCount(childPid) || childPid === 0)) ||
+    (stoppedAt !== undefined && (!isCount(stoppedAt) || generationOpen !== false)) ||
+    (rollbackIntent !== undefined && rollbackIntent !== true) ||
+    (ownershipHold !== undefined && ownershipHold !== true) ||
+    (rollbackIntent === true ? !isFailureReason(rollbackReason) : rollbackReason !== undefined)
+  )
+    return undefined;
+  return {
+    updateId: update.id,
+    fromVersion: update.fromVersion,
+    targetVersion: update.targetVersion,
+    dbPath: update.dbPath,
+    selectedAt,
+    deadlineAt,
+    failureCount,
+    generation,
+    generationOpen,
+    ...(typeof childPid === "number" ? { childPid } : {}),
+    ...(typeof stoppedAt === "number" ? { stoppedAt } : {}),
+    ...(rollbackIntent === true && isFailureReason(rollbackReason)
+      ? { rollbackIntent, rollbackReason }
+      : {}),
+    ...(ownershipHold === true ? { ownershipHold } : {}),
+  };
+}
+
+function decodeQuarantine(value: unknown): ServiceState["quarantine"] {
+  if (!isRecord(value)) return undefined;
+  const entries: Array<readonly [string, QuarantinedServiceVersion]> = [];
+  for (const [version, entry] of Object.entries(value)) {
+    if (!isExactServiceVersion(version) || !isRecord(entry)) return undefined;
+    const { firstFailedAt, lastFailedAt, updateId, reason } = entry;
+    if (
+      !isCount(firstFailedAt) ||
+      !isCount(lastFailedAt) ||
+      lastFailedAt < firstFailedAt ||
+      typeof updateId !== "string" ||
+      updateId.length === 0 ||
+      !isFailureReason(reason)
+    )
+      return undefined;
+    entries.push([version, { firstFailedAt, lastFailedAt, updateId, reason }]);
+  }
+  return Object.fromEntries(entries);
+}
+
 export function decodeServiceState(value: unknown): ServiceState | undefined {
   if (!isRecord(value)) return undefined;
   const update = value.update === undefined ? undefined : decodeServiceUpdate(value.update);
+  const probation =
+    value.probation === undefined ? undefined : decodeProbation(value.probation, update);
+  const quarantine =
+    value.quarantine === undefined ? undefined : decodeQuarantine(value.quarantine);
+  const launcherVersion = value.launcherVersion;
   if (
+    (value.reconcileLaunchers !== undefined &&
+      (value.reconcileLaunchers !== true ||
+        update?.status !== "committed" ||
+        launcherVersion === undefined)) ||
+    (value.probation !== undefined && probation === undefined) ||
+    (value.quarantine !== undefined && quarantine === undefined) ||
+    (launcherVersion !== undefined &&
+      (typeof launcherVersion !== "string" || !isExactServiceVersion(launcherVersion))) ||
+    (probation?.rollbackIntent === true &&
+      quarantine?.[probation.targetVersion]?.updateId !== probation.updateId) ||
     // A protocol-3 installer can select a protocol-4 runtime.
-    !isSupportedLauncherProtocol(value.protocol) ||
+    (value.protocol === SERVICE_STATE_LEDGER_PROTOCOL
+      ? launcherVersion === undefined || quarantine === undefined
+      : !isSupportedLauncherProtocol(value.protocol)) ||
     typeof value.activeVersion !== "string" ||
     !isExactServiceVersion(value.activeVersion) ||
     (value.update !== undefined && update === undefined) ||
     (update !== undefined &&
       compareExactServiceVersions(update.targetVersion, update.fromVersion) <= 0) ||
-    (update?.status === "pending" && update.fromVersion !== value.activeVersion) ||
+    (update?.status === "pending" &&
+      (probation?.targetVersion ?? update.fromVersion) !== value.activeVersion) ||
     (update?.status === "committed" && update.targetVersion !== value.activeVersion) ||
     ((update?.status === "rolled-back" || update?.status === "failed") &&
       update.fromVersion !== value.activeVersion)
@@ -264,8 +480,43 @@ export function decodeServiceState(value: unknown): ServiceState | undefined {
   return {
     protocol: SERVICE_LAUNCHER_PROTOCOL,
     activeVersion: value.activeVersion,
+    ...(value.reconcileLaunchers === true ? { reconcileLaunchers: true as const } : {}),
+    ...(probation === undefined ? {} : { probation }),
+    ...(quarantine === undefined ? {} : { quarantine }),
+    ...(typeof launcherVersion === "string" ? { launcherVersion } : {}),
     ...(update === undefined ? {} : { update }),
   };
+}
+
+export function serviceStateHasLedger(value: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return (
+      isRecord(parsed) &&
+      parsed.protocol === SERVICE_STATE_LEDGER_PROTOCOL &&
+      parsed.launcherVersion !== undefined &&
+      parsed.quarantine !== undefined &&
+      decodeServiceState(parsed) !== undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function serializeServiceState(state: ServiceState): string {
+  const durableLedger =
+    state.probation !== undefined ||
+    state.quarantine !== undefined ||
+    state.launcherVersion !== undefined ||
+    (state.update?.status === "pending" && state.update.capability === PROBATION_CAPABILITY);
+  return `${JSON.stringify(
+    {
+      ...state,
+      protocol: durableLedger ? SERVICE_STATE_LEDGER_PROTOCOL : state.protocol,
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 export function parseServiceState(value: string): ServiceState | undefined {
@@ -300,6 +551,15 @@ export function serviceStateHasPendingUpdate(value: string): boolean {
     return isRecord(parsed) && isRecord(parsed.update) && parsed.update.status === "pending";
   } catch {
     return false;
+  }
+}
+
+export function serviceStateProtocol(value: string): number | undefined {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) && typeof parsed.protocol === "number" ? parsed.protocol : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -342,9 +602,30 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   if (parsed.childVersion !== selectedVersion) {
     return undefined;
   }
+  const capability = parsed.capability === PROBATION_CAPABILITY ? PROBATION_CAPABILITY : undefined;
+  const generation = parsed.generation;
+  const deadlineAt = parsed.deadlineAt;
+  if (
+    (generation !== undefined &&
+      (!isCount(generation) ||
+        generation === 0 ||
+        capability === undefined ||
+        update?.status !== "pending" ||
+        update.capability !== capability)) ||
+    (deadlineAt !== undefined && (!isCount(deadlineAt) || generation === undefined)) ||
+    (parsed.reconcileLaunchers !== undefined &&
+      (parsed.reconcileLaunchers !== true ||
+        capability === undefined ||
+        update?.status !== "committed"))
+  )
+    return undefined;
   return {
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
+    ...(capability === undefined ? {} : { capability }),
+    ...(generation === undefined ? {} : { generation }),
+    ...(deadlineAt === undefined ? {} : { deadlineAt }),
+    ...(parsed.reconcileLaunchers === true ? { reconcileLaunchers: true as const } : {}),
     ...(update === undefined ? {} : { update }),
   };
 }
@@ -358,11 +639,26 @@ export function decodeServiceLauncherChildMessage(
     typeof value.targetVersion === "string" &&
     typeof value.dbPath === "string"
   ) {
-    return { type: value.type, targetVersion: value.targetVersion, dbPath: value.dbPath };
+    return {
+      type: value.type,
+      targetVersion: value.targetVersion,
+      dbPath: value.dbPath,
+      ...(value.capability === PROBATION_CAPABILITY ? { capability: PROBATION_CAPABILITY } : {}),
+      ...(value.automatic === true ? { automatic: true as const } : {}),
+    };
   }
-  return value.type === "prepared" && typeof value.updateId === "string"
-    ? { type: value.type, updateId: value.updateId }
-    : undefined;
+  const { type, updateId, generation, probeId } = value;
+  if (typeof updateId !== "string") return undefined;
+  if (type === "launchers-reconciled") return { type, updateId };
+  if (type === "prepared" && (generation === undefined || isCount(generation))) {
+    return { type, updateId, ...(generation === undefined ? {} : { generation }) };
+  }
+  if (!isCount(generation)) return undefined;
+  if (type === "readiness-failed") return { type, updateId, generation };
+  if (type === "health-result" && isCount(probeId) && typeof value.healthy === "boolean") {
+    return { type, updateId, generation, probeId, healthy: value.healthy };
+  }
+  return undefined;
 }
 
 export function decodeServiceLauncherParentMessage(
@@ -376,7 +672,12 @@ export function decodeServiceLauncherParentMessage(
     return { type: value.type, updateId: value.updateId };
   }
   if (value.type === "stop") return { type: value.type };
-  return value.type === "committed" && typeof value.updateId === "string"
-    ? { type: value.type, updateId: value.updateId }
-    : undefined;
+  const { type, updateId, generation, probeId, deadlineAt } = value;
+  if (typeof updateId !== "string") return undefined;
+  if (type === "committed") return { type, updateId };
+  if (!isCount(generation)) return undefined;
+  if (type === "stabilized") return { type, updateId, generation };
+  if (type === "selected" && isCount(deadlineAt)) return { type, updateId, generation, deadlineAt };
+  if (type === "health-probe" && isCount(probeId)) return { type, updateId, generation, probeId };
+  return undefined;
 }

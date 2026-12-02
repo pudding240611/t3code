@@ -14,6 +14,8 @@ import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
 import type {
   PendingServiceUpdate,
+  ProbationFailureReason,
+  ServiceProbation,
   ServiceLauncherChildMessage,
   ServiceLauncherContext,
   ServiceLauncherParentMessage,
@@ -29,6 +31,10 @@ import {
   disabledServiceTask,
   encodeServiceTask,
   parseServiceState,
+  serializeServiceState,
+  PROBATION_CAPABILITY,
+  SERVICE_LEDGER_MARKER,
+  serviceStateHasLedger,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf,
   serviceUnitLogPathOf,
@@ -66,12 +72,44 @@ const STATE_DIR_OWNED_EXIT_CODE = 78;
 const STATE_DIR_OWNER_POLL_MS = 30_000;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
-type ChildRole = "active" | "trial";
+type ChildRole = "active" | "trial" | "probation";
+
+const DEFAULT_PROBATION_TIMING = {
+  windowMs: 10 * 60_000,
+  probeIntervalMs: 15_000,
+  probeTimeoutMs: 5_000,
+  continuousHealthyMs: 60_000,
+  retryDelayMs: [5_000, 15_000] as readonly [number, number],
+};
+
+interface ProbationClock {
+  readonly now: () => number;
+  readonly setTimeout: (callback: () => void, ms: number) => NodeJS.Timeout;
+  readonly clearTimeout: (timer: NodeJS.Timeout) => void;
+}
+
+interface ProbationHealth {
+  nextProbeId: number;
+  outstanding: number | undefined;
+  consecutiveFailures: number;
+  healthySince: number | undefined;
+  lastHealthyAt: number | undefined;
+}
+
+const createProbationHealth = (): ProbationHealth => ({
+  nextProbeId: 1,
+  outstanding: undefined,
+  consecutiveFailures: 0,
+  healthySince: undefined,
+  lastHealthyAt: undefined,
+});
 
 interface ManagedChild {
   readonly version: string;
   role: ChildRole;
   readonly process: NodeChildProcess.ChildProcess;
+  readonly generation?: number;
+  readonly health: ProbationHealth;
 }
 
 const runtimePaths = (baseDir: string, version: string) => {
@@ -315,6 +353,7 @@ async function serviceLogPath(
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const BACKUP_MANIFEST = "manifest.json";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
@@ -590,6 +629,47 @@ async function startOnlineDatabaseBackup(
 }
 
 // Preserve completed backups; restarted trials may already have changed the live database.
+async function fingerprintDatabaseFile(file: string, signal?: AbortSignal) {
+  const hash = NodeCrypto.createHash("sha256");
+  for await (const chunk of NodeFS.createReadStream(file, signal === undefined ? {} : { signal })) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
+async function verifyDatabaseBackup(baseDir: string, pending: PendingServiceUpdate): Promise<void> {
+  const backupDir = databaseBackupDir(baseDir, pending.id);
+  const manifest: unknown = JSON.parse(
+    await NodeFSP.readFile(NodePath.join(backupDir, BACKUP_MANIFEST), "utf8"),
+  );
+  const mainTarget = await restoreTarget(pending.dbPath);
+  if (
+    typeof manifest !== "object" ||
+    manifest === null ||
+    !("updateId" in manifest) ||
+    manifest.updateId !== pending.id ||
+    !("dbPath" in manifest) ||
+    manifest.dbPath !== mainTarget ||
+    !("files" in manifest) ||
+    !Array.isArray(manifest.files) ||
+    manifest.files.length !== DB_FILE_SUFFIXES.length
+  )
+    throw new Error("The update backup manifest does not match the selected database.");
+
+  for (const [index, suffix] of DB_FILE_SUFFIXES.entries()) {
+    const file = databaseBackupFile(backupDir, suffix);
+    const digest: unknown = manifest.files[index];
+    if (digest === null && !(await pathExists(file))) continue;
+    if (
+      typeof digest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(digest) ||
+      !(await NodeFSP.lstat(file)).isFile() ||
+      (await fingerprintDatabaseFile(file)) !== digest
+    )
+      throw new Error("A file in the update backup is invalid.");
+  }
+}
+
 async function backupDatabaseOnce(
   baseDir: string,
   pending: PendingServiceUpdate,
@@ -602,14 +682,28 @@ async function backupDatabaseOnce(
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
+    const strict = pending.capability === PROBATION_CAPABILITY;
+    const dbPath = strict ? await restoreTarget(pending.dbPath) : pending.dbPath;
+    const files: Array<string | null> = [];
     for (const suffix of DB_FILE_SUFFIXES) {
       signal.throwIfAborted();
-      const source = `${pending.dbPath}${suffix}`;
-      if (suffix !== "" && !(await pathExists(source))) continue;
+      const source = `${dbPath}${suffix}`;
+      if ((strict || suffix !== "") && !(await pathExists(source))) {
+        files.push(null);
+        continue;
+      }
       const destination = databaseBackupFile(stagingDir, suffix);
       await copyDatabaseFile(source, destination, signal);
       await syncFile(destination);
+      if (strict) files.push(await fingerprintDatabaseFile(destination, signal));
     }
+    if (strict) {
+      await replaceFileDurably(
+        NodePath.join(stagingDir, BACKUP_MANIFEST),
+        JSON.stringify({ updateId: pending.id, dbPath, files }),
+      );
+    }
+    await syncDirectory(stagingDir);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
   } catch (cause) {
@@ -664,14 +758,37 @@ async function restoreTarget(path: string): Promise<string> {
 async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
+  space: Partial<BackupSpaceProbe> = {},
 ): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  const strict = pending.capability === PROBATION_CAPABILITY;
+  if (strict) await verifyDatabaseBackup(baseDir, pending);
+  else if (!(await pathExists(backupDir))) return;
 
-  await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
+  if (strict) {
+    const readFreeBytes = space.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
+    const freeBytes = await readFreeBytes(NodePath.dirname(mainTarget));
+    const sizes = await Promise.all(
+      DB_FILE_SUFFIXES.map(async (suffix) => {
+        const file = databaseBackupFile(backupDir, suffix);
+        return (
+          (
+            await NodeFSP.stat(file).catch((cause: NodeJS.ErrnoException) => {
+              if (cause.code !== "ENOENT") throw cause;
+              return undefined;
+            })
+          )?.size ?? 0
+        );
+      }),
+    );
+    if (freeBytes < Math.max(...sizes)) {
+      throw new Error("Insufficient disk space to restore the SQLite backup.");
+    }
+  }
+  await markDatabaseRestorePending(backupDir);
   for (const suffix of DB_FILE_SUFFIXES) {
     const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
     if (livePath !== `${pending.dbPath}${suffix}`) {
@@ -681,8 +798,20 @@ async function restoreDatabaseBackup(
     if (await pathExists(source)) {
       // Restore into the symlink target; cloning would replace the link.
       const target = await restoreTarget(livePath);
-      await copyDatabaseFile(source, target);
-      await syncFile(target);
+      if (strict) {
+        const temporary = `${target}.restore-${pending.id}`;
+        try {
+          await NodeFSP.rm(temporary, { force: true });
+          await copyDatabaseFile(source, temporary);
+          await syncFile(temporary);
+          await NodeFSP.rename(temporary, target);
+        } finally {
+          await NodeFSP.rm(temporary, { force: true }).catch(() => undefined);
+        }
+      } else {
+        await copyDatabaseFile(source, target);
+        await syncFile(target);
+      }
       directories.add(NodePath.dirname(target));
     } else {
       await NodeFSP.rm(livePath, { force: true });
@@ -702,6 +831,13 @@ export async function readServiceState(filePath: string): Promise<ServiceState> 
   const contents = await NodeFSP.readFile(filePath, "utf8");
   const state = parseServiceState(contents) ?? adoptLegacyServiceState(contents);
   if (state === undefined) throw new Error("Service state is invalid or unsupported.");
+  if (
+    !serviceStateHasLedger(contents) &&
+    (await pathExists(NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER)))
+  )
+    throw new Error(
+      "The service recovery ledger was replaced. Repair it before starting the server.",
+    );
   return state;
 }
 
@@ -715,7 +851,40 @@ function adoptLegacyServiceState(contents: string): ServiceState | undefined {
 
 export async function writeServiceState(filePath: string, state: ServiceState): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
-  await replaceFileDurably(filePath, `${JSON.stringify(state, null, 2)}\n`);
+  const serialized = serializeServiceState(state);
+  if (serviceStateHasLedger(serialized)) {
+    const marker = NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER);
+    await replaceFileDurably(marker, serialized);
+  }
+  await replaceFileDurably(filePath, serialized);
+}
+
+export async function readServiceUpdateLedger(filePath: string): Promise<ServiceState | undefined> {
+  try {
+    return await readServiceState(filePath);
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+      (await pathExists(NodePath.join(NodePath.dirname(filePath), SERVICE_LEDGER_MARKER)))
+    )
+      throw error;
+    return undefined;
+  }
+}
+
+export async function clearServiceQuarantine(filePath: string, version: string): Promise<boolean> {
+  const release = await acquireServiceSelectionLock(filePath);
+  try {
+    const state = await readServiceUpdateLedger(filePath);
+    if (state?.update?.status === "pending") throw new Error("A server update is still pending.");
+    if (state?.quarantine?.[version] === undefined) return false;
+    const quarantine = { ...state.quarantine };
+    delete quarantine[version];
+    await writeServiceState(filePath, { ...state, quarantine });
+    return true;
+  } finally {
+    release();
+  }
 }
 
 async function replaceFileDurably(filePath: string, contents: string | Uint8Array): Promise<void> {
@@ -795,6 +964,11 @@ async function recoverServiceState(
   try {
     const written = await readStateContents(statePath);
     if (written !== undefined) return written;
+    if (await pathExists(NodePath.join(NodePath.dirname(statePath), SERVICE_LEDGER_MARKER))) {
+      throw new Error(
+        "The service recovery ledger is missing. Restore it before starting the server.",
+      );
+    }
     const activeVersion = await installedRuntimeVersion(baseDir, serviceUnit);
     if (activeVersion === undefined) {
       throw new Error("Service state is missing and no installed runtime was found.");
@@ -842,7 +1016,18 @@ function sendMessage(
       reject(new Error("service child IPC is disconnected."));
       return;
     }
-    child.send(message, (error) => (error === null ? resolve() : reject(error)));
+    const timeout = setTimeout(() => reject(new Error("Service child IPC send timed out.")), 5_000);
+    timeout.unref();
+    try {
+      child.send(message, (error) => {
+        clearTimeout(timeout);
+        if (error === null) resolve();
+        else reject(error);
+      });
+    } catch (cause) {
+      clearTimeout(timeout);
+      reject(cause);
+    }
   });
 }
 
@@ -967,6 +1152,8 @@ const stopMarkerPath = (baseDir: string) =>
 const restartPendingPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
 
+const databaseOwnershipConflict = new Error("Another server owns the database.");
+
 export class Launcher {
   readonly #baseDir: string;
   readonly #statePath: string;
@@ -988,6 +1175,11 @@ export class Launcher {
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
+  readonly #probationTiming: typeof DEFAULT_PROBATION_TIMING;
+  readonly #clock: ProbationClock;
+  readonly #spawn: typeof NodeChildProcess.spawn;
+  readonly #launcherVersion: string | undefined;
+  readonly #handoffDelayMs: number;
 
   constructor(
     baseDir: string,
@@ -1003,9 +1195,19 @@ export class Launcher {
       readonly lockPath?: string;
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
       readonly stopChildOverIpc?: boolean;
+      readonly probationTiming?: Partial<typeof DEFAULT_PROBATION_TIMING>;
+      readonly clock?: ProbationClock;
+      readonly spawn?: typeof NodeChildProcess.spawn;
+      readonly launcherVersion?: string;
+      readonly handoffDelayMs?: number;
     } = {},
   ) {
     this.#baseDir = baseDir;
+    this.#probationTiming = { ...DEFAULT_PROBATION_TIMING, ...options.probationTiming };
+    this.#clock = options.clock ?? { now: Date.now, setTimeout, clearTimeout };
+    this.#spawn = options.spawn ?? NodeChildProcess.spawn;
+    this.#launcherVersion = options.launcherVersion;
+    this.#handoffDelayMs = options.handoffDelayMs ?? HANDOFF_DELAY_MS;
     this.#stateDirOwnerPollMs = options.stateDirOwnerPollMs ?? STATE_DIR_OWNER_POLL_MS;
     this.#backupSpaceProbe = options.backupSpaceProbe;
     this.#serviceUnit = options.serviceUnit;
@@ -1122,6 +1324,18 @@ export class Launcher {
       const child = this.#child?.process;
       this.#child = null;
       if (child !== undefined) await this.#terminate(child, signal);
+      const probation = this.#state.probation;
+      if (
+        probation !== undefined &&
+        probation.rollbackIntent !== true &&
+        probation.ownershipHold !== true &&
+        probation.stoppedAt === undefined
+      ) {
+        await this.#selectState({
+          ...this.#state,
+          probation: { ...probation, generationOpen: false, stoppedAt: this.#clock.now() },
+        });
+      }
       this.#done = true;
       this.#completion.resolve();
     });
@@ -1129,7 +1343,7 @@ export class Launcher {
   }
 
   #clearTimer(): void {
-    clearTimeout(this.#timer);
+    if (this.#timer !== undefined) this.#clock.clearTimeout(this.#timer);
     this.#timer = undefined;
   }
 
@@ -1182,7 +1396,36 @@ export class Launcher {
     return true;
   }
 
-  async #selectState(next: ServiceState): Promise<void> {
+  async #selectState(next: ServiceState, requestedVersion?: string): Promise<void> {
+    await this.#withSelection(async (selected) => {
+      if (
+        requestedVersion !== undefined &&
+        !(await runtimeExists(this.#baseDir, requestedVersion))
+      ) {
+        throw new Error("The requested target runtime is missing or incomplete.");
+      }
+      if (requestedVersion !== undefined && selected.quarantine?.[requestedVersion] !== undefined) {
+        throw new Error(
+          `t3@${requestedVersion} is quarantined. Use t3 update --clear-quarantine to retry it.`,
+        );
+      }
+      await this.#writeSelection(
+        next.quarantine === this.#state.quarantine
+          ? {
+              ...next,
+              ...(selected.quarantine === undefined ? {} : { quarantine: selected.quarantine }),
+            }
+          : next,
+      );
+    });
+  }
+
+  async #writeSelection(next: ServiceState): Promise<void> {
+    await writeServiceState(this.#statePath, next);
+    this.#state = next;
+  }
+
+  async #withSelection(operation: (selected: ServiceState) => Promise<void>): Promise<void> {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
       const selected = await readServiceState(this.#statePath);
@@ -1191,12 +1434,12 @@ export class Launcher {
       if (
         selected.activeVersion !== this.#state.activeVersion ||
         selected.update?.id !== this.#state.update?.id ||
-        selected.update?.status !== this.#state.update?.status
+        JSON.stringify(selected.update) !== JSON.stringify(this.#state.update) ||
+        JSON.stringify(selected.probation) !== JSON.stringify(this.#state.probation)
       ) {
         throw new Error("Service selection changed. Restart the service before updating.");
       }
-      await writeServiceState(this.#statePath, next);
-      this.#state = next;
+      await operation(selected);
     } finally {
       release();
     }
@@ -1234,6 +1477,46 @@ export class Launcher {
       );
     }
     const update = this.#state.update;
+    const probation = this.#state.probation;
+    if (probation !== undefined && update?.status === "pending") {
+      if (probation.ownershipHold === true) {
+        this.#holdProbation("Another server acquired database ownership during probation.");
+      } else if (await this.#databaseOwnedAfterLauncherRestart(probation.childPid)) {
+        if (this.#stopRequested) return;
+        await this.#selectState({
+          ...this.#state,
+          probation: { ...probation, generationOpen: false, ownershipHold: true },
+        });
+        this.#holdProbation("Another server still owns the database during probation recovery.");
+      } else if (
+        probation.rollbackIntent === true ||
+        (await databaseRestorePending(this.#baseDir, update))
+      ) {
+        if (probation.rollbackIntent !== true) {
+          this.#holdProbation("The SQLite restore marker has no matching rollback intent.");
+        } else {
+          await this.#restoreProbation(update, probation);
+        }
+      } else if (probation.generationOpen) {
+        await this.#failGeneration("launcher-interrupted");
+      } else {
+        const { stoppedAt, ...previous } = probation;
+        if (stoppedAt !== undefined) {
+          const now = this.#clock.now();
+          const { continuousHealthyMs, probeIntervalMs, probeTimeoutMs } = this.#probationTiming;
+          const remaining = Math.max(
+            probation.deadlineAt - stoppedAt,
+            continuousHealthyMs + probeIntervalMs + probeTimeoutMs,
+          );
+          await this.#selectState({
+            ...this.#state,
+            probation: { ...previous, deadlineAt: now + remaining },
+          });
+        }
+        await this.#restartProbation();
+      }
+      return;
+    }
     if (update?.status !== "pending") {
       if (update !== undefined) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
@@ -1245,8 +1528,19 @@ export class Launcher {
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
-      await this.#returnToPrevious(update, "failed", "rollback-interrupted");
+    if (update.ownershipHold === true) {
+      this.#holdProbation("Another server acquired database ownership during the update.");
+      return;
+    }
+    if (
+      update.rollbackReason !== undefined ||
+      (await databaseRestorePending(this.#baseDir, update))
+    ) {
+      await this.#returnToPrevious(
+        update,
+        "rolled-back",
+        update.rollbackReason ?? "rollback-interrupted",
+      );
       return;
     }
     if (!(await runtimeExists(this.#baseDir, update.targetVersion))) {
@@ -1256,32 +1550,78 @@ export class Launcher {
     await this.#startTrial(update);
   }
 
+  async #databaseOwnedAfterLauncherRestart(childPid: number | undefined): Promise<boolean> {
+    if (!(await stateDirOwned(this.#baseDir))) return false;
+    if (childPid === undefined) return true;
+    try {
+      process.kill(childPid, 0);
+    } catch {
+      return true;
+    }
+    // The previous launcher may have just closed IPC, leaving its child a short shutdown grace.
+    for (let elapsed = 0; elapsed < TERMINATE_GRACE_MS && !this.#stopRequested; elapsed += 250) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!(await stateDirOwned(this.#baseDir))) return false;
+    }
+    return true;
+  }
+
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
     try {
-      await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
-    } catch {
+      if (pending.capability === PROBATION_CAPABILITY) {
+        await this.#withSelection(() =>
+          this.#withDatabaseOwnership(async () => {
+            if (pending.trialStarted !== true) {
+              await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
+            }
+            await verifyDatabaseBackup(this.#baseDir, pending);
+            if (pending.trialStarted !== true) {
+              await this.#writeSelection({
+                ...this.#state,
+                update: { ...pending, trialStarted: true },
+              });
+            }
+          }),
+        );
+      } else {
+        await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
+      }
+    } catch (cause) {
       // A stop aborts the copy and leaves the update pending for the next start.
       if (this.#stopRequested) return;
-      await this.#returnToPrevious(pending, "failed", "db-backup-failed");
+      if (
+        pending.capability === PROBATION_CAPABILITY &&
+        (pending.trialStarted === true || cause === databaseOwnershipConflict)
+      ) {
+        if (cause === databaseOwnershipConflict) {
+          await this.#selectState({ ...this.#state, update: { ...pending, ownershipHold: true } });
+        }
+        this.#holdProbation(cause instanceof Error ? cause.message : String(cause));
+      } else {
+        await this.#returnToPrevious(pending, "failed", "db-backup-failed");
+      }
       return;
     }
     if (this.#stopRequested) return;
+    const current = this.#state.update;
+    if (current?.status !== "pending") return;
     try {
-      await this.#startChild(pending.targetVersion, "trial", pending);
+      await this.#startChild(current.targetVersion, "trial", current);
     } catch {
-      await this.#returnToPrevious(pending, "failed", "candidate-start-failed");
+      await this.#returnToPrevious(current, "failed", "candidate-start-failed");
     }
   }
 
   async #startChild(version: string, role: ChildRole, update?: ServiceUpdateRecord): Promise<void> {
-    if (this.#stopping) return;
+    if (this.#stopping || (this.#stopRequested && role === "probation")) return;
     if (
-      await this.#deferForDiskSpace(() =>
+      role !== "probation" &&
+      (await this.#deferForDiskSpace(() =>
         role === "trial" && update?.status === "pending"
           ? this.#startTrial(update)
           : this.#startChild(version, role, update),
-      )
+      ))
     )
       return;
     if (!(await runtimeExists(this.#baseDir, version))) {
@@ -1289,15 +1629,29 @@ export class Launcher {
     }
     if (this.#stopping) return;
     const paths = runtimePaths(this.#baseDir, version);
+    const probation = role === "probation" ? this.#state.probation : undefined;
+    const generation =
+      probation?.generation ??
+      (role === "trial" &&
+      update?.status === "pending" &&
+      update.capability === PROBATION_CAPABILITY
+        ? 1
+        : undefined);
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      capability: PROBATION_CAPABILITY,
       childVersion: version,
       ...(update === undefined ? {} : { update }),
+      ...(generation === undefined ? {} : { generation }),
+      ...(probation === undefined ? {} : { deadlineAt: probation.deadlineAt }),
+      ...(update?.status === "committed" && this.#state.reconcileLaunchers === true
+        ? { reconcileLaunchers: true as const }
+        : {}),
     };
     const spawnArguments = runtimeSpawnArguments(paths);
     const appendStdout = this.#output === undefined && isRegularFile(1);
     const appendStderr = this.#output === undefined && isRegularFile(2);
-    const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
+    const child = this.#spawn(spawnArguments.command, spawnArguments.args, {
       env: { ...this.#environment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
       stdio:
         this.#output === undefined
@@ -1311,7 +1665,9 @@ export class Launcher {
       child.once("error", onError);
       child.once("spawn", () => {
         child.removeListener("error", onError);
-        child.on("error", (error) => this.#enqueue(() => Promise.reject(error)));
+        child.on("error", (error) =>
+          this.#log(`[service-launcher] Child process error: ${error.message}\n`),
+        );
         resolve();
       });
     });
@@ -1324,6 +1680,8 @@ export class Launcher {
       version,
       role,
       process: child,
+      ...(generation === undefined ? {} : { generation }),
+      health: createProbationHealth(),
     };
     this.#child = managed;
     child.on("message", (value) => {
@@ -1334,21 +1692,63 @@ export class Launcher {
       this.#enqueue(() => this.#handleExit(managed, code, signal)),
     );
 
-    if (role === "trial") {
-      this.#timer = setTimeout(
+    if (probation !== undefined && child.pid !== undefined) {
+      try {
+        await this.#selectState({
+          ...this.#state,
+          probation: { ...probation, childPid: child.pid },
+        });
+      } catch (cause) {
+        this.#child = null;
+        await this.#terminate(child);
+        throw cause;
+      }
+    }
+    if (role === "trial" || role === "probation") {
+      this.#timer = this.#clock.setTimeout(
         () => this.#enqueue(() => this.#handlePreparedTimeout(managed)),
-        PREPARED_TIMEOUT_MS,
+        probation === undefined
+          ? PREPARED_TIMEOUT_MS
+          : Math.max(0, probation.deadlineAt - this.#clock.now()),
       );
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this.#enqueue(() => this.#handleExit(managed, child.exitCode, child.signalCode));
     }
   }
 
   async #handleMessage(child: ManagedChild, message: ServiceLauncherChildMessage): Promise<void> {
-    if (this.#child !== child || this.#stopping) return;
+    if (this.#child !== child || this.#stopRequested || this.#stopping) return;
     if (message.type === "request-update") {
       await this.#handleUpdateRequest(child, message);
       return;
     }
-    await this.#handlePrepared(child, message.updateId);
+    const pending = this.#state.update;
+    if (message.type === "launchers-reconciled") {
+      if (
+        child.role === "active" &&
+        pending?.status === "committed" &&
+        pending.id === message.updateId &&
+        this.#state.reconcileLaunchers === true
+      ) {
+        const { reconcileLaunchers: _, ...state } = this.#state;
+        await this.#selectState(state);
+      }
+      return;
+    }
+    if (message.type === "prepared") {
+      await this.#handlePrepared(child, message);
+    } else if (
+      pending?.status === "pending" &&
+      message.updateId === pending.id &&
+      message.generation === child.generation
+    ) {
+      if (message.type === "health-result")
+        await this.#handleHealth(child, message.probeId, message.healthy);
+      else if (child.role === "probation") await this.#failGeneration("readiness", child, true);
+      else if (child.role === "trial")
+        await this.#returnToPrevious(pending, "rolled-back", "readiness", child);
+    }
   }
 
   async #handleUpdateRequest(
@@ -1400,22 +1800,47 @@ export class Launcher {
       return;
     }
 
+    if (message.automatic === true && message.capability !== PROBATION_CAPABILITY) {
+      await reject("Automatic updates require probation support.");
+      return;
+    }
     const pending: PendingServiceUpdate = {
       id: NodeCrypto.randomUUID(),
       fromVersion: child.version,
       targetVersion: message.targetVersion,
       dbPath: message.dbPath,
       status: "pending",
+      ...(message.capability === undefined ? {} : { capability: message.capability }),
+      ...(message.automatic === undefined ? {} : { automatic: message.automatic }),
     };
-    const next: ServiceState = { ...this.#state, update: pending };
+    const { reconcileLaunchers: _, ...previous } = this.#state;
+    const next: ServiceState = {
+      ...previous,
+      update: pending,
+      ...(pending.capability === undefined
+        ? {}
+        : {
+            launcherVersion: this.#state.launcherVersion ?? this.#launcherVersion ?? child.version,
+            quarantine: this.#state.quarantine ?? {},
+          }),
+    };
     try {
-      await this.#selectState(next);
+      await this.#selectState(next, message.targetVersion);
     } catch (error) {
       await reject(error instanceof Error ? error.message : String(error));
       return;
     }
-    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
-    this.#timer = setTimeout(() => this.#enqueue(() => this.#beginTrial(child)), HANDOFF_DELAY_MS);
+    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id }).catch(
+      (cause: unknown) => {
+        this.#log(
+          `[service-launcher] Could not acknowledge the durable update request: ${String(cause)}\n`,
+        );
+      },
+    );
+    this.#timer = this.#clock.setTimeout(
+      () => this.#enqueue(() => this.#beginTrial(child)),
+      this.#handoffDelayMs,
+    );
   }
 
   async #beginTrial(child: ManagedChild): Promise<void> {
@@ -1425,19 +1850,40 @@ export class Launcher {
     }
     this.#timer = undefined;
     // Anything thrown outside its own fallback still leaves the offline backup to run.
-    const finishOnlineBackup = await startOnlineDatabaseBackup(
-      this.#baseDir,
-      pending,
-      this.#backupSpaceProbe,
-    ).catch(() => undefined);
+    const finishOnlineBackup =
+      pending.capability === PROBATION_CAPABILITY
+        ? undefined
+        : await startOnlineDatabaseBackup(this.#baseDir, pending, this.#backupSpaceProbe).catch(
+            () => undefined,
+          );
     this.#child = null;
     await this.#terminate(child.process);
     await finishOnlineBackup?.();
     await this.#startTrial(pending);
   }
 
-  async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {
+  async #handlePrepared(
+    child: ManagedChild,
+    { updateId, generation }: Extract<ServiceLauncherChildMessage, { type: "prepared" }>,
+  ): Promise<void> {
     const pending = this.#state.update;
+    if (
+      pending?.status === "pending" &&
+      pending.id === updateId &&
+      child.generation !== undefined &&
+      generation === child.generation
+    ) {
+      if (child.role === "trial") await this.#selectProbation(child, pending);
+      else if (child.role === "probation" && child.health.nextProbeId === 1) {
+        await this.#beginProbing(child);
+      }
+      return;
+    }
+    if (child.role === "probation" || generation !== undefined) return;
+    if (pending?.status === "pending" && pending.capability === PROBATION_CAPABILITY) {
+      await this.#returnToPrevious(pending, "rolled-back", "probation-unsupported", child);
+      return;
+    }
     if (
       child.role !== "trial" ||
       pending?.status !== "pending" ||
@@ -1469,6 +1915,318 @@ export class Launcher {
     }
   }
 
+  async #selectProbation(child: ManagedChild, pending: PendingServiceUpdate): Promise<void> {
+    if (child.generation === undefined) return;
+    const selectedAt = this.#clock.now();
+    const probation: ServiceProbation = {
+      updateId: pending.id,
+      fromVersion: pending.fromVersion,
+      targetVersion: pending.targetVersion,
+      dbPath: pending.dbPath,
+      selectedAt,
+      deadlineAt: selectedAt + this.#probationTiming.windowMs,
+      failureCount: 0,
+      generation: child.generation,
+      generationOpen: true,
+      ...(child.process.pid === undefined ? {} : { childPid: child.process.pid }),
+    };
+    await this.#selectState({ ...this.#state, activeVersion: pending.targetVersion, probation });
+    child.role = "probation";
+    await this.#beginProbing(child);
+  }
+
+  async #beginProbing(child: ManagedChild): Promise<void> {
+    const probation = this.#state.probation;
+    if (probation === undefined || child.generation !== probation.generation) return;
+    void sendMessage(child.process, {
+      type: "selected",
+      updateId: probation.updateId,
+      generation: probation.generation,
+      deadlineAt: probation.deadlineAt,
+    }).catch(() => undefined);
+    await this.#sendProbe(child);
+  }
+
+  async #sendProbe(child: ManagedChild): Promise<void> {
+    const probation = this.#state.probation;
+    if (
+      this.#child !== child ||
+      this.#stopRequested ||
+      probation === undefined ||
+      child.generation !== probation.generation ||
+      child.role !== "probation"
+    )
+      return;
+    const { health } = child;
+    const now = this.#clock.now();
+    if (now >= probation.deadlineAt) {
+      const { continuousHealthyMs, probeIntervalMs, probeTimeoutMs } = this.#probationTiming;
+      if (
+        child.process.exitCode === null &&
+        child.process.signalCode === null &&
+        health.healthySince !== undefined &&
+        health.lastHealthyAt !== undefined &&
+        now - health.healthySince >= continuousHealthyMs &&
+        now - health.lastHealthyAt <= probeIntervalMs + probeTimeoutMs
+      ) {
+        await this.#stabilize(child, probation);
+      } else {
+        await this.#failGeneration("deadline", child, true);
+      }
+      return;
+    }
+    this.#clearTimer();
+    const remaining = probation.deadlineAt - now;
+    if (remaining < this.#probationTiming.probeTimeoutMs) {
+      this.#timer = this.#clock.setTimeout(
+        () => this.#enqueue(() => this.#sendProbe(child)),
+        remaining,
+      );
+      return;
+    }
+    const probeId = health.nextProbeId++;
+    health.outstanding = probeId;
+    this.#timer = this.#clock.setTimeout(
+      () => this.#enqueue(() => this.#handleHealth(child, probeId, false)),
+      this.#probationTiming.probeTimeoutMs,
+    );
+    // IPC backpressure cannot delay the watchdog deadline.
+    void sendMessage(child.process, {
+      type: "health-probe",
+      updateId: probation.updateId,
+      generation: probation.generation,
+      probeId,
+    }).catch(() => this.#enqueue(() => this.#handleHealth(child, probeId, false)));
+  }
+
+  async #handleHealth(child: ManagedChild, probeId: number, healthy: boolean): Promise<void> {
+    const probation = this.#state.probation;
+    const { health } = child;
+    if (
+      this.#child !== child ||
+      child.role !== "probation" ||
+      this.#stopRequested ||
+      probation === undefined ||
+      health.outstanding !== probeId
+    )
+      return;
+    health.outstanding = undefined;
+    this.#clearTimer();
+    const now = this.#clock.now();
+    if (healthy) {
+      health.healthySince ??= now;
+      health.lastHealthyAt = now;
+      health.consecutiveFailures = 0;
+    } else {
+      health.healthySince = undefined;
+      health.consecutiveFailures += 1;
+      if (health.consecutiveFailures >= 2) {
+        await this.#failGeneration("probe-failed", child);
+        return;
+      }
+    }
+    this.#timer = this.#clock.setTimeout(
+      () => this.#enqueue(() => this.#sendProbe(child)),
+      Math.max(0, Math.min(this.#probationTiming.probeIntervalMs, probation.deadlineAt - now)),
+    );
+  }
+
+  async #stabilize(child: ManagedChild, probation: ServiceProbation): Promise<void> {
+    const pending = this.#state.update;
+    if (pending?.status !== "pending") return;
+    this.#clearTimer();
+    const { probation: _, ...state } = this.#state;
+    const committed = terminalUpdate({ pending, status: "committed" });
+    let selected = false;
+    await this.#withSelection(async (current) => {
+      if (
+        this.#stopRequested ||
+        child.process.exitCode !== null ||
+        child.process.signalCode !== null
+      )
+        return;
+      await this.#writeSelection({
+        ...state,
+        update: committed,
+        reconcileLaunchers: true,
+        ...(current.quarantine === undefined ? {} : { quarantine: current.quarantine }),
+      });
+      selected = true;
+    });
+    if (!selected) return;
+    child.role = "active";
+    try {
+      await sendMessage(child.process, {
+        type: "stabilized",
+        updateId: probation.updateId,
+        generation: probation.generation,
+      });
+    } catch (cause) {
+      this.#log(`[service-launcher] Could not release the stabilized child: ${String(cause)}\n`);
+      this.#child = null;
+      await this.#terminate(child.process);
+      if (!this.#stopRequested) await this.#startChild(pending.targetVersion, "active", committed);
+    } finally {
+      await this.#repointServiceUnit(pending.targetVersion);
+      await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    }
+  }
+
+  #quarantine(state: ServiceState, pending: PendingServiceUpdate, reason: ProbationFailureReason) {
+    const previous = state.quarantine?.[pending.targetVersion];
+    const now = Math.max(this.#clock.now(), previous?.lastFailedAt ?? 0);
+    return {
+      ...state.quarantine,
+      [pending.targetVersion]: {
+        firstFailedAt: previous?.firstFailedAt ?? now,
+        lastFailedAt: now,
+        updateId: pending.id,
+        reason,
+      },
+    };
+  }
+
+  async #failGeneration(
+    reason: ProbationFailureReason,
+    child?: ManagedChild,
+    immediately = false,
+  ): Promise<void> {
+    const pending = this.#state.update;
+    const probation = this.#state.probation;
+    if (
+      this.#stopRequested ||
+      pending?.status !== "pending" ||
+      probation === undefined ||
+      probation.rollbackIntent === true ||
+      (child !== undefined && this.#child !== child)
+    )
+      return;
+    this.#clearTimer();
+    const failureCount =
+      probation.failureCount + (probation.generationOpen && reason !== "deadline" ? 1 : 0);
+    const rollbackReason =
+      immediately || failureCount >= 3
+        ? reason
+        : this.#clock.now() >= probation.deadlineAt
+          ? "deadline"
+          : undefined;
+    const next: ServiceProbation = { ...probation, failureCount, generationOpen: false };
+    if (rollbackReason !== undefined) {
+      const rollback = { ...next, rollbackIntent: true as const, rollbackReason };
+      await this.#withSelection((selected) =>
+        this.#writeSelection({
+          ...this.#state,
+          probation: rollback,
+          quarantine: this.#quarantine(selected, pending, rollbackReason),
+        }),
+      );
+      await this.#restoreProbation(pending, rollback);
+      return;
+    }
+    await this.#selectState({ ...this.#state, probation: next });
+    if (child !== undefined) {
+      this.#child = null;
+      await this.#terminate(child.process);
+    }
+    const backoff = this.#probationTiming.retryDelayMs[failureCount === 1 ? 0 : 1];
+    this.#timer = this.#clock.setTimeout(
+      () => this.#enqueue(() => this.#restartProbation()),
+      Math.max(0, Math.min(backoff, probation.deadlineAt - this.#clock.now())),
+    );
+  }
+
+  async #restartProbation(): Promise<void> {
+    this.#clearTimer();
+    const pending = this.#state.update;
+    const probation = this.#state.probation;
+    if (this.#stopRequested || pending?.status !== "pending" || probation === undefined) return;
+    if (this.#clock.now() >= probation.deadlineAt) {
+      await this.#failGeneration("deadline", undefined, true);
+      return;
+    }
+    if (await stateDirOwned(this.#baseDir)) {
+      await this.#selectState({ ...this.#state, probation: { ...probation, ownershipHold: true } });
+      this.#holdProbation("Another server acquired database ownership during probation.");
+      return;
+    }
+    const { childPid: _, ...previous } = probation;
+    await this.#selectState({
+      ...this.#state,
+      probation: { ...previous, generation: probation.generation + 1, generationOpen: true },
+    });
+    try {
+      await this.#startChild(pending.targetVersion, "probation", pending);
+    } catch {
+      await this.#failGeneration("candidate-start-failed");
+    }
+  }
+
+  #holdProbation(reason: string): void {
+    this.#clearTimer();
+    this.#log(
+      `[service-launcher] Probation held: ${reason} The previous runtime has not been started.\n`,
+    );
+    const stayAlive = () => {
+      this.#timer = this.#clock.setTimeout(stayAlive, 60_000);
+    };
+    stayAlive();
+  }
+
+  async #withDatabaseOwnership(operation: () => Promise<void>): Promise<void> {
+    if (await stateDirOwned(this.#baseDir)) throw databaseOwnershipConflict;
+    const stateDir = NodePath.join(this.#baseDir, "userdata");
+    await NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    const ownership = await tryAcquireSqliteLock(NodePath.join(stateDir, "server-owner.sqlite"));
+    if (ownership === undefined) throw databaseOwnershipConflict;
+    try {
+      await operation();
+    } finally {
+      ownership.close();
+    }
+  }
+
+  async #restoreProbation(
+    pending: PendingServiceUpdate,
+    probation: ServiceProbation,
+  ): Promise<void> {
+    this.#clearTimer();
+    const child = this.#child;
+    this.#child = null;
+    if (child !== null) await this.#terminate(child.process);
+    if (this.#stopRequested) return;
+    const { probation: _, ...state } = this.#state;
+    const outcome = terminalUpdate({
+      pending,
+      status: "rolled-back",
+      reason: probation.rollbackReason ?? "deadline",
+    });
+    try {
+      await this.#withSelection((selected) =>
+        this.#withDatabaseOwnership(async () => {
+          await restoreDatabaseBackup(this.#baseDir, pending, this.#backupSpaceProbe);
+          await this.#writeSelection({
+            ...state,
+            activeVersion: pending.fromVersion,
+            update: outcome,
+            ...(selected.quarantine === undefined ? {} : { quarantine: selected.quarantine }),
+          });
+        }),
+      );
+    } catch (cause) {
+      if (cause === databaseOwnershipConflict) {
+        await this.#selectState({
+          ...this.#state,
+          probation: { ...probation, ownershipHold: true },
+        });
+      }
+      this.#holdProbation(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
+    await this.#repointServiceUnit(pending.fromVersion);
+    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    if (!this.#stopRequested) await this.#startChild(pending.fromVersion, "active", outcome);
+  }
+
   // Selection is durable before this best-effort unit reconciliation.
   async #repointServiceUnit(version: string): Promise<void> {
     const unit = this.#serviceUnit;
@@ -1495,7 +2253,7 @@ export class Launcher {
         ) {
           return;
         }
-        const repointed = repointServiceUnit(contents, version);
+        const repointed = repointServiceUnit(contents, selected.launcherVersion ?? version);
         if (repointed !== contents) {
           await replaceFileDurably(
             unit.path,
@@ -1516,7 +2274,12 @@ export class Launcher {
 
   async #handlePreparedTimeout(child: ManagedChild): Promise<void> {
     const pending = this.#state.update;
-    if (this.#child !== child || child.role !== "trial" || pending?.status !== "pending") {
+    if (this.#child !== child || pending?.status !== "pending" || this.#stopRequested) return;
+    if (child.role === "probation") {
+      if (child.health.nextProbeId === 1) await this.#failGeneration("deadline", child, true);
+      return;
+    }
+    if (child.role !== "trial") {
       return;
     }
     this.#timer = undefined;
@@ -1528,9 +2291,31 @@ export class Launcher {
     code: number | null,
     signal: NodeJS.Signals | null,
   ): Promise<void> {
-    if (this.#child !== child || this.#stopping) return;
+    if (this.#child !== child || this.#stopRequested || this.#stopping) return;
     this.#child = null;
+    if (child.role === "probation") {
+      if (code === STATE_DIR_OWNED_EXIT_CODE) {
+        this.#clearTimer();
+        const probation = this.#state.probation;
+        if (probation !== undefined) {
+          await this.#selectState({
+            ...this.#state,
+            probation: { ...probation, generationOpen: false, ownershipHold: true },
+          });
+        }
+        this.#holdProbation("Another server acquired database ownership during probation.");
+      } else {
+        await this.#failGeneration("candidate-exited");
+      }
+      return;
+    }
     if (code === STATE_DIR_OWNED_EXIT_CODE) {
+      const pending = this.#state.update;
+      if (pending?.status === "pending" && pending.capability === PROBATION_CAPABILITY) {
+        await this.#selectState({ ...this.#state, update: { ...pending, ownershipHold: true } });
+        this.#holdProbation("Another server acquired database ownership during the update.");
+        return;
+      }
       await this.#idleWhileStateDirOwned();
       return;
     }
@@ -1623,20 +2408,67 @@ export class Launcher {
     reason: string,
     child?: ManagedChild,
   ): Promise<void> {
+    this.#clearTimer();
     if (child !== undefined) {
       this.#child = null;
       await this.#terminate(child.process);
     }
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    if (
+      pending.capability !== PROBATION_CAPABILITY &&
+      (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    )
       return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,
       activeVersion: pending.fromVersion,
       update: outcome,
     };
-    await this.#selectState(next);
+    const candidateReason: ProbationFailureReason | undefined = reason.startsWith(
+      "candidate-exited:",
+    )
+      ? "candidate-exited"
+      : reason === "candidate-start-failed" ||
+          reason === "prepared-timeout" ||
+          reason === "readiness"
+        ? reason
+        : undefined;
+    if (pending.capability === PROBATION_CAPABILITY) {
+      try {
+        await this.#withSelection((selected) =>
+          this.#withDatabaseOwnership(async () => {
+            const quarantine =
+              candidateReason === undefined
+                ? selected.quarantine
+                : this.#quarantine(selected, pending, candidateReason);
+            const ledger = quarantine === undefined ? {} : { quarantine };
+            if (pending.rollbackReason === undefined) {
+              await this.#writeSelection({
+                ...this.#state,
+                ...ledger,
+                update: { ...pending, rollbackReason: reason },
+              });
+            }
+            if (pending.trialStarted === true)
+              await restoreDatabaseBackup(this.#baseDir, pending, this.#backupSpaceProbe);
+            await this.#writeSelection({ ...next, ...ledger });
+          }),
+        );
+      } catch (cause) {
+        if (cause === databaseOwnershipConflict) {
+          const update = this.#state.update;
+          if (update?.status === "pending") {
+            await this.#selectState({ ...this.#state, update: { ...update, ownershipHold: true } });
+          }
+        }
+        this.#holdProbation(cause instanceof Error ? cause.message : String(cause));
+        return;
+      }
+    } else {
+      if (reason !== "db-backup-failed")
+        await restoreDatabaseBackup(this.#baseDir, pending, this.#backupSpaceProbe);
+      await this.#selectState(next);
+    }
     await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
@@ -1695,11 +2527,13 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
         SERVICE_LOG_CHECK_INTERVAL_MS,
       ).unref();
     }
+    const executableVersion = NodePath.basename(NodePath.dirname(process.execPath));
     const launcher = new Launcher(baseDir, state, {
       environment,
+      ...(isExactServiceVersion(executableVersion) ? { launcherVersion: executableVersion } : {}),
       ...(serviceUnit === undefined ? {} : { serviceUnit }),
       ...(output === undefined ? {} : { output }),
-      ...(windows ? { lockPath: serviceLauncherLockPath(baseDir) } : {}),
+      lockPath: serviceLauncherLockPath(baseDir),
     });
     // Ending a scheduled task kills its console host without a signal; the console read fails instead.
     const watchConsole = windows && process.stdin.isTTY === true;

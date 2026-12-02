@@ -25,6 +25,7 @@ import {
   serviceLauncherLockPath,
   serviceTaskName,
   waitForServiceLauncherExit,
+  writeServiceState,
 } from "../serviceLauncher.ts";
 import {
   ensurePinnedRuntimeInstalled,
@@ -36,6 +37,10 @@ import {
 } from "./pinnedRuntime.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_LEDGER_MARKER,
+  serviceStateHasLedger,
+  serviceStateProtocol,
+  isSupportedLauncherProtocol,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   SERVICE_UNIT_ENV,
@@ -50,7 +55,6 @@ import {
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
   systemdUnitDirectoryOf,
-  type ServiceState,
 } from "./serviceProtocol.ts";
 
 export {
@@ -789,6 +793,7 @@ export class BootService extends Context.Service<
     readonly install: (options?: {
       readonly allowDowngrade?: boolean;
       readonly start?: boolean;
+      readonly replaceLauncher?: boolean;
     }) => Effect.Effect<BootServicePlan, BootServiceError>;
     /**
      * Only when the unit serves this base dir: the unit name is per user, so
@@ -1060,10 +1065,20 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         );
       }),
     ).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-  const planForUnit = (unit: string): BootServicePlan => {
+  const planForUnit = (unit: string, launcherVersion?: string): BootServicePlan => {
     const effectiveInstallBinDir =
       installBinDir || serviceUnitEnvironmentValueOf(unit, "T3CODE_INSTALL_BIN_DIR");
-    return effectiveInstallBinDir ? { ...plan, installBinDir: effectiveInstallBinDir } : plan;
+    return {
+      ...plan,
+      program:
+        launcherVersion === undefined || launcherVersion === input.cliVersion
+          ? plan.program
+          : [
+              pinnedRuntimePaths(path, input.baseDir, launcherVersion, platform).entryPath,
+              ...plan.program.slice(1),
+            ],
+      ...(effectiveInstallBinDir ? { installBinDir: effectiveInstallBinDir } : {}),
+    };
   };
   const requireManager = Effect.suspend(() =>
     detectedManager === undefined
@@ -1281,6 +1296,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const install = Effect.fn("cloud.boot_service.install")(function* (options?: {
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
+    readonly replaceLauncher?: boolean;
   }) {
     let manager = yield* requireManager;
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
@@ -1300,6 +1316,41 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         });
       }
     });
+    const checkLedger = Effect.fn("BootService.checkInstallLedger")(function* (stateText?: string) {
+      const text =
+        stateText ??
+        (yield* fs.readFileString(statePath).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.undefined,
+          ),
+          Effect.mapError((cause) => new BootServiceInstallError({ cause })),
+        ));
+      const marker = yield* fs
+        .exists(path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER))
+        .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+      const protocol = text === undefined ? undefined : serviceStateProtocol(text);
+      if (
+        (marker ||
+          (protocol !== undefined && protocol !== 2 && !isSupportedLauncherProtocol(protocol))) &&
+        (text === undefined || !serviceStateHasLedger(text))
+      ) {
+        return yield* new BootServiceInstallError({
+          cause: "The service recovery ledger is missing, invalid or unsupported.",
+        });
+      }
+      const selected = text === undefined ? undefined : parseServiceState(text);
+      if (selected?.update?.status === "pending" && selected.update.capability !== undefined) {
+        return yield* new BootServiceUpdatePendingError();
+      }
+      if (selected?.quarantine?.[input.cliVersion] !== undefined) {
+        return yield* new BootServiceInstallError({
+          cause: `t3@${input.cliVersion} is quarantined. Use t3 update --clear-quarantine to retry it.`,
+        });
+      }
+      return selected;
+    });
+    yield* checkLedger();
     yield* refuseOtherBaseDir;
     yield* fs
       .makeDirectory(input.logsDir, { recursive: true })
@@ -1406,6 +1457,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         ? manager.handoff
         : undefined;
     if (installed && start && handoff === undefined) {
+      yield* checkLedger();
       yield* stopForRestart(manager.stop);
     }
 
@@ -1448,24 +1500,27 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               });
             }
           }
+          const selected = yield* checkLedger(Option.getOrUndefined(previousStateText));
           yield* fs
             .makeDirectory(path.dirname(unitPath), { recursive: true })
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
           // Files can match the new version even when activation fails; keep that install retryable.
           yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, { mode: 0o600 });
-          const plan = planForUnit(currentlyInstalled ? yield* readUnit() : "");
-          yield* writeDurably(
-            statePath,
-            // @effect-diagnostics-next-line globalJsonInEffect:off - fixed launcher-owned document.
-            `${JSON.stringify(
-              {
+          const launcherVersion =
+            options?.replaceLauncher === true && selected?.launcherVersion !== undefined
+              ? input.cliVersion
+              : selected?.launcherVersion;
+          const plan = planForUnit(currentlyInstalled ? yield* readUnit() : "", launcherVersion);
+          yield* Effect.tryPromise({
+            try: () =>
+              writeServiceState(statePath, {
                 protocol: SERVICE_LAUNCHER_PROTOCOL,
                 activeVersion: input.cliVersion,
-              } satisfies ServiceState,
-              null,
-              2,
-            )}\n`,
-          );
+                ...(launcherVersion === undefined ? {} : { launcherVersion }),
+                ...(selected?.quarantine === undefined ? {} : { quarantine: selected.quarantine }),
+              }),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          });
           if (
             (!start || handoff !== undefined) &&
             (currentlyInstalled || Option.isSome(previousStateText))
@@ -1655,8 +1710,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       problems,
       current:
         problems.length === 0 &&
-        !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&
-        normalizeUnit(thisHomeUnit) === normalizeUnit(manager.render(planForUnit(unit))) &&
+        !(
+          manager.kind === "systemd" &&
+          systemdUnsafeValue(planForUnit(unit, state?.launcherVersion))
+        ) &&
+        normalizeUnit(thisHomeUnit) ===
+          normalizeUnit(manager.render(planForUnit(unit, state?.launcherVersion))) &&
         runtimeEntryExists &&
         Option.isSome(runtimeSentinel) &&
         runtimeSentinel.value.trim() === input.cliVersion &&

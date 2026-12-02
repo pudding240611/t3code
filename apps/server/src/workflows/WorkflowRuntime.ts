@@ -2,6 +2,8 @@
 // change while the server runs. A file that loads replaces what it defined before; one that does
 // not keeps its last good version running. With no definitions there is no engine, unless runs
 // from before are kept: then one with nothing registered serves their history.
+import { forkParked } from "../serverActivation.ts";
+import { pendingServiceUpdateExists } from "../cloud/updateHandoff.ts";
 import * as NodeAsyncHooks from "node:async_hooks";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the CommonJS cache is cleared in the same tick as the import.
 import * as NodeFS from "node:fs";
@@ -990,12 +992,16 @@ export const layer = Layer.effectContext(
       Effect.map((current) => current.workflowsEnabled),
       Effect.orElseSucceed(() => false),
     );
-    yield* gated.turn(enabled);
-    yield* changes.pipe(
+    const watchSettings = changes.pipe(
       Stream.map((current) => current.workflowsEnabled),
       Stream.runForEach(gated.turn),
-      Effect.forkScoped,
     );
+    if (yield* pendingServiceUpdateExists) {
+      yield* forkParked(gated.turn(enabled).pipe(Effect.andThen(watchSettings)));
+    } else {
+      yield* gated.turn(enabled);
+      yield* Effect.forkScoped(watchSettings);
+    }
     return gated.context;
   }),
 ).pipe(Layer.provide(layerProposals));

@@ -8,8 +8,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 
 import {
+  PROBATION_CAPABILITY,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
   type ServiceLauncherChildMessage,
@@ -146,6 +148,79 @@ it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
       expect(yield* restartedClient.prepareTrial({ baseDir })).toEqual(committed);
       assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "answers health probes only for its generation and opens readiness at stabilization",
+  () =>
+    Effect.gen(function* () {
+      const pending = {
+        id: "update-1",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath: "/tmp/state.sqlite",
+        status: "pending",
+        capability: PROBATION_CAPABILITY,
+      };
+      const host = new FakeLauncherProcess({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        capability: PROBATION_CAPABILITY,
+        childVersion: pending.targetVersion,
+        generation: 2,
+        update: pending,
+      });
+      const outgoing = yield* Queue.unbounded<ServiceLauncherChildMessage>();
+      const send = host.send;
+      host.send = (message, callback) => {
+        Queue.offerUnsafe(outgoing, message);
+        return send(message, callback);
+      };
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-probation-child-" });
+      const client = yield* makeClient(host, pending.targetVersion).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+      const trial = yield* client
+        .prepareTrial({ baseDir, probe: Effect.void })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      expect(yield* Queue.take(outgoing)).toEqual({
+        type: "prepared",
+        updateId: pending.id,
+        generation: 2,
+      });
+      expect(yield* client.probationStatus!).toEqual({ updateId: pending.id });
+      host.emit({ type: "selected", updateId: pending.id, generation: 2, deadlineAt: 100 });
+      host.emit({ type: "stabilized", updateId: pending.id, generation: 1 });
+      host.emit({ type: "health-probe", updateId: pending.id, generation: 1, probeId: 1 });
+      host.emit({ type: "health-probe", updateId: pending.id, generation: 2, probeId: 2 });
+      expect(yield* Queue.take(outgoing)).toEqual({
+        type: "health-result",
+        updateId: pending.id,
+        generation: 2,
+        probeId: 2,
+        healthy: true,
+      });
+      expect(yield* client.probationStatus!).toEqual({ updateId: pending.id, deadlineAt: 100 });
+      host.emit({ type: "stabilized", updateId: pending.id, generation: 2 });
+      const outcome = yield* Fiber.join(trial);
+      expect(outcome).toMatchObject({ id: pending.id, status: "committed" });
+      expect(yield* client.probationStatus!).toBeUndefined();
+      expect(host.sent.at(-1)).toEqual({
+        type: "launchers-reconciled",
+        updateId: pending.id,
+      });
+
+      const recovered = new FakeLauncherProcess({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        capability: PROBATION_CAPABILITY,
+        childVersion: pending.targetVersion,
+        update: outcome,
+        reconcileLaunchers: true,
+      });
+      const restarted = yield* makeClient(recovered, pending.targetVersion);
+      expect(yield* restarted.prepareTrial({ baseDir })).toEqual(outcome);
+      expect(recovered.sent).toEqual([{ type: "launchers-reconciled", updateId: pending.id }]);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("returns the launcher-generated ID only after update acceptance", () =>

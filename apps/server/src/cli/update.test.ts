@@ -1,3 +1,4 @@
+import { readServiceState, writeServiceState } from "../serviceLauncher.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ManagedUpdatesPolicy } from "@t3tools/contracts";
@@ -29,6 +30,7 @@ import {
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
+  manageUpdateQuarantine,
   repointLauncher,
   resolveMirrorVersion,
   resolveNewestVersion,
@@ -212,6 +214,51 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
       );
       assert.include(error.message, "from Example Corp's update mirror");
       assert.deepStrictEqual(requested, ["https://updates.example.com"]);
+    }),
+  );
+});
+
+it.layer(NodeServices.layer)("t3 update quarantine", (it) => {
+  it.effect("enforces managed policy when clearing a specific candidate", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      const entry = {
+        firstFailedAt: 1,
+        lastFailedAt: 1,
+        updateId: "candidate",
+        reason: "readiness" as const,
+      };
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          launcherVersion: "1.0.0",
+          quarantine: { "1.1.0": entry, "1.2.0": entry },
+        }),
+      );
+      const clear = manageUpdateQuarantine(baseDir, "1.1.0");
+      const denied = yield* clear.pipe(
+        Effect.provide(
+          ManagedPolicy.layerTest({
+            schemaVersion: 1,
+            organization: "Test policy",
+            limits: { updates: { mode: "off" } },
+          }),
+        ),
+        Effect.flip,
+      );
+      assert.include(denied.reason, "Test policy");
+      assert.deepEqual((yield* Effect.promise(() => readServiceState(statePath))).quarantine, {
+        "1.1.0": entry,
+        "1.2.0": entry,
+      });
+      yield* clear.pipe(Effect.provide(ManagedPolicy.layerTest()));
+      assert.deepEqual((yield* Effect.promise(() => readServiceState(statePath))).quarantine, {
+        "1.2.0": entry,
+      });
     }),
   );
 });

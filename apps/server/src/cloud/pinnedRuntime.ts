@@ -26,7 +26,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
-import { isExactServiceVersion, parseServiceState, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
+import {
+  isExactServiceVersion,
+  parseServiceState,
+  SERVICE_STATE_FILE,
+  SERVICE_LEDGER_MARKER,
+  serviceStateHasLedger,
+} from "./serviceProtocol.ts";
+import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
 const PINNED_RUNTIME_INSTALL_TIMEOUT = Duration.minutes(10);
@@ -111,7 +118,7 @@ interface PinnedRuntimeInstallInput {
   readonly runner: ProcessRunner.ProcessRunner["Service"];
   readonly validate: (
     paths: PinnedRuntimePaths,
-  ) => Effect.Effect<void, PinnedRuntimeInstallError | PinnedRuntimePreflightBlockedError>;
+  ) => Effect.Effect<unknown, PinnedRuntimeInstallError | PinnedRuntimePreflightBlockedError>;
   readonly platform: NodeJS.Platform;
   readonly arch: string;
   readonly httpClient: HttpClient.HttpClient;
@@ -698,6 +705,17 @@ export const writePosixLauncher = Effect.fn("cloud.pinned_runtime.write_posix_la
 );
 
 /** Where the `t3` launchers written by the install scripts and `t3 update` point. */
+export const readRecordedRuntimeLaunchers = Effect.fn("PinnedRuntime.readRecordedLaunchers")(
+  function* (baseDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const launchersFile = path.join(baseDir, PINNED_RUNTIME_DIR, PINNED_RUNTIME_LAUNCHERS_FILE);
+    return (yield* fs.readFileString(launchersFile).pipe(Effect.orElseSucceed(() => "")))
+      .split(/\r?\n/)
+      .filter((launcher) => path.isAbsolute(launcher));
+  },
+);
+
 const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targets")(function* (
   baseDir: string,
 ) {
@@ -708,9 +726,7 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
   const home = yield* HostProcess.HomeDirectory;
   const launcherName = platform === "win32" ? "t3.cmd" : "t3";
   const launchersFile = path.join(baseDir, PINNED_RUNTIME_DIR, PINNED_RUNTIME_LAUNCHERS_FILE);
-  const recorded = (yield* fs.readFileString(launchersFile).pipe(Effect.orElseSucceed(() => "")))
-    .split(/\r?\n/)
-    .filter((launcher) => launcher.trim().length > 0);
+  const recorded = yield* readRecordedRuntimeLaunchers(baseDir);
   const found = [
     environment["T3CODE_INSTALL_BIN_DIR"] || path.join(home, ".local", "bin"),
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(platform === "win32" ? ";" : ":"),
@@ -863,24 +879,42 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   if (completed.length === 0) return pruned;
 
   const keep = new Set(input.keep);
-  const stateText = yield* fs
-    .readFileString(path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE))
-    .pipe(
-      Effect.asSome,
-      Effect.catch((error) =>
-        Effect.succeed(error.reason._tag === "NotFound" ? Option.none<string>() : undefined),
-      ),
-    );
+  const statePath = path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE);
+  const stateText = yield* fs.readFileString(statePath).pipe(
+    Effect.asSome,
+    Effect.catch((error) =>
+      Effect.succeed(error.reason._tag === "NotFound" ? Option.none<string>() : undefined),
+    ),
+  );
+  const recoveryLedgerExists = yield* fs
+    .exists(path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER))
+    .pipe(Effect.orElseSucceed(() => true));
+  if (
+    recoveryLedgerExists &&
+    (stateText === undefined || Option.isNone(stateText) || !serviceStateHasLedger(stateText.value))
+  ) {
+    return new Set<string>();
+  }
   // State this version cannot read may reference runtimes in ways it does not know.
   if (stateText === undefined) return pruned;
   if (Option.isSome(stateText)) {
     const state = parseServiceState(stateText.value);
     if (state === undefined) return pruned;
     keep.add(state.activeVersion);
+    if (state.launcherVersion !== undefined) keep.add(state.launcherVersion);
+    if (state.probation !== undefined) {
+      keep.add(state.probation.fromVersion);
+      keep.add(state.probation.targetVersion);
+    }
     if (state.update !== undefined) {
       // A committed update never returns to the runtime it replaced.
       if (state.update.status !== "committed") keep.add(state.update.fromVersion);
-      keep.add(state.update.targetVersion);
+      if (
+        state.quarantine?.[state.update.targetVersion] === undefined ||
+        state.update.status === "pending"
+      ) {
+        keep.add(state.update.targetVersion);
+      }
     }
   }
   const executables = yield* runningExecutables();
@@ -937,8 +971,24 @@ export const prunePinnedRuntimes = Effect.fn("cloud.pinned_runtime.prune")(funct
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   // Only selection and the renames race an install; deleting renamed trees can take a while.
+  const statePath = path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE);
   const pruned = yield* pinnedRuntimeInstallLock.withPermit(
-    selectUnusedRuntimes({ ...input, references: input.references ?? [] }),
+    Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => acquireServiceSelectionLock(statePath),
+        catch: (cause) =>
+          new PinnedRuntimeInstallError({ step: "locking the runtime selection", cause }),
+      }),
+      () => selectUnusedRuntimes({ ...input, references: input.references ?? [] }),
+      (release) => Effect.sync(release),
+    ).pipe(
+      Effect.catchTags({
+        PinnedRuntimeInstallError: (cause) =>
+          Effect.logWarning("Could not lock the service selection for pruning.", { cause }).pipe(
+            Effect.as(new Set<string>()),
+          ),
+      }),
+    ),
   );
   const removed: Array<string> = [];
   for (const target of pruned) {

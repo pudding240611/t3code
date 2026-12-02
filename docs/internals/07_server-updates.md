@@ -4,35 +4,55 @@
 
 A [stable launcher](../../apps/server/src/serviceLauncher.ts) owns the runtime selected by systemd,
 launchd, or Task Scheduler and is the only runtime writer of durable service state. Server children
-request updates over inherited IPC and never rewrite their service definition. Foreground CLI
-processes do not self-update.
+request updates over inherited IPC. Foreground CLI processes do not self-update.
 
-Remote updates replace only the server child, not the launcher, so every existing background service
-lags behind after a launcher-protocol bump. Keep new server runtimes compatible with the previous
-launcher protocol unless impossible, and validate protocol compatibility during preflight.
+Install a capable launcher locally before using probation. Remote updates replace the server child
+while the updater's launcher stays on disk and remains the service manager's entry point, including
+after rollback. Protocol 3 and 4 launchers still support manual updates with the original commit
+handshake. Both launcher and staged runtime must advertise `probation-v1` to use the soak.
+Installations preflight exact versions before publishing immutable runtimes.
 
-Installations use exact versions and stage/preflight before publishing an immutable runtime so
-restarts never depend on npm cache eviction or a moving tag.
+## Probation and database recovery
 
-## Commit boundary and database rollback
+The launcher records a pending update, checks backup space, and joins the old child before taking
+the probation snapshot. It records SQLite's resolved path and original file presence and fingerprints
+the main file and its WAL and SHM sidecars. The snapshot is retained across launcher and child
+restarts. Files outside SQLite are outside the rollback boundary.
 
-1. Record the pending update durably (atomic rename + fsync) before stopping the old child.
-2. Refuse the update if a database snapshot will not fit on disk. After the old child exits, snapshot
-   SQLite (main, WAL, SHM) once per update so failed trial migrations are reversible without down
-   migrations. Never overwrite that snapshot on retry. Files outside SQLite (such as attachments)
-   are outside this rollback boundary.
-3. Start the new runtime as a trial. It must finish migrations, acquire fallible dependencies, bind
-   HTTP, and hold long-running roots at the activation gate before reporting `prepared`.
-4. Only after the launcher commits the new version durably and replies `committed` may the child
-   release activation gates and accept work. A failed or timed-out trial stops and restores the
-   snapshot before booting the old version.
+The new runtime finishes its migrations, binds HTTP, and checks SQLite writes and reads, the
+orchestration and workflow stores, and static app delivery where configured. It also exercises a
+loopback WebSocket upgrade through normal authentication and calls `server.probe` with a short-lived
+credential scoped to that method. The result must identify the expected environment and runtime.
+Provider and relay availability are outside the local health probe.
 
-## Client acknowledgement
+After `prepared`, the launcher durably selects the candidate and starts a ten-minute soak. Health
+results belong to a single child generation. Two consecutive failed probes retire that child.
+Three failed generations, a hard readiness failure, or too little continuous health at the deadline
+trigger rollback. During probation, app commands and external-effect workers stay parked.
+`GET /api/server/update-status` reports the pending update ID and, after selection, its deadline.
+Normal readiness and launcher shims move only after the launcher durably acknowledges stabilization.
 
-An accepted update RPC is only pending. Clients correlate the launcher's update ID with the
-reconnected ready state to distinguish commit from rollback. Desktop updates use a two-phase handoff
-(prepare token while connected, commit after receiving it) because installing stops the bundled
-backend.
+Rollback records its intent and quarantines the exact candidate version before restoring SQLite.
+The launcher joins the candidate and verifies the snapshot under the ownership lock before
+restoring. It keeps the intent and backup until the restored database and previous selection are
+durable. A missing or corrupt backup, insufficient disk space, or conflicting database ownership
+puts recovery on hold. In particular, the previous runtime must never open the candidate's database.
+
+The quarantine ledger survives subsequent selections and pruning. An independent recovery copy prevents a
+missing or replaced ledger from triggering installed-runtime discovery. Use `t3 update quarantine` to
+inspect it and `t3 update --clear-quarantine <version>` to allow a specific version to be tried again
+under managed update policy. A failed retry can quarantine that version again.
+
+## Automatic updates and reconnect
+
+`autoUpdateServer` defaults to false in server settings and can be locked by managed settings.
+When enabled, a capable boot-service launcher stages a newer release on the current track, using the
+managed mirror when configured. At handoff the server fences admission, checks for active work, and
+rechecks effective policy and settings. A busy server defers the handoff.
+
+An accepted update RPC is pending. Clients correlate the launcher's update ID with the reconnected
+ready state to distinguish commit from rollback. Desktop updates use a two-phase handoff because
+installing stops the bundled backend.
 
 ## Recovering interrupted threads
 

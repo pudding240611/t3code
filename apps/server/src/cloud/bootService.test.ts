@@ -1,3 +1,4 @@
+import { readServiceState, writeServiceState } from "../serviceLauncher.ts";
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Cross-process launcher contention uses real filesystem leases and IPC barriers.
 import * as NodeChildProcess from "node:child_process";
@@ -548,6 +549,47 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       }),
   );
 
+  it.effect(
+    "blocks a quarantined install and keeps the capable launcher when selecting another child",
+    () =>
+      Effect.gen(function* () {
+        const { service, makeService, commands } = yield* makeHarness();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const statePath = path.join(plan.baseDir, "runtime", "service-state.json");
+        const quarantine = {
+          "1.2.4": {
+            firstFailedAt: 1,
+            lastFailedAt: 1,
+            updateId: "u",
+            reason: "candidate-exited" as const,
+          },
+        };
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.3",
+            launcherVersion: "1.2.3",
+            quarantine,
+          }),
+        );
+        const bad = yield* makeService(undefined, "1.2.4");
+        commands.length = 0;
+        expect((yield* bad.install().pipe(Effect.flip))._tag).toBe("BootServiceInstallError");
+        expect(commands).not.toContain("systemctl --user stop t3code.service");
+        const next = yield* makeService(undefined, "1.2.5");
+        const moved = yield* next.install({ start: false });
+        expect(moved.program[0]).toContain("/1.2.3/");
+        expect(yield* Effect.promise(() => readServiceState(statePath))).toMatchObject({
+          activeVersion: "1.2.5",
+          launcherVersion: "1.2.3",
+          quarantine,
+        });
+        expect(yield* fs.readFileString(moved.unitPath)).toContain("/1.2.3/t3");
+      }),
+  );
+
   it.effect("enables lingering before installing and repairs stopped or disabled services", () =>
     Effect.gen(function* () {
       const { service, commands, control } = yield* makeHarness();
@@ -886,11 +928,19 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
             current: false,
             installedVersion: "1.2.4-nightly.1",
           });
-          yield* service.install({ allowDowngrade: true });
-          expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-            protocol: SERVICE_LAUNCHER_PROTOCOL,
-            activeVersion: "1.2.3",
-          });
+          if (protocol > SERVICE_LAUNCHER_PROTOCOL) {
+            const before = yield* fs.readFileString(statePath);
+            expect((yield* service.install({ allowDowngrade: true }).pipe(Effect.flip))._tag).toBe(
+              "BootServiceInstallError",
+            );
+            expect(yield* fs.readFileString(statePath)).toBe(before);
+          } else {
+            yield* service.install({ allowDowngrade: true });
+            expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: "1.2.3",
+            });
+          }
         }
       }),
   );

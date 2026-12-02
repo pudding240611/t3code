@@ -10,6 +10,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type EnvironmentId,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -23,14 +24,18 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SessionStore from "./auth/SessionStore.ts";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
+import { withUpdateAdmission } from "./cloud/updateAdmission.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -74,6 +79,7 @@ export class ServerRuntimeStartup extends Context.Service<
   {
     readonly awaitCommandReady: Effect.Effect<void, ServerRuntimeStartupError>;
     readonly markHttpListening: Effect.Effect<void>;
+    readonly attachHttpHealthProbe: (probe: HttpHealthProbe) => Effect.Effect<void>;
     readonly enqueueCommand: <A, E>(
       effect: Effect.Effect<A, E>,
     ) => Effect.Effect<A, E | ServerRuntimeStartupError>;
@@ -388,6 +394,60 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
     Effect.withSpan(`server.startup.${phase}`, { attributes: { "startup.phase": phase } }),
   );
 
+type HttpHealthProbe = (
+  token: string,
+  environmentId: EnvironmentId,
+) => Effect.Effect<void, ServiceLauncherClient.StartupHealthProbeError>;
+
+const probeStartupUsability = Effect.fn("ServerRuntimeStartup.probeStartupUsability")(function* (
+  environmentId: EnvironmentId,
+  httpProbe: HttpHealthProbe,
+) {
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  if (Option.isNone(sql) || Option.isNone(sessions)) {
+    return yield* new ServiceLauncherClient.StartupHealthProbeError({ component: "services" });
+  }
+  const { issueHealthProbeCredential, forgetHealthProbeCredential } = sessions.value;
+  if (issueHealthProbeCredential === undefined || forgetHealthProbeCredential === undefined) {
+    return yield* new ServiceLauncherClient.StartupHealthProbeError({ component: "services" });
+  }
+  const db = sql.value;
+  const issueProbe = issueHealthProbeCredential.pipe(
+    Effect.mapError(
+      (cause) =>
+        new ServiceLauncherClient.StartupHealthProbeError({ component: "database", cause }),
+    ),
+  );
+  return yield* Effect.acquireUseRelease(
+    issueProbe,
+    ({ sessionId, token }) =>
+      Effect.gen(function* () {
+        const rows =
+          yield* db`SELECT session_id FROM auth_sessions WHERE session_id = ${sessionId}`;
+        if (rows.length !== 1) {
+          return yield* new ServiceLauncherClient.StartupHealthProbeError({
+            component: "database",
+          });
+        }
+        yield* db`SELECT thread_id FROM orchestration_v2_projection_threads LIMIT 1`;
+        yield* db`SELECT effect_id FROM orchestration_v2_effect_outbox LIMIT 1`;
+        yield* db`SELECT run_id FROM workflow_runs LIMIT 1`;
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServiceLauncherClient.StartupHealthProbeError({ component: "database", cause }),
+        ),
+        Effect.andThen(httpProbe(token, environmentId)),
+      ),
+    ({ sessionId }) =>
+      forgetHealthProbeCredential(sessionId).pipe(
+        Effect.andThen(db`DELETE FROM auth_sessions WHERE session_id = ${sessionId}`),
+        Effect.ignore({ log: true }),
+      ),
+  );
+});
+
 interface StartupOptions {
   readonly activate?: Effect.Effect<void>;
   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
@@ -466,6 +526,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
+  const httpHealthProbe = yield* Ref.make<HttpHealthProbe>(() =>
+    Effect.fail(new ServiceLauncherClient.StartupHealthProbeError({ component: "websocket" })),
+  );
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
   yield* Effect.addFinalizer(() =>
@@ -541,7 +604,17 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       });
     }
-    const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
+    const autoBootstrap = (
+      serverConfig.autoBootstrapProjectFromCwd
+        ? runStartupPhase(
+            "welcome.autobootstrap",
+            resolveAutoBootstrapWelcomeTargets.pipe(
+              Effect.provideService(SecureRandom.SecureRandom, random),
+            ),
+          )
+        : Effect.succeed({})
+    ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets));
+    const { recovery, bootstrap } = yield* runOrderedV2StartupPhases({
       importLegacyShells: runStartupPhase(
         "orchestration-v2.legacy-v1.import-shells",
         legacyV1ThreadImporter.reconcileShells.pipe(
@@ -565,15 +638,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           workerFiberRef: effectWorkerFiber,
         }),
       ),
-      autoBootstrap: (serverConfig.autoBootstrapProjectFromCwd
-        ? runStartupPhase(
-            "welcome.autobootstrap",
-            resolveAutoBootstrapWelcomeTargets.pipe(
-              Effect.provideService(SecureRandom.SecureRandom, random),
-            ),
-          )
-        : Effect.succeed({})
-      ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets)),
+      autoBootstrap:
+        launcher.probationStatus === undefined
+          ? autoBootstrap
+          : Effect.succeed<AutoBootstrapWelcomeTargets>({}),
     });
     yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
     // Runs after activation: the status check fetches every enabled project's
@@ -597,7 +665,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         Duration.isZero(interval) ? DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL : interval,
       );
       if (!Duration.isZero(interval) && (yield* backgroundPolicy.shouldRunHostWork)) {
-        yield* autoPullEnabledProjects;
+        yield* withUpdateAdmission(autoPullEnabledProjects);
       }
     }).pipe(Effect.forever);
     yield* runStartupPhase("projects.auto-pull", autoPullEnabledProjects).pipe(
@@ -657,7 +725,28 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* runStartupPhase("http.wait", Deferred.await(httpListening));
     yield* runStartupPhase("auxiliary-roots.parked", options?.awaitAuxiliaryParked ?? Effect.void);
 
-    const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir });
+    const checkWorkflowEngine = Effect.fn("ServerRuntimeStartup.checkWorkflowEngine")(function* () {
+      const { workflowsEnabled } = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServiceLauncherClient.StartupHealthProbeError({ component: "workflow", cause }),
+        ),
+      );
+      if (workflowsEnabled) {
+        yield* Effect.tryPromise({
+          try: () => import("./workflows/WorkflowEngine.ts"),
+          catch: (cause) =>
+            new ServiceLauncherClient.StartupHealthProbeError({ component: "workflow", cause }),
+        });
+      }
+    });
+    const probe = checkWorkflowEngine().pipe(
+      Effect.andThen(Ref.get(httpHealthProbe)),
+      Effect.flatMap((httpProbe) => probeStartupUsability(environment.environmentId, httpProbe)),
+    );
+    const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir, probe });
+    const bootstrapTargets =
+      launcher.probationStatus === undefined ? bootstrap : yield* autoBootstrap;
 
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
@@ -732,6 +821,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   return {
     awaitCommandReady: commandGate.awaitCommandReady,
     markHttpListening: Deferred.succeed(httpListening, undefined),
+    attachHttpHealthProbe: (probe) => Ref.set(httpHealthProbe, probe),
     enqueueCommand: commandGate.enqueueCommand,
   } satisfies ServerRuntimeStartup["Service"];
 });

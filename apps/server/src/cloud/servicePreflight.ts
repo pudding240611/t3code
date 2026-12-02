@@ -16,6 +16,7 @@ import {
 } from "./pinnedRuntime.ts";
 import {
   isSupportedLauncherProtocol,
+  PROBATION_CAPABILITY,
   SERVICE_LAUNCHER_PROTOCOL,
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
@@ -30,6 +31,7 @@ export type ServicePreflightResult =
       readonly version: string;
       /** The launcher protocol the server named; it accepts no other in reply. */
       readonly launcherProtocol: SupportedLauncherProtocol;
+      readonly capability?: typeof PROBATION_CAPABILITY;
     }
   | {
       readonly status: "blocked";
@@ -41,6 +43,7 @@ export function runServicePreflight(input: {
   readonly databasePath: string;
   readonly launcherProtocol: number;
   readonly version?: string;
+  readonly advertiseProbation?: boolean;
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
   const { launcherProtocol } = input;
@@ -90,7 +93,12 @@ export function runServicePreflight(input: {
     };
   }
 
-  return { status: "ready", version, launcherProtocol };
+  return {
+    status: "ready",
+    version,
+    launcherProtocol,
+    ...(input.advertiseProbation === true ? { capability: PROBATION_CAPABILITY } : {}),
+  };
 }
 
 function decodeServicePreflightResult(
@@ -106,7 +114,12 @@ function decodeServicePreflightResult(
     record.launcherProtocol === launcherProtocol &&
     typeof record.version === "string"
   ) {
-    return { status: "ready", version: record.version, launcherProtocol };
+    return {
+      status: "ready",
+      version: record.version,
+      launcherProtocol,
+      ...(record.capability === PROBATION_CAPABILITY ? { capability: PROBATION_CAPABILITY } : {}),
+    };
   }
   if (
     record.status === "blocked" &&
@@ -169,5 +182,6 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         reason: preflight.reason,
       });
     }
+    return preflight.capability;
   },
 );

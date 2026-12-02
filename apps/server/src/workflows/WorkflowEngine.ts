@@ -1,5 +1,6 @@
 // The workflow service on Effect's workflow engine. Loaded only when workflows are enabled: the
 // engine's modules are not worth their load time on a server that registers none.
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Cause from "effect/Cause";
 import {
   ClusterWorkflowEngine,
@@ -896,7 +897,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
   // With nothing registered there is nothing to resume, end or start: only history to read.
   if (registered.length > 0) {
-    yield* sweep.pipe(
+    yield* withUpdateAdmission(sweep).pipe(
       Effect.catchCause((cause) => Effect.logWarning("Workflow sweep failed", cause)),
       Effect.andThen(Effect.sleep(SWEEP_EVERY)),
       Effect.forever,
@@ -1303,7 +1304,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   };
 
   return Workflows.of({
-    start,
+    start: Effect.fn("Workflows.admitStart")((...args) => withUpdateAdmission(start(...args))),
     hooks: Effect.succeed(hooks.map(({ workflow, name, path }) => ({ workflow, name, path }))),
     // A cancelled run whose cleanup has not worked yet still needs its version to run it.
     unfinished: Effect.map(
@@ -1315,12 +1316,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           .map((row) => ({ workflow: row.workflow, version: Number(row.version) })),
       ],
     ),
-    deliver,
-    signal,
-    answer,
-    resume,
-    cancel,
-    withdraw,
+    deliver: Effect.fn("Workflows.admitDeliver")((...args) =>
+      withUpdateAdmission(deliver(...args)),
+    ),
+    signal: Effect.fn("Workflows.admitSignal")((...args) => withUpdateAdmission(signal(...args))),
+    answer: Effect.fn("Workflows.admitAnswer")((...args) => withUpdateAdmission(answer(...args))),
+    resume: Effect.fn("Workflows.admitResume")((...args) => withUpdateAdmission(resume(...args))),
+    cancel: Effect.fn("Workflows.admitCancel")((...args) => withUpdateAdmission(cancel(...args))),
+    withdraw: Effect.fn("Workflows.admitWithdraw")((...args) =>
+      withUpdateAdmission(withdraw(...args)),
+    ),
     get: Effect.fn("Workflows.get")(function* (runId) {
       const row = yield* requireRun(runId);
       const steps = yield* store.steps(runId);

@@ -1,5 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - observes the children the launcher spawns with Node built-ins.
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
@@ -21,6 +21,7 @@ import {
   renderBootServiceUnit,
 } from "./cloud/bootService.ts";
 import {
+  clearServiceQuarantine,
   databaseBackupBlocker,
   Launcher,
   main,
@@ -37,10 +38,16 @@ import {
 import {
   compareExactServiceVersions,
   decodeServiceState,
+  decodeServiceLauncherContext,
+  PROBATION_CAPABILITY,
+  SERVICE_LAUNCHER_CONTEXT_ENV,
+  type ServiceLauncherChildMessage,
+  type ServiceLauncherParentMessage,
   isExactServiceVersion,
   decodeServiceUnit,
   disabledServiceTask,
   SERVICE_ENV_FILE,
+  SERVICE_LEDGER_MARKER,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STOP_MARKER_FILE,
@@ -2149,3 +2156,507 @@ setInterval(() => {}, 1_000);
     }),
   );
 });
+
+function mailbox<T>() {
+  const messages: T[] = [];
+  let available = Promise.withResolvers<void>();
+  return {
+    offer(message: T) {
+      messages.push(message);
+      available.resolve();
+    },
+    async take(): Promise<T> {
+      if (messages.length === 0) await available.promise;
+      const message = messages.shift()!;
+      if (messages.length === 0) available = Promise.withResolvers<void>();
+      return message;
+    },
+  };
+}
+
+const previousVersion = "1.0.0";
+const candidateVersion = "1.1.0";
+
+const makeProbationFixture = Effect.fn("Test.makeProbationFixture")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-probation-" });
+  const dbPath = path.join(root, "userdata", "statev2.sqlite");
+  const statePath = path.join(root, "runtime", "service-state.json");
+  yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+  for (const version of [previousVersion, candidateVersion, "1.2.0"]) {
+    yield* writeFakeRuntime(fs, path, path.join(root, "runtime", "versions", version), "");
+  }
+
+  const baselineWal = yield* Effect.sync(() => {
+    const db = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE project_state (name TEXT NOT NULL);
+        PRAGMA wal_checkpoint(TRUNCATE);
+        INSERT INTO project_state VALUES ('accepted before update');
+      `);
+      return { main: NodeFS.readFileSync(dbPath), wal: NodeFS.readFileSync(`${dbPath}-wal`) };
+    } finally {
+      db.close();
+    }
+  });
+  yield* fs.writeFile(dbPath, baselineWal.main);
+  yield* fs.writeFile(`${dbPath}-wal`, baselineWal.wal);
+  const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: previousVersion };
+  yield* Effect.promise(() => writeServiceState(statePath, state));
+
+  const children = mailbox<{
+    context: NonNullable<ReturnType<typeof decodeServiceLauncherContext>>;
+    messages: ReturnType<typeof mailbox<ServiceLauncherParentMessage>>;
+    receive: (message: ServiceLauncherChildMessage) => void;
+    exit: (code: number) => void;
+  }>();
+  let time = 1_000;
+  const timers = mailbox<{ delay: number; fire: () => void; cancelled: boolean }>();
+  const clock = {
+    now: () => time,
+    setTimeout: (callback: () => void, delay: number) => {
+      const timer = {
+        delay,
+        fire: () => {
+          time += delay;
+          callback();
+        },
+        cancelled: false,
+      };
+      timers.offer(timer);
+      return timer as unknown as NodeJS.Timeout;
+    },
+    clearTimeout: (timer: NodeJS.Timeout) => {
+      (timer as unknown as { cancelled: boolean }).cancelled = true;
+    },
+  };
+  const step = async (delay: number) => {
+    let timer = await timers.take();
+    // The matching timer is queued by the transition this test has just triggered.
+    while (timer.cancelled || timer.delay !== delay) timer = await timers.take();
+    timer.fire();
+  };
+
+  const spawn = ((...args: Parameters<typeof NodeChildProcess.spawn>) => {
+    const context = decodeServiceLauncherContext(
+      args[2]?.env?.[SERVICE_LAUNCHER_CONTEXT_ENV] ?? "",
+    );
+    if (context === undefined) throw new Error("Missing launcher context");
+    const child = Object.assign(new NodeChildProcess.ChildProcess(), {
+      stdout: null,
+      stderr: null,
+    });
+    const messages = mailbox<ServiceLauncherParentMessage>();
+    Object.assign(child, {
+      connected: true,
+      send: (message: ServiceLauncherParentMessage, callback?: (error: Error | null) => void) => {
+        messages.offer(message);
+        callback?.(null);
+        return true;
+      },
+    });
+    const exit = (code: number) => {
+      Object.assign(child, { exitCode: code, connected: false });
+      child.emit("exit", code, null);
+    };
+    child.kill = () => {
+      exit(0);
+      return true;
+    };
+    child.on("newListener", (event) => {
+      if (event !== "exit") return;
+      children.offer({
+        context,
+        messages,
+        receive: (message) => child.emit("message", message),
+        exit,
+      });
+    });
+    queueMicrotask(() => child.emit("spawn"));
+    return child;
+  }) as typeof NodeChildProcess.spawn;
+  let restoreFreeBytes = 1024 ** 3;
+  const launch = async () => {
+    const launcher = new Launcher(root, await readServiceState(statePath), {
+      launcherVersion: "1.2.0",
+      spawn,
+      clock,
+      handoffDelayMs: 1,
+      probationTiming: {
+        windowMs: 100,
+        continuousHealthyMs: 20,
+        probeIntervalMs: 10,
+        probeTimeoutMs: 3,
+        retryDelayMs: [5, 15],
+      },
+      backupSpaceProbe: {
+        readFreeBytes: async (directory) =>
+          directory.endsWith("userdata") ? restoreFreeBytes : 1024 ** 3,
+      },
+    });
+    const done = launcher.run();
+    return { done, stop: () => launcher.stop("SIGTERM") };
+  };
+  const read = () => readServiceState(statePath);
+  const backup = (updateId: string) => path.join(root, "runtime", "db-backup", updateId);
+  const begin = async (active: Awaited<ReturnType<typeof children.take>>) => {
+    active.receive({
+      type: "request-update",
+      targetVersion: candidateVersion,
+      dbPath,
+      capability: PROBATION_CAPABILITY,
+    });
+    const accepted = await active.messages.take();
+    if (accepted.type !== "update-accepted") throw new Error(JSON.stringify(accepted));
+    await step(1);
+    return { candidate: await children.take(), updateId: accepted.updateId };
+  };
+  const migrate = () => {
+    const db = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      db.exec(
+        "CREATE TABLE candidate_migration (i INTEGER); INSERT INTO project_state VALUES ('trial write');",
+      );
+    } finally {
+      db.close();
+    }
+  };
+  const prepared = async (candidate: Awaited<ReturnType<typeof children.take>>) => {
+    const { generation, update } = candidate.context;
+    if (generation === undefined || update === undefined)
+      throw new Error("Missing probation generation");
+    candidate.receive({ type: "prepared", updateId: update.id, generation });
+    expect(await candidate.messages.take()).toMatchObject({ type: "selected", generation });
+    const probe = await candidate.messages.take();
+    if (probe.type !== "health-probe") throw new Error(JSON.stringify(probe));
+    return probe;
+  };
+  const answer = (
+    candidate: Awaited<ReturnType<typeof children.take>>,
+    probe: Extract<ServiceLauncherParentMessage, { type: "health-probe" }>,
+    healthy: boolean,
+  ) => candidate.receive({ ...probe, type: "health-result", healthy });
+  const expectRestored = async (updateId: string, reason: string) => {
+    expect(await read()).toMatchObject({
+      activeVersion: previousVersion,
+      launcherVersion: "1.2.0",
+      quarantine: { [candidateVersion]: { reason, updateId } },
+      update: { id: updateId, status: "rolled-back", reason },
+    });
+    expect(NodeFS.existsSync(backup(updateId))).toBe(false);
+    expect(NodeFS.readFileSync(`${dbPath}-wal`)).toEqual(baselineWal.wal);
+    expect(NodeFS.existsSync(`${dbPath}-shm`)).toBe(false);
+    const db = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      expect(db.prepare("SELECT name FROM project_state").all()).toEqual([
+        { name: "accepted before update" },
+      ]);
+      expect(
+        db.prepare("SELECT name FROM sqlite_schema WHERE name = 'candidate_migration'").all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
+  };
+  return {
+    launch,
+    children,
+    read,
+    backup,
+    begin,
+    migrate,
+    prepared,
+    answer,
+    step,
+    passTime: (ms: number) => {
+      time += ms;
+    },
+    expectRestored,
+    statePath,
+    dbPath,
+    limitRestoreSpace: () => {
+      restoreFreeBytes = 0;
+    },
+    restoreSpace: () => {
+      restoreFreeBytes = 1024 ** 3;
+    },
+  };
+}, Effect.provide(NodeServices.layer));
+
+it.effect("keeps a recovery ledger and rejects an older writer's replacement state", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeProbationFixture();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const state = {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: previousVersion,
+      launcherVersion: "1.2.0",
+      quarantine: {
+        [candidateVersion]: {
+          firstFailedAt: 1,
+          lastFailedAt: 1,
+          reason: "readiness" as const,
+          updateId: "bad",
+        },
+      },
+    };
+    yield* Effect.promise(() => writeServiceState(fixture.statePath, state));
+    yield* fs.writeFileString(
+      fixture.statePath,
+      JSON.stringify({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: candidateVersion,
+      }),
+    );
+    yield* Effect.promise(() => expect(fixture.read()).rejects.toThrow("ledger was replaced"));
+    expect(
+      yield* Effect.promise(() =>
+        readServiceState(path.join(path.dirname(fixture.statePath), SERVICE_LEDGER_MARKER)),
+      ),
+    ).toEqual(state);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["crash", "unhealthy", "passed-then-crashed"] as const)(
+  "restores SQLite and quarantines a probation crash loop (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeProbationFixture();
+      yield* Effect.promise(async () => {
+        const launcher = await fixture.launch();
+        try {
+          const { candidate, updateId } = await fixture.begin(await fixture.children.take());
+          fixture.migrate();
+          let current = candidate;
+          for (const generation of [1, 2, 3]) {
+            const probe = await fixture.prepared(current);
+            expect(current.context.generation).toBe(generation);
+            expect(await fixture.read()).toMatchObject({
+              activeVersion: candidateVersion,
+              probation: { generation, failureCount: generation - 1 },
+              update: { id: updateId, status: "pending" },
+            });
+            expect(NodeFS.existsSync(fixture.backup(updateId))).toBe(true);
+            if (scenario === "unhealthy") {
+              fixture.answer(current, { ...probe, generation: generation + 1 }, true);
+              // The stale generation cannot rescue this missed response.
+              await fixture.step(3);
+              await fixture.step(10);
+              const next = await current.messages.take();
+              if (next.type !== "health-probe") throw new Error(JSON.stringify(next));
+              fixture.answer(current, next, false);
+            } else {
+              if (scenario === "passed-then-crashed") {
+                fixture.answer(current, probe, true);
+                await fixture.step(10);
+                expect((await current.messages.take()).type).toBe("health-probe");
+              }
+              current.exit(0);
+            }
+            if (generation < 3) {
+              await fixture.step(generation === 1 ? 5 : 15);
+              current = await fixture.children.take();
+            }
+          }
+          expect((await fixture.children.take()).context.childVersion).toBe(previousVersion);
+          await fixture.expectRestored(
+            updateId,
+            scenario === "unhealthy" ? "probe-failed" : "candidate-exited",
+          );
+        } finally {
+          await launcher.stop();
+          await launcher.done;
+        }
+      });
+    }),
+);
+
+it.effect("refuses a quarantined runtime until cleared and records a failed explicit retry", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeProbationFixture();
+    yield* Effect.promise(async () => {
+      const launcher = await fixture.launch();
+      try {
+        const active = await fixture.children.take();
+        const first = await fixture.begin(active);
+        first.candidate.receive({
+          type: "readiness-failed",
+          updateId: first.updateId,
+          generation: 1,
+        });
+        const restored = await fixture.children.take();
+        restored.receive({
+          type: "request-update",
+          targetVersion: candidateVersion,
+          dbPath: fixture.dbPath,
+          capability: PROBATION_CAPABILITY,
+        });
+        expect(await restored.messages.take()).toMatchObject({
+          type: "update-rejected",
+          reason: expect.stringContaining("quarantined"),
+        });
+        expect(await clearServiceQuarantine(fixture.statePath, candidateVersion)).toBe(true);
+        const second = await fixture.begin(restored);
+        expect(second.updateId).not.toBe(first.updateId);
+        second.candidate.receive({
+          type: "readiness-failed",
+          updateId: second.updateId,
+          generation: 1,
+        });
+        expect((await fixture.children.take()).context.childVersion).toBe(previousVersion);
+        await fixture.expectRestored(second.updateId, "readiness");
+      } finally {
+        await launcher.stop();
+        await launcher.done;
+      }
+    });
+  }),
+);
+
+it.effect("recovers from a single exit and stabilizes only after a healthy soak", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeProbationFixture();
+    yield* Effect.promise(async () => {
+      const launcher = await fixture.launch();
+      let updateId: string;
+      try {
+        const trial = await fixture.begin(await fixture.children.take());
+        updateId = trial.updateId;
+        fixture.migrate();
+        await fixture.prepared(trial.candidate);
+        trial.candidate.exit(1);
+        await fixture.step(5);
+        const candidate = await fixture.children.take();
+        let probe = await fixture.prepared(candidate);
+        for (let elapsed = 5; elapsed < 100; elapsed += 10) {
+          fixture.answer(candidate, probe, true);
+          await fixture.step(Math.min(10, 100 - elapsed));
+          const reply = await candidate.messages.take();
+          if (reply.type === "stabilized") {
+            expect(elapsed).toBe(95);
+            break;
+          }
+          if (reply.type !== "health-probe") throw new Error(JSON.stringify(reply));
+          probe = reply;
+        }
+        expect(await fixture.read()).toMatchObject({
+          activeVersion: candidateVersion,
+          quarantine: {},
+          update: { id: updateId, status: "committed" },
+        });
+      } finally {
+        await launcher.stop();
+        await launcher.done;
+      }
+      expect(NodeFS.existsSync(fixture.backup(updateId))).toBe(false);
+    });
+  }),
+);
+
+it.effect.each([0, SERVER_EXIT_CODE_STATE_DIR_OWNED])(
+  "keeps probation recoverable without quarantining after intentional or owner exit %s",
+  (code) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeProbationFixture();
+      yield* Effect.promise(async () => {
+        const launcher = await fixture.launch();
+        try {
+          const { candidate, updateId } = await fixture.begin(await fixture.children.take());
+          await fixture.prepared(candidate);
+          if (code !== 0) {
+            candidate.exit(code);
+            await fixture.step(60_000);
+          }
+          await launcher.stop();
+          expect(await fixture.read()).toMatchObject({
+            quarantine: {},
+            probation: {
+              failureCount: 0,
+              generationOpen: false,
+              ...(code === 0 ? {} : { ownershipHold: true }),
+            },
+            update: { id: updateId, status: "pending" },
+          });
+        } finally {
+          await launcher.stop();
+          await launcher.done;
+        }
+        if (code === 0) {
+          fixture.passTime(500);
+          const restarted = await fixture.launch();
+          try {
+            const candidate = await fixture.children.take();
+            expect(candidate.context).toMatchObject({
+              childVersion: candidateVersion,
+              generation: 2,
+            });
+            await fixture.prepared(candidate);
+            expect(await fixture.read()).toMatchObject({
+              quarantine: {},
+              probation: { failureCount: 0 },
+            });
+          } finally {
+            await restarted.stop();
+            await restarted.done;
+          }
+        }
+      });
+    }),
+);
+
+it.effect(
+  "recovers an interrupted generation and retries a durable rollback after restore space returns",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeProbationFixture();
+      yield* Effect.promise(async () => {
+        const first = await fixture.launch();
+        const { candidate, updateId } = await fixture.begin(await fixture.children.take());
+        fixture.migrate();
+        await fixture.prepared(candidate);
+        const interrupted = await fixture.read();
+        await first.stop();
+        await first.done;
+        await writeServiceState(fixture.statePath, interrupted);
+
+        const second = await fixture.launch();
+        try {
+          await fixture.step(5);
+          const recovered = await fixture.children.take();
+          expect(recovered.context.generation).toBe(2);
+          expect((await fixture.read()).probation?.failureCount).toBe(1);
+          fixture.limitRestoreSpace();
+          recovered.receive({ type: "readiness-failed", updateId, generation: 2 });
+          await fixture.step(60_000);
+          expect(await fixture.read()).toMatchObject({
+            activeVersion: candidateVersion,
+            probation: { rollbackIntent: true, rollbackReason: "readiness" },
+            quarantine: { [candidateVersion]: { updateId, reason: "readiness" } },
+          });
+          expect(NodeFS.existsSync(fixture.backup(updateId))).toBe(true);
+        } finally {
+          await second.stop();
+          await second.done;
+        }
+
+        fixture.restoreSpace();
+        const snapshot = fixture.backup(updateId);
+        await NodeFSP.writeFile(`${snapshot}/.restore-pending`, "");
+        await NodeFSP.copyFile(`${snapshot}/database`, fixture.dbPath);
+        await NodeFSP.writeFile(`${fixture.dbPath}-shm`, "candidate sidecar");
+        const third = await fixture.launch();
+        try {
+          expect((await fixture.children.take()).context.childVersion).toBe(previousVersion);
+          await fixture.expectRestored(updateId, "readiness");
+        } finally {
+          await third.stop();
+          await third.done;
+        }
+      });
+    }),
+);

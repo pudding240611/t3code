@@ -30,7 +30,8 @@ import {
   prunePinnedRuntimes,
   resolveLauncherPath,
 } from "./pinnedRuntime.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import { writeServiceState } from "../serviceLauncher.ts";
+import { PROBATION_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 const version = "1.2.3";
 const archiveName = `t3-${version}-linux-x64.tar.gz`;
@@ -755,6 +756,72 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       );
       assert.deepEqual(removed, ["1.0.0"]);
     }),
+  );
+
+  it.effect(
+    "retains both probation runtimes and the launcher, then prunes the quarantined runtime",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { baseDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0"]);
+        const statePath = path.join(baseDir, "runtime", "service-state.json");
+        const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+        const identity = { fromVersion: "1.0.0", targetVersion: "1.1.0" };
+        const state = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          launcherVersion: "1.2.0",
+          quarantine: {},
+        };
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            ...state,
+            activeVersion: "1.1.0",
+            update: {
+              ...identity,
+              id: "u",
+              dbPath,
+              status: "pending",
+              capability: PROBATION_CAPABILITY,
+              trialStarted: true,
+            },
+            probation: {
+              ...identity,
+              updateId: "u",
+              dbPath,
+              selectedAt: 1,
+              deadlineAt: 10,
+              failureCount: 0,
+              generation: 1,
+              generationOpen: true,
+            },
+          }),
+        );
+        const prune = prunePinnedRuntimes({ baseDir, keep: [] }).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {}),
+        );
+        assert.deepEqual(yield* prune, []);
+        const quarantine = {
+          "1.1.0": {
+            firstFailedAt: 2,
+            lastFailedAt: 2,
+            updateId: "u",
+            reason: "candidate-exited" as const,
+          },
+        };
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            ...state,
+            activeVersion: "1.0.0",
+            update: { ...identity, id: "u", status: "rolled-back" },
+            quarantine,
+          }),
+        );
+        assert.deepEqual(yield* prune, ["1.1.0"]);
+        const fs = yield* FileSystem.FileSystem;
+        assert.deepEqual(JSON.parse(yield* fs.readFileString(statePath)).quarantine, quarantine);
+      }),
   );
 
   it.effect("removes a staging directory an interrupted install abandoned long ago", () =>

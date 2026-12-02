@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -21,12 +22,18 @@ import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import { clearServiceQuarantine, writeServiceState } from "../serviceLauncher.ts";
+import { makeUpdateAdmission, UpdateAdmission } from "./updateAdmission.ts";
+import { PROBATION_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 
 interface HarnessOptions {
   readonly mode?: "web" | "desktop";
   readonly managed?: boolean;
+  readonly probation?: boolean;
   readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
   readonly preflight?: "ready" | "blocked";
   readonly preflightDuration?: Duration.Input;
@@ -49,6 +56,9 @@ const releaseHttpClient = (
   HttpClient.make((request) =>
     Effect.gen(function* () {
       urls.push(request.url);
+      if (/\/latest-linux(?:-arm64)?\.yml$/.test(new URL(request.url).pathname)) {
+        return HttpClientResponse.fromWeb(request, new Response(`version: ${version}\n`));
+      }
       if (request.url.endsWith("/SHA256SUMS")) {
         const digest = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", archiveBytes));
         const hex = Array.from(new Uint8Array(digest), (byte) =>
@@ -129,7 +139,12 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
         const result =
           options.preflight === "blocked"
             ? { status: "blocked", version, reason: "local update required" }
-            : { status: "ready", version, launcherProtocol: Number(named) };
+            : {
+                status: "ready",
+                version,
+                launcherProtocol: Number(named),
+                ...(options.probation ? { capability: PROBATION_CAPABILITY } : {}),
+              };
         return {
           stdout: JSON.stringify(result),
           stderr: "",
@@ -145,6 +160,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const managed = options.managed ?? true;
   const launcher = ServiceLauncherClient.ServiceLauncherClient.of({
     managed,
+    supportsProbation: options.probation === true,
     protocol: managed ? (options.launcherProtocol ?? SERVICE_LAUNCHER_PROTOCOL) : undefined,
     requestUpdate:
       options.requestUpdate ??
@@ -389,6 +405,88 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       yield* Deferred.succeed(accepted, "launcher-id");
       expect((yield* Fiber.join(first)).updateId).toBe("launcher-id");
     }),
+  );
+
+  it.effect("skips a quarantined candidate before download or preflight", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, baseDir, urls, order } = yield* makeHarness({ probation: true });
+      const path = yield* Path.Path;
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: packageJson.version,
+          launcherVersion: packageJson.version,
+          quarantine: {
+            "1.1.0": { firstFailedAt: 1, lastFailedAt: 2, updateId: "bad", reason: "readiness" },
+          },
+        }),
+      );
+      const refusal = yield* selfUpdate
+        .update({ targetVersion: "1.1.0", stageOnly: true })
+        .pipe(Effect.flip);
+      expect(refusal.reason).toContain("is quarantined");
+      expect(urls).toEqual([]);
+      expect(order).toEqual([]);
+    }),
+  );
+
+  it.effect("checks the mirror only after opt-in and defers when a mutation is in flight", () =>
+    Effect.gen(function* () {
+      const admission = makeUpdateAdmission();
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const sql = yield* SqlClient.SqlClient;
+      const { selfUpdate, baseDir, urls, order } = yield* makeHarness({
+        probation: true,
+        policy: {
+          schemaVersion: 1,
+          organization: "Example Corp",
+          limits: { updates: { mode: "auto", feedUrl: "https://updates.example/t3/" } },
+        },
+      }).pipe(
+        Effect.provideService(UpdateAdmission, admission),
+        Effect.provide(
+          Layer.mock(TerminalManager.TerminalManager)({ hasOpenSessions: Effect.succeed(false) }),
+        ),
+      );
+      expect(yield* settings.getSettings).toMatchObject({ autoUpdateServer: false });
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("disabled");
+      expect(urls).toEqual([]);
+      yield* settings.updateSettings({ autoUpdateServer: true });
+      const path = yield* Path.Path;
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: packageJson.version,
+          launcherVersion: packageJson.version,
+          quarantine: {
+            "1.1.0": { firstFailedAt: 1, lastFailedAt: 2, updateId: "bad", reason: "readiness" },
+          },
+        }),
+      );
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("quarantined");
+      expect(order).toEqual([]);
+      expect(yield* Effect.promise(() => clearServiceQuarantine(statePath, "1.1.0"))).toBe(true);
+
+      const began = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const work = yield* admission
+        .admit(Deferred.succeed(began, undefined).pipe(Effect.andThen(Deferred.await(finish))))
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(began);
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("deferred");
+      expect(order).toEqual(["download", "extract", "preflight"]);
+      yield* Deferred.succeed(finish, undefined);
+      yield* Fiber.join(work);
+
+      yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('busy', 'thread', 1, 'replay', 'queued', '2026-01-01', '{}')`;
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("deferred");
+      expect(order).not.toContain("accept");
+      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'busy'`;
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("accepted");
+      expect(order.at(-1)).toBe("accept");
+    }).pipe(Effect.provide(Layer.merge(ServerSettings.layerTest(), Sqlite.layerMemory))),
   );
 
   it.effect("stages the runtime without asking the launcher to restart", () =>

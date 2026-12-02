@@ -631,6 +631,7 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateWebSocketUpgrade: (
       request: HttpServerRequest.HttpServerRequest,
       use: AuthWebSocketTicketUse,
+      allowHealthProbe?: boolean,
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
     readonly issueWebSocketTicket: (
       session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
@@ -883,8 +884,12 @@ export const make = Effect.gen(function* () {
 
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
+    allowHealthProbe = false,
   ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> => {
     const dpopToken = parseDpopToken(request);
+    if (allowHealthProbe && (dpopToken || !request.headers.authorization?.startsWith("Bearer "))) {
+      return Effect.fail(new ServerAuthMissingCredentialError({}));
+    }
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {
       return Effect.fail(new ServerAuthMissingCredentialError({}));
@@ -901,6 +906,13 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
+        const isHealthProbe = session.subject === SessionStore.SERVICE_HEALTH_PROBE_SUBJECT;
+        if (
+          isHealthProbe !== allowHealthProbe ||
+          (isHealthProbe && sessions.isHealthProbeSession?.(session.sessionId) !== true)
+        ) {
+          return Effect.fail(new ServerAuthInvalidCredentialError({}));
+        }
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
             return Effect.fail(
@@ -1582,58 +1594,60 @@ export const make = Effect.gen(function* () {
     authenticateRequest(request).pipe(Effect.withSpan("EnvironmentAuth.authenticateHttpRequest"));
 
   const authenticateWebSocketUpgrade: EnvironmentAuth["Service"]["authenticateWebSocketUpgrade"] =
-    Effect.fn("EnvironmentAuth.authenticateWebSocketUpgrade")(function* (request, use) {
-      const url = requestUrl(request);
-      if (Option.isSome(url)) {
-        const query = yield* decodeWebSocketUpgradeQuery(
-          Object.fromEntries(url.value.searchParams),
-        ).pipe(Effect.orDie);
-        const websocketTicket = query.wsTicket && Redacted.value(query.wsTicket);
-        if (websocketTicket && websocketTicket.trim().length > 0) {
-          const session = yield* sessions
-            .verifyWebSocketToken(websocketTicket)
-            .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
-          if (session.audience !== undefined && session.audience !== use) {
-            return yield* new ServerAuthInvalidCredentialError({
-              diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
-            });
-          }
-          if (session.proofKeyThumbprint) {
-            // WebSocket clients cannot set headers, so the proof travels in the query.
-            // The proof hashes the ticket; consuming its jti prevents replay after first use.
-            // Only encrypted transport prevents an active interceptor from racing that use.
-            const proof = request.headers.dpop ?? (query.dpop && Redacted.value(query.dpop));
-            if (!proof) {
+    Effect.fn("EnvironmentAuth.authenticateWebSocketUpgrade")(
+      function* (request, use, allowHealthProbe) {
+        const url = requestUrl(request);
+        if (!allowHealthProbe && Option.isSome(url)) {
+          const query = yield* decodeWebSocketUpgradeQuery(
+            Object.fromEntries(url.value.searchParams),
+          ).pipe(Effect.orDie);
+          const websocketTicket = query.wsTicket && Redacted.value(query.wsTicket);
+          if (websocketTicket && websocketTicket.trim().length > 0) {
+            const session = yield* sessions
+              .verifyWebSocketToken(websocketTicket)
+              .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
+            if (session.audience !== undefined && session.audience !== use) {
               return yield* new ServerAuthInvalidCredentialError({
-                diagnostic: "DPoP-bound WebSocket ticket requires a DPoP proof.",
-                dpopFailureReason: "invalid_proof",
+                diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
               });
             }
-            yield* verifyRequestDpopProof({
-              request,
-              proof,
-              expectedThumbprint: session.proofKeyThumbprint,
-              expectedAccessToken: websocketTicket,
-            }).pipe(
-              Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
-              Effect.provideService(Digest.Digest, digest),
-            );
+            if (session.proofKeyThumbprint) {
+              // WebSocket clients cannot set headers, so the proof travels in the query.
+              // The proof hashes the ticket; consuming its jti prevents replay after first use.
+              // Only encrypted transport prevents an active interceptor from racing that use.
+              const proof = request.headers.dpop ?? (query.dpop && Redacted.value(query.dpop));
+              if (!proof) {
+                return yield* new ServerAuthInvalidCredentialError({
+                  diagnostic: "DPoP-bound WebSocket ticket requires a DPoP proof.",
+                  dpopFailureReason: "invalid_proof",
+                });
+              }
+              yield* verifyRequestDpopProof({
+                request,
+                proof,
+                expectedThumbprint: session.proofKeyThumbprint,
+                expectedAccessToken: websocketTicket,
+              }).pipe(
+                Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+                Effect.provideService(Digest.Digest, digest),
+              );
+            }
+            return {
+              sessionId: session.sessionId,
+              subject: session.subject,
+              method: session.method,
+              scopes: session.scopes,
+              ...(session.proofKeyThumbprint
+                ? { proofKeyThumbprint: session.proofKeyThumbprint }
+                : {}),
+              ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+            };
           }
-          return {
-            sessionId: session.sessionId,
-            subject: session.subject,
-            method: session.method,
-            scopes: session.scopes,
-            ...(session.proofKeyThumbprint
-              ? { proofKeyThumbprint: session.proofKeyThumbprint }
-              : {}),
-            ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-          };
         }
-      }
 
-      return yield* authenticateRequest(request);
-    });
+        return yield* authenticateRequest(request, allowHealthProbe);
+      },
+    );
 
   /** The expiry of a verified peer link session, moved out when this use finds it a step short. */
   const renewPeerLinkSession = Effect.fnUntraced(function* (

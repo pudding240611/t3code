@@ -2,6 +2,7 @@ import {
   AuthSessionId,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
+  AuthOrchestrationReadScope,
   AuthEnvironmentScopes,
   type AuthClientMetadata,
   type AuthClientSession,
@@ -433,6 +434,12 @@ export class SessionStore extends Context.Service<
       IssuedSession,
       SessionCredentialError | ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
+    readonly issueHealthProbeCredential?: Effect.Effect<
+      { readonly sessionId: AuthSessionId; readonly token: string },
+      SessionCredentialInternalError
+    >;
+    readonly forgetHealthProbeCredential?: (sessionId: AuthSessionId) => Effect.Effect<void>;
+    readonly isHealthProbeSession?: (sessionId: AuthSessionId) => boolean;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
     /**
      * Moves a live session's expiry to `expiresAt` unless it is already within `step` of it, and
@@ -487,6 +494,8 @@ export class SessionStore extends Context.Service<
     readonly markDisconnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
   }
 >()("t3/auth/SessionStore") {}
+
+export const SERVICE_HEALTH_PROBE_SUBJECT = "service-health-probe";
 
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
@@ -724,6 +733,55 @@ const make = Effect.gen(function* () {
     );
     return `${encodedPayload}.${yield* signer.sign(encodedPayload)}`;
   });
+  let healthProbeSession: AuthSessionId | undefined;
+  const issueHealthProbeCredential = Effect.fn("SessionStore.issueHealthProbeCredential")(
+    function* () {
+      const sessionId = AuthSessionId.make(
+        yield* random
+          .uuidV4()
+          .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
+      );
+      const issuedAt = yield* DateTime.now;
+      const expiresAt = DateTime.add(issuedAt, { seconds: 10 });
+      const claims: SessionClaims = {
+        v: 1,
+        kind: "session",
+        sid: sessionId,
+        sub: SERVICE_HEALTH_PROBE_SUBJECT,
+        scopes: [AuthOrchestrationReadScope],
+        method: "bearer-access-token",
+        iat: issuedAt.epochMilliseconds,
+        exp: expiresAt.epochMilliseconds,
+      };
+      const token = yield* signClaims(claims);
+      yield* authSessions
+        .create({
+          sessionId,
+          subject: claims.sub,
+          scopes: claims.scopes,
+          method: claims.method,
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt,
+          expiresAt,
+        })
+        .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      healthProbeSession = sessionId;
+      return { sessionId, token };
+    },
+  );
+  const forgetHealthProbeCredential = Effect.fn("SessionStore.forgetHealthProbeCredential")(
+    (sessionId: AuthSessionId) =>
+      Effect.sync(() => {
+        if (healthProbeSession === sessionId) healthProbeSession = undefined;
+      }),
+  );
   const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
     function* (input) {
       const sessionId = AuthSessionId.make(
@@ -1342,6 +1400,9 @@ const make = Effect.gen(function* () {
     cookieName,
     legacyCookieName,
     issue,
+    issueHealthProbeCredential: issueHealthProbeCredential(),
+    forgetHealthProbeCredential,
+    isHealthProbeSession: (sessionId) => healthProbeSession === sessionId,
     renew,
     extend,
     verify,
