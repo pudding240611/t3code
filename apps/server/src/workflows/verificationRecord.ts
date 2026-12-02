@@ -14,6 +14,7 @@ export const WorkspaceRevision = Schema.Struct({
   head: GitRevision,
   fingerprint: Fingerprint,
   identity: Fingerprint,
+  checkInputsFingerprint: Schema.optionalKey(Fingerprint),
 });
 export type WorkspaceRevision = typeof WorkspaceRevision.Type;
 

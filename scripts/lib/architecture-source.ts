@@ -69,7 +69,7 @@ export function effectBoundaryViolations(source: string) {
 export function featureSqlViolations(source: string) {
   const root = tree(source);
   const tables =
-    /\b(?:optimization_proposal\w*|cross_project_memor\w*|workflow_(?:runs|steps|lesson_observations|quota_waits)|server_update\w*)\b/giu;
+    /\b(?:optimization_proposal\w*|cross_project_memor\w*|workflow_(?:runs|steps|lesson_observations|waits)|server_update\w*)\b/giu;
   const violations: string[] = [];
   walk(root, (node) => {
     if (ts.isTaggedTemplateExpression(node) || ts.isStringLiteral(node)) {

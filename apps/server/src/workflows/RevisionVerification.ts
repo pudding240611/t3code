@@ -7,6 +7,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { ignoredCheckInputs, installCheckInputs } from "@t3tools/shared/checkChangedInputs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Context from "effect/Context";
@@ -31,6 +32,10 @@ const hashText = (text: string) => NodeCrypto.createHash("sha256").update(text).
 const gitOptions = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 const gitEnvironment = () =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const missingFile = (error: unknown) => {
+  if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+  throw error;
+};
 const gitRead = (cwd: string, args: readonly string[], signal: AbortSignal) =>
   new Promise<string>((resolve, reject) => {
     NodeChildProcess.execFile(
@@ -145,9 +150,62 @@ export const isSameRevision = (
   current !== null &&
   expected.head === current.head &&
   expected.identity === current.identity &&
-  expected.fingerprint === current.fingerprint;
+  expected.fingerprint === current.fingerprint &&
+  expected.checkInputsFingerprint === current.checkInputsFingerprint;
 
-const snapshot = Effect.fn("RevisionVerification.snapshot")(function* (cwd: string) {
+// Existing workflow definitions stage without a recipe. The proof still binds the inputs it reads.
+export const isExpectedRevision = (
+  expected: WorkspaceRevision,
+  current: WorkspaceRevision | null,
+) =>
+  isSameRevision(
+    expected.checkInputsFingerprint === undefined && current?.checkInputsFingerprint !== undefined
+      ? { ...expected, checkInputsFingerprint: current.checkInputsFingerprint }
+      : expected,
+    current,
+  );
+
+const fingerprintCheckInputs = Effect.fn("RevisionVerification.fingerprintCheckInputs")(function* (
+  root: string,
+) {
+  const names = yield* ignoredCheckInputs((args) =>
+    onHost(async (signal) => {
+      const listed = await gitRead(root, args, signal);
+      if (listed.includes("\uFFFD")) throw new Error("Cannot fingerprint a non-UTF-8 check input.");
+      return listed;
+    }),
+  );
+  return yield* onHost(async (signal) => {
+    const hash = NodeCrypto.createHash("sha256");
+    for (const name of [...names, ...installCheckInputs]) {
+      signal.throwIfAborted();
+      hash.update(`\0${name}\0`);
+      if (name.endsWith("/")) continue;
+      const file = NodePath.join(root, name);
+      const real = await NodeFSP.realpath(file).catch(missingFile);
+      if (real === null) continue;
+      const info = await NodeFSP.stat(real);
+      hash.update(stableStringify([real, info.mode]));
+      if (info.isDirectory()) continue;
+      if (!info.isFile()) throw new Error("Expected a regular check input.");
+      await using opened = await NodeFSP.open(
+        real,
+        NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK | NodeFS.constants.O_NOFOLLOW,
+      );
+      if (!(await opened.stat()).isFile()) throw new Error("Check input changed type.");
+      const content = NodeCrypto.createHash("sha256");
+      for await (const data of opened.createReadStream({ autoClose: false, signal }))
+        content.update(data);
+      hash.update(content.digest());
+    }
+    return hash.digest("hex");
+  });
+});
+
+const snapshot = Effect.fn("RevisionVerification.snapshot")(function* (
+  cwd: string,
+  recipe?: typeof VerificationRecipe.Type,
+) {
   const read: (
     path: string,
     depth: number,
@@ -185,6 +243,9 @@ const snapshot = Effect.fn("RevisionVerification.snapshot")(function* (cwd: stri
       head: revision.headCommit,
       identity: location.identity,
       fingerprint: fingerprint.digest("hex"),
+      ...(depth === 0 && recipe === "check-changed"
+        ? { checkInputsFingerprint: yield* fingerprintCheckInputs(location.real) }
+        : {}),
     } satisfies WorkspaceRevision;
   });
   return yield* read(cwd, 0).pipe(
@@ -382,8 +443,8 @@ const verify = Effect.fn("RevisionVerification.verify")(function* (input: Verify
         ? ([...recipes[input.recipe], input.baseRevision, "--"] as const)
         : recipes[input.recipe];
   const startedAt = yield* timestamp;
-  const before = yield* snapshot(input.cwd);
-  const matches = isSameRevision(input.expected, before);
+  const before = yield* snapshot(input.cwd, input.recipe);
+  const matches = isExpectedRevision(input.expected, before);
   const id = hashText(
     stableStringify([
       input.environmentId,
@@ -420,7 +481,7 @@ const verify = Effect.fn("RevisionVerification.verify")(function* (input: Verify
         return yield* runRecipe(input.cwd, argv, log, env);
       }).pipe(Effect.mapError(() => new RevisionVerificationError({ reason: "execution_failed" })))
     : null;
-  const after = yield* snapshot(input.cwd);
+  const after = yield* snapshot(input.cwd, input.recipe);
   const endedAt = yield* timestamp;
   return {
     id,

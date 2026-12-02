@@ -29,6 +29,7 @@ import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowLessons from "./WorkflowLessons.ts";
 import * as WorkflowQuota from "./WorkflowQuota.ts";
 import { loadDefinitions } from "./WorkflowRuntime.ts";
+import * as WorkflowStore from "./WorkflowStore.ts";
 import * as Workflows from "./Workflows.ts";
 
 const projectId = ProjectId.make("iteration-test");
@@ -129,6 +130,80 @@ it.effect("claims accepted proposals by priority and fences competing runs acros
   }).pipe(Effect.provide(data)),
 );
 
+it.effect("serializes the first keep with cancellation and permits terminal receipt replay", () =>
+  Effect.gen(function* () {
+    yield* seed("/fixture/repo");
+    const proposals = yield* OptimizationProposals.OptimizationProposals;
+    const store = yield* WorkflowStore.WorkflowStore;
+    for (const first of ["cancel", "keep"] as const) {
+      const run = owner(`race-${first}`);
+      const proposal = yield* accepted(first);
+      const key = { projectId, proposal };
+      yield* store.runStarted({
+        ...run,
+        idempotencyKey: run.runId,
+        engineTag: run.workflow,
+        input: {},
+      });
+      assert.isNotNull(yield* proposals.claimNextAccepted({ ...key, baseRevision: beginAt }, run));
+      const fingerprint = "a".repeat(64);
+      const proof = {
+        id: fingerprint,
+        runId: run.runId,
+        environmentId: "test",
+        projectId,
+        proposalId: proposal.id,
+        proposalRevision: proposal.revision,
+        tree: beginAt,
+        recipe: "git-diff-check",
+        recipeVersion: 1,
+        argvHash: fingerprint,
+        attempt: 1,
+        baseRevision: beginAt,
+        before: null,
+        after: null,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        endedAt: "2026-01-01T00:00:00.000Z",
+        exitCode: 0,
+        signal: null,
+        outcome: "passed",
+      } as const;
+      const finish = {
+        ...key,
+        outcome: "kept",
+        candidateHead: beginAt,
+        finalHead: beginAt,
+        verificationRecord: { candidate: proof, final: proof, audit: "approve" },
+      } as const;
+      const keep = proposals.finishClaim(finish, run);
+      const cancel = store.runEnded(run.runId, "cancelled", null, null);
+      const recorded = yield* Deferred.make<void>();
+      const [kept, cancelled] = yield* Effect.all(
+        [
+          (first === "keep"
+            ? keep.pipe(Effect.ensuring(Deferred.succeed(recorded, undefined)))
+            : Deferred.await(recorded).pipe(Effect.andThen(keep))
+          ).pipe(Effect.result),
+          first === "cancel"
+            ? cancel.pipe(Effect.tap(() => Deferred.succeed(recorded, undefined)))
+            : Deferred.await(recorded).pipe(Effect.andThen(cancel)),
+        ],
+        { concurrency: 2 },
+      );
+      assert.isTrue(cancelled);
+      if (first === "cancel") {
+        assert.equal(kept._tag === "Failure" ? kept.failure.reason : "kept", "revision_conflict");
+        yield* proposals.finishClaim({ ...key, outcome: "reverted" }, run);
+        assert.equal((yield* proposals.ownedIteration(projectId, run))?.outcome, "reverted");
+      } else {
+        assert.equal(kept._tag, "Success");
+        yield* keep;
+        assert.equal((yield* proposals.ownedIteration(projectId, run))?.outcome, "kept");
+      }
+    }
+  }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provideMerge(data)))),
+);
+
 it.effect("promotes exactly one project lesson after three distinct UTC days", () =>
   Effect.gen(function* () {
     yield* seed("/fixture/repo");
@@ -196,7 +271,7 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
         cwd: checkout,
       })
       .pipe(Effect.map(({ stdout }) => stdout.trim()));
-  yield* git(["init", "-q"]);
+  yield* git(["init", "-q", "-b", "main"]);
   yield* git(["config", "user.name", "Workflow Test"]);
   yield* git(["config", "user.email", "workflow@example.test"]);
   yield* fs.writeFileString(path.join(cwd, "code.txt"), "base\n");
@@ -291,8 +366,12 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
       | ServerConfig.ServerConfig
     >(),
   );
+  const workspace = IterationWorkspace.layer.pipe(
+    Layer.provide(RevisionVerification.layer),
+    Layer.provide(Layer.merge(scoped, remote)),
+  );
   const steps = IterationSteps.layer.pipe(
-    Layer.provide(IterationWorkspace.layer),
+    Layer.provide(workspace),
     Layer.provide(RevisionVerification.layer),
     Layer.provide(
       Layer.mergeAll(
@@ -356,6 +435,13 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
     worktreesDir,
     base,
     held,
+    workspace,
+    bindRemote: Effect.sync(() => {
+      binding = {
+        status: "active",
+        target: { project: "remote", originFingerprint: "fingerprint" },
+      };
+    }),
     recoverQuota: Effect.sync(() => {
       overQuota = false;
     }),
@@ -455,28 +541,134 @@ it.live.each<Binding>([
   }).pipe(Effect.provide(integration)),
 );
 
-it.live("cleans up a stopped workflow after restoring its SQLite journal", () =>
+it.live("rejects a symbolic iteration ref without deleting its target", () =>
   Effect.gen(function* () {
-    const test = yield* fixture("hold");
-    const runId = yield* test.boot(
-      Effect.gen(function* () {
-        const { runId } = yield* test.start;
-        yield* Deferred.await(test.held);
-        return runId;
-      }),
-    );
-    assert.equal((yield* test.receipt)[0]?.outcome, "claimed");
-    yield* test.allowWriterToSettle;
-    yield* test.boot(test.interruptAndObserveCleanup(runId));
-    assert.equal((yield* test.receipt)[0]?.outcome, "reverted");
-    assert.equal(
-      yield* test.git(["for-each-ref", "--format=%(refname)", "refs/heads/t3/iteration"]),
-      "",
-    );
-    const sql = yield* SqlClient.SqlClient;
-    assert.isEmpty(yield* sql`SELECT 1 FROM workflow_lesson_observations`);
-    yield* test.unchanged;
+    const test = yield* fixture("approve");
+    yield* Effect.gen(function* () {
+      const workspace = yield* IterationWorkspace.IterationWorkspace;
+      const key = { projectId, runId: "symbolic-iteration", baseRevision: test.base };
+      const checkout = yield* workspace.prepare(key);
+      yield* test.git(["worktree", "remove", checkout.path]);
+      yield* test.git(["symbolic-ref", `refs/heads/${checkout.branch}`, "refs/heads/main"]);
+      const rolledBack = yield* Effect.result(workspace.rollback(key));
+      assert.equal(
+        rolledBack._tag === "Failure" ? rolledBack.failure.reason : "removed",
+        "ownership_uncertain",
+      );
+      assert.equal(yield* test.git(["rev-parse", "refs/heads/main"]), test.base);
+      assert.equal(
+        yield* test.git(["symbolic-ref", `refs/heads/${checkout.branch}`]),
+        "refs/heads/main",
+      );
+    }).pipe(Effect.provide(test.workspace));
   }).pipe(Effect.provide(integration)),
+);
+
+it.live("requires the verified check inputs when finalizing a staged tree", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const test = yield* fixture("approve");
+    yield* Effect.gen(function* () {
+      const workspace = yield* IterationWorkspace.IterationWorkspace;
+      const key = { projectId, runId: "ignored-commit-inputs", baseRevision: test.base };
+      const checkout = yield* workspace.prepare(key);
+      const env = path.join(checkout.path, ".env.local");
+      yield* fs.writeFileString(path.join(checkout.path, ".gitignore"), ".env*\n");
+      yield* fs.writeFileString(env, "IGNORED=1\n");
+      const candidate = yield* workspace.stage(key, "check-changed");
+      const keep = { ...key, candidate, verificationId: "a".repeat(64) };
+      yield* fs.writeFileString(env, "IGNORED=2\n");
+      const before = yield* Effect.flip(workspace.finalize(keep, "check-changed"));
+      assert.equal(before.reason, "revision_changed");
+      assert.equal(yield* test.git(["rev-parse", "HEAD"], checkout.path), test.base);
+
+      yield* fs.writeFileString(env, "IGNORED=1\n");
+      const hooks = yield* fs.makeTempDirectoryScoped({ prefix: "t3-iteration-hooks-" });
+      const hook = path.join(hooks, "post-commit");
+      yield* fs.writeFileString(hook, "#!/bin/sh\nprintf 'IGNORED=3\\n' > .env.local\n");
+      yield* fs.chmod(hook, 0o700);
+      yield* test.git(["config", "core.hooksPath", hooks]);
+      const after = yield* Effect.flip(workspace.finalize(keep, "check-changed"));
+      assert.equal(after.reason, "revision_changed");
+      assert.notEqual(yield* test.git(["rev-parse", "HEAD"], checkout.path), test.base);
+      yield* workspace.rollback(keep);
+      assert.isFalse(yield* fs.exists(checkout.path));
+    }).pipe(Effect.provide(test.workspace));
+  }).pipe(Effect.provide(integration)),
+);
+
+it.live.each(["initial publication", "identity publication", "cancellation"] as const)(
+  "recovers a reservation interrupted before %s",
+  (crash) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const test = yield* fixture("approve");
+      yield* Effect.gen(function* () {
+        const workspace = yield* IterationWorkspace.IterationWorkspace;
+        const key = { projectId, runId: "interrupted-reservation", baseRevision: test.base };
+        const checkout = yield* workspace.prepare(key);
+        const marker = path.join(path.dirname(checkout.path), "owner.json");
+        const complete = yield* fs.readFileString(marker);
+        const pending = JSON.stringify({
+          root: yield* test.git(["rev-parse", "--show-toplevel"]),
+          common: yield* test.git(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+          base: test.base,
+        });
+        if (crash === "initial publication") {
+          yield* test.git(["worktree", "remove", checkout.path]);
+          yield* test.git(["branch", "-D", checkout.branch]);
+          yield* fs.remove(marker);
+        } else {
+          yield* fs.writeFileString(marker, pending);
+        }
+        yield* fs.writeFileString(
+          `${marker}.next`,
+          crash === "initial publication" ? pending : complete,
+        );
+        if (crash !== "cancellation") assert.deepEqual(yield* workspace.prepare(key), checkout);
+        yield* workspace.rollback(key);
+        assert.isFalse(yield* fs.exists(checkout.path));
+        assert.equal(
+          yield* test.git(["for-each-ref", "--format=%(refname)", "refs/heads/t3/iteration"]),
+          "",
+        );
+      }).pipe(Effect.provide(test.workspace));
+    }).pipe(Effect.provide(integration)),
+);
+
+it.live.each(["no project change", "archive", "WebCodex rebind", "tracked folders"])(
+  "cleans up a cancelled workflow after restoring its SQLite journal with %s",
+  (change) =>
+    Effect.gen(function* () {
+      const test = yield* fixture("hold");
+      const runId = yield* test.boot(
+        Effect.gen(function* () {
+          const { runId } = yield* test.start;
+          yield* Deferred.await(test.held);
+          return runId;
+        }),
+      );
+      assert.equal((yield* test.receipt)[0]?.outcome, "claimed");
+      const sql = yield* SqlClient.SqlClient;
+      if (change === "archive") {
+        yield* sql`UPDATE projection_projects SET archived_at = '2026-01-01' WHERE project_id = ${projectId}`;
+      } else if (change === "WebCodex rebind") {
+        yield* test.bindRemote;
+      } else if (change === "tracked folders") {
+        yield* sql`UPDATE projection_projects SET tracked_folders_json = '[{"path":"/fixture/src","name":"src"}]' WHERE project_id = ${projectId}`;
+      }
+      yield* test.allowWriterToSettle;
+      yield* test.boot(test.interruptAndObserveCleanup(runId));
+      assert.equal((yield* test.receipt)[0]?.outcome, "reverted");
+      assert.equal(
+        yield* test.git(["for-each-ref", "--format=%(refname)", "refs/heads/t3/iteration"]),
+        "",
+      );
+      assert.isEmpty(yield* sql`SELECT 1 FROM workflow_lesson_observations`);
+      yield* test.unchanged;
+    }).pipe(Effect.provide(integration)),
 );
 
 it.live("preserves the checkout when it cannot establish that a cancelled writer stopped", () =>

@@ -526,11 +526,17 @@ const make = Effect.gen(function* () {
         AND proposal_revision = ${proposal.revision} AND claiming_run_id = ${owner.runId}
         AND workflow_name = ${owner.workflow} AND workflow_version = ${owner.version}
         AND (
-          (outcome = 'claimed' AND (${outcome} != 'kept' OR EXISTS (
-            SELECT 1 FROM optimization_proposals p JOIN projection_projects project USING (project_id)
-            WHERE p.project_id = ${projectId} AND p.proposal_id = ${proposal.id}
-              AND p.revision = ${proposal.revision} AND p.disposition = 'accepted'
-              AND project.deleted_at IS NULL AND project.archived_at IS NULL
+          (outcome = 'claimed' AND (${outcome} != 'kept' OR (
+            EXISTS (
+              SELECT 1 FROM optimization_proposals p JOIN projection_projects project USING (project_id)
+              WHERE p.project_id = ${projectId} AND p.proposal_id = ${proposal.id}
+                AND p.revision = ${proposal.revision} AND p.disposition = 'accepted'
+                AND project.deleted_at IS NULL AND project.archived_at IS NULL
+            ) AND EXISTS (
+              SELECT 1 FROM workflow_runs
+              WHERE run_id = ${owner.runId} AND workflow = ${owner.workflow}
+                AND version = ${owner.version} AND ended_at IS NULL
+            )
           )))
           OR (outcome = ${outcome} AND candidate_head IS ${candidateHead ?? null}
               AND final_head IS ${finalHead ?? null} AND verification_record_json IS ${record})

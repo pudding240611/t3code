@@ -200,6 +200,9 @@ it("keeps feature persistence and Effect execution behind service boundaries", a
   expect(
     featureSqlViolations("const result = yield* sql`SELECT * FROM optimization_proposals`;"),
   ).toEqual(["optimization_proposals"]);
+  expect(featureSqlViolations("const result = yield* sql`SELECT * FROM workflow_waits`;")).toEqual([
+    "workflow_waits",
+  ]);
 });
 
 const toolPolicyViolations = (input: {

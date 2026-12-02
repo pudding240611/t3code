@@ -280,7 +280,7 @@ export default workflow(
         `stage-${attempt}`,
         { returns: Schema.NullOr(iteration.Candidate) },
         settled().pipe(
-          Effect.flatMap((ready) => (ready ? iteration.stage(key) : Effect.succeed(null))),
+          Effect.flatMap((ready) => (ready ? iteration.stage(key, recipe) : Effect.succeed(null))),
           Effect.orElseSucceed(() => null),
         ),
       );
@@ -314,7 +314,7 @@ export default workflow(
         step(
           `${stage}-${attempt}`,
           { returns: Schema.Literals(["same", "drift", "unavailable"]) },
-          iteration.inspect(key).pipe(
+          iteration.inspect(key, recipe).pipe(
             Effect.map((current) =>
               current.tree === candidate.tree &&
               verification.sameRevision(candidate.revision, current.revision)

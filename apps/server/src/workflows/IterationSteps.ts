@@ -19,7 +19,11 @@ import {
   IterationWorkspace,
   IterationWorkspaceError,
 } from "./IterationWorkspace.ts";
-import { RevisionVerification, isSameRevision } from "./RevisionVerification.ts";
+import {
+  RevisionVerification,
+  isExpectedRevision,
+  isSameRevision,
+} from "./RevisionVerification.ts";
 import { RecordLesson, WorkflowLessons } from "./WorkflowLessons.ts";
 import { VerificationRecipe, VerificationRecord } from "./verificationRecord.ts";
 
@@ -92,6 +96,7 @@ type Calls = {
   >;
   readonly stage: (
     input: typeof ClaimKey.Encoded,
+    recipe?: typeof VerificationRecipe.Type,
   ) => Effect.Effect<typeof IterationCandidate.Type, IterationStepError | IterationWorkspaceError>;
   readonly inspect: Calls["stage"];
   readonly verify: (
@@ -249,8 +254,8 @@ export const layer = Layer.effect(
               const receipt = yield* proposals.ownedIteration(input.projectId, owner);
               if (receipt?.outcome === "kept") return yield* proposals.finishClaim(input, owner);
               const key = yield* active(input);
-              const current = yield* workspace.inspect(key);
               const proof = input.verificationRecord;
+              const current = yield* workspace.inspect(key, proof?.final?.recipe);
               if (
                 proof?.candidate.outcome !== "passed" ||
                 proof.final?.outcome !== "passed" ||
@@ -262,6 +267,8 @@ export const layer = Layer.effect(
                 proof.candidate.tree !== current.tree ||
                 proof.final.tree !== current.tree ||
                 proof.candidate.recipe !== proof.final.recipe ||
+                proof.candidate.after?.checkInputsFingerprint !==
+                  proof.final.after?.checkInputsFingerprint ||
                 proof.candidate.environmentId !== proof.final.environmentId ||
                 proof.final.environmentId !== (yield* getEnvironmentId) ||
                 !isSameRevision(proof.final.after, current.revision)
@@ -287,11 +294,11 @@ export const layer = Layer.effect(
           prepare: Effect.fn("IterationSteps.prepare")(function* (raw) {
             return yield* workspace.prepare(yield* active(yield* decode(ClaimKey, raw)));
           }),
-          stage: Effect.fn("IterationSteps.stage")(function* (raw) {
-            return yield* workspace.stage(yield* active(yield* decode(ClaimKey, raw)));
+          stage: Effect.fn("IterationSteps.stage")(function* (raw, recipe) {
+            return yield* workspace.stage(yield* active(yield* decode(ClaimKey, raw)), recipe);
           }),
-          inspect: Effect.fn("IterationSteps.inspect")(function* (raw) {
-            return yield* workspace.inspect(yield* active(yield* decode(ClaimKey, raw)));
+          inspect: Effect.fn("IterationSteps.inspect")(function* (raw, recipe) {
+            return yield* workspace.inspect(yield* active(yield* decode(ClaimKey, raw)), recipe);
           }),
           verify: Effect.fn("IterationSteps.verify")(function* (raw) {
             const input = yield* decode(Verify, raw);
@@ -324,19 +331,24 @@ export const layer = Layer.effect(
           finalize: Effect.fn("IterationSteps.finalize")(function* (raw) {
             const input = yield* decode(Keep, raw);
             const key = yield* active(input);
+            const verified = input.verification.after;
             if (
               !boundProof(input.verification, input, key.baseRevision) ||
               input.verification.outcome !== "passed" ||
               input.verification.environmentId !== (yield* getEnvironmentId) ||
               input.verification.tree !== input.candidate.tree ||
-              !isSameRevision(input.candidate.revision, input.verification.after)
+              verified === null ||
+              !isExpectedRevision(input.candidate.revision, verified)
             )
               return yield* noClaim;
-            return yield* workspace.finalize({
-              ...key,
-              candidate: input.candidate,
-              verificationId: input.verification.id,
-            });
+            return yield* workspace.finalize(
+              {
+                ...key,
+                candidate: { ...input.candidate, revision: verified },
+                verificationId: input.verification.id,
+              },
+              input.verification.recipe,
+            );
           }),
           rollback: Effect.fn("IterationSteps.rollback")(function* (raw, keep) {
             const key = yield* owned(yield* decode(ClaimKey, raw));

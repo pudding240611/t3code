@@ -16,7 +16,12 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import { isSameRevision, RevisionVerification } from "./RevisionVerification.ts";
-import { Fingerprint, GitRevision, WorkspaceRevision } from "./verificationRecord.ts";
+import {
+  Fingerprint,
+  GitRevision,
+  type VerificationRecipe,
+  WorkspaceRevision,
+} from "./verificationRecord.ts";
 
 export const IterationCheckout = Schema.Struct({
   path: Schema.String.check(Schema.isMaxLength(4096)),
@@ -46,6 +51,7 @@ interface KeepInput extends Key {
   readonly candidate: Candidate;
   readonly verificationId: string;
 }
+type Recipe = typeof VerificationRecipe.Type;
 
 export class IterationWorkspaceError extends Schema.TaggedError<IterationWorkspaceError>()(
   "IterationWorkspaceError",
@@ -66,9 +72,18 @@ export class IterationWorkspace extends Context.Service<
     readonly prepare: (
       input: Key,
     ) => Effect.Effect<typeof IterationCheckout.Type, IterationWorkspaceError>;
-    readonly stage: (input: Key) => Effect.Effect<Candidate, IterationWorkspaceError>;
-    readonly inspect: (input: Key) => Effect.Effect<Candidate, IterationWorkspaceError>;
-    readonly finalize: (input: KeepInput) => Effect.Effect<Candidate, IterationWorkspaceError>;
+    readonly stage: (
+      input: Key,
+      recipe?: Recipe,
+    ) => Effect.Effect<Candidate, IterationWorkspaceError>;
+    readonly inspect: (
+      input: Key,
+      recipe?: Recipe,
+    ) => Effect.Effect<Candidate, IterationWorkspaceError>;
+    readonly finalize: (
+      input: KeepInput,
+      recipe: Recipe,
+    ) => Effect.Effect<Candidate, IterationWorkspaceError>;
     readonly target: (
       input: Key,
     ) => Effect.Effect<typeof IterationCheckout.Type, IterationWorkspaceError>;
@@ -167,21 +182,9 @@ export const layer = Layer.effect(
     const location = Effect.fn("IterationWorkspace.location")(function* (input: Key) {
       if (!isGitRevision(input.baseRevision)) return yield* ownership;
       const slug = NodeCrypto.createHash("sha256").update(input.runId).digest("hex").slice(0, 32);
-      const root = yield* projectRoot(input.projectId);
-      const common = yield* commonDir(root);
       const managed = yield* onDisk(() => NodeFSP.realpath(config.worktreesDir));
-      const relative = NodePath.relative(root, managed);
-      if (
-        relative === "" ||
-        (!NodePath.isAbsolute(relative) &&
-          relative !== ".." &&
-          !relative.startsWith(`..${NodePath.sep}`))
-      )
-        return yield* ownership;
       const folder = NodePath.join(managed, `iteration-${slug}`);
       return {
-        root,
-        common,
         folder,
         path: NodePath.join(folder, "checkout"),
         marker: NodePath.join(folder, "owner.json"),
@@ -190,46 +193,105 @@ export const layer = Layer.effect(
       };
     });
     type Location = Effect.Success<ReturnType<typeof location>>;
+    type CheckoutLocation = Location & Pick<typeof Reservation.Type, "root" | "common">;
 
+    const projectLocation = Effect.fn("IterationWorkspace.projectLocation")(function* (input: Key) {
+      const place = yield* location(input);
+      const root = yield* projectRoot(input.projectId);
+      const relative = NodePath.relative(root, NodePath.dirname(place.folder));
+      if (
+        relative === "" ||
+        (!NodePath.isAbsolute(relative) &&
+          relative !== ".." &&
+          !relative.startsWith(`..${NodePath.sep}`))
+      )
+        return yield* ownership;
+      return { ...place, root, common: yield* commonDir(root) } satisfies CheckoutLocation;
+    });
     const reservation = Effect.fn("IterationWorkspace.reservation")(function* (place: Location) {
       return yield* onDisk(async () => {
         const dir = await statIfPresent(place.folder);
         if (dir === null) return null;
         if (!dir.isDirectory()) throw new Error("Invalid worktree reservation.");
         const marker = await statIfPresent(place.marker);
-        if (marker === null || !marker.isFile() || marker.size > 16_384)
-          throw new Error("Invalid worktree owner.");
+        if (marker === null) {
+          const entries = await NodeFSP.readdir(place.folder, { withFileTypes: true });
+          if (
+            entries.every(
+              (entry) =>
+                entry.isFile() && /^owner\.json\.next(?:-[a-f0-9-]{36})?$/u.test(entry.name),
+            )
+          )
+            return null;
+          throw new Error("Invalid worktree reservation.");
+        }
+        if (!marker.isFile() || marker.size > 16_384) throw new Error("Invalid worktree owner.");
         const saved = readReservation(await NodeFSP.readFile(place.marker, "utf8"));
-        if (saved.root !== place.root || saved.common !== place.common || saved.base !== place.base)
-          throw new Error("Worktree owner changed.");
+        if (saved.base !== place.base) throw new Error("Worktree owner changed.");
         return saved;
       });
     });
 
+    const publishReservation = (
+      place: Location,
+      owner: typeof Reservation.Type,
+      replace: boolean,
+    ) =>
+      onDisk(async () => {
+        const temporary = `${place.marker}.next-${NodeCrypto.randomUUID()}`;
+        await NodeFSP.writeFile(temporary, stableStringify(owner), {
+          mode: 0o600,
+          flag: "wx",
+          flush: true,
+        });
+        try {
+          // First publication must fail if another attempt already owns the reservation.
+          if (replace) await NodeFSP.rename(temporary, place.marker);
+          else await NodeFSP.link(temporary, place.marker);
+        } finally {
+          await NodeFSP.unlink(temporary).catch((error: unknown) => {
+            if (!missing(error)) throw error;
+          });
+        }
+      });
+
     const ref = (place: Location) => `refs/heads/${place.branch}`;
-    const refHead = (place: Location) =>
-      git(place.root, ["rev-parse", "--verify", "--quiet", ref(place)], true).pipe(
-        Effect.flatMap(({ exitCode, stdout }) => {
-          if (exitCode === 1) return Effect.succeed(null);
-          const head = stdout.trim();
-          return exitCode === 0 && isGitRevision(head)
-            ? Effect.succeed(head)
-            : Effect.fail(ownership);
-        }),
+    const refHead = Effect.fn("IterationWorkspace.refHead")(function* (place: CheckoutLocation) {
+      const symbolic = yield* git(
+        place.root,
+        ["symbolic-ref", "--quiet", "--no-recurse", ref(place)],
+        true,
       );
+      if (symbolic.exitCode !== 1) return yield* ownership;
+      const { exitCode, stdout } = yield* git(
+        place.root,
+        ["rev-parse", "--verify", "--quiet", ref(place)],
+        true,
+      );
+      if (exitCode === 1) return null;
+      const head = stdout.trim();
+      if (exitCode !== 0 || !isGitRevision(head)) return yield* ownership;
+      return head;
+    });
 
     const ownedRevision = Effect.fn("IterationWorkspace.ownedRevision")(function* (
-      place: Location,
+      place: CheckoutLocation,
       saved: typeof Reservation.Type,
+      recipe?: Recipe,
     ) {
       const real = yield* onDisk(() => NodeFSP.realpath(place.path));
-      const revision = yield* verification.snapshot(place.path);
-      const branch = (yield* git(place.path, ["symbolic-ref", "--quiet", "HEAD"])).stdout.trim();
+      if (real !== place.path || (yield* commonDir(place.path)) !== place.common)
+        return yield* ownership;
+      const revision = yield* verification.snapshot(place.path, recipe);
+      const branch = (yield* git(place.path, [
+        "symbolic-ref",
+        "--quiet",
+        "--no-recurse",
+        "HEAD",
+      ])).stdout.trim();
       if (
-        real !== place.path ||
         revision === null ||
         (saved.identity !== undefined && revision.identity !== saved.identity) ||
-        (yield* commonDir(place.path)) !== place.common ||
         branch !== ref(place) ||
         (yield* refHead(place)) !== revision.head
       )
@@ -237,18 +299,52 @@ export const layer = Layer.effect(
       return revision;
     });
 
+    const worktrees = (place: CheckoutLocation) =>
+      git(place.root, ["worktree", "list", "--porcelain", "-z"]).pipe(
+        Effect.map(({ stdout }) => stdout.split("\0\0").map((entry) => entry.split("\0"))),
+      );
+
+    const recoverRevision = Effect.fn("IterationWorkspace.recoverRevision")(function* (
+      place: CheckoutLocation,
+      saved: typeof Reservation.Type,
+    ) {
+      const revision = yield* ownedRevision(place, saved);
+      if (saved.identity !== undefined) return revision;
+      // No agent could have been admitted before the identity was published.
+      const registered = (yield* worktrees(place)).some(
+        ([path, head, branch]) =>
+          path === `worktree ${place.path}` &&
+          head === `HEAD ${place.base}` &&
+          branch === `branch ${ref(place)}`,
+      );
+      if (!registered || revision.head !== place.base) return yield* ownership;
+      const status = yield* git(place.path, [
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored",
+      ]);
+      if (status.stdout !== "") return yield* ownership;
+      return revision;
+    });
+
     const prepare = Effect.fn("IterationWorkspace.prepare")(function* (input: Key) {
-      const place = yield* location(input);
+      const place = yield* projectLocation(input);
       let saved = yield* reservation(place);
       if (saved === null) {
         if ((yield* refHead(place)) !== null) return yield* ownership;
         saved = { root: place.root, common: place.common, base: place.base };
-        const marker = stableStringify(saved);
         yield* onDisk(async () => {
-          await NodeFSP.mkdir(place.folder, { mode: 0o700 });
-          await NodeFSP.writeFile(place.marker, marker, { flag: "wx", mode: 0o600 });
+          await NodeFSP.mkdir(place.folder, { mode: 0o700 }).catch((error: unknown) => {
+            if (!(error instanceof Error && "code" in error && error.code === "EEXIST"))
+              throw error;
+          });
+          if (!(await NodeFSP.lstat(place.folder)).isDirectory())
+            throw new Error("Invalid worktree reservation.");
         });
+        yield* publishReservation(place, saved, false);
       }
+      if (saved.root !== place.root || saved.common !== place.common) return yield* ownership;
       const exists = yield* onDisk(() => statIfPresent(place.path));
       if (exists === null) {
         if (saved.identity !== undefined || (yield* refHead(place)) !== null)
@@ -265,24 +361,29 @@ export const layer = Layer.effect(
           )
           .pipe(Effect.mapError(() => ownership));
       }
-      const revision = yield* ownedRevision(place, saved);
+      const revision = yield* exists === null
+        ? ownedRevision(place, saved)
+        : recoverRevision(place, saved);
       if (revision.head !== place.base) return yield* stale;
       if (saved.identity === undefined) {
-        const marker = stableStringify({ ...saved, identity: revision.identity });
-        yield* onDisk(async () => {
-          const temporary = place.marker + ".next";
-          await NodeFSP.writeFile(temporary, marker, { mode: 0o600, flag: "wx" });
-          await NodeFSP.rename(temporary, place.marker);
-        });
+        yield* publishReservation(place, { ...saved, identity: revision.identity }, true);
       }
       return { path: place.path, branch: place.branch };
     });
 
-    const checkout = Effect.fn("IterationWorkspace.checkout")(function* (input: Key) {
-      const place = yield* location(input);
+    const checkout = Effect.fn("IterationWorkspace.checkout")(function* (
+      input: Key,
+      recipe?: Recipe,
+    ) {
+      const place = yield* projectLocation(input);
       const saved = yield* reservation(place);
-      if (saved?.identity === undefined) return yield* ownership;
-      return { place, saved, revision: yield* ownedRevision(place, saved) };
+      if (
+        saved?.identity === undefined ||
+        saved.root !== place.root ||
+        saved.common !== place.common
+      )
+        return yield* ownership;
+      return { place, saved, revision: yield* ownedRevision(place, saved, recipe) };
     });
 
     const treeOf = (place: Location) =>
@@ -292,12 +393,15 @@ export const layer = Layer.effect(
           return isGitRevision(tree) ? Effect.succeed(tree) : Effect.fail(stale);
         }),
       );
-    const inspect = Effect.fn("IterationWorkspace.inspect")(function* (input: Key) {
-      const { place, revision } = yield* checkout(input);
+    const inspect = Effect.fn("IterationWorkspace.inspect")(function* (
+      input: Key,
+      recipe?: Recipe,
+    ) {
+      const { place, revision } = yield* checkout(input, recipe);
       return { revision, tree: yield* treeOf(place) };
     });
 
-    const stage = Effect.fn("IterationWorkspace.stage")(function* (input: Key) {
+    const stage = Effect.fn("IterationWorkspace.stage")(function* (input: Key, recipe?: Recipe) {
       const { place, revision } = yield* checkout(input);
       if (revision.head !== place.base) return yield* stale;
       yield* git(place.path, ["add", "--all", "--", "."]);
@@ -313,7 +417,7 @@ export const layer = Layer.effect(
         "-z",
       ]);
       if (unstaged.exitCode !== 0 || untracked.stdout !== "") return yield* stale;
-      const candidate = yield* inspect(input);
+      const candidate = yield* inspect(input, recipe);
       const baseTree = (yield* git(place.path, [
         "rev-parse",
         `${place.base}^{tree}`,
@@ -330,7 +434,7 @@ export const layer = Layer.effect(
     const target = (input: Key) =>
       Effect.map(checkout(input), ({ place }) => ({ path: place.path, branch: place.branch }));
 
-    const matchesCommit = (place: Location, head: string, input: KeepInput) =>
+    const matchesCommit = (place: CheckoutLocation, head: string, input: KeepInput) =>
       git(place.root, ["show", "-s", "--format=%P%n%T%n%B", head]).pipe(
         Effect.map(
           ({ stdout }) =>
@@ -339,9 +443,12 @@ export const layer = Layer.effect(
         ),
       );
 
-    const finalize = Effect.fn("IterationWorkspace.finalize")(function* (input: KeepInput) {
+    const finalize = Effect.fn("IterationWorkspace.finalize")(function* (
+      input: KeepInput,
+      recipe: Recipe,
+    ) {
       if (!isFingerprint(input.verificationId)) return yield* stale;
-      const { place, revision } = yield* checkout(input);
+      const { place, revision } = yield* checkout(input, recipe);
       const message = localCommitMessage(input.verificationId);
       if (revision.head === place.base) {
         if (
@@ -351,12 +458,13 @@ export const layer = Layer.effect(
           return yield* stale;
         yield* git(place.path, ["commit", "--cleanup=verbatim", "-m", message]);
       }
-      const final = yield* inspect(input);
+      const final = yield* inspect(input, recipe);
       const status = (yield* git(place.path, ["status", "--porcelain=v1", "--untracked-files=all"]))
         .stdout;
       if (
         !(yield* matchesCommit(place, final.revision.head, input)) ||
         final.tree !== input.candidate.tree ||
+        final.revision.checkInputsFingerprint !== input.candidate.revision.checkInputsFingerprint ||
         status !== ""
       )
         return yield* stale;
@@ -364,13 +472,15 @@ export const layer = Layer.effect(
     });
 
     const rollback = Effect.fn("IterationWorkspace.rollback")(function* (input: Key | KeepInput) {
-      const place = yield* location(input);
-      const saved = yield* reservation(place);
+      const managed = yield* location(input);
+      const saved = yield* reservation(managed);
+      if (saved === null) return;
+      const place = { ...managed, root: saved.root, common: saved.common };
+      const real = yield* onDisk(() => NodeFSP.realpath(place.root));
+      const top = (yield* git(real, ["rev-parse", "--show-toplevel"])).stdout.trimEnd();
+      if (real !== place.root || top !== place.root || (yield* commonDir(real)) !== place.common)
+        return yield* ownership;
       const head = yield* refHead(place);
-      if (saved === null) {
-        if (head !== null) return yield* ownership;
-        return;
-      }
       if (
         head !== null &&
         head !== place.base &&
@@ -378,16 +488,20 @@ export const layer = Layer.effect(
       )
         return yield* ownership;
       if ((yield* onDisk(() => statIfPresent(place.path))) !== null) {
-        if (saved.identity === undefined) return yield* ownership;
-        yield* ownedRevision(place, saved);
+        yield* recoverRevision(place, saved);
         yield* driver
-          .removeWorktree({ cwd: place.root, path: place.path, force: true })
+          .removeWorktree({
+            cwd: place.root,
+            path: place.path,
+            force: saved.identity !== undefined,
+          })
           .pipe(Effect.mapError(() => ownership));
       }
       if (head !== null) {
-        const listed = yield* git(place.root, ["worktree", "list", "--porcelain", "-z"]);
-        if (listed.stdout.split("\0").includes(`branch ${ref(place)}`)) return yield* ownership;
-        yield* git(place.root, ["update-ref", "-d", ref(place), head]);
+        if ((yield* worktrees(place)).some((entry) => entry.includes(`branch ${ref(place)}`)))
+          return yield* ownership;
+        if ((yield* refHead(place)) !== head) return yield* ownership;
+        yield* git(place.root, ["update-ref", "--no-deref", "-d", ref(place), head]);
       }
     });
 
