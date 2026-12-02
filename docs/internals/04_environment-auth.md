@@ -41,6 +41,12 @@ model.
   Stored grants are never expanded when scopes split. Auth responses preserve legacy `scopes`
   alongside exact `permissions` so older clients and servers stay compatible.
 
+## Memory permissions and thread audience
+
+`memory:read` and `memory:write` grant environment-wide access. Existing credentials and standard pairing grants retain their existing scopes. Memory scopes have no legacy fallback. A client can delegate only the scopes it holds. Record mutations require both memory scopes, and recall policy changes also require `settings:write`.
+
+Private memory threads retain their audience fence after recall is disabled or memory is archived. Reads require a first-party environment session with orchestration and memory read permission. Guest, peer and outside-agent views are excluded. Recheck current permission and effective policy before provider delivery and native resume. A thread that could recall global memory needs a fresh private thread before work can continue under project-only recall. See [PrivateMemoryThreads](../../apps/server/src/memory/PrivateMemoryThreads.ts).
+
 ## Non-standard principals
 
 - **Guest links are not sessions.** [GuestShareService](../../apps/server/src/guest/GuestShareService.ts)

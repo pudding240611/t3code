@@ -1,3 +1,4 @@
+import { MemorySection } from "./components/MemorySection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -474,6 +475,18 @@ function ProjectOverviewContent(props: {
                     member.workspaceRoot,
                   ].join(" · ")
                 : undefined
+            }
+          />
+        ))}
+      {props.members
+        .filter((member) => !member.isScratch)
+        .map((member) => (
+          <MemorySection
+            key={JSON.stringify([member.environmentId, member.id])}
+            member={member}
+            environmentLabel={
+              props.environments.find((entry) => entry.environmentId === member.environmentId)
+                ?.label ?? member.environmentId
             }
           />
         ))}

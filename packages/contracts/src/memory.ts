@@ -41,7 +41,7 @@ const boundedText = (scalars: number, bytes: number, minimum = 1) =>
       (text) => {
         const length = Array.from(text).length;
         return (
-          text.isWellFormed() &&
+          !/[\uD800-\uDFFF]/u.test(text) &&
           length >= minimum &&
           length <= scalars &&
           new TextEncoder().encode(text).length <= bytes

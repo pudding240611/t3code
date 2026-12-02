@@ -8,6 +8,7 @@ import {
   resolveCurrentOriginPairingUrl,
   resolveTailscaleServeBaseUrl,
   selectQrEndpointOption,
+  selectedPairingScopes,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
 
@@ -44,6 +45,16 @@ describe("togglePairingScopeSelection", () => {
   ] as const)("$label", ({ current, scope, checked, expected }) => {
     expect(togglePairingScopeSelection(current, scope, checked)).toEqual(expected);
   });
+});
+
+it("only delegates explicitly selected memory access held by the granting session", () => {
+  const read = "memory:read";
+  const write = "memory:write";
+  expect(selectedPairingScopes([], [read, write])).toEqual([]);
+  expect(selectedPairingScopes([read, write], [write])).toEqual([]);
+  expect(selectedPairingScopes([read, write], [read])).toEqual([read]);
+  expect(selectedPairingScopes([read, write], [read, write])).toEqual([read, write]);
+  expect(togglePairingScopeSelection([read, write], read, false)).toEqual([]);
 });
 
 describe("parseManualDesktopSshTarget", () => {

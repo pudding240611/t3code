@@ -2,6 +2,8 @@ import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import {
+  AuthMemoryReadScope,
+  type EnvironmentAuthorizationError,
   type ThreadLinkedPullRequest,
   CommandId,
   CheckpointId,
@@ -10,6 +12,7 @@ import {
   OrchestrationV2CheckpointUnavailableError,
   WS_METHODS,
   type ChatAttachment,
+  MemoryRpcError,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -43,10 +46,13 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
+  currentSession,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
   isRpcClientError,
   request,
+  requestInSession,
+  scopeRequiredError,
 } from "../rpc/client.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
 
@@ -205,6 +211,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly bootstrap?: StartThreadBootstrap;
+  readonly memoryRecall?: "enabled";
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
   /** Start a new provider session; needs the server's `freshContext` capability. */
@@ -779,8 +786,30 @@ export const setThreadInteractionMode = Effect.fn("EnvironmentCommands.setThread
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 
+const launchPrivateThread = Effect.fn("EnvironmentCommands.launchPrivateThread")(function* (
+  input: Omit<import("@t3tools/contracts").OrchestrationV2ThreadLaunchInput, "memoryRecall">,
+  authorize: Effect.Effect<void, EnvironmentAuthorizationError>,
+) {
+  const session = yield* currentSession();
+  const config = yield* session.initialConfig;
+  if (config.environment.capabilities.privateMemoryThreads !== true) {
+    return yield* new MemoryRpcError({ reason: "unavailable" });
+  }
+  yield* authorize;
+  if ((yield* currentSession()) !== session) {
+    return yield* new MemoryRpcError({ reason: "unavailable" });
+  }
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.launchThread, {
+    ...input,
+    memoryRecall: true,
+  });
+});
+
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
+  authorizePrivateMemory: Effect.Effect<void, EnvironmentAuthorizationError> = Effect.fail(
+    scopeRequiredError(AuthMemoryReadScope),
+  ),
 ) {
   const commandId = yield* allocateCommandId(input);
   const attachments = yield* persistAttachments(
@@ -825,7 +854,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
-    const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+    const launchInput = {
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
@@ -843,7 +872,11 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ...(context ? { context } : {}),
         attachments,
       },
-    });
+    };
+    const launch =
+      bootstrap !== undefined && input.memoryRecall === "enabled"
+        ? launchPrivateThread(launchInput, authorizePrivateMemory)
+        : request(ORCHESTRATION_V2_WS_METHODS.launchThread, launchInput);
     return yield* resend ? resendAfterSocketLoss(launch) : launch;
   }
 

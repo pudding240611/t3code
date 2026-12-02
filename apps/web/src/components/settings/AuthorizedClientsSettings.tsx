@@ -15,6 +15,8 @@ import {
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
   type AuthEnvironmentScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   type AuthGrantScope,
   type AuthPairingCredentialResult,
   type AdvertisedEndpoint,
@@ -33,6 +35,7 @@ import {
   canRevokeOtherClients,
   isQrShareableEndpoint,
   selectQrEndpointOption,
+  selectedPairingScopes,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
 import { useNowSecond } from "../../hooks/useNowSecond";
@@ -85,6 +88,7 @@ function AccessScopeSummary({
   readonly label: string;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const scopeCountLabel = gt("{count, plural, one {{count} scope} other {{count} scopes}}", {
     count: scopes.length,
   });
@@ -115,11 +119,19 @@ function AccessScopeSummary({
           <T>Granted scopes</T>
         </p>
         <div className="flex flex-col gap-0.5">
-          {scopes.map((scope) => (
-            <code key={scope} className="font-mono text-foreground/85">
-              {scope}
-            </code>
-          ))}
+          {scopes.map((scope) => {
+            const memoryOption =
+              scope === AuthMemoryReadScope || scope === AuthMemoryWriteScope
+                ? PAIRING_SCOPE_OPTIONS.find((option) => option.scope === scope)
+                : undefined;
+            return memoryOption ? (
+              <span key={scope}>{m(memoryOption.title)}</span>
+            ) : (
+              <code key={scope} className="font-mono text-foreground/85">
+                {scope}
+              </code>
+            );
+          })}
         </div>
       </PopoverPopup>
     </Popover>
@@ -614,7 +626,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   const [pairingScopes, setPairingScopes] = useState<ReadonlyArray<AuthGrantScope>>([
     ...AuthStandardClientScopes,
   ]);
-  const selectedScopes = pairingScopes.filter((scope) => delegatableScopes.includes(scope));
+  const selectedScopes = selectedPairingScopes(pairingScopes, delegatableScopes);
   const terminalSelected = selectedScopes.includes(AuthTerminalOperateScope);
   const relayAdminSelected = selectedScopes.includes(AuthRelayConfigureScope);
   const [isCreatingPairingLink, setIsCreatingPairingLink] = useState(false);
@@ -784,8 +796,12 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                     >
                       <Checkbox
                         className="mt-0.5"
-                        checked={pairingScopes.includes(scope)}
-                        disabled={isCreatingPairingLink}
+                        checked={selectedScopes.includes(scope)}
+                        disabled={
+                          isCreatingPairingLink ||
+                          (scope === AuthMemoryWriteScope &&
+                            !selectedScopes.includes(AuthMemoryReadScope))
+                        }
                         onCheckedChange={(checked) => togglePairingScope(scope, checked === true)}
                       />
                       <span className="min-w-0">

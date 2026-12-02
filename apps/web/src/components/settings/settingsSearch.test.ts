@@ -139,6 +139,35 @@ describe("searchSettings", () => {
     }
   });
 
+  it("shows Memory in nav and search when a supporting environment is accessible", () => {
+    const availability = {
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    };
+    expect(settingsNavGroups(false).flatMap((group) => group.paths)).not.toContain(
+      "/settings/memory",
+    );
+    expect(settingsNavGroups(false, true).flatMap((group) => group.paths)).toContain(
+      "/settings/memory",
+    );
+    expect(filterAvailableSettingsSearchItems(availability).map((item) => item.id)).not.toContain(
+      "environment-memory",
+    );
+    expect(
+      searchSettings(
+        "environment memory",
+        filterAvailableSettingsSearchItems({
+          ...availability,
+          hasMemoryEnvironment: true,
+        }),
+      ).map((item) => item.id),
+    ).toContain("environment-memory");
+  });
+
   it("finds where subagents and side chats open by any of its names", () => {
     for (const query of ["side panel", "subagent", "side chat", "linked thread", "middle click"]) {
       expect(searchSettings(query).map((item) => item.id)).toContain("side-thread-open-target");

@@ -1,3 +1,5 @@
+import { memoryCopy } from "@t3tools/client-runtime/state/memory";
+import { SettingsMemoryRouteScreen } from "./features/settings/SettingsMemoryRouteScreen";
 import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { ComponentCatalogScreen } from "./features/development/ComponentCatalogScreen";
 import { PullRequestGuideStopScreen } from "./features/pull-requests/guide/PullRequestGuideScreen";
@@ -193,6 +195,7 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   SettingsOrganization: msg("General"),
   SettingsLanguage: msg("Language"),
   SettingsProjectOverview: msg("Projects"),
+  SettingsMemory: memoryCopy.title,
   SettingsKeyboard: msg("Keyboard"),
   SettingsVoice: msg("Voice"),
   SettingsFollowUp: msg("Chat", { $context: "noun, settings page title" }),
@@ -350,6 +353,11 @@ const SETTINGS_SCREENS = {
   SettingsLanguage: createNativeStackScreen({
     screen: SettingsLanguageRouteScreen,
     linking: "settings/language",
+    options: settingsPage(),
+  }),
+  SettingsMemory: createNativeStackScreen({
+    screen: SettingsMemoryRouteScreen,
+    linking: "settings/memory",
     options: settingsPage(),
   }),
   SettingsProjectOverview: createNativeStackScreen({

@@ -1,3 +1,4 @@
+import { createCommandPermissions } from "./commandPermissions.ts";
 import { CommandId, type ModelSelection, type ThreadId } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -399,7 +400,18 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
-      execute: startThreadTurn,
+      execute: (input: Parameters<typeof startThreadTurn>[0], registry, id) =>
+        input.memoryRecall === "enabled" && input.bootstrap?.createThread !== undefined
+          ? startThreadTurn(
+              input,
+              createCommandPermissions(runtime, WS_METHODS.memoryList).authorize(
+                registry,
+                id,
+                undefined,
+                true,
+              ),
+            )
+          : startThreadTurn(input),
       scheduler,
       concurrency,
     }),

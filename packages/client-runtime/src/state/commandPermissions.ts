@@ -40,6 +40,7 @@ function makeCommandPermissions<R, E>(
     registry: AtomRegistry.AtomRegistry,
     environmentId: EnvironmentId,
     input?: unknown,
+    suspendOnWaiting = false,
   ) =>
     Effect.suspend(() => {
       const scopes = requiredScopes(input);
@@ -49,7 +50,7 @@ function makeCommandPermissions<R, E>(
         Effect.gen(function* () {
           yield* AtomRegistry.mount(registry, atom);
           const session = yield* AtomRegistry.getResult(registry, atom, {
-            suspendOnWaiting: false,
+            suspendOnWaiting,
           }).pipe(
             Effect.timeoutOption(6_000),
             Effect.orElseSucceed(() => Option.none<AuthSessionState>()),

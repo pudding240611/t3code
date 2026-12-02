@@ -79,6 +79,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertisePrivateMemory?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -127,6 +128,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertisePrivateMemory === true ? { privateMemoryThreads: true } : {}),
         },
       },
     } as never),
@@ -635,6 +637,76 @@ describe("V2 environment commands", () => {
         "command-host-gone-false",
         "command-host-gone-true",
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("sends private memory consent only on a supported, authorized new thread launch", () =>
+    Effect.gen(function* () {
+      const launches: OrchestrationV2ThreadLaunchInput[] = [];
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        launches,
+        projects: [],
+        advertisePrivateMemory: true,
+      });
+      const unsupported = yield* makeSupervisor({ commands, launches, projects: [] });
+      const input = {
+        commandId: CommandId.make("private-launch-command"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("private-launch-message"),
+          role: "user" as const,
+          text: "hi",
+          attachments: [],
+        },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+      const withCreation = {
+        ...input,
+        bootstrap: {
+          createThread: {
+            projectId: ProjectId.make("project-1"),
+            title: "Private thread",
+            modelSelection: v2Projection.thread.modelSelection,
+            runtimeMode: input.runtimeMode,
+            interactionMode: input.interactionMode,
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-06-20T00:00:00.000Z",
+          },
+        },
+      };
+      const privateLaunch = { ...withCreation, memoryRecall: "enabled" as const };
+
+      expect(
+        yield* startThreadTurn(privateLaunch).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.flip,
+        ),
+      ).toMatchObject({ requiredPermission: "memory:read" });
+      expect(
+        yield* startThreadTurn(privateLaunch, Effect.void).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, unsupported),
+          Effect.flip,
+        ),
+      ).toMatchObject({ reason: "unavailable" });
+      expect(launches).toHaveLength(0);
+
+      yield* startThreadTurn(privateLaunch, Effect.void).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      yield* startThreadTurn(withCreation).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(launches.map((launch) => launch.memoryRecall)).toEqual([true, undefined]);
+
+      yield* startThreadTurn({ ...input, memoryRecall: "enabled" }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(launches).toHaveLength(2);
+      expect(commands).toHaveLength(1);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

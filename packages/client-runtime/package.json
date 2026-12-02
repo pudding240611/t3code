@@ -403,6 +403,10 @@
       "types": "./src/state/remoteWorkspace.ts",
       "default": "./src/state/remoteWorkspace.ts"
     },
+    "./state/memory": {
+      "types": "./src/state/memory.ts",
+      "default": "./src/state/memory.ts"
+    },
     "./state/optimization-proposals": {
       "types": "./src/state/optimizationProposals.ts",
       "default": "./src/state/optimizationProposals.ts"

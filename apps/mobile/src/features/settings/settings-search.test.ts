@@ -64,6 +64,12 @@ describe("filterSettingsSections", () => {
     expect(visible(query)).toEqual(expected);
   });
 
+  it("finds the Memory page by agent recall when the page is available", () => {
+    const sections = [{ rows: [{ id: "SettingsMemory", label: "Memory" }] }];
+    expect(filterSettingsSections(sections, "agent recall")).toEqual(sections);
+    expect(filterSettingsSections([], "agent recall")).toEqual([]);
+  });
+
   it("drops sections that start empty", () => {
     expect(filterSettingsSections([{ rows: [] }, ...SECTIONS], "").length).toBe(SECTIONS.length);
   });

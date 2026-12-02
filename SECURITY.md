@@ -123,6 +123,12 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
   content or an agent below full access, which write inside a workspace without
   holding the OS account.
 
+## Private memory threads
+
+A user opts a fresh top-level thread into memory recall. The resulting thread and its artifacts stay within the authorized first-party environment audience, including when recall is later disabled. Guest, peer, transfer, and outside-agent surfaces must respect that fence.
+
+A provider that receives recalled text can retain it in prompts, responses, and native session history under its own terms. Permission and policy changes govern subsequent zxcz Code access and provider delivery. The host OS owner and provider remain part of the trust boundary.
+
 ## Where enforcement lives
 
 - Session issuance, pairing, token exchange: [`auth/http.ts`](apps/server/src/auth/http.ts), [`auth/EnvironmentAuth.ts`](apps/server/src/auth/EnvironmentAuth.ts), [`auth/dpop.ts`](apps/server/src/auth/dpop.ts)

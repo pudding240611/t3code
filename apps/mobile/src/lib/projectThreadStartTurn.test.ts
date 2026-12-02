@@ -55,6 +55,10 @@ describe("project thread title", () => {
       worktreeBranchName: "unused",
     } satisfies ProjectThreadStartTurnSpec;
     const input = buildProjectThreadStartTurnInput(spec);
+    expect(input).not.toHaveProperty("memoryRecall");
+    expect(buildProjectThreadStartTurnInput({ ...spec, memoryRecall: "enabled" })).toMatchObject({
+      memoryRecall: "enabled",
+    });
 
     expect(input.titleSeed).toBe(title);
     expect(input.bootstrap.createThread.title).toBe(input.titleSeed);

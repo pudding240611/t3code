@@ -1,3 +1,8 @@
+import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
+import { memoryCopy, privateMemoryLaunchPreference } from "@t3tools/client-runtime/state/memory";
+import { memoryEnvironment } from "../../state/memory";
+import { useEnvironmentQuery } from "../../state/query";
+import { ListToggleRow } from "../../components/ui/ListToggleRow";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
@@ -18,7 +23,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -36,6 +41,7 @@ import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-co
 
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   resolveEnvironmentMachineKind,
@@ -157,6 +163,8 @@ function NewTaskWorkspaceIcon(props: {
   );
 }
 
+const noRemoteMemoryTarget = Atom.make(null);
+
 export function NewTaskDraftScreen(props: {
   readonly initialProjectRef?: {
     readonly environmentId?: string;
@@ -209,6 +217,64 @@ export function NewTaskDraftScreen(props: {
     selectedProject?.environmentId ?? null,
     AuthOrchestrationOperateScope,
   );
+  const canReadMemory = useAtomValue(
+    memoryEnvironment.canRead(selectedProject?.environmentId ?? null),
+  );
+  const memoryCapabilities = selectedEnvironmentServerConfig?.environment.capabilities;
+  const canReadPrivateThread = useEnvironmentScope(
+    selectedProject?.environmentId ?? null,
+    AuthOrchestrationReadScope,
+  );
+  const remoteMemoryTarget = useAtomValue(
+    selectedProject &&
+      canReadPrivateThread &&
+      canReadMemory &&
+      memoryCapabilities?.privateMemoryThreads === true
+      ? remoteWorkspaceEnvironment.projectTarget({
+          environmentId: selectedProject.environmentId,
+          projectId: selectedProject.id,
+        })
+      : noRemoteMemoryTarget,
+  );
+  const memoryPolicy = useEnvironmentQuery(
+    selectedProject &&
+      !flow.isScratchDraft &&
+      canReadMemory &&
+      memoryCapabilities?.privateMemoryThreads === true
+      ? memoryEnvironment.policy(selectedProject.environmentId, {
+          scope: "project",
+          projectId: selectedProject.id,
+        })
+      : null,
+  );
+  const effectiveMemoryRecall =
+    memoryPolicy.failure === null ? memoryPolicy.data?.effectiveRecallMode : undefined;
+  const canOptInToMemory =
+    privateMemoryLaunchPreference({
+      capabilities: memoryCapabilities,
+      canRead: canReadMemory,
+      freshTopLevel:
+        selectedProject !== null &&
+        !flow.isScratchDraft &&
+        canOperate &&
+        canReadPrivateThread &&
+        remoteMemoryTarget?.kind === "local",
+      recallMode: effectiveMemoryRecall,
+      optedIn: true,
+    }) === "enabled";
+  const privateMemoryKey =
+    canOptInToMemory && selectedProject
+      ? JSON.stringify([
+          flow.draftKey,
+          selectedProject.environmentId,
+          selectedProject.id,
+          effectiveMemoryRecall,
+        ])
+      : null;
+  const [privateMemoryOptIn, setPrivateMemoryOptIn] = useState<string | null>(null);
+  if (privateMemoryOptIn !== null && privateMemoryOptIn !== privateMemoryKey)
+    setPrivateMemoryOptIn(null);
+  const privateMemoryEnabled = privateMemoryKey !== null && privateMemoryOptIn === privateMemoryKey;
   const projectCloneState = useProjectClone(
     selectedProject
       ? { environmentId: selectedProject.environmentId, projectId: selectedProject.id }
@@ -708,6 +774,7 @@ export function NewTaskDraftScreen(props: {
 
     const message = flow.buildPendingTaskMessage(creationMetadata, {
       currentCheckoutBranch: queuesInsteadOfStarting ? null : flow.currentCheckoutBranchName,
+      ...(privateMemoryEnabled ? { memoryRecall: "enabled" as const } : {}),
     });
     if (!message) {
       return null;
@@ -1035,6 +1102,24 @@ export function NewTaskDraftScreen(props: {
       ) : null}
       {viewportHeight < SHORT_DRAFT_VIEWPORT_HEIGHT ? contextControls : null}
       {flow.canChooseWorkspace ? workspaceControls : null}
+      {privateMemoryKey !== null ? (
+        <ListToggleRow
+          label={m(memoryCopy.privateMemory)}
+          value={privateMemoryEnabled}
+          onValueChange={(checked) => setPrivateMemoryOptIn(checked ? privateMemoryKey : null)}
+          description={
+            privateMemoryEnabled
+              ? m(memoryCopy.privateScope, {
+                  scope: m(
+                    effectiveMemoryRecall === "project-and-global"
+                      ? memoryCopy.projectAndGlobal
+                      : memoryCopy.projectOnly,
+                  ),
+                })
+              : undefined
+          }
+        />
+      ) : null}
     </View>
   );
 

@@ -1,3 +1,6 @@
+import { memoryCopy } from "@t3tools/client-runtime/state/memory";
+import { AuthMemoryReadScope } from "@t3tools/contracts";
+import { useEnvironmentsWithScope } from "../../state/session";
 import {
   navigationCustomizationAvailable,
   overflowNavigationTabs,
@@ -228,7 +231,14 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
 
 function useSettingsIndexSections(): SettingsListSection[] {
   const gt = useGT();
+  const messages = useMessages();
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const memoryReaders = useEnvironmentsWithScope(selectedTargets, AuthMemoryReadScope);
+  const hasMemory = selectedTargets.some(
+    (target) =>
+      memoryReaders.has(target.environmentId) &&
+      target.serverConfig.environment.capabilities.crossProjectMemory === true,
+  );
   const noServerTargets = selectedTargets.length === 0;
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
   const scopedProjectMembers =
@@ -291,6 +301,9 @@ function useSettingsIndexSections(): SettingsListSection[] {
         ),
         serverPage("SettingsWorktrees", "square.on.square", gt("Worktrees")),
         serverPage("SettingsRemoteWorkspace", "globe", gt("WebCodex remote workspaces")),
+        ...(hasMemory
+          ? [serverPage("SettingsMemory", "text.bubble", messages(memoryCopy.title))]
+          : []),
       ],
     },
     {

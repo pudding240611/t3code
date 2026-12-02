@@ -1,3 +1,5 @@
+import { memoryCopy } from "@t3tools/client-runtime/state/memory";
+import { useMemorySettingsEnvironments } from "../state/memory";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
@@ -531,6 +533,7 @@ function OpenCommandPaletteDialog(props: {
         ? scopeThreadRef(activeThread.environmentId, activeThread.id)
         : null;
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
+  const memoryEnvironments = useMemorySettingsEnvironments();
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -1906,6 +1909,58 @@ function OpenCommandPaletteDialog(props: {
             currentProjectCheckout,
           ),
         );
+      },
+    });
+  }
+  const memoryEnvironment =
+    memoryEnvironments.find(
+      (environment) => environment.environmentId === currentProjectEnvironmentId,
+    ) ?? memoryEnvironments[0];
+  if (memoryEnvironment) {
+    actionItems.push({
+      kind: "action",
+      value: "action:environment-memory",
+      searchTerms: ["memory", "recall"],
+      title: messages(memoryCopy.environment),
+      description: memoryEnvironment.label,
+      icon: <LightbulbIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({
+          to: "/settings/memory",
+          search: {
+            machine: memoryEnvironment.environmentId,
+            project: undefined,
+            checkout: undefined,
+          },
+        });
+      },
+    });
+  }
+  if (
+    currentProjectGroup &&
+    currentProjectCheckout &&
+    memoryEnvironments.some(
+      (environment) => environment.environmentId === currentProjectCheckout.environmentId,
+    )
+  ) {
+    actionItems.push({
+      kind: "action",
+      value: "action:project-memory",
+      searchTerms: ["project", "memory", "recall"],
+      title: messages(memoryCopy.project),
+      description: currentProjectGroup.displayName,
+      icon: <LightbulbIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({
+          to: "/settings/projects",
+          search: {
+            project: currentProjectGroup.projectKey,
+            machine: currentProjectCheckout.environmentId,
+            checkout: currentProjectCheckout.physicalProjectKey,
+          },
+          hash: "project-memory",
+          hashScrollIntoView: false,
+        });
       },
     });
   }

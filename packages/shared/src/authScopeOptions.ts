@@ -5,6 +5,8 @@ import {
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   type AuthGrantScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -85,6 +87,18 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
     scope: AuthFilesystemWriteScope,
     title: msg("Write files"),
     description: msg("Edit workspace files and save plans to disk."),
+  },
+  {
+    scope: AuthMemoryReadScope,
+    title: msg("Read environment-wide memory"),
+    description: msg("Read global and project memories and open private memory threads."),
+  },
+  {
+    scope: AuthMemoryWriteScope,
+    title: msg("Change environment-wide memory"),
+    description: msg(
+      "Create, edit, archive, and restore memories across this environment. Also requires memory read access.",
+    ),
   },
   {
     scope: AuthAccessReadScope,

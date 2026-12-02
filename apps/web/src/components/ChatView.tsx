@@ -1,3 +1,7 @@
+import { remoteWorkspaceEnvironment } from "../state/remoteWorkspace";
+import { memoryCopy, privateMemoryLaunchPreference } from "@t3tools/client-runtime/state/memory";
+import { memoryEnvironment } from "../state/memory";
+import { Checkbox } from "./ui/checkbox";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -73,6 +77,7 @@ import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
@@ -163,7 +168,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { isElectron } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { composerRequiresModifier } from "../composer-logic";
@@ -272,7 +277,7 @@ import { type TerminalContextDraft } from "../lib/terminalContext";
 import { collectInlineContextIds } from "../lib/composerContextReferences";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
-import { useEnvironmentQueryRefresh } from "../state/query";
+import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
 import { revisionedQuery } from "../state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
@@ -473,6 +478,8 @@ type ChatViewProps =
 const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
 
 const ignoreComposerFocus = () => {};
+
+const noRemoteMemoryTarget = Atom.make(null);
 
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
@@ -3140,7 +3147,70 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
+  const memoryProject =
+    isLocalDraftThread &&
+    !draftThread?.promotedTo &&
+    !activeProjectIsScratch &&
+    multipleModelSelections === null
+      ? activeProject
+      : null;
+  const memoryCapabilities = memoryProject
+    ? environmentById.get(memoryProject.environmentId)?.serverConfig?.environment.capabilities
+    : undefined;
+  const canReadPrivateThread = useEnvironmentScope(
+    memoryProject?.environmentId ?? null,
+    AuthOrchestrationReadScope,
+  );
+  const canReadMemory = useAtomValue(
+    memoryEnvironment.canRead(memoryProject?.environmentId ?? null),
+  );
+  const remoteMemoryTarget = useAtomValue(
+    memoryProject &&
+      canReadPrivateThread &&
+      canReadMemory &&
+      memoryCapabilities?.privateMemoryThreads === true
+      ? remoteWorkspaceEnvironment.projectTarget(
+          scopeProjectRef(memoryProject.environmentId, memoryProject.id),
+        )
+      : noRemoteMemoryTarget,
+  );
+  const memoryPolicy = useEnvironmentQuery(
+    memoryProject && canReadMemory && memoryCapabilities?.privateMemoryThreads === true
+      ? memoryEnvironment.policy(memoryProject.environmentId, {
+          scope: "project",
+          projectId: memoryProject.id,
+        })
+      : null,
+  );
+  const effectiveMemoryRecall =
+    memoryPolicy.failure === null ? memoryPolicy.data?.effectiveRecallMode : undefined;
+  const canOptInToMemory =
+    privateMemoryLaunchPreference({
+      capabilities: memoryCapabilities,
+      canRead: canReadMemory,
+      freshTopLevel:
+        memoryProject !== null &&
+        canOperateThread &&
+        canReadPrivateThread &&
+        remoteMemoryTarget?.kind === "local",
+      recallMode: effectiveMemoryRecall,
+      optedIn: true,
+    }) === "enabled";
+  const privateMemoryKey =
+    canOptInToMemory && memoryProject
+      ? JSON.stringify([
+          draftId,
+          memoryProject.environmentId,
+          memoryProject.id,
+          effectiveMemoryRecall,
+        ])
+      : null;
+  const [privateMemoryOptIn, setPrivateMemoryOptIn] = useState<string | null>(null);
+  if (privateMemoryOptIn !== null && privateMemoryOptIn !== privateMemoryKey)
+    setPrivateMemoryOptIn(null);
+  const privateMemoryEnabled = privateMemoryKey !== null && privateMemoryOptIn === privateMemoryKey;
   const { onSend, captureDetachedSend } = useComposerSend({
+    memoryRecall: privateMemoryEnabled ? "enabled" : undefined,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3868,6 +3938,32 @@ export default function ChatView(props: ChatViewProps) {
                             {!composerMounted ? null : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
+                                privateMemoryControl={
+                                  privateMemoryKey === null ? null : (
+                                    <div className="grid gap-1 text-sm">
+                                      <label className="flex items-center gap-2">
+                                        <Checkbox
+                                          checked={privateMemoryEnabled}
+                                          onCheckedChange={(checked) =>
+                                            setPrivateMemoryOptIn(checked ? privateMemoryKey : null)
+                                          }
+                                        />
+                                        {messages(memoryCopy.privateMemory)}
+                                      </label>
+                                      {privateMemoryEnabled ? (
+                                        <p className="text-xs text-muted-foreground">
+                                          {messages(memoryCopy.privateScope, {
+                                            scope: messages(
+                                              effectiveMemoryRecall === "project-and-global"
+                                                ? memoryCopy.projectAndGlobal
+                                                : memoryCopy.projectOnly,
+                                            ),
+                                          })}
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                  )
+                                }
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={

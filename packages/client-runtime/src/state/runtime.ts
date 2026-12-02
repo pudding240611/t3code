@@ -7,6 +7,7 @@ import { reuseUnchanged } from "./serverConfigProjection.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
   type ClientGuardedRpcTag,
+  type EnvironmentAuthorizationError,
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
@@ -35,6 +36,7 @@ import {
   EnvironmentRpcUnavailableError,
   request,
   requestGuarded,
+  requestInSession,
   RpcPermissionGuard,
   subscribe,
 } from "../rpc/client.ts";
@@ -99,6 +101,7 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
     previous: Option.Option<A>,
   ) => Effect.Effect<A, E, R>;
   readonly persistence?: QueryPersistence<A>;
+  readonly includeInputInLabel?: boolean;
   readonly staleTimeMs?: number;
   readonly idleTtlMs?: number;
   readonly refreshIntervalMs?: number;
@@ -935,7 +938,9 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
     if (existing !== undefined) return existing;
     const member = cache.pipe(
       revalidateOnMount(options.staleTimeMs ?? 30_000),
-      Atom.withLabel(`${options.label}:${key}${mountScope === undefined ? "" : `:${mountScope}`}`),
+      Atom.withLabel(
+        `${options.label}:${options.includeInputInLabel === false ? target.environmentId : key}${mountScope === undefined ? "" : `:${mountScope}`}`,
+      ),
     );
     members.set(mountScope, member);
     return member;
@@ -1109,6 +1114,19 @@ export function createEnvironmentRpcSubscriptionAtomFamily<
   });
 }
 
+export function requestEnvironmentQueryInSession<Tag extends EnvironmentUnaryRpcTag>(
+  session: RpcSession.RpcSession,
+  tag: Tag,
+  input: EnvironmentRpcInput<Tag>,
+  isAuthorized: () => boolean,
+) {
+  return requestInSession(session, tag, input).pipe(
+    Effect.provideService(RpcPermissionGuard, {
+      authorize: () => Effect.suspend(() => (isAuthorized() ? Effect.void : Effect.interrupt)),
+    }),
+  );
+}
+
 export function createEnvironmentRpcCommand<
   R,
   ER,
@@ -1134,7 +1152,7 @@ export function createEnvironmentRpcCommand<
       environmentId: EnvironmentIdType,
     ) => Effect.Effect<
       EnvironmentRpcSuccess<TTag>,
-      EnvironmentRpcFailure<TTag> | EnvironmentRpcUnavailableError,
+      EnvironmentRpcFailure<TTag> | EnvironmentRpcUnavailableError | EnvironmentAuthorizationError,
       EnvironmentSupervisor.EnvironmentSupervisor | EnvironmentRegistry.EnvironmentRegistry
     >;
     readonly scheduler?: AtomCommandScheduler;

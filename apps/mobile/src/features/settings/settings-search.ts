@@ -1,3 +1,4 @@
+import { memoryCopy } from "@t3tools/client-runtime/state/memory";
 import { foldSearchQuery, rankSearchItems, scoreSearchTerms } from "@t3tools/shared/paletteSearch";
 import { msg } from "gt-react-native";
 
@@ -80,7 +81,9 @@ const SETTINGS_SEARCH_TERMS = {
     msg("recurring", { $context: "settings search keyword" }),
     msg("webhook", { $context: "settings search keyword" }),
   ],
+  SettingsMemory: [memoryCopy.environment, memoryCopy.recallMode, memoryCopy.project],
   SettingsProjectOverview: [
+    memoryCopy.project,
     msg("project", { $context: "settings search keyword" }),
     msg("overview", { $context: "settings search keyword" }),
     msg("checkouts", { $context: "settings search keyword" }),

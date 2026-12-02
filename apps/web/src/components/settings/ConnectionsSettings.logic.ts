@@ -15,8 +15,11 @@ import {
   type AdvertisedEndpoint,
   type AuthClientMetadata,
   type AuthClientSession,
+  type AuthEnvironmentScope,
   type AuthGrantScope,
   type AuthPairingLink,
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
   type DesktopBridge,
@@ -42,6 +45,8 @@ export function togglePairingScopeSelection(
   const without = (scopes: ReadonlyArray<AuthGrantScope>) =>
     scopes.filter((currentScope) => currentScope !== scope);
   if (!checked) {
+    if (scope === AuthMemoryReadScope)
+      return without(current).filter((value) => value !== AuthMemoryWriteScope);
     return scope === AuthTerminalReadScope
       ? without(current).filter((currentScope) => currentScope !== AuthTerminalOperateScope)
       : without(current);
@@ -50,6 +55,18 @@ export function togglePairingScopeSelection(
   return scope === AuthTerminalOperateScope && !next.includes(AuthTerminalReadScope)
     ? [...next, AuthTerminalReadScope]
     : next;
+}
+
+export function selectedPairingScopes(
+  selected: readonly AuthGrantScope[],
+  held: readonly AuthEnvironmentScope[],
+): readonly AuthGrantScope[] {
+  return selected.filter(
+    (scope) =>
+      held.includes(scope) &&
+      (scope !== AuthMemoryWriteScope ||
+        (selected.includes(AuthMemoryReadScope) && held.includes(AuthMemoryReadScope))),
+  );
 }
 
 export function canRevokeOtherClients(

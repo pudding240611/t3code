@@ -20,6 +20,7 @@ import { m, type MessageResolver } from "../i18n/messages";
 import type { UploadedMobileAttachment } from "./attachmentUpload";
 
 export interface ProjectThreadStartTurnSpec {
+  readonly memoryRecall?: "enabled";
   readonly projectId: ProjectId;
   readonly projectCwd: string;
   readonly threadId: string;
@@ -51,6 +52,7 @@ export function buildProjectThreadStartTurnInput(spec: ProjectThreadStartTurnSpe
   return {
     commandId: CommandId.make(spec.commandId),
     creationSource: "mobile" as const,
+    ...(spec.memoryRecall === "enabled" ? { memoryRecall: spec.memoryRecall } : {}),
     threadId: ThreadId.make(spec.threadId),
     message: {
       messageId: MessageId.make(spec.messageId),
