@@ -29,6 +29,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2CreationSource,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2WorkflowOrigin,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ThreadProjection,
@@ -102,7 +103,25 @@ export function withCreationProvenance(
       } = command;
       return { ...rest, ...provenance };
     }
-    case "message.dispatch":
+    case "message.dispatch": {
+      const {
+        workflowOwner: _workflowOwner,
+        usageLimitContinuationOfRunId: _usageLimitContinuationOfRunId,
+        usageLimitRecoveryRequestId: _usageLimitRecoveryRequestId,
+        ...rest
+      } = command;
+      return { ...rest, ...provenance };
+    }
+    case "thread.metadata.update": {
+      if (command.limitRecovery == null) return command;
+      const {
+        wakeAt: _wakeAt,
+        source: _source,
+        cancelled: _cancelled,
+        ...limitRecovery
+      } = command.limitRecovery;
+      return { ...command, limitRecovery };
+    }
     case "thread.fork":
     case "thread.merge_back":
     case "delegated_task.request":
@@ -161,6 +180,7 @@ export interface ThreadManagementSendInput {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
+  readonly workflowOwner?: OrchestrationV2WorkflowOrigin;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
@@ -980,6 +1000,7 @@ const make = Effect.gen(function* () {
       ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+      ...(input.workflowOwner === undefined ? {} : { workflowOwner: input.workflowOwner }),
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),

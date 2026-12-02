@@ -45,10 +45,21 @@ export const AgentTurn = Schema.Struct({
   environment: Schema.optional(Schema.String),
   /** When the step's first turn started, which its time limit counts from. */
   startedAt: Schema.optional(Schema.Number),
+  quotaRetryUnowned: Schema.optionalKey(Schema.Boolean),
   /** Why no turn was started, for a step that takes that as an answer. The ids are then empty. */
   failed: Schema.optional(Schema.String),
 });
 export type AgentTurn = typeof AgentTurn.Type;
+
+export const AgentQuotaFailure = Schema.Struct({
+  kind: Schema.Literal("usage_limit"),
+  turnId: Schema.String,
+  resetAt: Schema.NullOr(Schema.String),
+  instanceId: Schema.optionalKey(Schema.String),
+  environment: Schema.optionalKey(Schema.String),
+  retryUnowned: Schema.optionalKey(Schema.Boolean),
+});
+export type AgentQuotaFailure = typeof AgentQuotaFailure.Type;
 
 export const AgentResult = Schema.Struct({
   /**
@@ -59,6 +70,7 @@ export const AgentResult = Schema.Struct({
   detail: Schema.String,
   reply: Schema.String,
   /** Null when the provider confirmed a usage limit without giving a reset time. */
+  quotaFailure: Schema.optionalKey(AgentQuotaFailure),
   usageLimitResetAt: Schema.optional(Schema.NullOr(Schema.String)),
   /** What the agent submitted against the output schema, when it did. */
   output: Schema.optional(Schema.Json),

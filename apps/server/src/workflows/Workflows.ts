@@ -120,7 +120,7 @@ export class Workflows extends Context.Service<
       answeredBy?: { readonly label: string; readonly sessionId?: string | undefined },
     ) => Effect.Effect<void, WorkflowInputError>;
     /** Run a paused run's failed step again. */
-    readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;
+    readonly resume: (runId: string, generation?: string) => Effect.Effect<void, WorkflowError>;
     readonly cancel: (runId: string, reason?: string) => Effect.Effect<void, WorkflowError>;
     /**
      * End a run's open question unanswered, as its timeout would: its `ask` returns `None` and the

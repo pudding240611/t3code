@@ -377,6 +377,107 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
   );
 });
 
+it.effect("manual redemption invalidates a refused account read across hub aliases", () => {
+  const first = UsageLimitSourceId.make("primary");
+  const alias = UsageLimitSourceId.make("alias");
+  const requests: string[] = [];
+  let redeemed = false;
+  const http = HttpClient.make((request) =>
+    Effect.sync(() => {
+      const path = new URL(request.url).pathname;
+      const json = (value: unknown, status = 200) =>
+        HttpClientResponse.fromWeb(request, Response.json(value, { status }));
+      if (path.endsWith("/auth-files/models")) return json({ models: [{ id: "gpt-5.6-sol" }] });
+      if (path.endsWith("/auth-files")) {
+        if (redeemed && request.headers.authorization === "Bearer alias-key") return json({}, 503);
+        return json({
+          files: [
+            {
+              id: "seat.json",
+              auth_index: "s",
+              provider: "codex",
+              email: "fixture@example.test",
+              id_token: { chatgpt_account_id: "seat-workspace" },
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/reset-quota")) return json({});
+      const raw =
+        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+      const target = (JSON.parse(raw) as { url: string }).url;
+      requests.push(target);
+      if (target.endsWith("/consume")) {
+        redeemed = true;
+        return json({ status_code: 200, body: JSON.stringify({ code: "reset" }) });
+      }
+      if (redeemed) return json({ status_code: 429, body: "{}" });
+      const body = target.endsWith("/rate-limit-reset-credits")
+        ? { credits: [] }
+        : {
+            plan_type: "pro",
+            rate_limit: { primary_window: { used_percent: 100, reset_at: 4070908800 } },
+          };
+      return json({ status_code: 200, body: JSON.stringify(body) });
+    }),
+  );
+  return Effect.gen(function* () {
+    const service = yield* UsageLimitSources.make;
+    yield* service.refresh;
+    expect(
+      (yield* service.current).map(
+        ({ accounts }) => accounts[0]?.usageLimits.windows[0]?.usedPercent,
+      ),
+    ).toEqual([100, 100]);
+    expect(requests.filter((target) => target.endsWith("/consume"))).toHaveLength(0);
+    expect(
+      yield* service.consumeResetCredit({
+        sourceId: first,
+        accountId: "seat.json",
+        creditId: "fixture-card",
+      }),
+    ).toEqual({ outcome: "reset" });
+    yield* service.refresh;
+    for (const source of yield* service.currentForWorkflows) {
+      expect(source.accounts[0]?.usageLimits).toMatchObject({
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      });
+      expect(source.accounts[0]?.usageLimits.resetCredits).toBeUndefined();
+    }
+    expect(requests.filter((target) => target.endsWith("/consume"))).toHaveLength(1);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({
+        usageLimitSources: {
+          [first]: {
+            kind: "cliproxy",
+            url: "https://fixture.test/gateway",
+            managementKey: "first-key",
+            enabled: true,
+          },
+          [alias]: {
+            kind: "cliproxy",
+            url: "https://fixture.test/gateway/management.html/",
+            managementKey: "alias-key",
+            enabled: true,
+          },
+        },
+      }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(false),
+      }),
+      Layer.succeed(SecretResolver.SecretResolver, {
+        label: (provider) => Effect.succeed(provider),
+        read: (references) => Effect.succeed(references.map(() => undefined)),
+        invalidate: () => Effect.void,
+      }),
+      Layer.succeed(HttpClient.HttpClient, http),
+      NodeCrypto.layer,
+    ]),
+  );
+});
+
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
 const at = (hours: number) => DateTime.formatIso(DateTime.makeUnsafe(NOW + hours * 3_600_000));
 const spent = (id: string, hours: number): ServerProviderUsageWindow => ({
@@ -596,7 +697,7 @@ it.effect(
       };
       let current: readonly UsageLimitSourceSnapshot[] = [good];
       let refresh: Effect.Effect<void> = Effect.sync(() => {
-        current = [{ ...good, accounts: [], error: "Could not list accounts." }];
+        current = [{ ...good, error: "Could not list accounts." }];
       });
       const gatewayId = ProviderInstanceId.make("gateway");
       const unknownId = ProviderInstanceId.make("unknown");
@@ -680,7 +781,7 @@ it.effect(
             ),
             Layer.provide(
               Layer.mock(UsageLimitSources.UsageLimitSources)({
-                current: Effect.sync(() => current),
+                currentForWorkflows: Effect.sync(() => current),
                 refresh: Effect.suspend(() => refresh),
               }),
             ),

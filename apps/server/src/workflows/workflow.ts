@@ -6,6 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
+import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
@@ -416,6 +417,104 @@ const closedDetail = (woke: typeof Woke.Type) => {
   return woke.expired ? "timed out" : null;
 };
 export const wakeOf = (name: string) => DurableDeferred.make(`wait/${name}`, { success: Woke });
+const QUOTA_FALLBACK_MINUTES = [15, 30, 60] as const;
+const QUOTA_WAIT_HORIZON_MS = 8 * 24 * 60 * 60_000;
+const QuotaWaitPlan = Schema.Struct({
+  firstParkAt: Schema.String,
+  deadlineAt: Schema.String,
+  resumeAt: Schema.NullOr(Schema.String),
+});
+
+export const waitForQuota = Effect.fn("workflow.waitForQuota")(function* (
+  logicalStep: string,
+  input: {
+    readonly generation: number;
+    readonly candidateResetAt?: string | null;
+    readonly turnResetAt?: string | null;
+  },
+): Effect.fn.Return<string, StepFailed, InRun> {
+  const name = `quota/${logicalStep}/${input.generation}`;
+  const run = yield* claim(name);
+  const firstParkAt = yield* Activity.make({
+    name: `quota/${logicalStep}/first-park`,
+    success: Schema.String,
+    execute: Effect.map(DateTime.now, DateTime.formatIso),
+  });
+  const plan = yield* Activity.make({
+    name: `${name}/plan`,
+    success: QuotaWaitPlan,
+    execute: Effect.gen(function* () {
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const iso = (time: number) => DateTime.formatIso(DateTime.makeUnsafe(time));
+      const firstPark = Date.parse(firstParkAt);
+      const deadline = firstPark + QUOTA_WAIT_HORIZON_MS;
+      const fallback = QUOTA_FALLBACK_MINUTES[input.generation];
+      const resets = [input.candidateResetAt, input.turnResetAt]
+        .map((value) => Date.parse(value ?? ""))
+        .filter((reset) => Number.isFinite(reset) && reset > now);
+      const target = resets.length > 0 ? Math.min(...resets) : now + (fallback ?? 0) * 60_000;
+      const jitter = (Hash.string(`${run.runId}/${name}`) >>> 0) % 60_001;
+      const wake = target + jitter;
+      return {
+        firstParkAt: iso(firstPark),
+        deadlineAt: iso(deadline),
+        resumeAt: fallback !== undefined && wake < deadline ? iso(wake) : null,
+      };
+    }),
+  });
+  const awaitOperator = journaled(
+    run,
+    name,
+    `${name}/operator`,
+    Schema.Void,
+    Effect.gen(function* () {
+      yield* run.store.stepStarted(run.runId, name, "step");
+      const arrival = yield* run.store.mark(run.runId, `${name}/operator`);
+      if (arrival === 1)
+        return yield* Effect.fail("Quota is still unavailable. Resume when capacity is available.");
+      yield* run.store.stepEnded(run.runId, name, "completed", null);
+    }),
+    true,
+  );
+  if (plan.resumeAt === null) {
+    yield* awaitOperator;
+    return plan.firstParkAt;
+  }
+  const { resumeAt } = plan;
+  const wake = wakeOf(name);
+  const token = yield* DurableDeferred.token(wake);
+  yield* Activity.make({
+    name: `${name}/open`,
+    execute: run.store.quotaWaitOpened({
+      runId: run.runId,
+      workflow: run.workflow,
+      name,
+      token,
+      reason: {
+        kind: "waiting_for_quota",
+        generation: name,
+        step: logicalStep,
+        resumeAt,
+        attempt: input.generation + 1,
+        maxAttempts: QUOTA_FALLBACK_MINUTES.length,
+        deadlineAt: plan.deadlineAt,
+      },
+    }),
+  });
+  const woke = yield* DurableDeferred.await(wake);
+  yield* Activity.make({
+    name: `${name}/close`,
+    execute: run.store
+      .waitClosed(run.runId, name)
+      .pipe(
+        Effect.andThen(run.store.stepEnded(run.runId, name, "completed", null)),
+        Effect.andThen(run.store.runResumed(run.runId)),
+      ),
+  });
+  if (woke.value === "quota-deadline") yield* awaitOperator;
+  return plan.firstParkAt;
+});
+
 const finite = [Schema.isFinite()] as const;
 // JSON carries a bare `Schema.Number` as a number or the text "Infinity", "-Infinity" or "NaN",
 // and that form drops the number's own checks. Whoever writes the value is told a finite number

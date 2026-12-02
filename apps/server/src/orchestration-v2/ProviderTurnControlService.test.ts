@@ -133,6 +133,8 @@ function layerProjectionStore(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
       apply: () => Effect.void,
+      quotaRecoveryHasNewerInput: () => Effect.die("unused quotaRecoveryHasNewerInput"),
+      workflowOwnerIsActive: () => Effect.die("unused workflowOwnerIsActive"),
       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
       getOpenRemoteDelegatedTasks: Effect.die("unused getOpenRemoteDelegatedTasks"),

@@ -3792,6 +3792,9 @@ const make = Effect.gen(function* () {
           mode,
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+          ...(scope.client?.linked === true && input.workflowOwner !== undefined
+            ? { workflowOwner: input.workflowOwner }
+            : {}),
           createdBy: "agent",
           creationSource: "mcp",
         })
@@ -3810,6 +3813,7 @@ const make = Effect.gen(function* () {
         link: threadLinkFor(scope, input.threadId, target.thread.title),
         messageId,
         runId: result.run.id,
+        ...(result.run.workflowOwner === undefined ? {} : { workflowOwned: true }),
         ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
         status: result.run.status,
         delivery: result.delivery,

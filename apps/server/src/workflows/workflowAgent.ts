@@ -24,6 +24,7 @@ import type { IssueAddress } from "./WorkflowForge.ts";
 import {
   type AgentLaunch,
   type AgentModel,
+  type AgentQuotaFailure,
   AgentResult,
   AgentTurn,
   WorkflowAgents,
@@ -79,6 +80,7 @@ type Attempt<A> =
       readonly reason: string;
       readonly thread?: AgentThread;
       readonly usageLimitResetAt?: string | null;
+      readonly quotaFailure?: AgentQuotaFailure;
     };
 
 const AGENT_OPTIONS = [
@@ -281,14 +283,20 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       .pipe(
         Effect.provideContext(touches),
         Effect.tap((turn) =>
-          run.store.stepThread(
-            run.runId,
-            name,
-            turn.threadId,
-            turn.environment ?? null,
-            turn.turnId,
-          ),
+          Effect.gen(function* () {
+            yield* run.store.stepThread(
+              run.runId,
+              name,
+              turn.threadId,
+              turn.environment ?? null,
+              turn.turnId,
+            );
+            if ((yield* run.store.run(run.runId))?.status === "cancelled") {
+              yield* agents.interrupt(turn).pipe(Effect.ignore);
+            }
+          }),
         ),
+        Effect.uninterruptible,
         Effect.flatMap((turn) =>
           Effect.map(Clock.currentTimeMillis, (startedAt): AgentTurn => ({ ...turn, startedAt })),
         ),
@@ -405,12 +413,26 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     const startedAt = turn.startedAt;
     let problem = turn.failed === undefined ? "" : `the agent could not be started: ${turn.failed}`;
     let died = false;
+    let quotaFailure: AgentQuotaFailure | undefined;
     let usageLimitResetAt: string | null | undefined;
     for (let correction = 0; turn.failed === undefined; correction++) {
       const result = yield* ended(turn, startedAt, round, correction);
       if (result.ending !== "completed") {
-        usageLimitResetAt = result.usageLimitResetAt;
-        died = result.ending === "failed" && usageLimitResetAt === undefined;
+        usageLimitResetAt =
+          result.quotaFailure === undefined
+            ? result.usageLimitResetAt
+            : result.quotaFailure.resetAt;
+        quotaFailure =
+          result.quotaFailure ??
+          (usageLimitResetAt === undefined
+            ? undefined
+            : {
+                kind: "usage_limit",
+                turnId: turn.turnId,
+                resetAt: usageLimitResetAt,
+                ...(turn.environment === undefined ? {} : { environment: turn.environment }),
+              });
+        died = result.ending === "failed" && quotaFailure === undefined;
         problem = `the agent's turn was ${result.ending === "stopped" ? "stopped" : "cut short"}: ${result.detail}`;
         break;
       }
@@ -502,6 +524,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         reason: problem,
         ...(turn.failed === undefined ? { thread: threadOf(turn) } : {}),
         ...(usageLimitResetAt === undefined ? {} : { usageLimitResetAt }),
+        ...(quotaFailure === undefined ? {} : { quotaFailure }),
       };
     }
     // Fails the first time it is reached, which pauses the run here. Resuming the run reaches it

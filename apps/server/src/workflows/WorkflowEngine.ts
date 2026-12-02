@@ -32,6 +32,7 @@ import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   type WorkflowRunsUpdate,
   workflowQuestionKey,
+  WorkflowQuotaWait,
 } from "@t3tools/contracts";
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
@@ -116,6 +117,7 @@ const DELIVERY_HEADERS = [
 ];
 // The relay's limit for one hook, kept here too: a hook's URL can be called without the relay.
 const HOOK_RUNS_PER_MINUTE = 60;
+const decodeQuotaWait = Schema.decodeUnknownOption(WorkflowQuotaWait);
 const CANCEL_WAITS = Duration.seconds(30);
 const decodeTurnWatch = Schema.decodeUnknownEffect(Schema.toCodecJson(TurnWatch));
 const encodeTurnEnd = Schema.encodeEffect(Schema.toCodecJson(TurnEnd));
@@ -197,28 +199,35 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const toRunAt = (
     row: WorkflowStore.RunSummaryRow,
     resumes: string | null,
-  ): WorkflowStore.WorkflowRun => ({
-    runId: row.run_id,
-    workflow: row.workflow,
-    version: Number(row.version),
-    title: row.title,
-    status: row.status,
-    detail: row.detail,
-    result: row.result_json === null ? null : WorkflowStore.jsonValue(row.result_json),
-    pauses: Number(row.pauses),
-    retired: row.ended_at === null && !byTag.has(row.engine_tag),
-    resumesAt: resumes,
-    parentRunId: row.parent_run_id,
-    parentStep: row.parent_wait,
-    // Left out of a run with none: most have none, and every run is in each whole list sent.
-    ...(row.tags_json === "[]"
-      ? {}
-      : { tags: WorkflowStore.jsonValue(row.tags_json) as ReadonlyArray<string> }),
-    ...(row.subject_json === null ? {} : { subject: WorkflowStore.subjectOf(row.subject_json) }),
-    startedAt: row.started_at,
-    updatedAt: row.updated_at,
-    endedAt: row.ended_at,
-  });
+  ): WorkflowStore.WorkflowRun => {
+    const waitReason =
+      row.status === "waiting" && row.quota_json
+        ? decodeQuotaWait(WorkflowStore.jsonValue(row.quota_json))
+        : Option.none();
+    return {
+      runId: row.run_id,
+      workflow: row.workflow,
+      version: Number(row.version),
+      title: row.title,
+      status: row.status,
+      detail: row.detail,
+      result: row.result_json === null ? null : WorkflowStore.jsonValue(row.result_json),
+      pauses: Number(row.pauses),
+      retired: row.ended_at === null && !byTag.has(row.engine_tag),
+      resumesAt: Option.isSome(waitReason) ? waitReason.value.resumeAt : resumes,
+      ...(Option.isSome(waitReason) ? { waitReason: waitReason.value } : {}),
+      parentRunId: row.parent_run_id,
+      parentStep: row.parent_wait,
+      // Left out of a run with none: most have none, and every run is in each whole list sent.
+      ...(row.tags_json === "[]"
+        ? {}
+        : { tags: WorkflowStore.jsonValue(row.tags_json) as ReadonlyArray<string> }),
+      ...(row.subject_json === null ? {} : { subject: WorkflowStore.subjectOf(row.subject_json) }),
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+      endedAt: row.ended_at,
+    };
+  };
   const requireRun = Effect.fn("WorkflowEngine.requireRun")(function* (runId: string) {
     const row = yield* store.run(runId);
     if (row === undefined) return yield* new WorkflowRunNotFoundError({ runId });
@@ -732,7 +741,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* send(wait, WorkflowStore.jsonValue(wait.woke_json ?? "null") as typeof Woke.Type);
     }
   });
-  const resume: Workflows["Service"]["resume"] = (runId) => resumeRun(runId);
+  const resume: Workflows["Service"]["resume"] = Effect.fn("WorkflowEngine.resume")(
+    function* (runId, generation) {
+      if (generation === undefined) {
+        const row = yield* requireRun(runId);
+        if (row.status === "waiting" && row.quota_json != null) return;
+        return yield* resumeRun(runId);
+      }
+      const row = yield* requireRun(runId);
+      if (!byTag.has(row.engine_tag)) {
+        return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
+      }
+      const wait = yield* store.quotaWaitClaimed(runId, generation);
+      if (wait !== undefined) yield* wake(wait, { expired: false, value: null });
+    },
+  );
 
   /** A run the engine holds as failed while its row says it goes on: paused, after all. */
   const reconcile = Effect.fn("WorkflowEngine.reconcile")(function* (row: WorkflowStore.RunRow) {
@@ -843,8 +866,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
 
   const sweep: Workflows["Service"]["sweep"] = Effect.gen(function* () {
+    const sweepAt = DateTime.formatIso(yield* DateTime.now);
     for (const wait of yield* store.waitsPastDeadline) {
-      const woke = { expired: true, value: null };
+      const woke = {
+        expired: true,
+        value:
+          wait.quota_deadline !== null && wait.quota_deadline <= sweepAt ? "quota-deadline" : null,
+      };
       if (yield* store.waitSignalled(wait.run_id, wait.name, woke)) yield* wake(wait, woke);
     }
     // A claim whose wake a crash swallowed: the wake is made again. Waking twice is harmless.
@@ -1084,6 +1112,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     while (true) {
       const wait = yield* store.waitAt(address);
       if (wait === undefined) break;
+      if (wait.quota_json !== null) {
+        return yield* new WorkflowInputError({
+          problem: "Quota waits can only be resumed by an operator or the scheduler.",
+        });
+      }
       // Looked at on the wait itself: a queue step is written before its wait opens, so one
       // that opened since the sender was checked is still seen here.
       if (!grant && (yield* store.queuesForPlace(wait.run_id, wait.name))) {
@@ -1121,6 +1154,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     while (true) {
       const late = yield* store.waitAt(address);
       if (late === undefined) return "buffered" as const;
+      if (late.quota_json !== null) {
+        yield* store.mailDelete(options.id);
+        return yield* new WorkflowInputError({
+          problem: "Quota waits can only be resumed by an operator or the scheduler.",
+        });
+      }
       // A queue that opened while this was being kept: the signal is dropped, not left for it.
       if (yield* store.queuesForPlace(late.run_id, late.name)) {
         yield* store.mailDelete(options.id);
@@ -1232,7 +1271,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     function* (runId, reason) {
       const row = yield* requireRun(runId);
       if (row.ended_at !== null) return;
-      const threads = yield* store.runningThreads(runId);
       const engine = byTag.get(row.engine_tag);
       cancelling.add(runId);
       yield* Effect.gen(function* () {
@@ -1249,7 +1287,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }),
         );
         if (!cancelled) return;
-        yield* stopSteps(runId, threads);
+        yield* stopSteps(runId, yield* store.runningThreads(runId));
         // What this run invoked was part of it.
         yield* Effect.forEach(
           yield* store.children(runId),

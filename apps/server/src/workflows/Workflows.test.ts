@@ -28,6 +28,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as Clock from "effect/Clock";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -59,6 +60,7 @@ import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunT
 import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
 import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
 import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
+import WorkflowQuotaWaitsMigration from "../persistence/Migrations/121_WorkflowQuotaWaits.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -73,6 +75,7 @@ import {
   WorkflowForgeError,
 } from "./WorkflowForge.ts";
 import * as WorkflowQuota from "./WorkflowQuota.ts";
+import { quota } from "./quotaApi.ts";
 import { QuotaSnapshot, selectQuotaCandidate } from "./workflowQuotaSelection.ts";
 import { issueReference, noteReference } from "./runReferences.ts";
 import { agent, ask } from "./workflowAgent.ts";
@@ -1070,6 +1073,7 @@ const harness = Effect.fnUntraced(function* (
       Effect.andThen(WorkflowMailSenderMigration),
       Effect.andThen(WorkflowPoolsMigration),
       Effect.andThen(WorkflowRunSubjectMigration),
+      Effect.andThen(WorkflowQuotaWaitsMigration),
     ),
     database,
   );
@@ -1208,7 +1212,9 @@ it.effect("ranks only the project's available provider models and accepts unknow
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.succeed([provider, { ...provider, instanceId: disabled }]),
             }),
-            Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+            Layer.mock(UsageLimitSources.UsageLimitSources)({
+              currentForWorkflows: Effect.succeed([]),
+            }),
             Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
               list: () => Effect.succeed([enabled, disabled]),
             }),
@@ -1287,7 +1293,8 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
     ],
   } satisfies UsageLimitSourceSnapshot;
   return Effect.gen(function* () {
-    const current = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([hub]);
+    const alias = { ...hub, id: UsageLimitSourceId.make("fixture-alias") };
+    const current = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([hub, alias]);
     yield* Effect.gen(function* () {
       const quota = yield* WorkflowQuota.WorkflowQuota;
       const read = quota.read({ refresh: false });
@@ -1296,6 +1303,10 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
       const [initial] = yield* read;
       assert.isDefined(initial?.pool);
       assert.isFalse(initial.pool.incomplete);
+      assert.deepStrictEqual(
+        initial.pool.readings.map(({ count }) => count),
+        [1],
+      );
       for (const [unreadModels, expected] of [
         [["devin/claude-opus"], "selected"],
         [[candidate.model], "unavailable"],
@@ -1318,9 +1329,7 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
       yield* Ref.set(current, [hub]);
       yield* read;
       for (const error of ["Hub unreachable", "Hub timed out"]) {
-        yield* Ref.set(current, [
-          { ...hub, checkedAt: "2026-11-29T12:01:00.000Z", accounts: [], error },
-        ]);
+        yield* Ref.set(current, [{ ...hub, checkedAt: "2026-11-29T12:01:00.000Z", error }]);
         const failed = yield* read;
         const [snapshot] = failed;
         assert.equal(snapshot?.checkedAt, checkedAt);
@@ -1337,7 +1346,9 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([provider]),
               }),
-              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Ref.get(current) }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                currentForWorkflows: Ref.get(current),
+              }),
               Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
               Layer.mock(ProjectService.ProjectService)({}),
               ServerSettings.layerTest({}),
@@ -1592,8 +1603,10 @@ it.effect("personal development hands off quota-limited work and rechecks after 
     const definitions = yield* loadDefinitions(
       path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
     );
-    assert.lengthOf(definitions, 1);
-    assert.equal(definitions[0]?.version, 4);
+    assert.deepStrictEqual(
+      definitions.map(({ version }) => version),
+      [4, 5],
+    );
     const changed = path.join(project, "implementation.txt");
     yield* fs.writeFileString(changed, "");
     for (const args of [
@@ -1894,7 +1907,7 @@ it.effect(
           assert.deepStrictEqual(reads, [["first-lead", "second-lead"]]);
           return runId;
         }),
-        definitions,
+        definitions.filter(({ version }) => version === 4),
       );
 
       spent = new Set(["second-lead", "first-build"]);
@@ -1971,7 +1984,7 @@ it.effect(
             ],
           );
         }).pipe(Effect.scoped),
-        definitions,
+        definitions.filter(({ version }) => version === 4),
       );
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -5021,6 +5034,168 @@ it.effect("one run moving sends a watcher an update about that run, not the whol
           assert.isBelow(many, few * 2, `${few} bytes beside 10 runs, ${many} beside 300`);
         }
       }).pipe(Effect.scoped),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "quota parks survive restart and only the visible generation can be resumed or cancelled",
+  () =>
+    Effect.gen(function* () {
+      const reads = yield* Ref.make(0);
+      const capacity = yield* Ref.make(false);
+      const writers = yield* Ref.make(0);
+      const { boot, clock } = yield* harness(
+        undefined,
+        WorkflowQuota.WorkflowQuota.of({
+          eligible: (_project, candidates) => Effect.succeed(candidates),
+          read: () =>
+            Effect.gen(function* () {
+              yield* Ref.update(reads, (n) => n + 1);
+              const open = yield* Ref.get(capacity);
+              return [
+                {
+                  instanceId: "codex",
+                  driver: ProviderDriverKind.make("codex"),
+                  status: "known" as const,
+                  checkedAt: DateTime.formatIso(yield* DateTime.now),
+                  windows: [
+                    { id: "primary", kind: "session" as const, usedPercent: open ? 10 : 100 },
+                  ],
+                },
+              ];
+            }),
+        }),
+      );
+      const definition = workflow("quota-wait", { version: 1, payload: Schema.Null }, () =>
+        Effect.gen(function* () {
+          for (let generation = 0; generation < 4; generation++) {
+            const choice = yield* quota.choose(
+              `select-build/${generation}`,
+              [{ instanceId: "codex", model: "model" }],
+              { strategy: "codex-pace" },
+            );
+            if (choice.outcome === "selected") {
+              yield* step(
+                "start-writer",
+                { returns: Schema.Void },
+                Ref.update(writers, (n) => n + 1),
+              );
+              return;
+            }
+            yield* quota.waitForAvailability("build", {
+              generation,
+              decision: choice,
+            });
+          }
+        }),
+      );
+      const parked = yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start("quota-wait", null, {
+            idempotencyKey: "parking",
+          });
+          const first = yield* workflows.waitFor(runId, (run) => run.waitReason?.attempt === 1);
+          assert.equal(first.status, "waiting");
+          assert.equal(first.resumesAt, first.waitReason?.resumeAt);
+          return first;
+        }),
+        [definition],
+      );
+
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const runId = parked.runId;
+          assert.deepEqual((yield* workflows.get(runId)).run.waitReason, parked.waitReason);
+          const generation = parked.waitReason!.generation;
+          const signal = yield* Effect.flip(
+            workflows.signal({ runId, wait: generation }, null, { id: "wrong-route" }),
+          );
+          assert.equal(signal._tag, "WorkflowInputError");
+          yield* workflows.resume(runId, generation);
+          const second = yield* workflows.waitFor(runId, (run) => run.waitReason?.attempt === 2);
+          yield* workflows.resume(runId, generation);
+          assert.equal(
+            (yield* workflows.get(runId)).run.waitReason?.generation,
+            second.waitReason?.generation,
+          );
+          yield* clock.close;
+          const now = yield* Clock.currentTimeMillis;
+          yield* TestClock.adjust(Math.max(0, Date.parse(second.resumesAt!) - now));
+          yield* clock.open;
+          yield* workflows.sweep;
+          const third = yield* workflows.waitFor(runId, (run) => run.waitReason?.attempt === 3);
+          assert.equal(third.waitReason?.deadlineAt, parked.waitReason?.deadlineAt);
+          assert.equal(yield* Ref.get(reads), 3);
+          yield* workflows.resume(runId, third.waitReason!.generation);
+          const final = yield* workflows.waitFor(runId, (run) => run.status === "paused");
+          assert.isNull(final.resumesAt);
+          assert.equal(yield* Ref.get(reads), 4);
+          yield* workflows.cancel(runId);
+          yield* workflows.resume(runId, third.waitReason!.generation);
+          const cancelled = (yield* workflows.get(runId)).run;
+          assert.equal(cancelled.status, "cancelled");
+          assert.isUndefined(cancelled.waitReason);
+          assert.equal(yield* Ref.get(writers), 0);
+
+          const fresh = yield* workflows.start("quota-wait", null, { idempotencyKey: "recovered" });
+          const waiting = yield* workflows.waitFor(
+            fresh.runId,
+            (run) => run.waitReason !== undefined,
+          );
+          yield* Ref.set(capacity, true);
+          const nextGeneration = waiting.waitReason!.generation;
+          yield* Effect.all(
+            [
+              workflows.resume(fresh.runId, nextGeneration),
+              workflows.resume(fresh.runId, nextGeneration),
+            ],
+            { concurrency: "unbounded" },
+          );
+          yield* workflows.waitFor(fresh.runId, (run) => run.status === "completed");
+          assert.equal(yield* Ref.get(reads), 6);
+          assert.equal(yield* Ref.get(writers), 1);
+        }).pipe(Effect.ensuring(clock.open)),
+        [definition],
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a weekly quota park past its absolute deadline waits for the operator", () =>
+  Effect.gen(function* () {
+    const { boot } = yield* harness();
+    const weeklyReset = "1970-01-08T00:00:00.000Z";
+    const definition = workflow("weekly-limit", { version: 1, payload: Schema.Null }, () =>
+      Effect.as(
+        quota.waitForAvailability("weekly", { generation: 0, turnResetAt: weeklyReset }),
+        "rechecked",
+      ),
+    );
+    const parked = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start("weekly-limit", null, { idempotencyKey: "limit" });
+        const run = yield* workflows.waitFor(runId, (value) => value.waitReason !== undefined);
+        assert.isAtLeast(Date.parse(run.resumesAt!), Date.parse(weeklyReset));
+        assert.isAtMost(Date.parse(run.resumesAt!), Date.parse(weeklyReset) + 60_000);
+        return run;
+      }),
+      [definition],
+    );
+    yield* TestClock.adjust("9 days");
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        const paused = yield* workflows.waitFor(parked.runId, (value) => value.status === "paused");
+        assert.isNull(paused.resumesAt);
+        assert.isNull(paused.result);
+        assert.isUndefined(paused.waitReason);
+        yield* workflows.cancel(parked.runId);
+      }),
+      [definition],
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

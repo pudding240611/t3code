@@ -411,3 +411,91 @@ it("ignores quota readings ahead of a rolled-back clock", () => {
     ).toMatchObject({ outcome: "selected", candidate });
   }
 });
+
+const codex = ProviderDriverKind.make("codex");
+const codexSeat = (
+  instanceId: string,
+  short: number,
+  long: number,
+  {
+    sessionReset = 240,
+    weeklyReset = 7_200,
+    expiry,
+  }: {
+    sessionReset?: number;
+    weeklyReset?: number;
+    expiry?: number;
+  } = {},
+): QuotaSnapshot[number] => ({
+  instanceId,
+  driver: codex,
+  status: "known",
+  checkedAt: at(0),
+  windows: [
+    { id: "primary", kind: "session", usedPercent: short, resetsAt: at(sessionReset) },
+    { id: "secondary", kind: "weekly", usedPercent: long, resetsAt: at(weeklyReset) },
+  ],
+  ...(expiry === undefined
+    ? {}
+    : { resetCredits: { availableCount: 1, nextExpiresAt: at(expiry) } }),
+});
+const codexCandidates = ["first", "second"].map((instanceId) => ({
+  instanceId,
+  model: "gpt-5.6-sol",
+}));
+const heavyPace = { strategy: "codex-pace", workload: "heavy" } as const;
+
+it("ranks Codex by usable headroom, renewal urgency and card expiry while preserving legacy order", () => {
+  const choices = [codexSeat("first", 70, 40), codexSeat("second", 10, 30, { sessionReset: 25 })];
+  expect(selectQuotaCandidate(codexCandidates, choices, now)).toMatchObject({
+    candidate: codexCandidates[0],
+  });
+  expect(selectQuotaCandidate(codexCandidates, choices, now, heavyPace)).toMatchObject({
+    candidate: codexCandidates[1],
+    diagnostics: {
+      headroomPct: 70,
+      normalUrgency: 4,
+      windows: [
+        { hoursUntilReset: 25 / 60, burnRateRecommendationPctPerHour: 216 },
+        expect.anything(),
+      ],
+    },
+  });
+  const cards = [codexSeat("first", 70, 40, { expiry: 120, sessionReset: 60 }), choices[1]!];
+  expect(selectQuotaCandidate(codexCandidates, cards, now, heavyPace)).toMatchObject({
+    candidate: codexCandidates[0],
+    diagnostics: { expiringCreditSoon: true },
+  });
+  const renewsFirst = [
+    codexSeat("first", 70, 40, { expiry: 120, sessionReset: 60, weeklyReset: 90 }),
+    choices[1]!,
+  ];
+  expect(selectQuotaCandidate(codexCandidates, renewsFirst, now, heavyPace)).toMatchObject({
+    candidate: codexCandidates[1],
+  });
+  const depleted = [codexSeat("first", 100, 40, { expiry: 120 }), choices[1]!];
+  expect(selectQuotaCandidate(codexCandidates, depleted, now, heavyPace)).toMatchObject({
+    candidate: codexCandidates[1],
+  });
+});
+
+it("requires both fresh windows for heavy work, with recovery at the first seat's final blocker", () => {
+  const a = codexSeat("first", 100, 100, { sessionReset: 10, weeklyReset: 5_000 });
+  const b = codexSeat("second", 100, 5, { sessionReset: 60 });
+  expect(selectQuotaCandidate(codexCandidates, [a, b], now, heavyPace)).toMatchObject({
+    outcome: "unavailable",
+    code: "quota_exhausted",
+    earliestRecoveryAt: at(60),
+  });
+  const budget = codexSeat("second", 81, 30);
+  expect(selectQuotaCandidate(codexCandidates, [a, budget], now, heavyPace)).toMatchObject({
+    outcome: "unavailable",
+    code: "mixed",
+    earliestRecoveryAt: at(5_000),
+  });
+  const stale = codexSeat("second", 20, 30, { sessionReset: -1 });
+  expect(selectQuotaCandidate(codexCandidates, [stale], now, heavyPace)).toMatchObject({
+    outcome: "unavailable",
+    diagnostics: { observation: "incomplete" },
+  });
+});

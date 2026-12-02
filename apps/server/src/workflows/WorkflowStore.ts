@@ -2,6 +2,7 @@ import {
   type MilestoneEvent,
   MilestoneId,
   type WorkflowCounts,
+  type WorkflowQuotaWait,
   WorkflowRun,
   type WorkflowRunReference,
   WorkflowRunStatus,
@@ -67,6 +68,7 @@ export interface RunSummaryRow {
   readonly started_at: string;
   readonly updated_at: string;
   readonly ended_at: string | null;
+  readonly quota_json?: string | null;
 }
 export interface RunRow extends RunSummaryRow {
   readonly input_json: string | null;
@@ -98,6 +100,8 @@ export interface WaitRow {
   readonly opened_at: string;
   /** What it was woken with, once it has been. */
   readonly woke_json: string | null;
+  readonly quota_json: string | null;
+  readonly quota_deadline: string | null;
 }
 
 /** Something a run touched, as the one that touched it knows it. */
@@ -262,6 +266,17 @@ export class WorkflowStore extends Context.Service<
       readonly watchJson: string | null;
       readonly deadline: string | null;
     }) => Effect.Effect<void>;
+    readonly quotaWaitOpened: (input: {
+      readonly runId: string;
+      readonly name: string;
+      readonly workflow: string;
+      readonly token: string;
+      readonly reason: WorkflowQuotaWait;
+    }) => Effect.Effect<void>;
+    readonly quotaWaitClaimed: (
+      runId: string,
+      generation: string,
+    ) => Effect.Effect<WaitRow | undefined>;
     readonly waitClosed: (runId: string, name: string) => Effect.Effect<void>;
     /** The wait takes signals again, under a fresh wake: what woke it was not for it. */
     readonly waitReopened: (runId: string, name: string, token: string) => Effect.Effect<void>;
@@ -484,8 +499,14 @@ export const make = Effect.gen(function* () {
   // healthy run, so a database that cannot take it is a defect of the process instead.
   const write = <A, E>(runId: string, effect: Effect.Effect<A, E>) =>
     effect.pipe(Effect.orDie, Effect.andThen(PubSub.publish(changes, runId)), Effect.asVoid);
-  const waitColumns = sql`run_id, name, token, schema_json, request_json, watch_json, deadline, opened_at, woke_json`;
+  const waitColumns = sql`run_id, name, token, schema_json, request_json, watch_json, deadline, opened_at, woke_json, quota_json, quota_deadline`;
   const summaryColumns = sql`run_id, workflow, idempotency_key, version, engine_tag, title, status, detail, result_json, parent_run_id, parent_wait, pauses, held, tags_json, subject_json, started_at, updated_at, ended_at`;
+
+  const quotaSummary = sql`(
+    SELECT quota_json FROM workflow_waits
+    WHERE run_id = r.run_id AND quota_json IS NOT NULL AND signalled_at IS NULL
+    ORDER BY deadline, name LIMIT 1
+  ) AS quota_json`;
 
   /**
    * A run's subject is also among what it touched: when a touch learns that thing's title or web
@@ -976,6 +997,53 @@ export const make = Effect.gen(function* () {
         question: questionTitle({ name: wait.name, request_json: wait.requestJson }),
       });
     }),
+    quotaWaitOpened: Effect.fn("WorkflowStore.quotaWaitOpened")(function* (input) {
+      const { runId, name, workflow, token, reason } = input;
+      const at = yield* now;
+      yield* write(
+        runId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql`
+          INSERT INTO workflow_waits (
+            run_id, name, workflow, token, schema_json, deadline, opened_at, quota_json, quota_deadline
+          )
+          SELECT ${runId}, ${name}, ${workflow}, ${token}, '{}', ${reason.resumeAt},
+            ${at}, ${jsonText(reason)}, ${reason.deadlineAt}
+          FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
+          ON CONFLICT (run_id, name) DO NOTHING
+          RETURNING name
+        `;
+            if (rows.length === 0) return;
+            yield* sql`
+          INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, detail)
+          VALUES (${runId}, ${name}, 'wait', 'running', 1, ${at}, ${reason.resumeAt})
+          ON CONFLICT (run_id, name) DO NOTHING
+        `;
+            yield* sql`
+          UPDATE workflow_runs SET status = 'waiting', detail = ${name}, updated_at = ${at}
+          WHERE run_id = ${runId} AND status != 'paused'
+        `;
+          }),
+        ),
+      );
+    }),
+    quotaWaitClaimed: Effect.fn("WorkflowStore.quotaWaitClaimed")(function* (runId, generation) {
+      const at = yield* now;
+      const [wait] = yield* sql<WaitRow>`
+        UPDATE workflow_waits
+        SET signalled_at = ${at}, woke_json = '{"expired":false,"value":null}'
+        WHERE run_id = ${runId} AND name = ${generation} AND quota_json IS NOT NULL
+          AND signalled_at IS NULL AND quota_deadline > ${at}
+          AND EXISTS (
+            SELECT 1 FROM workflow_runs r
+            WHERE r.run_id = ${runId} AND r.status = 'waiting' AND r.ended_at IS NULL
+          )
+        RETURNING ${waitColumns}
+      `.pipe(Effect.orDie);
+      if (wait !== undefined) yield* PubSub.publish(changes, runId);
+      return wait;
+    }),
     waitClosed: Effect.fn("WorkflowStore.waitClosed")(function* (runId, name) {
       yield* write(
         runId,
@@ -997,6 +1065,10 @@ export const make = Effect.gen(function* () {
         const taken = yield* sql`
           UPDATE workflow_waits SET signalled_at = ${at}, woke_json = ${jsonText(woke)}
           WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL
+            AND (quota_json IS NULL OR (deadline <= ${at} AND ${signalId ?? null} IS NULL))
+            AND EXISTS (
+              SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
+            )
           RETURNING name
         `;
         if (taken.length > 0 && signalId !== undefined) {
@@ -1059,7 +1131,7 @@ export const make = Effect.gen(function* () {
             }
             const claimed = yield* sql`
               UPDATE workflow_waits SET signalled_at = ${at}, woke_json = ${jsonText(woke)}
-              WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL
+              WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL AND quota_json IS NULL
               RETURNING name
             `;
             if (claimed.length === 0) return "claimed" as const;
@@ -1401,14 +1473,15 @@ export const make = Effect.gen(function* () {
       yield* sql`DELETE FROM workflow_signals WHERE kept_until <= ${DateTime.formatIso(at)}`;
     }).pipe(Effect.orDie),
     run: Effect.fn("WorkflowStore.run")(function* (runId) {
-      const rows = yield* sql<RunRow>`SELECT * FROM workflow_runs WHERE run_id = ${runId}`.pipe(
-        Effect.orDie,
-      );
+      const rows =
+        yield* sql<RunRow>`SELECT r.*, ${quotaSummary} FROM workflow_runs r WHERE run_id = ${runId}`.pipe(
+          Effect.orDie,
+        );
       return rows[0];
     }),
     runByKey: Effect.fn("WorkflowStore.runByKey")(function* (workflow, key) {
       const rows = yield* sql<RunRow>`
-        SELECT * FROM workflow_runs WHERE workflow = ${workflow} AND idempotency_key = ${key}
+        SELECT r.*, ${quotaSummary} FROM workflow_runs r WHERE workflow = ${workflow} AND idempotency_key = ${key}
         ORDER BY started_at LIMIT 1
       `.pipe(Effect.orDie);
       return rows[0];
@@ -1449,7 +1522,7 @@ export const make = Effect.gen(function* () {
             ]),
       ]);
       return yield* sql<RunSummaryRow>`
-        SELECT ${summaryColumns} FROM workflow_runs r
+        SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r
         WHERE ${where}
         ORDER BY started_at DESC, rowid DESC LIMIT 500
       `.pipe(Effect.orDie);
@@ -1462,27 +1535,27 @@ export const make = Effect.gen(function* () {
             // question open is listed however old, since what waits on a person is built from it.
             // rowid breaks ties: of a burst of runs sharing one started_at, the newest are kept.
             sql<RunSummaryRow>`
-              SELECT ${summaryColumns} FROM (
-                SELECT ${summaryColumns} FROM workflow_runs
+              SELECT ${summaryColumns}, quota_json FROM (
+                SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r
                 WHERE NOT (status = 'skipped' AND parent_run_id IS NULL)
                 ORDER BY started_at DESC, rowid DESC LIMIT 500
               )
               UNION ALL
-              SELECT ${summaryColumns} FROM (
-                SELECT ${summaryColumns} FROM workflow_runs
+              SELECT ${summaryColumns}, quota_json FROM (
+                SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r
                 WHERE status = 'skipped' AND parent_run_id IS NULL
                 ORDER BY started_at DESC, rowid DESC LIMIT 500
               )
               UNION
-              SELECT ${summaryColumns} FROM workflow_runs
+              SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r
               WHERE status = 'paused' OR run_id IN (
                 SELECT run_id FROM workflow_waits
-                WHERE request_json IS NOT NULL AND signalled_at IS NULL
+                WHERE (request_json IS NOT NULL OR quota_json IS NOT NULL) AND signalled_at IS NULL
               )
               ORDER BY started_at DESC
             `
           : sql<RunSummaryRow>`
-              SELECT ${summaryColumns} FROM workflow_runs WHERE status = ${status}
+              SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r WHERE status = ${status}
               ORDER BY started_at DESC, rowid DESC LIMIT 500
             `
       ).pipe(Effect.orDie);

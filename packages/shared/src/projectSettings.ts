@@ -1,5 +1,7 @@
 import {
   type ModelSelection,
+  type ManagedPolicySummary,
+  isManagedSettingPath,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectFileBackedSettingKey,
@@ -105,6 +107,20 @@ export function resolveProjectFileBackedSetting<K extends ProjectFileBackedSetti
   return fromFile === undefined
     ? { value: builtIn as ResolvedServerSettings[K], source: "environment" }
     : { value: fromFile, source: "t3.json" };
+}
+
+export function resolveProjectAutoResumeLimitedThreads(
+  settings: ServerSettings,
+  projectId: ProjectId | null,
+  managedPolicy?: ManagedPolicySummary,
+): boolean {
+  const override =
+    projectId === null || isManagedSettingPath(managedPolicy, "autoResumeLimitedThreads")
+      ? undefined
+      : settings.projectSettingsOverrides[projectId]?.autoResumeLimitedThreads;
+  return override === undefined || override === "inherit"
+    ? settings.autoResumeLimitedThreads
+    : override === "enabled";
 }
 
 function resolveProjectOverrides(

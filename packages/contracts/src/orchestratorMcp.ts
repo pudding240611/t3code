@@ -41,6 +41,7 @@ import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2TurnItemStatus,
+  OrchestrationV2WorkflowOrigin,
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
@@ -567,12 +568,14 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
         "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers.",
     }),
   ),
+  workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInput.Type;
 
 export const OrchestratorMcpThreadSendResult = Schema.Struct({
   threadId: ThreadId,
+  workflowOwned: Schema.optionalKey(Schema.Boolean),
   link: Schema.optional(Schema.String),
   messageId: MessageId,
   runId: RunId,

@@ -341,14 +341,22 @@ export const forStep = (
     Context.add(ProjectBindings, { isWebCodexBound: agents.isWebCodexBound }),
     Context.add(AgentSteps, {
       isSettled: Effect.fn("AgentSteps.isSettled")(function* (step) {
-        const row = (yield* store.steps(runId)).find((entry) => entry.name === step);
-        if (row === undefined || row.thread_id === null) return true;
-        if (row.turn_id === null) return false;
-        return yield* agents.isSettled({
-          threadId: row.thread_id,
-          turnId: row.turn_id,
-          ...(row.environment_id === null ? {} : { environment: row.environment_id }),
-        });
+        const attempts = (yield* store.steps(runId)).filter(
+          (entry) => entry.name === step || entry.name.startsWith(`${step}/`),
+        );
+        for (const row of attempts) {
+          if (row.thread_id === null) continue;
+          if (
+            row.turn_id === null ||
+            !(yield* agents.isSettled({
+              threadId: row.thread_id,
+              turnId: row.turn_id,
+              ...(row.environment_id === null ? {} : { environment: row.environment_id }),
+            }))
+          )
+            return false;
+        }
+        return true;
       }),
     }),
     Context.merge(stepReferences(store, runId, name)),

@@ -11,9 +11,9 @@ import { instanceHubs } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Digest from "effect/crypto/Digest";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 
 import { requireAdvertisedModel, withWorkspaceModels } from "../mcp/OrchestratorMcpService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -90,6 +90,7 @@ function resetCredits(limits: readonly ServerProviderUsageLimits[]) {
 function instanceView(
   provider: ServerProvider,
   sources: readonly UsageLimitSourceSnapshot[],
+  domain?: string,
 ): QuotaSnapshot[number] {
   const { instanceId, driver, usageLimits } = provider;
   const hubs = instanceHubs(provider, sources);
@@ -134,6 +135,7 @@ function instanceView(
     windows: [],
     ...resetCredits(limits),
     pool: {
+      ...(domain === undefined ? {} : { domain }),
       incomplete: hubs.some(
         (hub) =>
           hub.error !== undefined ||
@@ -152,25 +154,27 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const settings = yield* ServerSettings.ServerSettingsService;
   const sources = yield* UsageLimitSources.UsageLimitSources;
-  const lastSuccessfulSources = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([]);
-  const cachedSources = Effect.flatMap(sources.current, (current) =>
-    Ref.modify(lastSuccessfulSources, (previous) => {
-      const next: UsageLimitSourceSnapshot[] = [];
-      const views = current.map((source) => {
-        const successful =
-          source.error === undefined
-            ? source
-            : previous.find(
-                (prior) => prior.id === source.id && prior.endpoint === source.endpoint,
-              );
-        if (successful !== undefined) next.push(successful);
-        return source.error === undefined || successful === undefined
-          ? source
-          : { ...source, accounts: successful.accounts };
-      });
-      return [views, next];
-    }),
-  );
+  const digest = yield* Effect.serviceOption(Digest.Digest);
+  const instanceViews = Effect.fn("WorkflowQuota.instanceViews")(function* (
+    providers: readonly ServerProvider[],
+    current: readonly UsageLimitSourceSnapshot[],
+  ) {
+    return yield* Effect.forEach(providers, (provider) =>
+      Effect.gen(function* () {
+        const [hub] = instanceHubs(provider, current);
+        const hashed =
+          hub?.endpoint === undefined || Option.isNone(digest)
+            ? undefined
+            : yield* digest.value
+                .digest(Digest.sha256, new TextEncoder().encode(hub.endpoint))
+                .pipe(
+                  Effect.map((hash) => hash.slice(0, 12).toHex()),
+                  Effect.orElseSucceed(() => undefined),
+                );
+        return instanceView(provider, current, hashed);
+      }),
+    );
+  });
 
   const read = Effect.fn("WorkflowQuota.read")(function* (options?: QuotaReadOptions) {
     const ids = options?.instanceIds === undefined ? undefined : new Set(options.instanceIds);
@@ -179,9 +183,9 @@ const make = Effect.gen(function* () {
         (provider) => provider.enabled && (ids === undefined || ids.has(provider.instanceId)),
       );
     const cachedProviders = selected(yield* providers.getProviders);
-    const before = yield* cachedSources;
+    const before = yield* sources.currentForWorkflows;
     if (options?.refresh === false || (ids !== undefined && cachedProviders.length === 0)) {
-      return cachedProviders.map((provider) => instanceView(provider, before));
+      return yield* instanceViews(cachedProviders, before);
     }
 
     const refreshSources =
@@ -199,10 +203,8 @@ const make = Effect.gen(function* () {
       { concurrency: "unbounded", discard: true },
     ).pipe(Effect.timeout("10 seconds"), Effect.ignore, Effect.interruptible);
 
-    const current = yield* cachedSources;
-    return selected(yield* providers.getProviders).map((provider) =>
-      instanceView(provider, current),
-    );
+    const current = yield* sources.currentForWorkflows;
+    return yield* instanceViews(selected(yield* providers.getProviders), current);
   });
 
   const eligible = Effect.fn("WorkflowQuota.eligible")(

@@ -1247,6 +1247,26 @@ const make = Effect.gen(function* () {
           withEchoedSecretReferences(current, yield* update(current)),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
+        if (managedPolicy?.lockedSettings.includes("autoResumeLimitedThreads")) {
+          const ids = new Set([
+            ...Object.keys(current.projectSettingsOverrides),
+            ...Object.keys(updated.projectSettingsOverrides),
+          ]);
+          if (
+            [...ids].some(
+              (id) =>
+                current.projectSettingsOverrides[ProjectId.make(id)]?.autoResumeLimitedThreads !==
+                updated.projectSettingsOverrides[ProjectId.make(id)]?.autoResumeLimitedThreads,
+            )
+          ) {
+            return yield* new ServerSettingsError({
+              settingsPath,
+              operation: "write-managed-setting",
+              managedSetting: "autoResumeLimitedThreads",
+              managedBy: managedPolicy.organization,
+            });
+          }
+        }
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
         if (vetted._tag === "Locked") {
           return yield* new ServerSettingsError({

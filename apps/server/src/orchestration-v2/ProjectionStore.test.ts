@@ -9090,9 +9090,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           snooze: false,
         });
         const candidate = candidates.find((row) => row.id === threadId);
-        if (lastErrorClass === "usage_limit") {
+        if (
+          lastErrorClass === "usage_limit" &&
+          !(yield* store.quotaRecoveryHasNewerInput(threadId, original.id))
+        ) {
           assert.deepEqual(candidate, {
             id: sqlShell.id,
+            projectId: sqlShell.projectId,
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
             usageLimitResetAt: sqlShell.usageLimitResetAt,
@@ -9149,6 +9153,36 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.equal(queuedSqlShell.status, "failed");
       assert.equal(queuedSqlShell.latestRunId, original.id);
       assert.equal(queuedProjection.runs.find((run) => run.id === queuedRunId)?.status, "queued");
+      const queuedMessageId = MessageId.make("message:limit-shell:queued");
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:queued-input"),
+        type: "message.updated",
+        threadId,
+        runId: queuedRunId,
+        occurredAt: now,
+        payload: {
+          id: queuedMessageId,
+          threadId,
+          runId: queuedRunId,
+          nodeId: null,
+          role: "user",
+          createdBy: "user",
+          creationSource: "web",
+          text: "Use the newer request",
+          streaming: false,
+          attachments: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      assert.isTrue(yield* store.quotaRecoveryHasNewerInput(threadId, original.id));
+      assert.isFalse(
+        (yield* store.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+        })).some(({ id }) => id === threadId),
+      );
       const cancelledRunId = RunId.make("run:limit-shell:cancelled-queued");
       yield* store.apply({
         id: EventId.make("event:limit-shell:cancelled-queued"),
@@ -9464,7 +9498,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
-  it.effect("does not freshly arm limit recovery for a subagent of a put-away parent", () =>
+  it.effect("blocks new and armed quota wakes for a subagent of a put-away parent", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
@@ -9613,7 +9647,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           `only the child of the open parent is armed (${JSON.stringify(options)})`,
         );
       }
-      // A recovery armed before the parent settled still resumes at its reset.
       yield* store.apply({
         id: EventId.make("event:settled-parent-limit:settled:armed"),
         type: "thread.metadata-updated",
@@ -9638,15 +9671,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         autoResume: true,
         snooze: false,
       })).find((row) => row.id === settledParentChild);
-      assert.isDefined(resumed);
-      assert.isTrue(
-        limitRecoveryCommand(
-          resumed,
-          true,
-          DateTime.toEpochMillis(afterReset),
-          false,
-        )?.commandId.startsWith("limit-resume:"),
-      );
+      assert.isUndefined(resumed);
     }),
   );
 

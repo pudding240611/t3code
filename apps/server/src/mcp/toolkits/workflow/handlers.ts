@@ -122,7 +122,7 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
         const runId = yield* required(input.runId, "runId");
         yield* (
           input.action === "resume"
-            ? workflows.resume(runId)
+            ? workflows.resume(runId, input.generation)
             : workflows.cancel(runId, input.reason)
         ).pipe(Effect.mapError(refused));
         return yield* workflows.get(runId).pipe(Effect.mapError(refused));

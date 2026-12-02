@@ -908,8 +908,29 @@ export function instanceHubs(
   provider: ServerProvider,
   sources: UsageLimitSourceSnapshots,
 ): UsageLimitSourceSnapshots {
-  const endpoint = provider.auth.endpoint;
-  return endpoint === undefined ? [] : sources.filter((source) => source.origin === endpoint);
+  return matchingUsageLimitHubs(provider.auth.endpoint, sources);
+}
+
+export function matchingUsageLimitHubs(
+  endpoint: string | undefined,
+  sources: UsageLimitSourceSnapshots,
+): UsageLimitSourceSnapshots {
+  const route = endpoint?.replace(/\/+$/, "");
+  if (route === undefined) return [];
+  const matches = sources.filter(
+    (source) => source.kind === "cliproxy" && (source.endpoint ?? source.origin) === route,
+  );
+  const newest = matches.reduce<UsageLimitSourceSnapshot | undefined>(
+    (previous, current) =>
+      previous === undefined ||
+      (previous.error !== undefined && current.error === undefined) ||
+      ((previous.error === undefined) === (current.error === undefined) &&
+        current.checkedAt > previous.checkedAt)
+        ? current
+        : previous,
+    undefined,
+  );
+  return newest === undefined ? [] : [newest];
 }
 
 export function hubModelIds(model: string | null) {

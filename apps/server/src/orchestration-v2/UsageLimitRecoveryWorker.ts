@@ -11,9 +11,15 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
+import {
+  quotaWakeMs,
+  quotaScheduleDue,
+  QUOTA_MAX_HORIZON_MS,
+  QUOTA_OFFLINE_GRACE_MS,
+  QUOTA_MAX_ATTEMPTS,
+} from "./usageLimitRecovery.ts";
 import { routineSpan } from "@t3tools/shared/observability";
-
-export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -28,7 +34,8 @@ export function limitRecoveryCommand(
     !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
-    thread.pendingRuntimeRequest !== null
+    thread.pendingRuntimeRequest !== null ||
+    thread.workflowOwned === true
   )
     return null;
   const resetMs = Date.parse(thread.usageLimitResetAt);
@@ -40,24 +47,41 @@ export function limitRecoveryCommand(
     return null;
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
   const recovery = thread.limitRecovery;
-  if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
-    if (nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
-    if (!autoResume && (!snooze || resetMs <= nowMs)) return null;
+  const failedAt = DateTime.formatIso(thread.latestRunCompletedAt ?? thread.updatedAt);
+  const lineage = thread.quotaContinuation ?? {
+    rootRunId: thread.latestRunId,
+    firstFailedAt: failedAt,
+    attemptCount: 0,
+  };
+  if (recovery?.runId === thread.latestRunId && recovery.cancelled) return null;
+  const matches =
+    recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt;
+  if (!matches || (recovery.source === "inherited" && !recovery.autoResume && autoResume)) {
+    const wakeMs = quotaWakeMs(thread.id, thread.latestRunId, resetMs, lineage.attemptCount + 1);
+    const automatic =
+      autoResume &&
+      lineage.attemptCount < QUOTA_MAX_ATTEMPTS &&
+      wakeMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
+      nowMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
+      nowMs - wakeMs <= QUOTA_OFFLINE_GRACE_MS;
+    const shouldSnooze = snooze && resetMs > nowMs;
+    if (!automatic && (!shouldSnooze || matches)) return null;
     return {
       type: "thread.metadata.update",
-      commandId: CommandId.make(`limit-arm:${identity}`),
+      commandId: CommandId.make(`limit-arm:${identity}:${automatic}`),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
         resetAt: thread.usageLimitResetAt,
-        autoResume,
-        snooze: snooze && resetMs > nowMs,
+        ...(automatic ? { wakeAt: DateTime.formatIso(DateTime.makeUnsafe(wakeMs)) } : {}),
+        source: "inherited",
+        autoResume: automatic,
+        snooze: shouldSnooze,
       },
     };
   }
   if (
-    !recovery.autoResume ||
-    resetMs > nowMs ||
+    !quotaScheduleDue(recovery, autoResume, lineage, nowMs) ||
     (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
   )
     return null;
@@ -82,6 +106,7 @@ export function limitRecoveryCommand(
 // Events that can make a thread a candidate or change its command; streaming items cannot.
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
+  event.type === "message.updated" ||
   event.type === "run.created" ||
   event.type === "run.updated" ||
   event.type === "runtime-request.updated" ||
@@ -108,14 +133,24 @@ const makeSweep = Effect.gen(function* () {
     const preferences = yield* settings.getSettings;
     const candidates = yield* projections.getLimitRecoveryCandidates({
       now,
-      autoResume: preferences.autoResumeLimitedThreads,
+      autoResume:
+        preferences.autoResumeLimitedThreads ||
+        Object.values(preferences.projectSettingsOverrides ?? {}).some(
+          (entry) => entry.autoResumeLimitedThreads === "enabled",
+        ),
       snooze: preferences.snoozeLimitedThreads,
     });
     let acted = false;
     for (const thread of candidates) {
       const command = limitRecoveryCommand(
         thread,
-        preferences.autoResumeLimitedThreads,
+        thread.projectId === undefined
+          ? preferences.autoResumeLimitedThreads
+          : resolveProjectAutoResumeLimitedThreads(
+              preferences,
+              thread.projectId,
+              settings.managedPolicy,
+            ),
         nowMs,
         preferences.snoozeLimitedThreads,
       );

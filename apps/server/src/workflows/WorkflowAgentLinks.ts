@@ -182,7 +182,7 @@ export const make = Effect.gen(function* () {
     environment: string,
     requestId: string,
     here: EnvironmentId,
-  ) {
+  ): Effect.fn.Return<AgentTurn, WorkflowAgentError> {
     if (!(yield* links.enabled)) {
       return yield* new WorkflowAgentError({
         reason:
@@ -197,10 +197,16 @@ export const make = Effect.gen(function* () {
         threadId: input.thread,
         message: input.prompt,
         mode: "queue",
+        workflowOwner: { environmentId: here, ...input.origin },
         ...outputSchema,
         clientRequestId: requestId,
       });
-      return { threadId: sent.threadId, turnId: sent.runId, environment };
+      return {
+        threadId: sent.threadId,
+        turnId: sent.runId,
+        environment,
+        ...(sent.workflowOwned === true ? {} : { quotaRetryUnowned: true }),
+      };
     }
     if (input.project === undefined) {
       return yield* new WorkflowAgentError({
@@ -294,6 +300,13 @@ export const make = Effect.gen(function* () {
             usageLimitResetAt === null ? "usage limit" : `usage limit until ${usageLimitResetAt}`,
           reply: "",
           usageLimitResetAt,
+          quotaFailure: {
+            kind: "usage_limit",
+            turnId: turn.turnId,
+            environment,
+            resetAt: usageLimitResetAt,
+            ...(turn.quotaRetryUnowned ? { retryUnowned: true } : {}),
+          },
         };
       }
       const read = yield* call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {

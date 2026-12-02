@@ -99,20 +99,64 @@ describe("limitRecoveryCommand arming", () => {
     assert.isNull(limitRecoveryCommand(thread, true, nowMs, true));
   });
 
-  it("still arms a failure whose reset only just passed", () => {
-    const thread = failedThread(6 * HOUR_MS, HOUR_MS);
+  it("arms a recently overdue wake and preserves its jittered time", () => {
+    const thread = failedThread(HOUR_MS, 5 * 60_000);
     const arm = limitRecoveryCommand(thread, true, nowMs);
     assert.equal(arm?.type, "thread.metadata.update");
+    if (arm?.type !== "thread.metadata.update" || !arm.limitRecovery) return;
+    const wake = Date.parse(arm.limitRecovery.wakeAt ?? "");
+    const reset = Date.parse(thread.usageLimitResetAt ?? "");
+    assert.isAtLeast(wake, reset);
+    assert.isAtMost(wake, reset + 60_000);
+    const armed = { ...thread, limitRecovery: { ...arm.limitRecovery, autoResume: true } };
+    assert.isNull(limitRecoveryCommand(armed, true, wake - 1));
+    assert.equal(limitRecoveryCommand(armed, true, wake + 30 * 60_000)?.type, "message.dispatch");
+    assert.isNull(limitRecoveryCommand(armed, true, wake + 30 * 60_000 + 1));
+    assert.isNull(limitRecoveryCommand(armed, false, wake));
+    const explicit = {
+      ...armed,
+      limitRecovery: { ...armed.limitRecovery, source: "explicit" as const },
+    };
+    assert.equal(limitRecoveryCommand(explicit, false, wake)?.type, "message.dispatch");
   });
 
-  it("arms a reset that is exactly 24 hours overdue", () => {
-    const thread = failedThread(30 * HOUR_MS, 24 * HOUR_MS);
-    const arm = limitRecoveryCommand(thread, true, nowMs);
-    assert.equal(arm?.type, "thread.metadata.update");
+  it("does not arm distant resets or offline wakes outside the grace period", () => {
+    assert.isNull(limitRecoveryCommand(failedThread(0, -6 * HOUR_MS - 1), true, nowMs));
+    assert.isNull(limitRecoveryCommand(failedThread(HOUR_MS, 32 * 60_000), true, nowMs));
   });
 
-  it("does not arm a reset that is 24 hours and 1ms overdue", () => {
-    const thread = failedThread(30 * HOUR_MS, 24 * HOUR_MS + 1);
-    assert.isNull(limitRecoveryCommand(thread, true, nowMs));
+  it("enforces the task cap across reset changes, excludes workflow turns and keeps cancellation", () => {
+    const thread = failedThread(5_000, -10_000);
+    assert.isNotNull(limitRecoveryCommand(thread, true, nowMs));
+    assert.isNull(limitRecoveryCommand({ ...thread, workflowOwned: true }, true, nowMs));
+    assert.isNull(
+      limitRecoveryCommand(
+        {
+          ...thread,
+          quotaContinuation: {
+            rootRunId: RunId.make("original"),
+            firstFailedAt: DateTime.formatIso(thread.updatedAt),
+            attemptCount: 2,
+          },
+        },
+        true,
+        nowMs,
+      ),
+    );
+    assert.isNull(
+      limitRecoveryCommand(
+        {
+          ...thread,
+          limitRecovery: {
+            runId: thread.latestRunId!,
+            resetAt: DateTime.formatIso(thread.updatedAt),
+            autoResume: false,
+            cancelled: true,
+          },
+        },
+        true,
+        nowMs,
+      ),
+    );
   });
 });

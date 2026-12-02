@@ -262,7 +262,13 @@ export function WorkflowRunFeed({
   const resumeRun = async () => {
     if (busy) return;
     setBusy(true);
-    const result = await resume(target);
+    const result = await resume({
+      environmentId,
+      input: {
+        runId: run.runId,
+        ...(run.waitReason === undefined ? {} : { generation: run.waitReason.generation }),
+      },
+    });
     setBusy(false);
     reportFailure(gt("Could not resume the run"), result);
   };
@@ -537,6 +543,23 @@ export function WorkflowRunFeed({
             </ul>
           )}
         </header>
+
+        {run.waitReason === undefined ? null : (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+            <p className="text-sm text-muted-foreground">
+              <T>Waiting for quota</T>
+              {" · "}
+              <RelativeLabel value={run.waitReason.resumeAt} />
+            </p>
+            <Button
+              size="sm"
+              disabled={busy || !canResume || run.retired}
+              onClick={() => void resumeRun()}
+            >
+              {gt("Resume now")}
+            </Button>
+          </div>
+        )}
 
         {detail.error ||
         feed === null ||

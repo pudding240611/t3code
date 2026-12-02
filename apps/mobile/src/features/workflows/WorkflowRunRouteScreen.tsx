@@ -209,7 +209,18 @@ function RunBody(props: { readonly environmentId: EnvironmentId; readonly node: 
   };
   const target = { environmentId, input: { runId: run.runId } };
   const resumeRun = () =>
-    act(async () => reportFailure(gt("Could not resume the run"), await resume(target)));
+    act(async () =>
+      reportFailure(
+        gt("Could not resume the run"),
+        await resume({
+          environmentId,
+          input: {
+            runId: run.runId,
+            ...(run.waitReason === undefined ? {} : { generation: run.waitReason.generation }),
+          },
+        }),
+      ),
+    );
   const cancelRun = () =>
     act(
       () =>
@@ -343,6 +354,21 @@ function RunBody(props: { readonly environmentId: EnvironmentId; readonly node: 
           </Pressable>
         )}
       </View>
+      {run.waitReason === undefined ? null : (
+        <Card>
+          <Text className="text-sm text-foreground">{gt("Waiting for quota")}</Text>
+          <Text className="text-xs text-foreground-muted">
+            <RelativeTime timestamp={run.waitReason.resumeAt} />
+          </Text>
+          <Button
+            label={gt("Resume now")}
+            tone="primary"
+            disabled={busy || !canOperate || run.retired}
+            loading={busy}
+            onPress={() => void resumeRun()}
+          />
+        </Card>
+      )}
       {feed === null ? (
         <>
           <Text className="px-1 text-sm text-foreground-muted">

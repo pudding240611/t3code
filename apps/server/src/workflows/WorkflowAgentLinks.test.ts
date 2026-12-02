@@ -428,3 +428,48 @@ it.effect("a thread that stays quiet gives the turn back without a result", () =
     assert.deepStrictEqual(result, { ending: "completed", detail: "", reply: "" });
   }),
 );
+
+it.effect.each([true, false])(
+  "preserves a linked quota failure with ownership acknowledgement %s",
+  (owned) =>
+    Effect.gen(function* () {
+      const there = peer({
+        t3_thread_send: [
+          {
+            threadId: "thread-1",
+            runId: "turn-1",
+            messageId: "message-1",
+            status: "queued",
+            delivery: "queued",
+            ...(owned ? { workflowOwned: true } : {}),
+          },
+        ],
+        t3_thread_wait: [{ ...waited, status: "failed", timedOut: false, usageLimitResetAt: null }],
+      });
+      const result = yield* Effect.provide(
+        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+          Effect.gen(function* () {
+            const turn = yield* links.start(
+              { ...input, thread: "thread-1" },
+              "env-b",
+              "workflow:continue",
+              EnvironmentId.make("env-a"),
+            );
+            return yield* links.result(turn, "env-b");
+          }),
+        ),
+        there.layer,
+      );
+      assert.deepEqual(there.calls[0]?.arguments.workflowOwner, {
+        ...input.origin,
+        environmentId: "env-a",
+      });
+      assert.deepEqual(result.quotaFailure, {
+        kind: "usage_limit",
+        turnId: "turn-1",
+        environment: "env-b",
+        resetAt: null,
+        ...(owned ? {} : { retryUnowned: true }),
+      });
+    }),
+);

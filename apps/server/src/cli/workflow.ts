@@ -163,7 +163,7 @@ const noOpReason = (action: "resume" | "cancel", run: WorkflowRun) => {
       ? undefined
       : `Run ${run.runId} is ${run.status}; nothing to cancel.`;
   }
-  return run.status === "paused"
+  return run.status === "paused" || run.waitReason !== undefined
     ? undefined
     : `Run ${run.runId} is ${run.status}; nothing to resume.`;
 };
@@ -185,6 +185,9 @@ const steer = Effect.fn("cli.workflow.steer")(function* (
     {
       action,
       runId: flags.run,
+      ...(action === "resume" && before.run.waitReason !== undefined
+        ? { generation: before.run.waitReason.generation }
+        : {}),
       ...(Option.isSome(flags.reason) ? { reason: flags.reason.value } : {}),
     },
     RunResult,
@@ -197,7 +200,7 @@ const resumeCommand = Command.make("resume", {
   run: runArgument,
   json: jsonFlag,
 }).pipe(
-  Command.withDescription("Run a paused run's failed step again."),
+  Command.withDescription("Run a paused step again or recheck a quota wait."),
   Command.withHandler((flags) =>
     withThreadTools(flags, (tools) =>
       steer(tools, "resume", { ...flags, reason: Option.none() }),

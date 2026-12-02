@@ -1320,6 +1320,7 @@ function makeLocalCommandHarness(input: {
           updatedAt: handoff.createdAt,
         }),
   );
+  const quotaRecoveryHasNewerInput = vi.fn(() => Effect.succeed(false));
   const getTurnStartContext = vi.fn(() =>
     Effect.succeed({
       ...projection,
@@ -1413,6 +1414,7 @@ function makeLocalCommandHarness(input: {
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           getThreadRecords,
           getTurnStartContext,
+          quotaRecoveryHasNewerInput,
           getTurnItem: () => Effect.succeed(null),
           getRuntimeRecoveryProjection,
           getRun,
@@ -1460,6 +1462,7 @@ function makeLocalCommandHarness(input: {
     interruptRun,
     settledRuns,
     getThreadRecords,
+    quotaRecoveryHasNewerInput,
     getTurnStartContext,
     getRuntimeRecoveryProjection,
     getRun,
@@ -3891,4 +3894,58 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect.each(["newer input", "workflow owner"] as const)(
+  "an admitted quota wake cannot open the provider after %s invalidates it",
+  (change) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Continue" });
+      const current = harness.projection();
+      const next = current.runs[0]!;
+      const sourceId = RunId.make("quota-source");
+      const requestId = CommandId.make("quota-schedule");
+      const wakeAt = DateTime.formatIso(yield* DateTime.now);
+      harness.quotaRecoveryHasNewerInput.mockReturnValue(Effect.succeed(change === "newer input"));
+      harness.setProjection({
+        ...current,
+        thread: {
+          ...current.thread,
+          limitRecovery: {
+            runId: sourceId,
+            resetAt: wakeAt,
+            autoResume: true,
+            requestId,
+            source: "explicit",
+          },
+        },
+        runs: [
+          {
+            ...next,
+            id: sourceId,
+            ordinal: 1,
+            status: "failed",
+            ...(change === "workflow owner"
+              ? {
+                  workflowOwner: {
+                    environmentId: EnvironmentId.make("home"),
+                    runId: "workflow-run",
+                    workflow: "quota-test",
+                    step: "implementation",
+                  },
+                }
+              : {}),
+          },
+          {
+            ...next,
+            ordinal: 2,
+            usageLimitContinuationOfRunId: sourceId,
+            quotaRecoveryRequestId: requestId,
+          },
+        ],
+      });
+      yield* harness.start;
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.startTurn).not.toHaveBeenCalled();
+    }),
 );

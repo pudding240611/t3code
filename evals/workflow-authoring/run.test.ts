@@ -129,3 +129,42 @@ it("loads the scheduled collector example and runs it manually for a configured 
     }),
   ).toEqual([]);
 });
+
+it("grades a workflow that waits for quota and rechecks after an operator wake", async () => {
+  expect(
+    await grade(fixture("quota-parking"), {
+      id: "quota-parking",
+      source: "Wave 7 workflow quota parking",
+      task: "Park the implementation step after a usage limit and recheck after a wake.",
+      scenarios: [
+        {
+          name: "resume from quota",
+          agent: () => ({}),
+          check: (world) =>
+            Effect.gen(function* () {
+              const parked = yield* world.server((workflows) =>
+                Effect.gen(function* () {
+                  const { runId } = yield* workflows.start("quota-parking", null, {
+                    idempotencyKey: "quota",
+                  });
+                  return yield* world.reaches(workflows, runId, "waiting");
+                }),
+              );
+              if (Option.isNone(parked) || parked.value.waitReason === undefined)
+                return ["Expected a quota wait."];
+              const { runId, waitReason } = parked.value;
+              return yield* world.server((workflows) =>
+                Effect.gen(function* () {
+                  yield* workflows.resume(runId, waitReason.generation);
+                  const ended = yield* world.reaches(workflows, runId, "completed");
+                  return Option.isSome(ended) && ended.value.result === "rechecked"
+                    ? []
+                    : ["Expected a fresh recheck."];
+                }),
+              );
+            }),
+        },
+      ],
+    }),
+  ).toEqual([]);
+});

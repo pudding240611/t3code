@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeTimers from "node:timers";
+import type { Success } from "effect/Effect";
 
 const { workflow, agent, ask, project, quota, step, stop, store, title } = T3;
 
@@ -72,15 +73,38 @@ const InputFields = {
   reviewMode: Schema.optional(Schema.Literals(["approval-required", "auto"])),
 };
 
+const pacing = (role: "lead" | "implementer" | "auditor") => ({
+  strategy: "codex-pace" as const,
+  workload: role === "implementer" ? ("heavy" as const) : ("light" as const),
+});
+
 const chooseModel = Effect.fn("personal-development.chooseModel")(function* (
   project: string,
   role: "lead" | "implementer" | "auditor",
   candidates: typeof Candidates.Type,
   allowed: (model: typeof Model.Type) => boolean,
+  park: boolean,
 ) {
   const eligible = candidates.filter(allowed);
-  const decision = yield* quota.choose(`select-${role}`, eligible, { project });
-  if (decision.outcome === "unavailable") {
+  for (let generation = 0; ; generation++) {
+    const decision = yield* quota.choose(
+      park ? `select-${role}/${generation}` : `select-${role}`,
+      eligible,
+      { project, ...(park ? pacing(role) : {}) },
+    );
+    if (decision.outcome === "selected") {
+      const { instanceId, model, options } = decision.candidate;
+      return { instanceId, model, ...(options === undefined ? {} : { options }) };
+    }
+    if (park) {
+      const parked = yield* quota.waitForAvailability(role, {
+        generation,
+        decision,
+      });
+      if (parked !== null) {
+        continue;
+      }
+    }
     const reason =
       eligible.length === 0
         ? "All candidates conflict with another role or fallback."
@@ -90,8 +114,101 @@ const chooseModel = Effect.fn("personal-development.chooseModel")(function* (
       : "";
     return yield* stop(`No available ${role}. ${reason}${recovery}`);
   }
-  const { instanceId, model, options } = decision.candidate;
-  return { instanceId, model, ...(options === undefined ? {} : { options }) };
+});
+
+const samePool = (name: string, primary: typeof Model.Type, backup: typeof Model.Type) =>
+  step(
+    name,
+    { returns: Schema.Boolean },
+    Effect.gen(function* () {
+      const snapshot = yield* quota.read({
+        instanceIds: [primary.instanceId, backup.instanceId],
+        refresh: false,
+      });
+      const a = snapshot.find(({ instanceId }) => instanceId === primary.instanceId)?.pool?.domain;
+      const b = snapshot.find(({ instanceId }) => instanceId === backup.instanceId)?.pool?.domain;
+      return a !== undefined && a === b;
+    }),
+  );
+
+const retryLimited = Effect.fn("personal-development.retryLimited")(function* <A, I>(
+  name: string,
+  project: string,
+  model: typeof Model.Type,
+  options: Parameters<typeof agent.try<A, I>>[1],
+  initial: Success<ReturnType<typeof agent.try<A, I>>>,
+  role: "lead" | "implementer" | "auditor",
+) {
+  let result = initial;
+  let thread = options.thread;
+  let previous = name;
+  for (let generation = 0; ; generation++) {
+    if (result.outcome === "done") return result;
+    if (
+      result.quotaFailure?.retryUnowned === true ||
+      (result.quotaFailure === undefined && result.usageLimitResetAt === undefined)
+    ) {
+      return yield* stop(`${name} ended. ${result.reason}`);
+    }
+    const turnResetAt = result.quotaFailure?.resetAt ?? result.usageLimitResetAt ?? null;
+    thread = result.thread ?? thread;
+    let decision:
+      | Extract<Success<ReturnType<typeof quota.choose>>, { outcome: "unavailable" }>
+      | undefined;
+    if (thread?.environment === undefined) {
+      const fresh = yield* quota.choose(`limited-${name}/${generation}`, [model], {
+        project,
+        ...pacing(role),
+      });
+      if (fresh.outcome === "unavailable") decision = fresh;
+    }
+    for (;;) {
+      const parked: string | null = yield* quota.waitForAvailability(name, {
+        generation,
+        ...(decision === undefined ? {} : { decision }),
+        turnResetAt,
+      });
+      if (parked === null)
+        return yield* stop(`${name} ended. ${decision?.reason ?? result.reason}`);
+      if (thread?.environment !== undefined) break;
+      const selected = yield* quota.choose(`recheck-${name}/${generation + 1}`, [model], {
+        project,
+        ...pacing(role),
+      });
+      if (selected.outcome === "selected") break;
+      decision = selected;
+      generation++;
+    }
+    if (options.localWorkspaceOnly) {
+      yield* step(
+        `settled-${name}/${generation + 1}`,
+        { returns: Schema.Void },
+        Effect.gen(function* () {
+          if (!(yield* agent.isSettled(previous))) {
+            return yield* Effect.fail("The previous agent is still active.");
+          }
+        }),
+      );
+    }
+    previous = `${name}/${generation + 1}`;
+    result = yield* agent.try<A, I>(
+      previous,
+      thread === undefined
+        ? options
+        : {
+            thread,
+            brief: options.brief,
+            ...(options.returns === undefined ? {} : { returns: options.returns }),
+            ...(options.allowJsonReply === undefined
+              ? {}
+              : { allowJsonReply: options.allowJsonReply }),
+            ...(options.localWorkspaceOnly === undefined
+              ? {}
+              : { localWorkspaceOnly: options.localWorkspaceOnly }),
+            ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+          },
+    );
+  }
 });
 
 const writingRun = (project: string) =>
@@ -300,37 +417,20 @@ const verify = Effect.fn("personal-development.verify")(function* (
   };
 });
 
-export default workflow(
-  "personal-development",
-  {
-    version: 4,
-    payload: Schema.Union([
-      Schema.Struct({
-        ...InputFields,
-        mode: Schema.Literal("review"),
-        verification: Schema.optional(Recipe),
-      }),
-      Schema.Struct({ ...InputFields, mode: Schema.Literal("develop"), verification: Recipe }),
-    ]),
-    asks: { plan: "Approve development plan", handoff: "Continue with a backup agent" },
-    onEnd: (input, run) =>
-      Effect.gen(function* () {
-        if (input.mode !== "develop") return;
-        const lease = writingRun(input.project);
-        if (!Option.contains(yield* lease.get, run.id)) return;
-        for (const step of ["implement", "implement-fallback", "revise"]) {
-          if (!(yield* agent.isSettled(step))) {
-            return yield* Effect.fail(
-              `The ${step} agent may still be writing. The workspace remains reserved.`,
-            );
-          }
-        }
-        yield* lease.update((owner) =>
-          Option.isSome(owner) && owner.value !== run.id ? owner.value : undefined,
-        );
-      }),
-  },
-  Effect.fn("personal-development.run")(function* (input, run) {
+const Input = Schema.Union([
+  Schema.Struct({
+    ...InputFields,
+    mode: Schema.Literal("review"),
+    verification: Schema.optional(Recipe),
+  }),
+  Schema.Struct({ ...InputFields, mode: Schema.Literal("develop"), verification: Recipe }),
+]);
+
+const developmentBody = (version: 4 | 5) =>
+  Effect.fn("personal-development.run")(function* (
+    input: typeof Input.Type,
+    run: { readonly id: string },
+  ) {
     const reviewIds = new Set(input.reviewers.map((model) => model.instanceId));
     const fixedLead = "instanceId" in input.lead ? input.lead : undefined;
     if (
@@ -428,6 +528,7 @@ export default workflow(
       ].join("\n\n"),
       returns: Plan,
     };
+    const park = version === 5;
     let lead =
       "instanceId" in input.lead
         ? input.lead
@@ -436,15 +537,27 @@ export default workflow(
             "lead",
             input.lead,
             ({ instanceId }) => !reviewIds.has(instanceId) && instanceId !== fallback?.instanceId,
+            park,
           );
     let planned = yield* agent.try("plan", { ...planOptions, model: lead });
     if (
       planned.outcome === "failed" &&
       planned.usageLimitResetAt !== undefined &&
-      fallback !== undefined
+      fallback !== undefined &&
+      (!park || !(yield* samePool("lead-backup-pool", lead, fallback)))
     ) {
       lead = fallback;
       planned = yield* agent.try("plan-fallback", { ...planOptions, model: lead });
+    }
+    if (park && planned.outcome === "failed" && planned.usageLimitResetAt !== undefined) {
+      planned = yield* retryLimited(
+        lead === fallback ? "plan-fallback" : "plan",
+        input.project,
+        lead,
+        { ...planOptions, model: lead },
+        planned,
+        "lead",
+      );
     }
     if (planned.outcome === "failed") return yield* stop(`Planning ended. ${planned.reason}`);
     const plan = planned.value;
@@ -547,6 +660,7 @@ export default workflow(
               (auditorCandidates === undefined
                 ? canAudit(instanceId)
                 : auditorCandidates.some((candidate) => isSeparateAuditor(candidate, instanceId))),
+            park,
           );
     let implementer = primary;
     const buildOptions = {
@@ -558,40 +672,78 @@ export default workflow(
       timeout: "2 hours",
     } as const;
     const first =
-      backup === undefined
+      backup === undefined && !park
         ? { outcome: "done" as const, ...(yield* agent("implement", buildOptions)) }
         : yield* agent.try("implement", buildOptions);
     let built: Omit<Extract<typeof first, { outcome: "done" }>, "outcome">;
     if (first.outcome === "done") {
       built = first;
     } else {
-      if (backup === undefined || first.usageLimitResetAt === undefined) {
-        return yield* stop(`Implementation ended. ${first.reason}`);
+      const sameBackup =
+        park &&
+        backup !== undefined &&
+        first.usageLimitResetAt !== undefined &&
+        (yield* samePool("implementer-backup-pool", primary, backup));
+      if (park && (backup === undefined || sameBackup) && first.usageLimitResetAt !== undefined) {
+        built = yield* retryLimited(
+          "implement",
+          input.project,
+          implementer,
+          buildOptions,
+          first,
+          "implementer",
+        );
+      } else {
+        if (backup === undefined || first.usageLimitResetAt === undefined) {
+          return yield* stop(`Implementation ended. ${first.reason}`);
+        }
+        const answer = yield* ask("approve-handoff", {
+          kind: "handoff",
+          title: "The implementation agent reached its usage limit. Continue with the backup?",
+          choices: ["continue", "stop"],
+          data: {
+            primary: implementer,
+            backup,
+            resetAt: first.usageLimitResetAt,
+            body: [
+              `**Primary instance** ${implementer.instanceId} (${implementer.model})`,
+              `**Backup instance** ${backup.instanceId} (${backup.model})`,
+              `**Usage limit resets** ${first.usageLimitResetAt ?? "Time unavailable"}`,
+            ].join("\n\n"),
+          },
+        });
+        if (Option.isNone(answer) || answer.value.choice !== "continue") {
+          return yield* stop("The implementation handoff was declined.");
+        }
+        implementer = backup;
+        const backupOptions = {
+          ...buildOptions,
+          model: backup,
+          brief: `${buildBrief}\n\nCheck the existing changes from the earlier attempt before continuing.`,
+        };
+        if (park) {
+          yield* step(
+            "settled-implement",
+            { returns: Schema.Void },
+            Effect.gen(function* () {
+              if (!(yield* agent.isSettled("implement"))) {
+                return yield* Effect.fail("The previous implementation agent is still active.");
+              }
+            }),
+          );
+          const attempted = yield* agent.try("implement-fallback", backupOptions);
+          built = yield* retryLimited(
+            "implement-fallback",
+            input.project,
+            backup,
+            backupOptions,
+            attempted,
+            "implementer",
+          );
+        } else {
+          built = yield* agent("implement-fallback", backupOptions);
+        }
       }
-      const answer = yield* ask("approve-handoff", {
-        kind: "handoff",
-        title: "The implementation agent reached its usage limit. Continue with the backup?",
-        choices: ["continue", "stop"],
-        data: {
-          primary: implementer,
-          backup,
-          resetAt: first.usageLimitResetAt,
-          body: [
-            `**Primary instance** ${implementer.instanceId} (${implementer.model})`,
-            `**Backup instance** ${backup.instanceId} (${backup.model})`,
-            `**Usage limit resets** ${first.usageLimitResetAt ?? "Time unavailable"}`,
-          ].join("\n\n"),
-        },
-      });
-      if (Option.isNone(answer) || answer.value.choice !== "continue") {
-        return yield* stop("The implementation handoff was declined.");
-      }
-      implementer = backup;
-      built = yield* agent("implement-fallback", {
-        ...buildOptions,
-        model: backup,
-        brief: `${buildBrief}\n\nCheck the existing changes from the earlier attempt before continuing.`,
-      });
     }
 
     let auditor = auditorCandidates === undefined ? auditorFor(primary.instanceId) : undefined;
@@ -609,8 +761,12 @@ export default workflow(
         if (auditorCandidates === undefined) {
           return yield* stop("Choose a separate auditor instance.");
         }
-        auditor = yield* chooseModel(input.project, "auditor", auditorCandidates, (candidate) =>
-          isSeparateAuditor(candidate, primary.instanceId),
+        auditor = yield* chooseModel(
+          input.project,
+          "auditor",
+          auditorCandidates,
+          (candidate) => isSeparateAuditor(candidate, primary.instanceId),
+          park,
         );
       }
       const checkRevision = (name: string) =>
@@ -630,17 +786,32 @@ export default workflow(
             passed: false,
             summary: `Verification evidence does not match a known current workspace revision. ${verification.summary}`,
           };
-      const audited = yield* agent(`audit-${pass}`, {
+      const auditOptions = {
         ...review,
         model: auditor,
         brief: [
           `Audit the actual workspace changes against this requirement.\n${input.requirement}`,
           readOnly,
           "Check the current files against the recorded verification recipe, attempt, HEAD and dirty fingerprint. Return approve only if current evidence supports acceptance. Return revise with actionable findings for any blocker or missing, stale or mismatched verification.",
-          JSON.stringify({ plan, implementation: built.value, verification: verificationForAudit }),
+          JSON.stringify({
+            plan,
+            implementation: built.value,
+            verification: verificationForAudit,
+          }),
         ].join("\n\n"),
         returns: Audit,
-      });
+      };
+      const auditName = `audit-${pass}`;
+      const audited = park
+        ? yield* retryLimited(
+            auditName,
+            input.project,
+            auditor,
+            auditOptions,
+            yield* agent.try(auditName, auditOptions),
+            "auditor",
+          )
+        : yield* agent(auditName, auditOptions);
       const currentAfterAudit = yield* checkRevision(`accept-revision-${pass}`);
       const acceptedVerification = currentAfterAudit
         ? verificationForAudit
@@ -664,14 +835,52 @@ export default workflow(
         return yield* stop(
           `Development needs attention after revision. ${acceptedVerification.passed ? audited.value.findings : `${acceptedVerification.summary}\nFull log: ${acceptedVerification.logPath}`}`,
         );
-      built = yield* agent("revise", {
+      const revisionOptions = {
         thread: built.thread,
         localWorkspaceOnly: true,
         allowJsonReply: true,
         brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification: acceptedVerification })}`,
         returns: Implementation,
         timeout: "2 hours",
-      });
+      } as const;
+      built = park
+        ? yield* retryLimited(
+            "revise",
+            input.project,
+            implementer,
+            revisionOptions,
+            yield* agent.try("revise", revisionOptions),
+            "implementer",
+          )
+        : yield* agent("revise", revisionOptions);
     }
-  }),
-);
+  });
+
+const development = (version: 4 | 5) =>
+  workflow(
+    "personal-development",
+    {
+      version,
+      payload: Input,
+      asks: { plan: "Approve development plan", handoff: "Continue with a backup agent" },
+      onEnd: (input, run) =>
+        Effect.gen(function* () {
+          if (input.mode !== "develop") return;
+          const lease = writingRun(input.project);
+          if (!Option.contains(yield* lease.get, run.id)) return;
+          for (const step of ["implement", "implement-fallback", "revise"]) {
+            if (!(yield* agent.isSettled(step))) {
+              return yield* Effect.fail(
+                `The ${step} agent may still be writing. The workspace remains reserved.`,
+              );
+            }
+          }
+          yield* lease.update((owner) =>
+            Option.isSome(owner) && owner.value !== run.id ? owner.value : undefined,
+          );
+        }),
+    },
+    developmentBody(version),
+  );
+
+export default [development(4), development(5)];

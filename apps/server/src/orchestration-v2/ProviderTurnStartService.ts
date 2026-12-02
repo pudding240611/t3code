@@ -1,3 +1,10 @@
+import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
+import {
+  quotaLineage,
+  quotaScheduleDue,
+  quotaThreadBlocked,
+  quotaThreadClosed,
+} from "./usageLimitRecovery.ts";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -450,6 +457,56 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const settings = yield* ServerSettings.ServerSettingsService;
+
+    const canStartOwnedRun = Effect.fn("ProviderTurnStartService.canStartOwnedRun")(function* (
+      run: OrchestrationV2Run,
+      threadAtStartup: OrchestrationV2ThreadProjection["thread"],
+    ) {
+      if (
+        run.workflowOwner !== undefined &&
+        run.workflowOwnerLocal === true &&
+        !(yield* projectionStore.workflowOwnerIsActive(run.workflowOwner))
+      )
+        return false;
+      if (run.usageLimitContinuationOfRunId === undefined) return true;
+      const state = yield* projectionStore.getThreadRecords(run.threadId, [
+        "runs",
+        "runtimeRequests",
+      ]);
+      const source = state.runs.find(({ id }) => id === run.usageLimitContinuationOfRunId);
+      const recovery = state.thread.limitRecovery;
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      if (
+        source?.status !== "failed" ||
+        recovery == null ||
+        recovery.runId !== source.id ||
+        recovery.requestId !== run.quotaRecoveryRequestId ||
+        state.thread.projectId !== threadAtStartup.projectId ||
+        state.thread.worktreePath !== threadAtStartup.worktreePath ||
+        state.thread.branch !== threadAtStartup.branch ||
+        quotaThreadBlocked(state, source, now, run)
+      )
+        return false;
+      const { parentThreadId, relationshipToParent } = state.thread.lineage;
+      if (
+        relationshipToParent === "subagent" &&
+        parentThreadId !== null &&
+        quotaThreadClosed(yield* projectionStore.getThread(parentThreadId))
+      )
+        return false;
+      const inheritedEnabled =
+        recovery.source !== "inherited" ||
+        resolveProjectAutoResumeLimitedThreads(
+          yield* settings.getSettings,
+          state.thread.projectId,
+          settings.managedPolicy,
+        );
+      return (
+        quotaScheduleDue(recovery, inheritedEnabled, quotaLineage(source), now) &&
+        !(yield* projectionStore.quotaRecoveryHasNewerInput(run.threadId, source.id))
+      );
+    });
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -861,6 +918,16 @@ export const layer: Layer.Layer<
           });
         },
       );
+      if (
+        !(yield* canStartOwnedRun(run, projection.thread).pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        yield* settleStartFailure({
+          signal: "stale-automatic-turn",
+          title: "Automatic turn superseded",
+          error: new Error("This automatic turn is no longer current."),
+        });
+        return;
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -2502,6 +2569,19 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
+          const admitted = yield* canStartOwnedRun(run, projection.thread).pipe(
+            Effect.orElseSucceed(() => false),
+          );
+          if (!admitted) {
+            yield* delivery.unsent.pipe(Effect.ignore);
+            return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId: run.threadId,
+              providerThreadId: providerThread.id,
+              runId: run.id,
+              cause: "This automatic turn is no longer current.",
+            });
+          }
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.

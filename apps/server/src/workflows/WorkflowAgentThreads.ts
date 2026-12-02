@@ -82,6 +82,12 @@ export const readFailedTurn = Effect.fn("WorkflowAgentThreads.readFailedTurn")(f
       detail: failure.resetAt ? `usage limit until ${failure.resetAt}` : "usage limit",
       reply: "",
       usageLimitResetAt: failure.resetAt ?? null,
+      quotaFailure: {
+        kind: "usage_limit" as const,
+        turnId: run.id,
+        instanceId: run.providerInstanceId,
+        resetAt: failure.resetAt ?? null,
+      },
     };
   }
   return { ending: "failed" as const, detail: run.status, reply: "" };
@@ -287,6 +293,7 @@ const make = Effect.gen(function* () {
             mode: "queue",
             ...outputSchema,
             ...localWorkspace,
+            workflowOwner: { environmentId: here, ...input.origin },
             createdBy: "system",
             creationSource: "server",
           })

@@ -29,6 +29,17 @@ export const WorkflowRunSubject = Schema.Struct({
 });
 export type WorkflowRunSubject = typeof WorkflowRunSubject.Type;
 
+export const WorkflowQuotaWait = Schema.Struct({
+  kind: Schema.Literal("waiting_for_quota"),
+  step: Schema.String,
+  generation: Schema.String,
+  resumeAt: Schema.String,
+  attempt: Schema.Number,
+  maxAttempts: Schema.Number,
+  deadlineAt: Schema.String,
+});
+export type WorkflowQuotaWait = typeof WorkflowQuotaWait.Type;
+
 export const WorkflowRun = Schema.Struct({
   runId: Schema.String,
   workflow: Schema.String,
@@ -44,6 +55,7 @@ export const WorkflowRun = Schema.Struct({
   retired: Schema.Boolean,
   /** When a paused run is resumed without anyone asking; null when it waits for a person. */
   resumesAt: Schema.NullOr(Schema.String),
+  waitReason: Schema.optionalKey(WorkflowQuotaWait),
   /** The run that invoked this one and waits for it; null for a run started by itself. */
   parentRunId: Schema.NullOr(Schema.String),
   /** The step of that run this one was invoked as. */
@@ -322,7 +334,10 @@ export const WorkflowAnswerInput = Schema.Struct({
   reason: Schema.optional(Schema.String),
 });
 
-export const WorkflowRunResumeInput = Schema.Struct({ runId: Schema.String });
+export const WorkflowRunResumeInput = Schema.Struct({
+  runId: Schema.String,
+  generation: Schema.optionalKey(Schema.String),
+});
 
 export const WorkflowRunCancelInput = Schema.Struct({
   runId: Schema.String,

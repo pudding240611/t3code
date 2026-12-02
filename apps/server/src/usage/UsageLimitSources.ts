@@ -12,7 +12,7 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { hubRoutes } from "@t3tools/shared/usageLimits";
+import { hubRoutes, matchingUsageLimitHubs } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -33,7 +33,7 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { cliproxyEndpoint, makeCliproxyApi } from "./cliproxyApi.ts";
 
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
 const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
@@ -66,6 +66,7 @@ export class UsageLimitSources extends Context.Service<
   UsageLimitSources,
   {
     readonly current: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
+    readonly currentForWorkflows: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly refresh: Effect.Effect<void>;
     readonly consumeResetCredit: (
@@ -98,6 +99,9 @@ function keepLastGoodReadings(
       (candidate) => candidate.id === source.id && candidate.endpoint === source.endpoint,
     );
     if (!before) return source;
+    if (source.error !== undefined && source.kind === "cliproxy") {
+      return { ...source, accounts: before.accounts };
+    }
     return {
       ...source,
       accounts: source.accounts.map((account) => {
@@ -120,6 +124,11 @@ function keepLastGoodReadings(
     };
   });
 }
+
+const visibleSources = (sources: ReadonlyArray<UsageLimitSourceSnapshot>) =>
+  sources.map((source) =>
+    source.error !== undefined && source.accounts.length > 0 ? { ...source, accounts: [] } : source,
+  );
 
 function missingManagementKey(config: UsageLimitSourceConfig): string {
   return typeof config.managementKey === "string"
@@ -152,16 +161,12 @@ export const make = Effect.gen(function* () {
   ) {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const url = URL.parse(config.url);
+    const endpoint = config.kind === "cliproxy" ? cliproxyEndpoint(config.url) : undefined;
     const base = {
       id,
       kind: config.kind,
       label: sourceLabel(id, config),
-      ...(config.kind === "cliproxy" && url && /^https?:$/.test(url.protocol)
-        ? {
-            origin: url.origin,
-            endpoint: `${url.origin}${url.pathname.replace(/(\/management\.html)?\/*$/i, "")}`,
-          }
-        : {}),
+      ...(endpoint !== undefined && url ? { origin: url.origin, endpoint } : {}),
       checkedAt,
     } as const;
     const managementKey = yield* readManagementKey(config);
@@ -217,7 +222,7 @@ export const make = Effect.gen(function* () {
     const changed = yield* Ref.modify(stateRef, (previous) =>
       Equal.equals(previous, next) ? [false, previous] : [true, next],
     );
-    if (changed) yield* PubSub.publish(changes, next);
+    if (changed) yield* PubSub.publish(changes, visibleSources(next));
   });
 
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
@@ -254,15 +259,66 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
-    const result = yield* api.consume(
-      { url: config.url, managementKey },
-      input.accountId,
-      input.creditId,
+    const endpoint = cliproxyEndpoint(config.url);
+    const result = yield* api
+      .consume({ url: config.url, managementKey }, input.accountId, input.creditId)
+      .pipe(
+        Effect.tap((outcome) => {
+          if (outcome.outcome !== "reset" && outcome.outcome !== "alreadyRedeemed")
+            return Effect.void;
+          return Effect.flatMap(Ref.get(stateRef), (previous) => {
+            const seat = previous
+              .find(({ id }) => id === input.sourceId)
+              ?.accounts.find(({ id }) => id === input.accountId);
+            return publish(
+              previous.map((source) =>
+                source.id === input.sourceId ||
+                (endpoint !== undefined && source.endpoint === endpoint)
+                  ? {
+                      ...source,
+                      accounts: source.accounts.map((account) =>
+                        account.driver === "codex" &&
+                        (seat === undefined ||
+                          account.id === input.accountId ||
+                          (seat?.workspaceId !== undefined &&
+                            seat.workspaceId === account.workspaceId) ||
+                          (seat?.email !== undefined && seat.email === account.email))
+                          ? {
+                              ...account,
+                              usageLimits: {
+                                checkedAt: account.usageLimits.checkedAt,
+                                windows: [],
+                                unavailable: { reason: "probeFailed" },
+                              },
+                            }
+                          : account,
+                      ),
+                    }
+                  : source,
+              ),
+            );
+          });
+        }),
+        Effect.uninterruptible,
+      );
+    const aliases = Object.entries(settings.usageLimitSources).filter(
+      ([id, alias]) =>
+        alias.enabled &&
+        alias.kind === "cliproxy" &&
+        (id === input.sourceId ||
+          (endpoint !== undefined && cliproxyEndpoint(alias.url) === endpoint)),
     );
-    // A redemption changes the reading, so a refused re-read must not bring back the one before it.
-    const snapshot = yield* readSource(input.sourceId, config);
+    const fresh = yield* Effect.forEach(
+      aliases,
+      ([id, alias]) => readSource(id as UsageLimitSourceId, alias),
+      { concurrency: 4 },
+    );
     const previous = yield* Ref.get(stateRef);
-    yield* publish(previous.map((source) => (source.id === input.sourceId ? snapshot : source)));
+    const refreshed = new Set(fresh.map(({ id }) => id));
+    yield* publish([
+      ...previous.filter(({ id }) => !refreshed.has(id)),
+      ...keepLastGoodReadings(previous, fresh),
+    ]);
     return result;
   }, refreshLock.withPermits(1));
 
@@ -296,14 +352,15 @@ export const make = Effect.gen(function* () {
   yield* refresh.pipe(Effect.forkScoped);
 
   return {
-    current: Ref.get(stateRef),
+    current: Effect.map(Ref.get(stateRef), visibleSources),
+    currentForWorkflows: Ref.get(stateRef),
     consumeResetCredit,
     refresh,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);
-          const snapshot = yield* Ref.get(stateRef);
+          const snapshot = visibleSources(yield* Ref.get(stateRef));
           return Stream.concat(Stream.make(snapshot), Stream.fromSubscription(subscription)).pipe(
             Stream.changes,
           );
@@ -329,14 +386,14 @@ export function hubPoolResetAt(
   for (const account of sources.flatMap((source) => source.accounts).filter(routes)) {
     // An unread account may be the one still blocked, so its refill is unknown.
     if (account.usageLimits.unavailable) return null;
-    const spent = account.usageLimits.windows.filter(
-      (window) => window.usedPercent >= 100 && windowLimitsModel(window, model),
-    );
+    const spent = account.usageLimits.windows.flatMap((window) => {
+      if (window.usedPercent < 100 || !windowLimitsModel(window, model)) return [];
+      const reset = Date.parse(window.resetsAt ?? "");
+      return reset <= now ? [] : [reset];
+    });
     if (spent.length === 0) return null;
-    const resets = spent.map((window) => Date.parse(window.resetsAt ?? ""));
-    if (resets.some((reset) => !Number.isFinite(reset))) return null;
-    const recoversAt = Math.max(...resets);
-    if (recoversAt <= now) return null;
+    if (spent.some((reset) => !Number.isFinite(reset))) continue;
+    const recoversAt = Math.max(...spent);
     earliest = earliest === null ? recoversAt : Math.min(earliest, recoversAt);
   }
   return earliest === null ? null : DateTime.formatIso(DateTime.makeUnsafe(earliest));
@@ -360,7 +417,7 @@ export const layerResetFallback = Layer.effect(
       resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
         // Only the hub at the instance's endpoint serves its turns.
         const atEndpoint = Effect.map(sources.current, (current) =>
-          current.filter((source) => source.origin === endpoint),
+          matchingUsageLimitHubs(endpoint, current),
         );
         if ((yield* atEndpoint).length === 0) return null;
         // The pool usually ran out after the last poll, so the cached accounts still show room.

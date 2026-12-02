@@ -450,7 +450,20 @@ export const OrchestrationV2ProviderCapabilities = Schema.Struct({
 });
 export type OrchestrationV2ProviderCapabilities = typeof OrchestrationV2ProviderCapabilities.Type;
 
+const limitRecoveryScheduleFields = {
+  wakeAt: Schema.optionalKey(IsoDateTime),
+  source: Schema.optionalKey(Schema.Literals(["inherited", "explicit"])),
+  cancelled: Schema.optionalKey(Schema.Boolean),
+};
+const OrchestrationV2QuotaContinuation = Schema.Struct({
+  rootRunId: RunId,
+  firstFailedAt: IsoDateTime,
+  attemptCount: PositiveInt,
+});
+export type OrchestrationV2QuotaContinuation = typeof OrchestrationV2QuotaContinuation.Type;
+
 export const OrchestrationV2LimitRecovery = Schema.Struct({
+  ...limitRecoveryScheduleFields,
   requestId: Schema.optional(CommandId),
   runId: RunId,
   resetAt: IsoDateTime,
@@ -460,6 +473,7 @@ export const OrchestrationV2LimitRecovery = Schema.Struct({
 export type OrchestrationV2LimitRecovery = typeof OrchestrationV2LimitRecovery.Type;
 
 export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
+  ...limitRecoveryScheduleFields,
   runId: RunId,
   resetAt: IsoDateTime,
   autoResume: Schema.optional(Schema.Boolean),
@@ -845,6 +859,10 @@ export const OrchestrationV2Run = Schema.Struct({
   restartContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
+  quotaContinuation: Schema.optionalKey(OrchestrationV2QuotaContinuation),
+  quotaRecoveryRequestId: Schema.optionalKey(CommandId),
+  workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
+  workflowOwnerLocal: Schema.optionalKey(Schema.Literal(true)),
   delegatedTaskId: Schema.optional(NodeId),
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
   restartCancelledBackgroundWork: Schema.optional(
@@ -3657,6 +3675,7 @@ export const OrchestrationV2Command = Schema.Union([
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+    workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
     delegatedCompletion: Schema.optional(

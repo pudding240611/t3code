@@ -29,6 +29,13 @@ export interface CliproxyHub {
   readonly managementKey: string;
 }
 
+export function cliproxyEndpoint(value: string): string | undefined {
+  const url = URL.parse(value);
+  if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password) return undefined;
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/management\.html$/i, "");
+  return `${url.origin}${path}`;
+}
+
 const AuthFile = Schema.Struct({
   id: Schema.String,
   auth_index: Schema.String,
@@ -357,15 +364,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
     path: string,
     body?: unknown,
   ) {
-    const url = yield* Effect.try({
-      try: () => {
-        const base = new URL(hub.url);
-        // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(`v0/management/${path}`, base).toString();
-      },
-      catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
-    });
+    const base = cliproxyEndpoint(hub.url);
+    if (base === undefined) {
+      return yield* new UsageLimitSourceError({ detail: "The hub URL is not valid." });
+    }
+    const url = new URL(`v0/management/${path}`, `${base}/`).toString();
     const request = (
       body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url)
     ).pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`));

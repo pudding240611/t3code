@@ -220,6 +220,9 @@ describe("CLIProxyAPI built-in management API", () => {
           { id: "secondary", usedPercent: 78, kind: "weekly" },
         ]);
         const calls = test.requests.filter((request) => request.body?.url);
+        expect(calls.map(({ body }) => body?.url).some((url) => url?.endsWith("/consume"))).toBe(
+          false,
+        );
         expect(calls.map((request) => request.body?.auth_index).sort()).toEqual([
           "a",
           "a",

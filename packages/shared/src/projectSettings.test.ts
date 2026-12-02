@@ -11,6 +11,7 @@ import {
   hasProjectSettingsOverrides,
   resolveNewThreadEnvMode,
   resolveProjectSettings,
+  resolveProjectAutoResumeLimitedThreads,
   resolveSendEnvMode,
   resolveWorktreeCleanup,
 } from "./projectSettings.ts";
@@ -458,4 +459,28 @@ it("keeps project speech vocabulary on its originating project and clears it to 
     projectSettingsOverrides: { [projectId]: cleared },
   });
   expect(resolveProjectSettings(restored, projectId).settings.speechProjectCustomWords).toEqual([]);
+});
+
+it("uses the project preference unless the environment auto-resume setting is locked", () => {
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    projectSettingsOverrides: {
+      [projectId]: { autoResumeLimitedThreads: "enabled" as const },
+      [otherProjectId]: { autoResumeLimitedThreads: "disabled" as const },
+    },
+  };
+  expect(resolveProjectAutoResumeLimitedThreads(settings, projectId)).toBe(true);
+  expect(
+    resolveProjectAutoResumeLimitedThreads(
+      { ...settings, autoResumeLimitedThreads: true },
+      otherProjectId,
+    ),
+  ).toBe(false);
+  expect(resolveProjectAutoResumeLimitedThreads(settings, null)).toBe(false);
+  expect(
+    resolveProjectAutoResumeLimitedThreads(settings, projectId, {
+      organization: "Managed",
+      lockedSettings: ["autoResumeLimitedThreads"],
+    }),
+  ).toBe(false);
 });
