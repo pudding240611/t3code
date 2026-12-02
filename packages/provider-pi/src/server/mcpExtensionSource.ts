@@ -236,6 +236,7 @@ function createMcpClient(endpoint: string, token: string) {
     },
     async listTools(signal?: AbortSignal) {
       const tools: McpTool[] = [];
+      const seen = new Set<string>();
       let cursor: string | undefined;
       do {
         const result = (await request(
@@ -243,8 +244,13 @@ function createMcpClient(endpoint: string, token: string) {
           cursor === undefined ? {} : { cursor },
           signal,
         )) as { tools?: McpTool[]; nextCursor?: string } | undefined;
-        tools.push(...(result?.tools ?? []));
+        if (!Array.isArray(result?.tools)) throw new Error("Invalid MCP tool catalog");
+        tools.push(...result.tools);
         cursor = result?.nextCursor;
+        if (cursor) {
+          if (seen.has(cursor) || seen.size >= 63) throw new Error("MCP tool catalog exceeded page limit");
+          seen.add(cursor);
+        }
       } while (cursor);
       return tools;
     },
@@ -354,9 +360,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     pi.getAllTools().some((tool) => tool.name === "tool_search" && BUILTIN_TOOL_SEARCH_PATHS.has(tool.sourceInfo?.path ?? ""));
 
   const readOnlyMcpTools = new Set<string>();
-  const isReadOnlyMcpTool = (name: string) => {
+  const remoteEditTools = new Set<string>();
+  const isBridgeTool = (name: string) => {
     const extensionPath = env(EXTENSION_PATH_ENV);
-    if (extensionPath === undefined || !readOnlyMcpTools.has(name) || typeof pi.getAllTools !== "function") return false;
+    if (extensionPath === undefined || typeof pi.getAllTools !== "function") return false;
     // A user extension may own the same name. Only our registered HTTP bridge
     // may inherit the canonical zxcz Code server's read-only annotation.
     return pi.getAllTools().some((tool) => tool.name === name &&
@@ -367,10 +374,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     const mode = runtimeMode();
     if (mode === "full-access") return;
-    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
+    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) ||
+        (readOnlyMcpTools.has(event.toolName) && isBridgeTool(event.toolName))) {
       return;
     }
-    if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
+    if (mode === "auto-accept-edits" && (FILE_CHANGE_TOOLS.has(event.toolName) ||
+        (remoteEditTools.has(event.toolName) && isBridgeTool(event.toolName)))) {
       return;
     }
     const approved = await ctx.ui.confirm(
@@ -386,21 +395,33 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
   const workspaceInstructionsPath = env(WORKSPACE_INSTRUCTIONS_PATH_ENV);
-  const orchestrationInstructions = endpoint !== undefined && token !== undefined
-    ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS
-    : "";
+  let refreshCatalog: (() => Promise<boolean>) | undefined;
   let reconcileDiscovery: ((ctx: Pick<ExtensionContext, "model">) => void) | undefined;
-  if (workspaceInstructionsPath !== undefined || orchestrationInstructions !== "") {
+  if (workspaceInstructionsPath !== undefined || (endpoint !== undefined && token !== undefined)) {
     // Keep guidance in the system prompt so leading slash commands still expand.
     pi.on("before_agent_start", async (event, ctx) => {
+      const available = await refreshCatalog?.() ?? false;
       reconcileDiscovery?.(ctx);
-      const workspaceInstructions = workspaceInstructionsPath === undefined
-        ? ""
-        : await NodeFSP.readFile(workspaceInstructionsPath, "utf8");
+      const orchestrationInstructions = available
+        ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS
+        : "";
+      const workspace = workspaceInstructionsPath === undefined
+        ? undefined
+        : JSON.parse(await NodeFSP.readFile(workspaceInstructionsPath, "utf8")) as {
+            available: string;
+            unavailable: string;
+          };
+      const workspaceInstructions = [
+        (available ? workspace?.available : workspace?.unavailable) ?? "",
+        available && workspace?.available !== workspace?.unavailable && hasBuiltinToolSearch()
+          ? "Use Pi's tool_search with the registered name, such as mcp__t3-code__remote_read_files, to load a remote tool."
+          : "",
+      ].filter(Boolean).join("\\n\\n");
       const sections = event.systemPromptOptions?.sections;
       if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
         // A full prompt override bypasses Pi's later section rendering.
         if (orchestrationInstructions !== "") sections.t3_code_orchestration = orchestrationInstructions;
+        else delete sections.t3_code_orchestration;
         if (workspaceInstructions === "") delete sections.t3_code_workspace;
         else sections.t3_code_workspace = workspaceInstructions;
         return undefined;
@@ -435,24 +456,31 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   ) =>
     registered.has("mcp__t3-code__" + name) &&
     (isDeferred(name) || active.includes("mcp__t3-code__" + name));
-  let catalog: ReadonlyArray<McpTool> = [];
+  let catalog = new Map<string, McpTool>();
+  const inactive = new Set<string>();
+  const restoreActive = new Set<string>();
 
   const client = createMcpClient(endpoint, token);
   let started: Promise<void> | undefined;
 
-  const registerTools = () => {
+  const registerTools = (tools: Iterable<McpTool>, hidden = false) => {
     // Preserve public names for saved loadouts and tool selectors. The alias,
     // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
     // model-only keeps it out of codemode; it hides its own declaration.
     const prefixes = supportsExposure ? ["mcp__t3-code__", ALIAS_PREFIX] : ["mcp__t3-code__"];
-    readOnlyMcpTools.clear();
-    for (const tool of catalog) {
+    for (const tool of tools) {
       const name = tool.name;
       for (const prefix of prefixes) {
         const toolName = \`\${prefix}\${name}\`;
-        if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
+        if (!hidden && tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
+        else readOnlyMcpTools.delete(toolName);
+        if (!hidden && name === "remote_edit_files") remoteEditTools.add(toolName);
+        else remoteEditTools.delete(toolName);
+        if (hidden) inactive.add(toolName);
+        else inactive.delete(toolName);
         const isAlias = prefix === ALIAS_PREFIX;
-        const exposure = isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";
+        const exposure = hidden ? "hidden" : isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";
+        if (hidden && !supportsExposure) continue;
         pi.registerTool({
           name: toolName,
           label: name,
@@ -467,8 +495,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
           async execute(_toolCallId, params, signal) {
             // Another extension may switch the public tool off after reconciliation.
             if (
-              isAlias &&
-              !followsPublicTool(name, new Set(pi.getAllTools().map((tool) => tool.name)), pi.getActiveTools())
+              !catalog.has(name) || (isAlias &&
+              !followsPublicTool(name, new Set(pi.getAllTools().map((tool) => tool.name)), pi.getActiveTools()))
             ) {
               return { content: [{ type: "text", text: \`Tool \${toolName} not found\` }], details: {}, isError: true };
             }
@@ -493,13 +521,19 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   };
 
+  const applyCatalog = (tools: McpTool[]) => {
+    const previous = catalog;
+    catalog = new Map(tools.map((tool) => [tool.name, tool]));
+    registerTools([...previous.values()].filter((tool) => !catalog.has(tool.name)), true);
+    registerTools(tools.filter((tool) => JSON.stringify(previous.get(tool.name)) !== JSON.stringify(tool)));
+  };
+
   const ensureStarted = () => {
     if (started !== undefined) return started;
     const attempt = (async () => {
       const signal = AbortSignal.timeout(10_000);
       await client.connect(signal);
-      catalog = await client.listTools(signal);
-      registerTools();
+      applyCatalog(await client.listTools(signal));
     })();
     started = attempt;
     void attempt.catch(() => {
@@ -513,20 +547,45 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // mcp.json configures it; retry a failed connection at session_start.
   await ensureStarted().catch(() => undefined);
 
+  refreshCatalog = async () => {
+    const initialized = started !== undefined;
+    try {
+      await ensureStarted();
+    } catch {
+      return false;
+    }
+    if (initialized) {
+      try {
+        applyCatalog(await client.listTools(AbortSignal.timeout(10_000)));
+      } catch {
+        // An incomplete list must not replace the last usable catalog.
+      }
+    }
+    return true;
+  };
+
   reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
+    const active = pi.getActiveTools();
+    for (const name of active) if (inactive.has(name)) restoreActive.add(name);
+    const restored = [...restoreActive].filter((name) => !inactive.has(name));
+    for (const name of restored) restoreActive.delete(name);
+    const keptActive = active.filter((name) => !inactive.has(name));
+    if (keptActive.length !== active.length || restored.length > 0) {
+      pi.setActiveTools([...new Set([...keptActive, ...restored])]);
+    }
     if (!supportsExposure) return;
     // A disabled or replaced search builtin cannot discover deferred tools.
     const hasToolSearch = hasBuiltinToolSearch();
     const exposureChanged = deferOptionalTools !== hasToolSearch;
     deferOptionalTools = hasToolSearch;
-    if (exposureChanged) registerTools();
+    if (exposureChanged) registerTools(catalog.values());
     // Completion gateways can silently drop calls to undeclared tools named
     // in history or guidance. Eagerly load T3 schemas, including after tree
     // restores, while retaining deferred exposure for Pi's allowlist rules.
     // Pi still applies --tools/--exclude-tools to this active loadout.
     const required = [
       ...(hasToolSearch ? ["tool_search"] : []),
-      ...(ctx.model?.api === "openai-completions" ? catalog.map((tool) => "mcp__t3-code__" + tool.name) : []),
+      ...(ctx.model?.api === "openai-completions" ? [...catalog.keys()].map((name) => "mcp__t3-code__" + name) : []),
     ];
     const current = pi.getActiveTools();
     const missing = required.filter((name) => !current.includes(name));
@@ -536,7 +595,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // active public tool are renamed at message_end instead.
     const registered = new Set(pi.getAllTools().map((tool) => tool.name));
     const loaded = pi.getActiveTools();
-    const aliases = catalog
+    const aliases = [...catalog.values()]
       .filter((tool) => registered.has(ALIAS_PREFIX + tool.name) &&
         followsPublicTool(tool.name, registered, loaded) &&
         !loaded.includes("mcp__t3-code__" + tool.name))

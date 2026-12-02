@@ -392,21 +392,26 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
     const method = request.headers["mcp-method"];
     const toolName = request.headers["mcp-name"];
+    const thread = limited.thread;
+    const workspace = Option.getOrUndefined(remoteWorkspace);
+    const projectionStore = Option.getOrUndefined(projections);
+    const activeAttempt =
+      thread === undefined || projectionStore === undefined || workspace === undefined
+        ? Effect.undefined
+        : yield* Effect.cached(
+            projectionStore.getActiveTurnAuthority(thread.threadId, thread.providerInstanceId).pipe(
+              Effect.map((turn) => turn.attemptId),
+              Effect.orElseSucceed(() => null),
+            ),
+          );
     const attemptId =
-      limited.thread !== undefined &&
-      Option.isSome(projections) &&
-      Option.isSome(remoteWorkspace) &&
+      workspace !== undefined &&
       request.method === "POST" &&
       (method === undefined || method === "tools/call") &&
       (toolName === undefined ||
         toolName === McpToolExposure.TOOL_CALL ||
         RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined)
-        ? yield* projections.value
-            .getActiveTurnAuthority(limited.thread.threadId, limited.thread.providerInstanceId)
-            .pipe(
-              Effect.map((turn) => turn.attemptId),
-              Effect.orElseSucceed(() => undefined),
-            )
+        ? ((yield* activeAttempt) ?? undefined)
         : undefined;
     const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
@@ -425,6 +430,25 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             ),
           )
         : undefined;
+    const remoteMutationVisible =
+      thread === undefined || workspace === undefined
+        ? undefined
+        : Effect.fn("McpHttpServer.remoteMutationVisible")(function* (name: string) {
+            const tool = RemoteWorkspace.mutationToolForMcpName(name);
+            if (tool === undefined) return true;
+            const attemptId = yield* activeAttempt;
+            if (attemptId === null) return false;
+            if (attemptId === undefined) return true;
+            return yield* workspace
+              .checkMutationAccess(thread.threadId, tool, {
+                providerInstanceId: thread.providerInstanceId,
+                attemptId,
+                ...(limited.runtimeModeCeiling === undefined
+                  ? {}
+                  : { ceiling: limited.runtimeModeCeiling }),
+              })
+              .pipe(Effect.isSuccess);
+          });
     return {
       ...limited,
       ...(limited.thread === undefined || attemptId === undefined
@@ -436,6 +460,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(remoteWorkspaceBound === undefined ? {} : { remoteWorkspaceBound }),
+      ...(remoteMutationVisible === undefined ? {} : { remoteMutationVisible }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1622,8 +1647,10 @@ export const layerRemoteWorkspaceToolkit = toolkitRegistration(
   RemoteWorkspaceHandlers.layer,
 ).pipe(
   Layer.provide(
-    McpServer.visibility(({ method }) =>
-      method === "tools/list" ? McpInvocationContext.hasRemoteWorkspace : Effect.succeed(true),
+    McpServer.visibility(({ method, target }) =>
+      method === "tools/list"
+        ? McpInvocationContext.remoteToolVisible(target)
+        : Effect.succeed(true),
     ).layer,
   ),
 );

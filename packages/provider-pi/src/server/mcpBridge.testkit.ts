@@ -66,6 +66,7 @@ export async function loadMcpBridge(
     readonly readWorkspaceInstructions?: () => Promise<string>;
     readonly mcpAvailable?: boolean;
     readonly inputSchema?: Record<string, unknown>;
+    readonly extraCatalogPage?: () => unknown[] | undefined;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -134,9 +135,12 @@ export async function loadMcpBridge(
         params?: unknown;
       };
       requests.push(request);
+      const extra = request.method === "tools/list" ? options.extraCatalogPage?.() : undefined;
       const result =
         request.method === "tools/list"
-          ? { tools: catalog }
+          ? request.params && "cursor" in (request.params as object)
+            ? { tools: extra }
+            : { tools: catalog, ...(extra === undefined ? {} : { nextCursor: "extra" }) }
           : request.method === "tools/call"
             ? (options.result ?? { content: [{ type: "text", text: "browser snapshot" }] })
             : {};

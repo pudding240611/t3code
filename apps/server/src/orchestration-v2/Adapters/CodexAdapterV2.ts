@@ -405,6 +405,7 @@ export const CodexProviderCapabilitiesV2 = {
     approvalsCanOriginateFromSubagents: true,
   },
   planning: {
+    supportsPlanInteractionMode: true,
     emitsPlanUpdated: true,
     emitsTodoList: true,
     emitsProposedPlan: true,
@@ -993,7 +994,10 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
           )
         : undefined;
     // Its own entry, so the folder list reaches the model without zxcz Code's MCP tools too.
-    const workspaceInstructions = buildWorkspaceInstructions(input.runtimePolicy);
+    const workspaceInstructions = buildWorkspaceInstructions(
+      input.runtimePolicy,
+      input.hasT3Mcp === true,
+    );
     const workspaceContext =
       workspaceInstructions === ""
         ? undefined
@@ -2197,10 +2201,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           function* (
             threadId: string,
             runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
+            appThreadId: ThreadId | undefined,
           ) {
             const cached = (yield* Ref.get(additionalContextByThread)).get(threadId);
             const workspaceInstructions =
-              runtimePolicy === undefined ? undefined : buildWorkspaceInstructions(runtimePolicy);
+              runtimePolicy === undefined
+                ? undefined
+                : buildWorkspaceInstructions(
+                    runtimePolicy,
+                    appThreadId !== undefined &&
+                      (yield* mcpSessions.read(appThreadId)) !== undefined,
+                  );
             const context = compactionKeepsAdditionalContext ? {} : { ...cached };
             if (workspaceInstructions === "") delete context.t3_code_workspace;
             else if (
@@ -7904,6 +7915,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* restoreAdditionalContext(
                 payload.threadId,
                 context?.subagent === null ? context.input.runtimePolicy : undefined,
+                context?.input.threadId,
               ).pipe(Effect.forkIn(scope, { startImmediately: true }));
             if (context === undefined) {
               return;

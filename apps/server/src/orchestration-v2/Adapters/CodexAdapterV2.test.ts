@@ -353,6 +353,32 @@ describe("CodexAdapterV2 runtime policy", () => {
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
     }),
   );
+
+  it.effect("preserves target-change guidance without MCP tools", () =>
+    Effect.gen(function* () {
+      const input = {
+        nativeThreadId: "native-workspace-context",
+        codexInput: [],
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: null,
+          workspaceInstructions: "Target changed. Use remote_read_files.",
+          workspaceInstructionsWithoutMcp: "Target changed. WebCodex tools are unavailable.",
+        },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+      } as const;
+      for (const hasT3Mcp of [false, true]) {
+        const turn = yield* CodexAdapterV2.buildCodexTurnStartParams({ ...input, hasT3Mcp });
+        assert.equal(
+          turn.additionalContext?.t3_code_workspace?.value,
+          hasT3Mcp
+            ? input.runtimePolicy.workspaceInstructions
+            : input.runtimePolicy.workspaceInstructionsWithoutMcp,
+        );
+      }
+    }),
+  );
 });
 
 describe("CodexAdapterV2 native protocol logging", () => {

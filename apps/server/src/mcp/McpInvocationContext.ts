@@ -173,6 +173,7 @@ export interface McpInvocationScope {
   /** False when the calling thread's project is on no forge zxcz Code reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
   readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
+  readonly remoteMutationVisible?: (name: string) => Effect.Effect<boolean>;
   /** Set from `t3-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
@@ -228,6 +229,14 @@ export const hasRemoteWorkspace = Effect.serviceOption(McpInvocationContext).pip
       : (invocation.remoteWorkspaceBound ?? Effect.succeed(false));
   }),
 );
+
+export const remoteToolVisible = Effect.fn("McpInvocationContext.remoteToolVisible")(function* (
+  name: string,
+) {
+  if (!(yield* hasRemoteWorkspace)) return false;
+  const scope = yield* Effect.serviceOption(McpInvocationContext);
+  return yield* Option.getOrUndefined(scope)?.remoteMutationVisible?.(name) ?? Effect.succeed(true);
+});
 
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
 export const hiddenWithoutBackgroundWait = (): boolean => {

@@ -721,7 +721,10 @@ describe("PiAdapterV2", () => {
           policy,
         );
         assert.equal((yield* fake.takeRequest("prompt"))["message"], "/skill:fixture");
-        assert.equal(yield* fs.readFileString(instructionPath), workspaceInstructions ?? "");
+        assert.deepEqual(JSON.parse(yield* fs.readFileString(instructionPath)), {
+          available: workspaceInstructions ?? "",
+          unavailable: workspaceInstructions ?? "",
+        });
         yield* takeEvent(
           (event) =>
             event.type === "turn.terminal" &&

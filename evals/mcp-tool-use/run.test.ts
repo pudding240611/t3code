@@ -24,6 +24,7 @@ import {
   gradeSample,
   modelRequests,
   makeSample,
+  resolveEvalModels,
   ranCalls,
   McpToolUseCase,
   savesPastedSecrets,
@@ -45,6 +46,37 @@ import {
 } from "./run.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
+import { proxyConfig } from "../shared/proxy.ts";
+
+it("routes custom eval models and the default simulator through the chosen harness", () => {
+  assert.deepEqual(resolveEvalModels({ harness: "codex", model: "my-responses-deployment" }), {
+    harness: "codex",
+    model: "my-responses-deployment",
+    shellModel: "gpt-6-luna",
+    shellHarness: "codex",
+  });
+  assert.deepEqual(resolveEvalModels({ harness: "claude", shellModel: "gpt-other-deployment" }), {
+    harness: "claude",
+    model: "claude-sonnet-5-5",
+    shellModel: "gpt-other-deployment",
+    shellHarness: "codex",
+  });
+  assert.equal(resolveEvalModels({ model: "gpt-previous-cli-usage" }).harness, "codex");
+});
+
+it("uses an explicit Responses endpoint and the requested credential variable", () => {
+  const responsesUrl = "https://gateway.example.test/deployment/responses?api-version=v1";
+  const environment = {
+    T3CODE_EVAL_RESPONSES_URL: responsesUrl,
+    T3CODE_EVAL_RESPONSES_KEY_ENV: "FIXTURE_KEY",
+    T3CODE_EVAL_MODEL_PROVIDER: "unused-codex-config",
+  };
+  assert.deepEqual(proxyConfig({ ...environment, FIXTURE_KEY: "fixture" }), {
+    responsesUrl,
+    headers: { Authorization: "Bearer fixture" },
+  });
+  assert.throws(() => proxyConfig(environment), /FIXTURE_KEY, which is not set/);
+});
 
 it("grades Codex shell and subagent calls with the shared rules", () => {
   const calls = [
@@ -705,7 +737,7 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
     `Main prompt.\n - Primary working directory: /home/user/app\n\n${t3SystemAppend("claude-sonnet-5-5")}`,
   ]);
   // The eval offers the device tools, so Claude's append carries the device block.
-  assert.include(t3SystemAppend("claude-sonnet-5-5"), "## T3 Code devices");
+  assert.include(t3SystemAppend("claude-sonnet-5-5"), "## zxcz Code devices");
   assert.equal(base.environment.cwd, "/home/user/app");
   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
   const deferred = system[2]?.split("Load them first:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
@@ -1226,10 +1258,9 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
     }
     const config = {
       apiKey: "",
-      model: "claude-sonnet-5-5",
+      ...resolveEvalModels({ harness: "claude" }),
       effort: "high",
       maxSteps: 6,
-      shellModel: "claude-haiku-5-5",
     } as const;
     const call = (id: string, name: string, input: Record<string, unknown>) =>
       answerToolCall(sample, config, {
@@ -1536,10 +1567,9 @@ it.effect("the raw arm drops T3's forge tools and text; both arms meet T3's refu
     }
     const config = {
       apiKey: "",
-      model: "claude-sonnet-5-5",
+      ...resolveEvalModels({ harness: "claude" }),
       effort: "high",
       maxSteps: 6,
-      shellModel: "claude-haiku-5-5",
     } as const;
     const call = (id: string, name: string, input: Record<string, unknown>) =>
       answerToolCall(sample, config, {
@@ -1625,10 +1655,9 @@ it.effect("saves a new secret file for each request and tells the shell simulato
     sample.tools.push({ name: "mcp__t3-code__request_secret" });
     const config = {
       apiKey: "",
-      model: "claude-sonnet-5-5",
+      ...resolveEvalModels({ harness: "claude" }),
       effort: "high",
       maxSteps: 6,
-      shellModel: "claude-haiku-5-5",
     } as const;
     const request = (id: string, delivery: string) =>
       answerToolCall(sample, config, {
@@ -1703,10 +1732,9 @@ it.effect("saves a pasted value with no card where request_secret takes one", ()
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
     const config = {
       apiKey: "",
-      model: "claude-sonnet-5-5",
+      ...resolveEvalModels({ harness: "claude" }),
       effort: "high",
       maxSteps: 6,
-      shellModel: "claude-haiku-5-5",
     } as const;
     // A card's mocked outcome does not apply to a value T3 saves without one.
     const sample = makeSample(
@@ -1741,10 +1769,9 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
     const config = {
       apiKey: "",
-      model: "claude-sonnet-5-5",
+      ...resolveEvalModels({ harness: "claude" }),
       effort: "high",
       maxSteps: 6,
-      shellModel: "claude-haiku-5-5",
     } as const;
     const answer = (id: string, tool: string) => {
       const sample = makeSample(browserCase(id), base);

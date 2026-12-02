@@ -167,7 +167,7 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
 }
 
 export const instructions = (target: string) =>
-  `This thread's WebCodex target is "${target}". Use the t3-code remote_* tools for project reads, searches, edits, diffs and checks. If needed, use tool_search with the exact remote tool name. The local working directory is a placeholder. Use the read_revision from remote_read_files for guarded edits, and follow the returned job handle to observe long checks.`;
+  `This thread's WebCodex target is "${target}". Use the t3-code remote_* tools for project reads, searches, edits, diffs and checks. The local working directory is a placeholder. Use the read_revision from remote_read_files for guarded edits, and follow the returned job handle to observe long checks.`;
 
 type ProjectBindingState =
   | {
@@ -751,6 +751,14 @@ const make = Effect.gen(function* () {
     const project =
       thread?.deletedAt === null ? projectTarget(config, thread.projectId) : undefined;
     if (
+      !isMutation(tool) &&
+      turn?.attemptId !== undefined &&
+      (pin != null || project !== undefined) &&
+      (pin?.project !== project || pin?.originFingerprint !== config?.originFingerprint)
+    ) {
+      return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+    }
+    if (
       thread === null ||
       config === undefined ||
       project === undefined ||
@@ -831,35 +839,36 @@ const make = Effect.gen(function* () {
               ...(args.tail_lines === undefined ? {} : { tail_lines: args.tail_lines }),
             };
     }
-    const authorize = isMutation(tool)
-      ? Effect.gen(function* () {
-          const checked = yield* resolveAccess(threadId, tool, authority);
-          const changed = new RemoteWorkspaceError({ reason: "target_changed" });
-          if (
-            checked.config.origin !== config.origin ||
-            checked.config.token !== config.token ||
-            checked.thread.projectId !== thread.projectId ||
-            checked.project !== project ||
-            mutating
-          ) {
-            return yield* changed;
-          }
-          // After the live attempt check, verify the binding without another async boundary.
-          yield* Effect.try({
-            try: () => {
-              const binding = fileStampOf(NodeFS.lstatSync(bindingFile, { bigint: true }));
-              const pat = fileStampOf(NodeFS.lstatSync(patFile, { bigint: true }));
-              return { binding, pat };
-            },
-            catch: () => changed,
-          }).pipe(
-            Effect.filterOrFail(
-              (stamp) => sameStamp(stamp, checked.stamp),
-              () => changed,
-            ),
-          );
-        })
-      : undefined;
+    const authorize =
+      authority !== undefined
+        ? Effect.gen(function* () {
+            const checked = yield* resolveAccess(threadId, tool, authority);
+            const changed = new RemoteWorkspaceError({ reason: "target_changed" });
+            if (
+              checked.config.origin !== config.origin ||
+              checked.config.token !== config.token ||
+              checked.thread.projectId !== thread.projectId ||
+              checked.project !== project ||
+              mutating
+            ) {
+              return yield* changed;
+            }
+            // After the live attempt check, verify the binding without another async boundary.
+            yield* Effect.try({
+              try: () => {
+                const binding = fileStampOf(NodeFS.lstatSync(bindingFile, { bigint: true }));
+                const pat = fileStampOf(NodeFS.lstatSync(patFile, { bigint: true }));
+                return { binding, pat };
+              },
+              catch: () => changed,
+            }).pipe(
+              Effect.filterOrFail(
+                (stamp) => sameStamp(stamp, checked.stamp),
+                () => changed,
+              ),
+            );
+          })
+        : undefined;
     const { result, status } = yield* requestTool(config, tool, params, authorize);
     const payload = asObject(result.output);
     if (tool === "project_validate" && payload) {

@@ -1,4 +1,5 @@
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -46,6 +47,10 @@ const recipes = {
   "server-typecheck": ["vp", "run", "--filter", "t3", "typecheck"],
 } satisfies Record<typeof Recipe.Type, readonly [string, ...Array<string>]>;
 const Verification = Schema.Struct({
+  recipe: Recipe,
+  headCommit: Schema.NullOr(Schema.String),
+  dirtyFingerprint: Schema.NullOr(Schema.String),
+  attempt: Schema.Int,
   passed: Schema.Boolean,
   exitCode: Schema.NullOr(Schema.Int),
   summary: Schema.String,
@@ -68,12 +73,13 @@ const InputFields = {
 };
 
 const chooseModel = Effect.fn("personal-development.chooseModel")(function* (
+  project: string,
   role: "lead" | "implementer" | "auditor",
   candidates: typeof Candidates.Type,
   allowed: (model: typeof Model.Type) => boolean,
 ) {
   const eligible = candidates.filter(allowed);
-  const decision = yield* quota.choose(`select-${role}`, eligible);
+  const decision = yield* quota.choose(`select-${role}`, eligible, { project });
   if (decision.outcome === "unavailable") {
     const reason =
       eligible.length === 0
@@ -101,11 +107,108 @@ const logTail = async (logPath: string) => {
   return buffer.toString("utf8", 0, bytesRead).trimEnd().split(/\r?\n/).slice(-8).join("\n");
 };
 
+const workspaceRevision = Effect.fn("personal-development.workspaceRevision")(function* (
+  cwd: string,
+) {
+  return yield* Effect.tryPromise(async (signal) => {
+    const root = await NodeFSP.realpath(cwd);
+    const workspace = await NodeFSP.stat(root, { bigint: true });
+    const hash = NodeCrypto.createHash("sha256").update(
+      `${root}\0${workspace.dev}\0${workspace.ino}\0`,
+    );
+    const git = async (args: string[], read: (stdout: NodeJS.ReadableStream) => Promise<void>) => {
+      const child = NodeChildProcess.spawn(
+        "git",
+        ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args],
+        {
+          cwd: root,
+          signal,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+      const [code] = await Promise.all([closed, read(child.stdout)]);
+      return code;
+    };
+    let head = "";
+    const status = await git(["rev-parse", "--verify", "--quiet", "HEAD"], async (stdout) => {
+      for await (const chunk of stdout) head += chunk.toString();
+    });
+    if (status !== 0 && status !== 1) throw new Error("Could not read the workspace HEAD.");
+    for (const args of [[], ["--cached"]]) {
+      const diff = NodeCrypto.createHash("sha256");
+      const code = await git(
+        [
+          "diff",
+          "--binary",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-renames",
+          "--ignore-submodules=none",
+          "--submodule=diff",
+          ...args,
+          "--",
+        ],
+        async (stdout) => {
+          for await (const chunk of stdout) diff.update(chunk);
+        },
+      );
+      if (code !== 0) throw new Error("Could not read the workspace diff.");
+      hash.update(diff.digest());
+    }
+    const code = await git(["ls-files", "-z", "--others", "--exclude-standard"], async (stdout) => {
+      let pending = Buffer.alloc(0);
+      for await (const chunk of stdout) {
+        pending = Buffer.concat([pending, chunk]);
+        for (let end = pending.indexOf(0); end !== -1; end = pending.indexOf(0)) {
+          signal.throwIfAborted();
+          const name = pending.subarray(0, end);
+          pending = pending.subarray(end + 1);
+          const file = Buffer.concat([Buffer.from(root + NodePath.sep), name]);
+          const content = NodeCrypto.createHash("sha256");
+          const info = await NodeFSP.lstat(file);
+          if (info.isSymbolicLink())
+            content.update(await NodeFSP.readlink(file, { encoding: "buffer" }));
+          else if (info.isFile()) {
+            await using opened = await NodeFSP.open(
+              file,
+              NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+            );
+            if (!(await opened.stat()).isFile())
+              throw new Error("Untracked workspace entry changed type.");
+            for await (const data of opened.createReadStream({ autoClose: false, signal }))
+              content.update(data);
+          } else throw new Error("Could not fingerprint an untracked workspace entry.");
+          hash.update(name).update(`\0${info.mode}\0`).update(content.digest());
+        }
+      }
+    });
+    if (code !== 0) throw new Error("Could not list untracked workspace files.");
+    return { headCommit: head.trim() || null, dirtyFingerprint: hash.digest("hex") };
+  }).pipe(
+    Effect.timeout("30 seconds"),
+    Effect.orElseSucceed(() => ({ headCommit: null, dirtyFingerprint: null })),
+  );
+});
+
+const sameRevision = (
+  expected: Pick<typeof Verification.Type, "headCommit" | "dirtyFingerprint">,
+  current: Pick<typeof Verification.Type, "headCommit" | "dirtyFingerprint">,
+) =>
+  expected.dirtyFingerprint !== null &&
+  expected.headCommit === current.headCommit &&
+  expected.dirtyFingerprint === current.dirtyFingerprint;
+
 const verify = Effect.fn("personal-development.verify")(function* (
   cwd: string,
   tempRoot: string,
   recipe: typeof Recipe.Type,
+  attempt: number,
 ) {
+  const revision = yield* workspaceRevision(cwd);
   const logPath = yield* Effect.tryPromise(async () =>
     NodePath.join(
       await NodeFSP.mkdtemp(NodePath.join(tempRoot, "t3-personal-development-")),
@@ -172,24 +275,35 @@ const verify = Effect.fn("personal-development.verify")(function* (
       });
     },
   );
-  const passed = result.exitCode === 0 && result.summary === "";
-  if (passed)
-    return { passed, exitCode: result.exitCode, summary: "Verification passed.", logPath };
+  const evidence = { ...revision, recipe, attempt, exitCode: result.exitCode, logPath };
+  const after = yield* workspaceRevision(cwd);
+  const matched = sameRevision(revision, after);
+  const passed = matched && result.exitCode === 0 && result.summary === "";
+  if (passed) return { ...evidence, passed, summary: "Verification passed." };
   const tail = yield* Effect.tryPromise(() => logTail(logPath));
   return {
+    ...evidence,
     passed,
-    exitCode: result.exitCode,
-    summary: [result.summary || `Verification exited with code ${result.exitCode}.`, tail]
+    summary: [
+      ...(matched
+        ? []
+        : [
+            revision.dirtyFingerprint === null || after.dirtyFingerprint === null
+              ? "The verified workspace revision could not be determined."
+              : "The workspace changed while verification was running. The result is stale.",
+          ]),
+      result.summary || `Verification exited with code ${result.exitCode}.`,
+      tail,
+    ]
       .filter(Boolean)
       .join("\n"),
-    logPath,
   };
 });
 
 export default workflow(
   "personal-development",
   {
-    version: 3,
+    version: 4,
     payload: Schema.Union([
       Schema.Struct({
         ...InputFields,
@@ -267,6 +381,7 @@ export default workflow(
     yield* title(input.requirement);
     const target = {
       project: input.project,
+      allowJsonReply: true,
       workspace: { type: "root" },
       ...(input.mode === "develop" ? { localWorkspaceOnly: true } : {}),
     } as const;
@@ -274,6 +389,7 @@ export default workflow(
       ...target,
       runtimeMode: input.reviewMode ?? "approval-required",
       interactionMode: "plan",
+      allowPlanFallback: true,
       timeout: "30 minutes",
     } as const;
     const requirement = `Review this project requirement.\n${input.requirement}`;
@@ -316,6 +432,7 @@ export default workflow(
       "instanceId" in input.lead
         ? input.lead
         : yield* chooseModel(
+            input.project,
             "lead",
             input.lead,
             ({ instanceId }) => !reviewIds.has(instanceId) && instanceId !== fallback?.instanceId,
@@ -422,6 +539,7 @@ export default workflow(
       "instanceId" in implementation
         ? implementation
         : yield* chooseModel(
+            input.project,
             "implementer",
             implementation,
             ({ instanceId }) =>
@@ -483,7 +601,7 @@ export default workflow(
         { returns: Schema.NullOr(Verification) },
         Effect.gen(function* () {
           if (yield* project.isWebCodexBound(input.project)) return null;
-          return yield* verify(input.project, tempRoot, input.verification);
+          return yield* verify(input.project, tempRoot, input.verification, pass);
         }),
       );
       if (verification === null) return yield* stop(remoteWorkspaceUnsupported);
@@ -491,40 +609,66 @@ export default workflow(
         if (auditorCandidates === undefined) {
           return yield* stop("Choose a separate auditor instance.");
         }
-        auditor = yield* chooseModel("auditor", auditorCandidates, (candidate) =>
+        auditor = yield* chooseModel(input.project, "auditor", auditorCandidates, (candidate) =>
           isSeparateAuditor(candidate, primary.instanceId),
         );
       }
+      const checkRevision = (name: string) =>
+        step(
+          name,
+          { returns: Schema.Boolean },
+          Effect.gen(function* () {
+            if (yield* project.isWebCodexBound(input.project)) return false;
+            return sameRevision(verification, yield* workspaceRevision(input.project));
+          }),
+        );
+      const currentAtAudit = yield* checkRevision(`audit-revision-${pass}`);
+      const verificationForAudit = currentAtAudit
+        ? verification
+        : {
+            ...verification,
+            passed: false,
+            summary: `Verification evidence does not match a known current workspace revision. ${verification.summary}`,
+          };
       const audited = yield* agent(`audit-${pass}`, {
         ...review,
         model: auditor,
         brief: [
           `Audit the actual workspace changes against this requirement.\n${input.requirement}`,
           readOnly,
-          "Check the current files and available verification evidence. Return approve if the acceptance checks are supported by evidence. Return revise with actionable findings for any blocker or missing verification.",
-          JSON.stringify({ plan, implementation: built.value, verification }),
+          "Check the current files against the recorded verification recipe, attempt, HEAD and dirty fingerprint. Return approve only if current evidence supports acceptance. Return revise with actionable findings for any blocker or missing, stale or mismatched verification.",
+          JSON.stringify({ plan, implementation: built.value, verification: verificationForAudit }),
         ].join("\n\n"),
         returns: Audit,
       });
-      if (audited.value.verdict === "approve" && verification.passed) {
+      const currentAfterAudit = yield* checkRevision(`accept-revision-${pass}`);
+      const acceptedVerification = currentAfterAudit
+        ? verificationForAudit
+        : {
+            ...verificationForAudit,
+            passed: false,
+            summary: `Current workspace revision could not be matched after audit. ${verificationForAudit.summary}`,
+          };
+      if (audited.value.verdict === "approve" && acceptedVerification.passed) {
         return {
           lead,
           plan,
           implementer,
           auditor,
           implementation: built.value,
-          verification,
+          verification: acceptedVerification,
           audit: audited.value,
         };
       }
       if (pass === 2)
         return yield* stop(
-          `Development needs attention after revision. ${verification.passed ? audited.value.findings : `${verification.summary}\nFull log: ${verification.logPath}`}`,
+          `Development needs attention after revision. ${acceptedVerification.passed ? audited.value.findings : `${acceptedVerification.summary}\nFull log: ${acceptedVerification.logPath}`}`,
         );
       built = yield* agent("revise", {
         thread: built.thread,
         localWorkspaceOnly: true,
-        brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification })}`,
+        allowJsonReply: true,
+        brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification: acceptedVerification })}`,
         returns: Implementation,
         timeout: "2 hours",
       });

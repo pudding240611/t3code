@@ -116,6 +116,15 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
   }
 }
 
+class LocalWorkspaceRequiredError extends Schema.TaggedError<
+  LocalWorkspaceRequiredError,
+  { readonly brand: unique symbol }
+>()("LocalWorkspaceRequiredError", {}) {
+  override get message(): string {
+    return "This workflow turn requires a local workspace. Its project's WebCodex binding is active or unavailable.";
+  }
+}
+
 /** Runs that ended without completing: their provider turn may still project as running. */
 const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "failed",
@@ -1084,13 +1093,24 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const remoteBinding = run.localWorkspaceOnly
-        ? undefined
-        : yield* (
-            Option.getOrUndefined(remoteWorkspace)?.bindingStateForProject(
-              projection.thread.projectId,
-            ) ?? Effect.undefined
-          );
+      const readRemoteBinding =
+        Option.getOrUndefined(remoteWorkspace)?.bindingStateForProject(
+          projection.thread.projectId,
+        ) ?? Effect.undefined;
+      const rejectRemoteBinding = settleStartFailure({
+        signal: "local-workspace-required",
+        title: "Local workspace required",
+        error: new LocalWorkspaceRequiredError({}),
+      });
+      const remoteBinding = yield* readRemoteBinding;
+      if (
+        run.localWorkspaceOnly &&
+        remoteBinding !== undefined &&
+        remoteBinding.status !== "unbound"
+      ) {
+        yield* rejectRemoteBinding;
+        return;
+      }
       const remoteTarget = remoteBinding?.status === "active" ? remoteBinding.target : undefined;
       let resolvedRuntimePolicy = resolvedPolicy.success;
       if (remoteTarget !== undefined) {
@@ -2280,6 +2300,11 @@ export const layer: Layer.Layer<
               ]
                 .filter(Boolean)
                 .join("\n\n"),
+              ...(resolvedRuntimePolicy.workspaceInstructionsWithoutMcp === undefined
+                ? {}
+                : {
+                    workspaceInstructionsWithoutMcp: `${remoteTargetChange}\n\n${resolvedRuntimePolicy.workspaceInstructionsWithoutMcp}`,
+                  }),
             };
       // Native commands and unprompted resumes can start a provider turn without delivering context.
       const unavailableProject =
@@ -2411,6 +2436,13 @@ export const layer: Layer.Layer<
           payload: runningRootNode,
         },
       ];
+      if (run.localWorkspaceOnly) {
+        const binding = yield* readRemoteBinding;
+        if (binding !== undefined && binding.status !== "unbound") {
+          yield* rejectRemoteBinding;
+          return;
+        }
+      }
       const runningWrite = yield* eventSink.writeIfRunCurrent({
         threadId: projection.thread.id,
         runId: run.id,

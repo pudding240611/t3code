@@ -10089,6 +10089,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
+            workspaceMcpAvailable: instructionState.hasT3Mcp,
             pullRequestLinking: !sessionCarriesPullRequestLinking,
           });
           // The agent keeps its own history, so resend only after compaction or when the text changes.

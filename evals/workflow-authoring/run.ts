@@ -76,7 +76,7 @@ const sample = Effect.fn("evaluateWorkflowAuthoring.sample")(function* (
       times: 4,
     }),
   );
-  const response = yield* HttpClientRequest.post(`${proxy.url}/responses`).pipe(
+  const response = yield* HttpClientRequest.post(proxy.responsesUrl).pipe(
     HttpClientRequest.setHeaders(proxy.headers),
     HttpClientRequest.bodyJson({
       model,

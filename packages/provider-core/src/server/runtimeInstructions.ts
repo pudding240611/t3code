@@ -48,9 +48,7 @@ export function buildRuntimeInstructions(runtime: {
   const workspace =
     runtimePolicy === undefined
       ? ""
-      : ((runtime.workspaceMcpAvailable === false
-          ? runtimePolicy.workspaceInstructionsWithoutMcp
-          : undefined) ?? buildWorkspaceInstructions(runtimePolicy));
+      : buildWorkspaceInstructions(runtimePolicy, runtime.workspaceMcpAvailable);
   const linked =
     runtime.pullRequestLinking === false
       ? runtimeInfo
@@ -89,9 +87,13 @@ const folderPath = (value: string) =>
 export function buildWorkspaceInstructions(
   runtimePolicy: Pick<
     ProviderAdapterV2RuntimePolicy,
-    "cwd" | "workspace" | "workspaceInstructions"
+    "cwd" | "workspace" | "workspaceInstructions" | "workspaceInstructionsWithoutMcp"
   >,
+  workspaceMcpAvailable = true,
 ): string {
+  if (!workspaceMcpAvailable && runtimePolicy.workspaceInstructionsWithoutMcp !== undefined) {
+    return runtimePolicy.workspaceInstructionsWithoutMcp;
+  }
   if (runtimePolicy.workspaceInstructions !== undefined) return runtimePolicy.workspaceInstructions;
   const workspace = runtimePolicy.workspace;
   if (workspace === undefined || workspace.folders.length === 0) return "";

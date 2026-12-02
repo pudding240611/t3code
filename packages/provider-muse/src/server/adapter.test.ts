@@ -398,29 +398,55 @@ describe("MuseAdapterV2", () => {
         authorizationHeader: "Bearer thread-scoped-test-token",
         browserToolsAvailable: true,
       };
-      for (const nativeId of [undefined, "saved-native-session"]) {
+      for (const [nativeId, supportsMcp] of [
+        [undefined, true],
+        ["saved-native-session", true],
+        [undefined, false],
+      ] as const) {
         yield* sessions.set(config);
         const fake = yield* makeFakeMuse();
-        fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+        if (supportsMcp) fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
         const harness = yield* makeHarness(fake, INSTANCE_ID, nativeId);
         const call = yield* fake.takeCall(nativeId ? "session/resume" : "session/start");
-        assert.deepStrictEqual(call.params.config, {
-          mcpServers: {
-            "t3-code": {
-              transport: "streamableHttp",
-              mode: "optional",
-              url: "http://127.0.0.1:43210/mcp",
-              headers: { Authorization: "Bearer thread-scoped-test-token" },
-            },
-          },
-        });
+        assert.deepStrictEqual(
+          call.params.config,
+          supportsMcp
+            ? {
+                mcpServers: {
+                  "t3-code": {
+                    transport: "streamableHttp",
+                    mode: "optional",
+                    url: "http://127.0.0.1:43210/mcp",
+                    headers: { Authorization: "Bearer thread-scoped-test-token" },
+                  },
+                },
+              }
+            : undefined,
+        );
         yield* sessions.clear(THREAD_ID);
-        yield* harness.runtime.startTurn({
-          ...(yield* turnInput(harness.providerThread, 1, harness.policy)),
-          agentFeedback: "auto",
-        });
-        const turn = yield* fake.takeCall("turn/start");
-        assert.match(JSON.stringify(turn.params.input), /t3_feedback/);
+        for (const ordinal of [1, 2]) {
+          yield* harness.runtime.startTurn({
+            ...(yield* turnInput(harness.providerThread, ordinal, {
+              ...harness.policy,
+              workspaceInstructions: "Use the remote tool catalog",
+              workspaceInstructionsWithoutMcp: "The remote tool catalog is unavailable",
+            })),
+            agentFeedback: "auto",
+          });
+          const turn = yield* fake.takeCall("turn/start");
+          const prompt = JSON.stringify(turn.params.input);
+          assert.equal(prompt.includes("t3_feedback"), supportsMcp);
+          assert.equal(
+            prompt.includes("Use the remote tool catalog"),
+            supportsMcp && ordinal === 1,
+          );
+          assert.equal(
+            prompt.includes("The remote tool catalog is unavailable"),
+            !supportsMcp && ordinal === 1,
+          );
+          yield* fake.emit("turn/completed", { turnId: turn.commandId, terminal: "completed" });
+          yield* harness.takeEvent("turn.terminal");
+        }
       }
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

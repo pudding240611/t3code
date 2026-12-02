@@ -168,6 +168,7 @@ const OpenCodeProviderCapabilitiesV2 = {
     approvalsCanOriginateFromSubagents: true,
   },
   planning: {
+    supportsPlanInteractionMode: true,
     emitsPlanUpdated: true,
     emitsTodoList: true,
     emitsProposedPlan: false,
@@ -1094,24 +1095,31 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         });
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
-        const hasT3Mcp = mcpSession !== undefined && !connection.external;
+        const hasT3Mcp =
+          mcpSession !== undefined &&
+          !connection.external &&
+          (yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", (signal) =>
+            client.mcp.add(
+              {
+                name: "t3-code",
+                config: {
+                  type: "remote",
+                  url: mcpSession.endpoint,
+                  headers: { Authorization: mcpSession.authorizationHeader },
+                  oauth: false,
+                },
+              },
+              { signal },
+            ),
+          ).pipe(
+            Effect.timeout("5 seconds"),
+            Effect.map(({ data }) => data?.["t3-code"]?.status === "connected"),
+            Effect.orElseSucceed(() => false),
+          ));
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
           hasT3Mcp,
           mcpSession?.capabilities?.has("device") === true,
         );
-        if (hasT3Mcp) {
-          yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
-            client.mcp.add({
-              name: "t3-code",
-              config: {
-                type: "remote",
-                url: mcpSession.endpoint,
-                headers: { Authorization: mcpSession.authorizationHeader },
-                oauth: false,
-              },
-            }),
-          );
-        }
 
         const now = yield* DateTime.now;
         let sessionEntity: OrchestrationV2ProviderSession = {

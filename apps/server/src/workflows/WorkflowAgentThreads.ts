@@ -334,6 +334,7 @@ const make = Effect.gen(function* () {
           modelSelection,
           runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
           interactionMode: input.launch?.interactionMode ?? "default",
+          ...(input.launch?.allowPlanFallback === true ? { allowPlanFallback: true } : {}),
           workspaceStrategy: input.launch?.workspace ?? { type: "root" },
           initialMessage: {
             messageId,

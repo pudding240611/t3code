@@ -2834,7 +2834,19 @@ effectIt.effect("records the provider's effective modes on the active attempt", 
   }),
 );
 
-effectIt.effect("pins a local-only workflow turn even when its project is bound before start", () =>
+effectIt.effect.each([
+  {
+    status: "active",
+    target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
+  },
+  {
+    status: "active",
+    target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
+    afterSessionSetup: true,
+  },
+  { status: "unavailable", project: "agent:fixture:remote", reason: "Missing token" },
+  { status: "unbound" },
+] as const)("rechecks a local-only workflow turn at admission with a $status binding", (binding) =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
       text: "Work locally",
@@ -2846,16 +2858,34 @@ effectIt.effect("pins a local-only workflow turn even when its project is bound 
       runs: projection.runs.map((run) => ({ ...run, localWorkspaceOnly: true })),
     });
     harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+    let reads = 0;
     const bindingStateForProject = vi.fn(() =>
-      Effect.succeed({
-        status: "active",
-        target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
-      } as const),
+      Effect.sync(() => {
+        reads++;
+        return "afterSessionSetup" in binding && reads === 1
+          ? { status: "unbound" as const }
+          : binding;
+      }),
     );
     yield* harness.start.pipe(
       Effect.provide(Layer.mock(RemoteWorkspace.RemoteWorkspace)({ bindingStateForProject })),
     );
-    expect(bindingStateForProject).not.toHaveBeenCalled();
+    expect(bindingStateForProject).toHaveBeenCalledWith(projection.thread.projectId);
+    if (binding.status !== "unbound") {
+      if ("afterSessionSetup" in binding) expect(reads).toBe(2);
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.settledRuns).toEqual(["failed"]);
+      expect(harness.projection().turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          failure: expect.objectContaining({
+            message: expect.stringContaining("requires a local workspace"),
+          }),
+        }),
+      );
+      return;
+    }
     expect(harness.startRootRun.mock.calls[0]?.[0].attempt.authorizedRemoteWorkspace).toBe(
       "local-only",
     );
@@ -2932,6 +2962,9 @@ effectIt.effect("announces WebCodex binding changes and fails closed", () =>
         );
       } else {
         expect(instructions).toContain(expectedNotice);
+        if (binding !== undefined) {
+          expect(sent?.runtimePolicy.workspaceInstructionsWithoutMcp).toContain(expectedNotice);
+        }
       }
       const started = harness.startRootRun.mock.calls[0]![0];
       expect(started.attempt.authorizedRemoteWorkspace).toEqual(binding ?? null);

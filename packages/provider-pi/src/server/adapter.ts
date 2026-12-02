@@ -159,6 +159,7 @@ const PiProviderCapabilitiesV2 = {
     approvalsCanOriginateFromSubagents: false,
   },
   planning: {
+    supportsPlanInteractionMode: false,
     emitsPlanUpdated: false,
     emitsTodoList: false,
     emitsProposedPlan: false,
@@ -521,10 +522,25 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         fileSystem.makeTempFileScoped({ prefix: "t3-pi-workspace-" }),
       );
       let workspaceInstructions = "";
+      let writtenWorkspaceInstructions: string | undefined;
+      const encodeWorkspaceInstructions = Schema.encodeEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            available: Schema.String,
+            unavailable: Schema.String,
+          }),
+        ),
+      );
       const updateWorkspaceInstructions = Effect.fn("PiAdapter.updateWorkspaceInstructions")(
         function* (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) {
-          const next = buildWorkspaceInstructions(policy);
-          if (next === workspaceInstructions) return;
+          const available = buildWorkspaceInstructions(policy);
+          const unavailable = buildWorkspaceInstructions(policy, false);
+          const next = yield* encodeWorkspaceInstructions({ available, unavailable }).pipe(
+            Effect.mapError((cause) =>
+              protocolError("Failed to encode Pi workspace instructions", cause),
+            ),
+          );
+          if (next === writtenWorkspaceInstructions) return;
           yield* writeFileStringAtomically({
             filePath: workspaceInstructionsPath,
             contents: next,
@@ -536,7 +552,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               protocolError("Failed to update Pi workspace instructions", cause),
             ),
           );
-          workspaceInstructions = next;
+          writtenWorkspaceInstructions = next;
+          workspaceInstructions = mcpSession === undefined ? unavailable : available;
         },
       );
       yield* updateWorkspaceInstructions(input.runtimePolicy);

@@ -499,7 +499,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           // A link's word for it, like `delegatedFrom`: nothing else may name a run.
           ...(linkOrigin === undefined || input.workflowRun === undefined
             ? {}
-            : { workflowRun: input.workflowRun }),
+            : {
+                workflowRun: input.workflowRun,
+                ...(input.allowPlanFallback === true &&
+                McpInvocationContext.clientModeCeiling(scope.client).interactionMode === "default"
+                  ? { allowPlanFallback: true }
+                  : {}),
+              }),
         }).pipe(
           Effect.mapError((error) => {
             if (error._tag === "AttachmentClaimError") {

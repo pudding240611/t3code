@@ -3783,73 +3783,89 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect("steers with the turn's agent, reasoning variant and system instructions", () =>
-    Effect.gen(function* () {
-      const nativeEvents = asyncEventStream();
-      const promptInputs: Array<{ agent?: string; variant?: string; system?: string }> = [];
-      const mcp = yield* McpProviderSessions.McpProviderSessions;
-      yield* mcp.set({
-        environmentId: EnvironmentId.make("test"),
-        threadId: ThreadId.make("thread-opencode-steer-agent"),
-        providerSessionId: "mcp:opencode",
-        providerInstanceId: ProviderInstanceId.make("opencode-steer-agent"),
-        endpoint: "https://mcp.test.invalid",
-        authorizationHeader: "Bearer test",
-        browserToolsAvailable: false,
-      });
-      const harness = yield* makeOpenCodeRuntimeHarness(
-        "steer-agent",
-        "root",
-        {
-          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
-          session: {
-            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
-            get: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
-            messages: async () => ({ data: [] }),
-            promptAsync: async (input: { agent?: string; variant?: string; system?: string }) => {
-              promptInputs.push(input);
-              return { data: true };
+  it.effect.each(["external", "failed", "throw", "connected"] as const)(
+    "steers in Plan with the turn's system instructions when MCP is %s",
+    (availability) =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        const promptInputs: Array<{ agent?: string; variant?: string; system?: string }> = [];
+        const mcp = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcp.set({
+          environmentId: EnvironmentId.make("test"),
+          threadId: ThreadId.make("thread-opencode-steer-agent"),
+          providerSessionId: "mcp:opencode",
+          providerInstanceId: ProviderInstanceId.make("opencode-steer-agent"),
+          endpoint: "https://mcp.test.invalid",
+          authorizationHeader: "Bearer test",
+          browserToolsAvailable: false,
+        });
+        const harness = yield* makeOpenCodeRuntimeHarness(
+          "steer-agent",
+          "root",
+          {
+            event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+            mcp: {
+              add: async () => {
+                if (availability === "throw") throw new Error("MCP connection failed");
+                return { data: { "t3-code": { status: availability } } };
+              },
             },
-            abort: async () => ({ data: true }),
-            children: async () => ({ data: [] }),
+            session: {
+              create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+              get: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+              messages: async () => ({ data: [] }),
+              promptAsync: async (input: { agent?: string; variant?: string; system?: string }) => {
+                promptInputs.push(input);
+                return { data: true };
+              },
+              abort: async () => ({ data: true }),
+              children: async () => ({ data: [] }),
+            },
           },
-        },
-        {},
-        { options: [{ id: "variant", value: "high" }], interactionMode: "plan" },
-      );
-      const workspaceInstructionsWithoutMcp =
-        "WebCodex is unavailable. Leave the placeholder checkout alone.";
-      yield* harness.startTurn("hello", harness.providerThread, {
-        ...harness.policy,
-        workspaceInstructions: "Use remote_read_files and remote_edit_files.",
-        workspaceInstructionsWithoutMcp,
-      });
-      const turn = yield* harness.awaitLatestTurn();
-      yield* harness.runtime.steerTurn({
-        threadId: harness.threadId,
-        runId: harness.runId,
-        providerThread: harness.providerThread,
-        providerTurnId: turn.id,
-        message: {
-          messageId: MessageId.make("message-opencode-steer-agent"),
-          text: "also cover the README",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
+          {},
+          {
+            options: [{ id: "variant", value: "high" }],
+            interactionMode: "plan",
+            ...(availability === "external" ? {} : { exitCode: Effect.never }),
+          },
+        );
+        const workspaceInstructionsWithoutMcp =
+          "WebCodex is unavailable. Leave the placeholder checkout alone.";
+        yield* harness.startTurn("hello", harness.providerThread, {
+          ...harness.policy,
+          workspaceInstructions: "Use remote_read_files and remote_edit_files.",
+          workspaceInstructionsWithoutMcp,
+        });
+        const turn = yield* harness.awaitLatestTurn();
+        yield* harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: harness.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: turn.id,
+          message: {
+            messageId: MessageId.make("message-opencode-steer-agent"),
+            text: "also cover the README",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
 
-      const [start, steer] = promptInputs;
-      assert.equal(start?.agent, "plan");
-      assert.equal(start?.variant, "high");
-      assert.include(start?.system ?? "", "OpenCode");
-      assert.include(start?.system ?? "", workspaceInstructionsWithoutMcp);
-      assert.notMatch(start?.system ?? "", /remote_read_files|remote_edit_files/);
-      assert.deepEqual(
-        { agent: steer?.agent, variant: steer?.variant, system: steer?.system },
-        { agent: start?.agent, variant: start?.variant, system: start?.system },
-      );
-    }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+        const [start, steer] = promptInputs;
+        assert.equal(start?.agent, "plan");
+        assert.equal(start?.variant, "high");
+        assert.include(start?.system ?? "", "OpenCode");
+        if (availability === "connected") {
+          assert.include(start?.system ?? "", "remote_read_files");
+        } else {
+          assert.include(start?.system ?? "", workspaceInstructionsWithoutMcp);
+          assert.notMatch(start?.system ?? "", /remote_read_files|remote_edit_files/);
+        }
+        assert.deepEqual(
+          { agent: steer?.agent, variant: steer?.variant, system: steer?.system },
+          { agent: start?.agent, variant: start?.variant, system: start?.system },
+        );
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
   it.effect("keeps a newly admitted prompt alive across stale idle and delayed busy evidence", () =>

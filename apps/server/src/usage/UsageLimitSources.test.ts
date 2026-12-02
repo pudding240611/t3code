@@ -21,6 +21,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkflowQuota from "../workflows/WorkflowQuota.ts";
@@ -651,6 +653,13 @@ it.effect(
       yield* lookup.pipe(
         Effect.provide(
           WorkflowQuota.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                Layer.mock(ProjectService.ProjectService)({}),
+                ServerSettings.layerTest({}),
+              ),
+            ),
             Layer.provide(
               ProviderRegistryMock.layer([
                 provider,

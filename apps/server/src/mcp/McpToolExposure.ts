@@ -44,7 +44,7 @@ export class McpToolExposure extends Context.Service<
       query: string,
       options?: {
         readonly mode?: McpToolExposureMode | undefined;
-        readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
+        readonly remoteToolVisible?: (name: string) => Effect.Effect<boolean>;
       },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
     readonly isListed: (
@@ -116,11 +116,12 @@ export const make = (
         .filter((match) => match.score > 0)
         .sort((a, b) => b.score - a.score);
       const found: SearchableTool[] = [];
-      let remoteWorkspaceBound: boolean | undefined;
       for (const { tool } of matches) {
-        if (tool.requiresRemoteWorkspace) {
-          remoteWorkspaceBound ??= yield* options?.remoteWorkspaceBound ?? Effect.succeed(false);
-          if (!remoteWorkspaceBound) continue;
+        if (
+          tool.requiresRemoteWorkspace &&
+          !(yield* options?.remoteToolVisible?.(tool.name) ?? Effect.succeed(false))
+        ) {
+          continue;
         }
         found.push(tool);
         if (found.length >= MAX_RESULTS) break;

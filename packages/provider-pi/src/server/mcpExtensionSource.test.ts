@@ -56,35 +56,134 @@ async function loadHooks(
 describe("Pi orchestration prompt section", () => {
   it("uses only the current workspace guidance across turns and extension reloads", async () => {
     let guidance = "";
+    let unavailable = "";
     const options = {
       workspaceInstructionsPath: "/fixture/workspace-instructions",
-      readWorkspaceInstructions: async () => guidance,
+      readWorkspaceInstructions: async () => JSON.stringify({ available: guidance, unavailable }),
     };
     const makeHook = async (mcpAvailable: boolean) =>
       (await loadMcpBridge({ ...options, mcpAvailable })).handlers.get("before_agent_start")!;
     let hook = await makeHook(true);
     let sections: Record<string, string> = {};
     const ctx = { ui: { notify: assert.fail } };
-    for (const next of [
-      "",
-      "Use remote target A",
-      "Target changed to B",
-      "Use B on the new server",
-      "Remote binding removed. Use the local workspace.",
-      "",
-    ]) {
+    for (const [next, fallback, mcpAvailable] of [
+      ["", "", true],
+      ["Use remote target A", "Remote tools unavailable for A", true],
+      ["Target changed to B", "Target changed to B. Remote tools unavailable.", true],
+      ["Use B on the new server", "Use B on the new server. Remote tools unavailable.", false],
+      [
+        "Remote binding removed. Use the local workspace.",
+        "Remote binding removed. Use the local workspace.",
+        false,
+      ],
+      ["", "", false],
+    ] as const) {
       guidance = next;
-      if (next === "Use B on the new server") {
+      unavailable = fallback;
+      if (!mcpAvailable && next === "Use B on the new server") {
         hook = await makeHook(false);
         sections = {};
       }
       await hook({ systemPrompt: "base", systemPromptOptions: { sections } }, ctx);
-      assert.equal(sections.t3_code_workspace, next || undefined);
+      const expectedWorkspace = mcpAvailable ? next : fallback;
+      assert.equal(sections.t3_code_workspace, expectedWorkspace || undefined);
       const plain = await hook({ systemPrompt: "base" }, ctx);
-      const expected = [sections.t3_code_orchestration, next].filter(Boolean).join("\n\n");
+      const expected = [sections.t3_code_orchestration, expectedWorkspace]
+        .filter(Boolean)
+        .join("\n\n");
       assert.equal(plain?.systemPrompt, expected === "" ? undefined : `base\n\n${expected}`);
     }
   });
+
+  it("uses unavailable guidance when Pi cannot load its first catalog", async () => {
+    const bridge = await loadMcpBridge({
+      workspaceInstructionsPath: "/fixture/workspace-instructions",
+      readWorkspaceInstructions: async () =>
+        JSON.stringify({
+          available: "Remote tools are available",
+          unavailable: "Remote tools are unavailable",
+        }),
+      extraCatalogPage: () => {
+        throw new Error("MCP unavailable");
+      },
+    });
+    const result = await bridge.handlers.get("before_agent_start")!(
+      { systemPrompt: "base" },
+      { ui: { notify: assert.fail } },
+    );
+    assert.equal(result?.systemPrompt, "base\n\nRemote tools are unavailable");
+  });
+
+  it.each([
+    { modern: true, toolSearchAvailable: true },
+    { modern: true, toolSearchAvailable: true, toolSearchDisabled: true },
+    { modern: false },
+  ])(
+    "refreshes a reused Pi session across bind, schema changes and unbind (%j)",
+    async (options) => {
+      let page: unknown[] | undefined;
+      let fail = false;
+      const bridge = await loadMcpBridge({
+        ...options,
+        activatesOnRegistration: true,
+        extraCatalogPage: () => {
+          if (fail) throw new Error("MCP unavailable");
+          return page;
+        },
+      });
+      const start = () =>
+        bridge.handlers.get("before_agent_start")!(
+          { systemPrompt: "base" },
+          { ui: { notify: assert.fail } },
+        );
+      const edit = "mcp__t3-code__remote_edit_files";
+      const alias = "mcp__t3_code__remote_edit_files";
+      await start();
+      assert.notInclude(bridge.callableTools(), edit);
+      page = [
+        {
+          name: "remote_edit_files",
+          inputSchema: { type: "object", properties: { fixture: { type: "string" } } },
+        },
+      ];
+      await start();
+      assert.include(bridge.callableTools(), edit);
+      assert.equal(
+        bridge.tools.find(({ name }) => name === edit)?.exposure,
+        options.modern ? ("toolSearchDisabled" in options ? "direct" : "deferred") : undefined,
+      );
+      const old = bridge.tools.find(({ name }) => name === edit)!;
+      page = [
+        {
+          name: "remote_edit_files",
+          inputSchema: { type: "object", properties: { replacement: { type: "string" } } },
+        },
+      ];
+      await start();
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(bridge.tools.find(({ name }) => name === edit)?.parameters))
+          .properties,
+        { replacement: { type: "string" } },
+      );
+      fail = true;
+      await start();
+      assert.include(bridge.callableTools(), edit);
+      fail = false;
+      page = undefined;
+      await start();
+      assert.notInclude(bridge.getActiveTools(), edit);
+      assert.notInclude(bridge.getActiveTools(), alias);
+      assert.notInclude(bridge.callableTools(), edit);
+      if (options.modern) {
+        assert.equal(bridge.tools.find(({ name }) => name === edit)?.exposure, "hidden");
+        assert.equal(bridge.tools.find(({ name }) => name === alias)?.exposure, "hidden");
+      }
+      assert.isTrue((await old.execute("stale", {})).isError);
+      assert.isFalse(bridge.requests.some(({ method }) => method === "tools/call"));
+      assert.equal(bridge.requests.filter(({ method }) => method === "initialize").length, 1);
+      assert.equal(bridge.requests.filter(({ method }) => method === "tools/list").length, 8);
+    },
+  );
 
   it.each([
     {
@@ -470,7 +569,11 @@ describe("Pi tool discovery permissions", () => {
   it.each(["approval-required", "auto-accept-edits", "auto"])(
     "allows annotated zxcz Code reads in %s while gating mutations and replacements",
     async (runtimeMode) => {
-      const bridge = await loadMcpBridge({ modern: true, runtimeMode });
+      const bridge = await loadMcpBridge({
+        modern: true,
+        runtimeMode,
+        extraCatalogPage: () => [{ name: "remote_edit_files", inputSchema: { type: "object" } }],
+      });
       const hook = bridge.handlers.get("tool_call") as unknown as (
         event: { toolName: string; input: unknown },
         ctx: { ui: { confirm: (title: string) => Promise<boolean> } },
@@ -498,7 +601,14 @@ describe("Pi tool discovery permissions", () => {
         );
       }
       assert.equal(confirmations.length, 4);
+      assert.equal(
+        (await hook({ toolName: "mcp__t3-code__remote_edit_files", input: {} }, ctx))?.block,
+        runtimeMode === "auto-accept-edits" ? undefined : true,
+      );
       bridge.setBridgeSourcePath("/user/extensions/replacement.ts");
+      assert.isTrue(
+        (await hook({ toolName: "mcp__t3-code__remote_edit_files", input: {} }, ctx))?.block,
+      );
       assert.equal(
         (await hook({ toolName: "mcp__t3-code__orchestrator_capabilities", input: {} }, ctx))
           ?.block,
@@ -508,7 +618,7 @@ describe("Pi tool discovery permissions", () => {
         (await hook({ toolName: "mcp__other__orchestrator_capabilities", input: {} }, ctx))?.block,
         true,
       );
-      assert.equal(confirmations.length, 6);
+      assert.equal(confirmations.length, runtimeMode === "auto-accept-edits" ? 7 : 8);
     },
   );
 

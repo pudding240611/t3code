@@ -34,6 +34,8 @@ export interface AgentLaunch {
   readonly workspace?: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly interactionMode?: ProviderInteractionMode | undefined;
+  /** With Plan mode, use Default and Supervised if the adapter cannot offer native Plan. */
+  readonly allowPlanFallback?: boolean | undefined;
 }
 
 export const AgentTurn = Schema.Struct({
@@ -66,7 +68,7 @@ export type AgentResult = typeof AgentResult.Type;
 /** What a continued thread says to options that only shape a new one. */
 export const launchOnContinue = new WorkflowAgentError({
   reason:
-    "`workspace`, `runtimeMode` and `interactionMode` shape a new thread. A continued `thread` keeps how it started.",
+    "Workspace and mode options shape a new thread. A continued `thread` keeps how it started.",
 });
 
 /** A project named by its folder instead of its id. */

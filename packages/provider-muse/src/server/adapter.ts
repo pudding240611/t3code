@@ -42,7 +42,10 @@ import * as Stream from "effect/Stream";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildRuntimeInstructions,
+  buildWorkspaceInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
 import {
   MuseApproval,
@@ -161,6 +164,7 @@ const MuseProviderCapabilitiesV2 = {
     approvalsCanOriginateFromSubagents: true,
   },
   planning: {
+    supportsPlanInteractionMode: false,
     emitsPlanUpdated: true,
     emitsTodoList: true,
     emitsProposedPlan: false,
@@ -1960,23 +1964,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         return yield* Effect.gen(function* () {
           nativeSessionId = requestedId ?? host.connection.mintCommandId();
           const mcpSession = yield* mcpSessions.read(args.threadId);
-          if (mcpSession && !host.initializeResult.grantedCapabilities.includes("sessionMcp"))
-            return yield* protocolError(
-              "Update Muse Code to a version that supports session MCP servers",
-            );
-          const config = mcpSession
-            ? {
-                mcpServers: {
-                  // Muse's required default fails runs if zxcz Code tools are unreachable; make them optional.
-                  "t3-code": {
-                    transport: "streamableHttp",
-                    mode: "optional",
-                    url: mcpSession.endpoint,
-                    headers: { Authorization: mcpSession.authorizationHeader },
+          const config =
+            mcpSession && host.initializeResult.grantedCapabilities.includes("sessionMcp")
+              ? {
+                  mcpServers: {
+                    // Muse's required default fails runs if zxcz Code tools are unreachable; make them optional.
+                    "t3-code": {
+                      transport: "streamableHttp",
+                      mode: "optional",
+                      url: mcpSession.endpoint,
+                      headers: { Authorization: mcpSession.authorizationHeader },
+                    },
                   },
-                },
-              }
-            : undefined;
+                }
+              : undefined;
           const startModel = yield* resolveModel(args.modelSelection);
           const permissionProfile = musePermissionProfile(args.runtimePolicy.runtimeMode);
           if (requestedId) yield* reportStartupPhase("resume");
@@ -2043,7 +2044,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
-          hasT3Mcp = mcpSession !== undefined;
+          hasT3Mcp = config !== undefined;
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,
@@ -2211,7 +2212,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (declined !== undefined)
               yield* eventPermit.withPermits(1)(finish(turn, "failed", declined));
           } else {
-            const { workspaceInstructions } = turnInput.runtimePolicy;
+            const workspaceInstructions = buildWorkspaceInstructions(
+              turnInput.runtimePolicy,
+              hasT3Mcp,
+            );
             const previousInstructions = deliveredWorkspaceInstructions;
             const generation = compactionGeneration;
             const extraWorkspaceRoots = yield* Effect.forEach(
@@ -2229,10 +2233,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       harness: "Muse Code",
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
+                      workspaceMcpAvailable: hasT3Mcp,
                       runtimePolicy: {
                         ...turnInput.runtimePolicy,
+                        workspaceInstructionsWithoutMcp: undefined,
                         workspaceInstructions:
-                          workspaceInstructions !== undefined &&
                           workspaceInstructions === previousInstructions
                             ? ""
                             : workspaceInstructions,

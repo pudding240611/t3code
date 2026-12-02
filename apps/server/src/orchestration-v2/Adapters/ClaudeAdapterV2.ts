@@ -708,6 +708,7 @@ export const ClaudeProviderCapabilitiesV2 = {
     approvalsCanOriginateFromSubagents: false,
   },
   planning: {
+    supportsPlanInteractionMode: true,
     emitsPlanUpdated: true,
     emitsTodoList: true,
     emitsProposedPlan: true,

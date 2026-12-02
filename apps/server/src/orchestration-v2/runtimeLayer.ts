@@ -316,6 +316,7 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
       layerEventSink,
       ProjectionStore.layer,
       IdAllocator.layer,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),
 );

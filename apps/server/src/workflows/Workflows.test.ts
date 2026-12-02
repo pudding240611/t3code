@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  Project,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -59,6 +60,8 @@ import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowM
 import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
 import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import {
@@ -1139,6 +1142,10 @@ const decodeApproval = Schema.decodeUnknownSync(
 );
 const decodeVerification = Schema.decodeUnknownSync(
   Schema.Struct({
+    recipe: Schema.String,
+    headCommit: Schema.NullOr(Schema.String),
+    dirtyFingerprint: Schema.NullOr(Schema.String),
+    attempt: Schema.Int,
     passed: Schema.Boolean,
     exitCode: Schema.NullOr(Schema.Int),
     summary: Schema.String,
@@ -1148,6 +1155,89 @@ const decodeVerification = Schema.decodeUnknownSync(
 const QuotaSnapshotJson = Schema.fromJsonString(QuotaSnapshot);
 const encodeQuotaSnapshot = Schema.encodeEffect(QuotaSnapshotJson);
 const decodeQuotaSnapshot = Schema.decodeEffect(QuotaSnapshotJson);
+
+it.effect("ranks only the project's available provider models and accepts unknown quota", () => {
+  const projectId = ProjectId.make("quota-project");
+  const disabled = ProviderInstanceId.make("claudeAgent");
+  const enabled = ProviderInstanceId.make("codex");
+  const workspaceRoot = "/home/user/repo";
+  const checkedAt = "2026-11-29T12:00:00.000Z";
+  const model = {
+    slug: "in-workspace",
+    name: "Workspace model",
+    isCustom: true,
+    capabilities: null,
+  };
+  const provider = {
+    instanceId: enabled,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt,
+    models: [{ ...model, slug: "global-only" }],
+    workspaceSnapshots: [
+      { cwd: workspaceRoot, checkedAt, models: [model], slashCommands: [], skills: [] },
+    ],
+    slashCommands: [],
+    skills: [],
+  } satisfies ServerProvider;
+  return Effect.gen(function* () {
+    const quota = yield* WorkflowQuota.WorkflowQuota;
+    const candidates = [
+      { instanceId: disabled, model: model.slug },
+      { instanceId: enabled, model: "global-only" },
+      { instanceId: enabled, model: model.slug },
+    ] as const;
+    const eligible = yield* quota.eligible(workspaceRoot, candidates);
+    const snapshot = yield* quota.read({
+      instanceIds: eligible.map(({ instanceId }) => instanceId),
+      refresh: false,
+    });
+    assert.deepStrictEqual(eligible, [candidates[2]]);
+    assert.equal(snapshot[0]?.status, "unknown");
+    const decision = selectQuotaCandidate(eligible, snapshot, 0);
+    assert.deepStrictEqual(decision.outcome === "selected" && decision.candidate, candidates[2]);
+  }).pipe(
+    Effect.provide(
+      WorkflowQuota.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([provider, { ...provider, instanceId: disabled }]),
+            }),
+            Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([enabled, disabled]),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getByWorkspaceRoot: () =>
+                Effect.succeedSome(
+                  Project.make({
+                    id: projectId,
+                    title: "Quota project",
+                    workspaceRoot,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: checkedAt,
+                    updatedAt: checkedAt,
+                    deletedAt: null,
+                  }),
+                ),
+            }),
+            ServerSettings.layerTest({
+              projectSettingsOverrides: {
+                [projectId]: { providerInstances: { [disabled]: { enabled: false } } },
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("keeps cached hub quotas and limits unread routes to the models they serve", () => {
   const checkedAt = "2026-11-29T12:00:00.000Z";
@@ -1243,11 +1333,14 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
       Effect.provide(
         WorkflowQuota.layer.pipe(
           Layer.provide(
-            Layer.merge(
+            Layer.mergeAll(
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([provider]),
               }),
               Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Ref.get(current) }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+              Layer.mock(ProjectService.ProjectService)({}),
+              ServerSettings.layerTest({}),
             ),
           ),
         ),
@@ -1500,7 +1593,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
       path.resolve(import.meta.dirname, "../../examples/workflows/personal-development.ts"),
     );
     assert.lengthOf(definitions, 1);
-    assert.equal(definitions[0]?.version, 3);
+    assert.equal(definitions[0]?.version, 4);
     const changed = path.join(project, "implementation.txt");
     yield* fs.writeFileString(changed, "");
     for (const args of [
@@ -1586,7 +1679,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
         });
         yield* agents.started(runId, "review-1/0");
         yield* agents.started(runId, "review-2/0");
-        yield* agents.end(runId, "review-2/0", { output: { summary: "Test the final content" } });
+        yield* agents.end(runId, "review-2/0", { reply: '{"summary":"Test the final content"}' });
         yield* agents.end(runId, "review-1/0", { output: { summary: "Preserve existing work" } });
         assert.deepStrictEqual((yield* agents.started(runId, "plan/0")).model, model("primary"));
         yield* agents.end(runId, "plan/0", {
@@ -1597,6 +1690,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
         const fallback = yield* agents.started(runId, "plan-fallback/0");
         assert.deepStrictEqual(fallback.model, model("backup"));
         assert.equal(fallback.launch?.interactionMode, "plan");
+        assert.isTrue(fallback.launch?.allowPlanFallback);
         assert.include(fallback.prompt, "Preserve existing work");
         assert.include(fallback.prompt, "Test the final content");
         yield* agents.end(runId, "plan-fallback/0", { output: plan });
@@ -1654,6 +1748,7 @@ it.effect("personal development hands off quota-limited work and rechecks after 
         assert.deepStrictEqual(audit.outputSchema?.required, ["verdict", "findings"]);
         assert.include(audit.prompt, '"passed":false');
         const failedCheck = yield* verificationOf(1);
+        assert.include(audit.prompt, `"dirtyFingerprint":"${failedCheck.dirtyFingerprint}"`);
         assert.isFalse(failedCheck.passed);
         assert.isAbove(failedCheck.exitCode ?? 0, 0);
         assert.include(failedCheck.summary, "trailing whitespace");
@@ -1677,11 +1772,17 @@ it.effect("personal development hands off quota-limited work and rechecks after 
         assert.include(secondAudit.prompt, '"passed":true');
         const passedCheck = yield* verificationOf(2);
         assert.deepStrictEqual(passedCheck, {
+          recipe: "git-diff-check",
+          headCommit: null,
+          dirtyFingerprint: passedCheck.dirtyFingerprint,
+          attempt: 2,
           passed: true,
           exitCode: 0,
           summary: "Verification passed.",
           logPath: passedCheck.logPath,
         });
+        assert.match(passedCheck.dirtyFingerprint ?? "", /^[a-f0-9]{64}$/);
+        assert.notEqual(passedCheck.dirtyFingerprint, failedCheck.dirtyFingerprint);
         yield* agents.end(runId, "audit-2/0", {
           output: { verdict: "approve", findings: "Verified" },
         });
@@ -1733,6 +1834,7 @@ it.effect(
       const { boot, agents } = yield* harness(
         undefined,
         WorkflowQuota.WorkflowQuota.of({
+          eligible: (_project, candidates) => Effect.succeed(candidates),
           read: (options) =>
             Effect.gen(function* () {
               const ids = [...(options?.instanceIds ?? [])];
@@ -1815,20 +1917,23 @@ it.effect(
             model("second-audit"),
           );
           const { steps } = yield* workflows.get(runId);
-          assert.deepStrictEqual(agents.bindingReads, [project, project, project]);
+          assert.deepStrictEqual(agents.bindingReads, [project, project, project, project]);
           const verification = decodeVerification(
             steps.find(({ name }) => name === "verify-1")?.result,
           );
           yield* Effect.addFinalizer(() =>
             fs.remove(path.dirname(verification.logPath), { recursive: true }).pipe(Effect.ignore),
           );
+          yield* fs.writeFileString(path.join(project, "untracked.txt"), "Changed during audit\n");
           yield* agents.end(runId, "audit-1/0", {
             output: { verdict: "approve", findings: "Verified" },
           });
-          assert.equal(
-            (yield* workflows.waitFor(runId, status("completed", "paused", "stopped"))).status,
-            "completed",
+          const revision = yield* agents.started(runId, "revise/0");
+          assert.include(
+            revision.prompt,
+            "Current workspace revision could not be matched after audit",
           );
+          yield* workflows.cancel(runId, "Verified stale evidence is refused");
           assert.deepStrictEqual(reads, [
             ["first-lead", "second-lead"],
             ["first-build", "second-build"],

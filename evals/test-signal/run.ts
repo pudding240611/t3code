@@ -188,7 +188,7 @@ const post = Effect.fn("evaluateTestSignal.post")(function* (body: unknown) {
       times: 4,
     }),
   );
-  const response = yield* HttpClientRequest.post(`${proxy.url}/responses`).pipe(
+  const response = yield* HttpClientRequest.post(proxy.responsesUrl).pipe(
     HttpClientRequest.setHeaders(proxy.headers),
     HttpClientRequest.bodyJson(body),
     Effect.flatMap(client.execute),

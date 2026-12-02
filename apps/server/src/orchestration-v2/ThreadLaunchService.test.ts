@@ -294,6 +294,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerExternalServices,
         layerLaunchThreads,
         layerReceipts,
+        layerRegistry,
         layerOrchestrator,
         ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
         NodeServices.layer,
@@ -528,6 +529,54 @@ it.effect(
       assert.isNull(result.threadId);
       assert.equal(result.task.threadId, threadId);
     }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerScheduledTasks)));
+  },
+);
+
+it.effect.each([
+  {
+    nativePlan: false,
+    allowPlanFallback: true,
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+  },
+  { nativePlan: true, allowPlanFallback: true, runtimeMode: "auto", interactionMode: "plan" },
+  { nativePlan: false, allowPlanFallback: false, runtimeMode: "auto", interactionMode: "plan" },
+] as const)(
+  "launches workflow Plan mode with native support $nativePlan and fallback $allowPlanFallback",
+  (test) => {
+    let nativePlan: boolean = test.nativePlan;
+    const harness = makeHarness({
+      adapters: [
+        {
+          ...adapter,
+          getCapabilities: () =>
+            Effect.succeed({
+              ...CodexProviderCapabilitiesV2,
+              planning: {
+                ...CodexProviderCapabilitiesV2.planning,
+                supportsPlanInteractionMode: nativePlan,
+              },
+            }),
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const request = {
+        ...launchInput({ command: "command:workflow-plan", thread: "thread:workflow-plan" }),
+        runtimeMode: "auto",
+        interactionMode: "plan",
+        allowPlanFallback: test.allowPlanFallback,
+      } as const;
+      const result = yield* launches.launch(request);
+      assert.equal(result.projection.thread.runtimeMode, test.runtimeMode);
+      assert.equal(result.projection.thread.interactionMode, test.interactionMode);
+      nativePlan = !nativePlan;
+      const replay = yield* launches.launch(request);
+      assert.equal(replay.threadId, result.threadId);
+      assert.equal(replay.projection.thread.runtimeMode, test.runtimeMode);
+      assert.equal(replay.projection.thread.interactionMode, test.interactionMode);
+    }).pipe(Effect.provide(harness.layer));
   },
 );
 

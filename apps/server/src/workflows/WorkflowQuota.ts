@@ -1,4 +1,7 @@
 import {
+  isProviderAvailable,
+  ProjectId,
+  resolveProjectProviderInstanceEnabled,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
@@ -9,11 +12,17 @@ import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import { requireAdvertisedModel, withWorkspaceModels } from "../mcp/OrchestratorMcpService.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
-import type { QuotaReading, QuotaSnapshot } from "./workflowQuotaSelection.ts";
+import { isProjectPath } from "./WorkflowAgents.ts";
+import type { QuotaCandidate, QuotaReading, QuotaSnapshot } from "./workflowQuotaSelection.ts";
 
 export interface QuotaReadOptions {
   readonly instanceIds?: readonly string[];
@@ -24,11 +33,16 @@ export class WorkflowQuota extends Context.Service<
   WorkflowQuota,
   {
     readonly read: (options?: QuotaReadOptions) => Effect.Effect<QuotaSnapshot>;
+    readonly eligible: (
+      project: string,
+      candidates: readonly QuotaCandidate[],
+    ) => Effect.Effect<readonly QuotaCandidate[]>;
   }
 >()("t3/workflows/WorkflowQuota") {}
 
 export const unavailable = WorkflowQuota.of({
   read: Effect.fn("WorkflowQuota.read")(() => Effect.succeed([])),
+  eligible: Effect.fn("WorkflowQuota.eligible")(() => Effect.succeed([])),
 });
 
 function compactWindow(window: ServerProviderUsageWindow) {
@@ -134,6 +148,9 @@ function instanceView(
 
 const make = Effect.gen(function* () {
   const providers = yield* ProviderRegistry.ProviderRegistry;
+  const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const projects = yield* ProjectService.ProjectService;
+  const settings = yield* ServerSettings.ServerSettingsService;
   const sources = yield* UsageLimitSources.UsageLimitSources;
   const lastSuccessfulSources = yield* Ref.make<readonly UsageLimitSourceSnapshot[]>([]);
   const cachedSources = Effect.flatMap(sources.current, (current) =>
@@ -188,7 +205,34 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return WorkflowQuota.of({ read });
+  const eligible = Effect.fn("WorkflowQuota.eligible")(
+    function* (reference: string, candidates: readonly QuotaCandidate[]) {
+      const project = yield* isProjectPath(reference)
+        ? projects.getByWorkspaceRoot(reference)
+        : projects.getById(ProjectId.make(reference));
+      if (Option.isNone(project)) return [];
+      const { id, workspaceRoot } = project.value;
+      const currentSettings = yield* settings.getSettings;
+      const orchestrationInstances = new Set(yield* adapters.list());
+      const catalog = withWorkspaceModels(yield* providers.getProviders, workspaceRoot);
+      return yield* Effect.filter(candidates, ({ instanceId, model }) => {
+        const provider = catalog.find((candidate) => candidate.instanceId === instanceId);
+        return provider?.enabled === true &&
+          provider.installed &&
+          isProviderAvailable(provider) &&
+          provider.status !== "error" &&
+          provider.status !== "disabled" &&
+          provider.auth.status !== "unauthenticated" &&
+          orchestrationInstances.has(provider.instanceId) &&
+          resolveProjectProviderInstanceEnabled(currentSettings, id, provider.instanceId)
+          ? requireAdvertisedModel(provider, model).pipe(Effect.isSuccess)
+          : Effect.succeed(false);
+      });
+    },
+    Effect.orElseSucceed(() => []),
+  );
+
+  return WorkflowQuota.of({ read, eligible });
 });
 
 export const layer = Layer.effect(WorkflowQuota, make);

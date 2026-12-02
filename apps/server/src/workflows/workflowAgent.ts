@@ -39,12 +39,17 @@ export interface AgentThread {
 }
 
 const CORRECTIONS = 2;
+const JsonText = Schema.fromJsonString(Schema.Json);
+const encodeJson = Schema.encodeEffect(JsonText);
+const decodeJson = Schema.decodeUnknownOption(JsonText);
 
 export interface AgentOptions<A, I> extends AgentLaunch {
   readonly brief: string;
   /** The new thread's title. `<workflow>: <step>` by default. */
   readonly title?: string;
   readonly returns?: Schema.Codec<A, I>;
+  /** Accept a reply containing JSON when the provider cannot call `t3_submit_output`. */
+  readonly allowJsonReply?: boolean;
   readonly model?: AgentModel;
   readonly project?: string;
   readonly environment?: string;
@@ -79,6 +84,7 @@ type Attempt<A> =
 const AGENT_OPTIONS = [
   "brief",
   "returns",
+  "allowJsonReply",
   "model",
   "project",
   "environment",
@@ -90,6 +96,7 @@ const AGENT_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "allowPlanFallback",
   "localWorkspaceOnly",
 ];
 
@@ -102,6 +109,7 @@ const NEW_THREAD_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "allowPlanFallback",
 ] as const;
 
 /** What the engine needs to see one turn of an agent step through to its end. */
@@ -224,6 +232,11 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const outputCodec =
     options.returns === undefined ? undefined : Schema.toCodecJson(options.returns);
   const decodeOutput = outputCodec === undefined ? undefined : Schema.decodeEffect(outputCodec);
+  const decodeJsonReply = options.allowJsonReply ? decodeJson : undefined;
+  const jsonReplyInstruction =
+    decodeJsonReply === undefined || outputSchema === undefined
+      ? ""
+      : `\n\nIf t3_submit_output is unavailable, reply with one JSON value matching this schema:\n${yield* encodeJson(outputSchema).pipe(Effect.orDie)}`;
   const timeoutMs =
     options.timeout === undefined
       ? undefined
@@ -235,12 +248,16 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const launch: AgentLaunch | undefined =
     options.workspace === undefined &&
     options.runtimeMode === undefined &&
-    options.interactionMode === undefined
+    options.interactionMode === undefined &&
+    options.allowPlanFallback === undefined
       ? undefined
       : {
           workspace: options.workspace,
           runtimeMode: options.runtimeMode,
           interactionMode: options.interactionMode,
+          ...(options.allowPlanFallback === undefined
+            ? {}
+            : { allowPlanFallback: options.allowPlanFallback }),
         };
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);
@@ -252,7 +269,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         title: options.title ?? `${run.workflow}: ${name}`,
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.
         launch: thread === undefined || thread === options.thread ? launch : undefined,
-        prompt,
+        prompt: prompt + jsonReplyInstruction,
         outputSchema,
         model: options.model,
         project: options.project,
@@ -403,10 +420,18 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       }
       // What the submitted result got wrong; undefined when nothing was submitted.
       let misfit: string | undefined;
-      if (result.output !== undefined) {
-        const decoded = yield* Effect.result(decodeOutput(result.output));
+      const output =
+        result.output === undefined && decodeJsonReply !== undefined
+          ? Option.getOrUndefined(
+              decodeJsonReply(
+                result.reply.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/u, "$1"),
+              ),
+            )
+          : result.output;
+      if (output !== undefined) {
+        const decoded = yield* Effect.result(decodeOutput(output));
         if (Result.isSuccess(decoded)) {
-          yield* done(round, result.output, result.reply);
+          yield* done(round, output, result.reply);
           return { outcome: "done", value: decoded.success, thread: threadOf(turn) };
         }
         misfit = text(decoded.failure);

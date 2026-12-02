@@ -3374,6 +3374,7 @@ describe("CursorAdapterV2", () => {
         });
         let openedWith: CursorAgentSdk.CursorAgentSdkOpenInput["options"] | undefined;
         const sentWith: Array<Record<string, unknown> | undefined> = [];
+        const sentPrompts: string[] = [];
         const adapter = yield* makeCursorAdapterV2({
           instanceId,
           environment: {
@@ -3394,6 +3395,7 @@ describe("CursorAdapterV2", () => {
                   close: Effect.void,
                   send: (sendInput) => {
                     sentWith.push(sendInput.options?.mcpServers);
+                    sentPrompts.push(JSON.stringify(sendInput));
                     return Effect.die("sent");
                   },
                 };
@@ -3515,6 +3517,17 @@ describe("CursorAdapterV2", () => {
         );
         yield* fileSystem.remove(path.join(home, ".cursor", "mcp.json"));
         assert.deepEqual(yield* loadServers(), {});
+        const remotePolicy = {
+          ...runtimePolicy,
+          workspaceInstructions: "Use remote_read_files for target B.",
+          workspaceInstructionsWithoutMcp: "Target changed to B. WebCodex tools are unavailable.",
+        };
+        yield* sendTurn(7, remotePolicy);
+        assert.include(sentPrompts.at(-1), remotePolicy.workspaceInstructions);
+        yield* mcpSessions.clear(threadId);
+        yield* sendTurn(8, remotePolicy);
+        assert.include(sentPrompts.at(-1), remotePolicy.workspaceInstructionsWithoutMcp);
+        assert.notInclude(sentPrompts.at(-1), remotePolicy.workspaceInstructions);
       }).pipe(
         Effect.scoped,
         Effect.provide(

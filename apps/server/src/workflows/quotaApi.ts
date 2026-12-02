@@ -46,23 +46,37 @@ const read = (options?: QuotaReadOptions) =>
 const choose = (
   name: string,
   candidates: readonly QuotaCandidate[],
-  options?: QuotaSelectionOptions & Pick<QuotaReadOptions, "refresh">,
+  options?: QuotaSelectionOptions &
+    Pick<QuotaReadOptions, "refresh"> & { readonly project?: string },
 ) =>
   step(
     name,
     { returns: Decision },
     Effect.gen(function* () {
       checkOptions("quota.choose", options, [
+        "project",
         "refresh",
         "sessionThresholdPercent",
         "aheadMarginPercent",
         "maxAgeMs",
       ]);
-      const snapshot = yield* read({
-        instanceIds: candidates.map(({ instanceId }) => instanceId),
+      const service = yield* WorkflowQuota;
+      const eligible =
+        options?.project === undefined
+          ? candidates
+          : yield* service.eligible(options.project, candidates);
+      if (options?.project !== undefined && candidates.length > 0 && eligible.length === 0) {
+        return {
+          outcome: "unavailable" as const,
+          reason: "No candidate provider and model is available for this project.",
+          earliestRecoveryAt: null,
+        };
+      }
+      const snapshot = yield* service.read({
+        instanceIds: eligible.map(({ instanceId }) => instanceId),
         ...(options?.refresh === undefined ? {} : { refresh: options.refresh }),
       });
-      return selectQuotaCandidate(candidates, snapshot, yield* Clock.currentTimeMillis, options);
+      return selectQuotaCandidate(eligible, snapshot, yield* Clock.currentTimeMillis, options);
     }),
   );
 

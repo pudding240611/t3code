@@ -185,6 +185,7 @@ const OpenCode2ProviderCapabilities = {
     approvalsCanOriginateFromSubagents: true,
   },
   planning: {
+    supportsPlanInteractionMode: true,
     emitsPlanUpdated: true,
     emitsTodoList: true,
     emitsProposedPlan: false,

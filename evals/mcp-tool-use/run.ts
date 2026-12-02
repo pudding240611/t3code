@@ -115,10 +115,25 @@ const MODELS = {
   "gpt-6-astra": "GPT-6 Astra",
   "gpt-6-luna": "GPT-6 Luna",
 } as const;
-type Model = keyof typeof MODELS;
-/** GPT models replay a Codex capture through CLIProxyAPI, the rest a Claude Code capture. */
-const isCodex = (model: Model): model is Extract<Model, `gpt-${string}`> =>
-  model.startsWith("gpt-");
+type Model = string;
+type Harness = "codex" | "claude";
+const inferHarness = (model: string | undefined): Harness =>
+  model?.startsWith("gpt-") ? "codex" : "claude";
+export function resolveEvalModels(input: {
+  readonly harness?: Harness | undefined;
+  readonly model?: string | undefined;
+  readonly shellModel?: string | undefined;
+}) {
+  const harness = input.harness ?? inferHarness(input.model);
+  const model = input.model ?? (harness === "codex" ? "gpt-6.1-sol" : "claude-sonnet-5-5");
+  const shellModel = input.shellModel ?? (harness === "codex" ? "gpt-6-luna" : "claude-haiku-5-5");
+  const shellHarness = shellModel.startsWith("gpt-")
+    ? "codex"
+    : shellModel.startsWith("claude-")
+      ? "claude"
+      : harness;
+  return { harness, model, shellModel, shellHarness };
+}
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 // USD per million tokens. Cache writes use the 5-minute rate.
 export const PRICES = {
@@ -127,10 +142,8 @@ export const PRICES = {
   "claude-opus-5-5": { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 },
 };
 type PricedModel = keyof typeof PRICES;
-/** GPT models that can play the shell through CLIProxyAPI, when no Anthropic key is at hand. */
-const PROXY_SHELL_MODELS = ["gpt-6-luna", "gpt-6.1-terra"] as const;
-type ShellModel = PricedModel | (typeof PROXY_SHELL_MODELS)[number];
-const isPricedModel = (model: ShellModel): model is PricedModel => model in PRICES;
+const isPricedModel = (model: string): model is PricedModel => Object.hasOwn(PRICES, model);
+const modelDisplayName = (model: Model) => MODELS[model as keyof typeof MODELS] ?? model;
 const T3_PREFIX = "mcp__t3-code__";
 const RUNTIME_MARKER = "<runtime_info>";
 const TOOL_LOADED = "Tool loaded.";
@@ -677,12 +690,12 @@ export const t3SubagentContext = async (model: Model, device = true, browser = t
  * descriptions and schemas (loaded on demand here, sent up front by harnesses without
  * deferred tools). Tokens are estimated at 4 characters each.
  */
-const t3ContextReport = (model: Model) => {
+const t3ContextReport = (model: Model, harness: Harness) => {
   const size = (chars: number) => `${chars} chars (~${Math.round(chars / 4)} tokens)`;
   const descriptions = t3Tools.reduce((sum, tool) => sum + valueText(tool.description).length, 0);
   const schemas = JSON.stringify(t3Tools).length;
   return [
-    `- T3 context: system text ${size((isCodex(model) ? JSON.stringify(buildCodexAdditionalContext({ model }, { browser: true, device: true })) : t3SystemAppend(model)).length)}`,
+    `- T3 context: system text ${size((harness === "codex" ? JSON.stringify(buildCodexAdditionalContext({ model }, { browser: true, device: true })) : t3SystemAppend(model)).length)}`,
     `tool descriptions ${size(descriptions)}`,
     `full tool schemas ${size(schemas)} across ${t3Tools.length} tools.`,
   ].join(", ");
@@ -758,7 +771,7 @@ export const buildBase = (
         t3SystemAppend(model, options.deviceAccess, options.browserAccess, options.agentFeedback),
         options.arm,
       );
-  const modelLine = `You are powered by the model named ${MODELS[model]}. The exact model ID is ${model}.`;
+  const modelLine = `You are powered by the model named ${modelDisplayName(model)}. The exact model ID is ${model}.`;
   const joined = systemTexts.join("\n");
   // The capture's home directory names its user. Cases use `/home/user` paths instead.
   const cwd = /Primary working directory: (\S+)/.exec(joined)?.[1] ?? "/home/user/app";
@@ -2080,10 +2093,12 @@ export const mockOutput = (sample: Sample, command: string) =>
 type Config = {
   readonly apiKey: string;
   readonly model: Model;
-  readonly proxy?: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
+  readonly harness: Harness;
+  readonly proxy?: ReturnType<typeof proxyConfig>;
   readonly effort: string;
   readonly maxSteps: number;
-  readonly shellModel: ShellModel;
+  readonly shellModel: string;
+  readonly shellHarness: Harness;
 };
 
 /**
@@ -2105,9 +2120,10 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   let output = typeof command === "string" ? cannedOutput(sample, command) : undefined;
   if (output === undefined) {
     const body = shellRequest(sample, call, config.shellModel);
-    const response = isPricedModel(config.shellModel)
-      ? yield* callModel(config.apiKey, body, config.apiKey ? undefined : config.proxy)
-      : yield* callCodex(config, shellResponsesRequest(body));
+    const response =
+      config.shellHarness === "claude"
+        ? yield* callModel(config.apiKey, body)
+        : yield* callCodex(config, shellResponsesRequest(body));
     addUsage(sample.shellUsage, response.usage);
     output = shellOutput(response.content);
   }
@@ -2767,7 +2783,9 @@ const callCodex = Effect.fn("evaluateMcpToolUse.callCodex")(function* (
   config: Config,
   body: unknown,
 ) {
-  const raw = yield* postModel("", body, config.proxy, true);
+  if (config.proxy === undefined)
+    return yield* Effect.die(new Error("No eval Responses endpoint configured."));
+  const raw = yield* postModel(body, config.proxy.responsesUrl, config.proxy.headers);
   const completed = raw
     .split("\n")
     .filter((line) => line.startsWith("data: "))
@@ -2813,10 +2831,9 @@ const RETRY = Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("
 );
 
 const postModel = Effect.fn("evaluateMcpToolUse.postModel")(function* (
-  apiKey: string,
   body: unknown,
-  proxy?: Config["proxy"],
-  responses = false,
+  url: string,
+  headers: Readonly<Record<string, string>>,
 ) {
   const client = (yield* HttpClient.HttpClient).pipe(
     // Anthropic answers 529 when it is overloaded; retryTransient already retries 429 and 5xx.
@@ -2829,16 +2846,8 @@ const postModel = Effect.fn("evaluateMcpToolUse.postModel")(function* (
       times: 8,
     }),
   );
-  const response = yield* HttpClientRequest.post(
-    `${proxy?.url ?? "https://api.anthropic.com/v1"}/${responses ? "responses" : "messages"}`,
-  ).pipe(
-    HttpClientRequest.setHeaders({
-      ...(apiKey ? { "x-api-key": apiKey } : {}),
-      "anthropic-version": "2023-06-01",
-      // Claude Code sends this beta for `defer_loading` tools and `tool_reference` results.
-      "anthropic-beta": "advanced-tool-use-2025-11-20",
-      ...proxy?.headers,
-    }),
+  const response = yield* HttpClientRequest.post(url).pipe(
+    HttpClientRequest.setHeaders(headers),
     HttpClientRequest.bodyJson(body),
     Effect.flatMap(client.execute),
   );
@@ -2848,10 +2857,12 @@ const postModel = Effect.fn("evaluateMcpToolUse.postModel")(function* (
   }
   return yield* response.text;
 });
-const callModel = (apiKey: string, body: unknown, proxy?: Config["proxy"]) =>
-  postModel(apiKey, body, proxy).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ApiResponse))),
-  );
+const callModel = (apiKey: string, body: unknown) =>
+  postModel(body, "https://api.anthropic.com/v1/messages", {
+    "x-api-key": apiKey,
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "advanced-tool-use-2025-11-20",
+  }).pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ApiResponse))));
 
 /** A tool call as graded. Claude Code runs an `Agent` in the background unless told otherwise. */
 const recordedCall = (step: number, use: typeof ToolUse.Type): Call => {
@@ -2909,7 +2920,7 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   let stopReason = "max_steps";
   let finalText = "";
   // Codex's code-mode cells take more model calls, so a case's own budget grows for it too.
-  const extra = isCodex(config.model) ? 4 : 0;
+  const extra = config.harness === "codex" ? 4 : 0;
   const maxSteps = testCase.maxSteps === undefined ? config.maxSteps : testCase.maxSteps + extra;
   let modelCalls = 0;
   for (let step = 0; step < maxSteps; step++) {
@@ -3071,7 +3082,7 @@ const groups = <A>(rows: ReadonlyArray<A>, key: (row: A) => string) =>
 
 const USAGE_KEYS = ["input", "output", "cacheWrite", "cacheRead"] as const;
 /** Token totals and their cost in USD at one model's prices. Proxy runs have no price. */
-const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | undefined) => {
+const spend = (usages: ReadonlyArray<Usage>, model: string | undefined) => {
   const total = (key: keyof Usage) => usages.reduce((sum, usage) => sum + usage[key], 0);
   const price = (key: keyof Usage) => (model && isPricedModel(model) ? PRICES[model][key] : 0);
   const cost = USAGE_KEYS.reduce((sum, key) => sum + total(key) * price(key), 0) / 1e6;
@@ -3081,10 +3092,15 @@ const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | undefined) => {
 /** Markdown report. With a baseline, each case shows its earlier pass rate and the change. */
 export const summarize = (
   rows: Array<ResultRow>,
-  options: { readonly header: string; readonly shellModel: ShellModel; readonly model: Model },
+  options: {
+    readonly header: string;
+    readonly shellModel: string;
+    readonly model: Model;
+    readonly harness?: Harness;
+  },
   before?: Map<string, number>,
 ) => {
-  const codex = isCodex(options.model);
+  const codex = (options.harness ?? inferHarness(options.model)) === "codex";
   const agent = spend(
     rows.map((row) => row.usage),
     codex ? undefined : options.model,
@@ -3149,7 +3165,8 @@ const PositiveIntOrZero = Schema.FiniteFromString.check(
   Schema.isGreaterThanOrEqualTo(0),
 );
 const Flags = Schema.Struct({
-  model: Schema.Literals(Object.keys(MODELS) as Array<Model>),
+  harness: Schema.optional(Schema.Literals(["codex", "claude"])),
+  model: Schema.optional(Schema.NonEmptyString),
   template: Schema.String,
   cases: Schema.optional(Schema.Array(Schema.String)),
   out: Schema.optional(Schema.String),
@@ -3159,10 +3176,7 @@ const Flags = Schema.Struct({
   concurrency: PositiveInt,
   "max-steps": Schema.optional(PositiveInt),
   effort: Schema.optional(Schema.Literals(EFFORTS)),
-  "shell-model": Schema.Literals([
-    ...(Object.keys(PRICES) as Array<PricedModel>),
-    ...PROXY_SHELL_MODELS,
-  ]),
+  "shell-model": Schema.optional(Schema.NonEmptyString),
   "user-instructions": Schema.Literals(["keep", "drop"]),
   arm: Schema.Literals(ARMS),
   "dry-run": Schema.Boolean,
@@ -3189,7 +3203,8 @@ const string = { type: "string" } as const;
 const main = Effect.gen(function* () {
   const { values } = NodeUtil.parseArgs({
     options: {
-      model: { ...string, default: "claude-sonnet-5-5" },
+      harness: string,
+      model: string,
       template: string,
       cases: { ...string, multiple: true },
       out: string,
@@ -3202,7 +3217,7 @@ const main = Effect.gen(function* () {
       // Unset: 6 for Claude, 10 for Codex, whose code-mode cells take more steps.
       "max-steps": string,
       effort: string,
-      "shell-model": { ...string, default: "claude-haiku-5-5" },
+      "shell-model": string,
       // T3's text must work for every user, so the captured CLAUDE.md is dropped by default.
       "user-instructions": { ...string, default: "drop" },
       // `raw` runs without T3's PR, CI and issue tools, to compare against the CLIs.
@@ -3214,9 +3229,16 @@ const main = Effect.gen(function* () {
       context: { type: "boolean", default: false },
     },
   });
-  const flags = yield* decodeFlags({ template: "", ...values });
+  const parsed = yield* decodeFlags({ template: "", ...values });
+  const { harness, model, shellModel, shellHarness } = resolveEvalModels({
+    harness: parsed.harness,
+    model: parsed.model,
+    shellModel: parsed["shell-model"],
+  });
+  const codex = harness === "codex";
+  const flags = { ...parsed, model };
   if (flags.context) {
-    process.stdout.write(`${t3ContextReport(flags.model)}\n`);
+    process.stdout.write(`${t3ContextReport(flags.model, harness)}\n`);
     return;
   }
   if (flags["stop-on-regression"] && flags.baseline === undefined) {
@@ -3238,8 +3260,6 @@ const main = Effect.gen(function* () {
       .map((name) => path.join(casesDir, name));
   const cases = (yield* Effect.forEach(caseFiles, (file) => readNdjson(file, decodeCase))).flat();
   const wanted = flags.case?.flatMap((ids) => ids.split(","));
-  const codex = isCodex(flags.model);
-  const harness = codex ? "codex" : "claude";
   const selectedCases = cases.filter(
     ({ id, setup }) =>
       (wanted === undefined || wanted.includes(id)) &&
@@ -3384,20 +3404,23 @@ const main = Effect.gen(function* () {
     }
     return;
   }
-  const apiKey = yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""));
   const out = flags.out;
-  if ((!apiKey && !codex) || out === undefined) {
-    const message =
-      "Set ANTHROPIC_API_KEY and pass --out <directory>. ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are never used.";
-    return yield* Effect.die(new Error(message));
-  }
+  if (out === undefined) return yield* Effect.die(new Error("Pass --out <directory>."));
+  const usesClaude = !codex || shellHarness === "claude";
+  const apiKey = usesClaude
+    ? yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""))
+    : "";
+  if (usesClaude && !apiKey)
+    return yield* Effect.die(new Error("Set ANTHROPIC_API_KEY for the Claude harness."));
   const config: Config = {
     apiKey,
     model: flags.model,
-    ...(codex || !isPricedModel(flags["shell-model"]) ? { proxy: proxyConfig() } : {}),
+    harness,
+    ...(codex || shellHarness === "codex" ? { proxy: proxyConfig() } : {}),
     effort,
     maxSteps: flags["max-steps"] ?? (codex ? 10 : 6),
-    shellModel: flags["shell-model"],
+    shellModel,
+    shellHarness,
   };
   const previous =
     flags.baseline === undefined ? [] : yield* readNdjson(flags.baseline, decodeBaselineRow);
@@ -3515,9 +3538,10 @@ const main = Effect.gen(function* () {
   const summary = summarize(
     rows,
     {
-      header: [header, t3ContextReport(flags.model), ...stopped].join("\n"),
+      header: [header, t3ContextReport(flags.model, harness), ...stopped].join("\n"),
       shellModel: config.shellModel,
       model: config.model,
+      harness,
     },
     flags.baseline === undefined ? undefined : baseline,
   );

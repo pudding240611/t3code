@@ -375,6 +375,8 @@ export const OrchestrationV2ApprovalCapabilities = Schema.Struct({
 export type OrchestrationV2ApprovalCapabilities = typeof OrchestrationV2ApprovalCapabilities.Type;
 
 export const OrchestrationV2PlanningCapabilities = Schema.Struct({
+  /** The adapter can put a thread in the provider's native Plan mode. Unset when unknown. */
+  supportsPlanInteractionMode: Schema.optional(Schema.Boolean),
   emitsPlanUpdated: Schema.Boolean,
   emitsTodoList: Schema.Boolean,
   emitsProposedPlan: Schema.Boolean,

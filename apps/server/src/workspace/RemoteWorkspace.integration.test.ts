@@ -349,7 +349,9 @@ const startMcp = Effect.fn("RemoteWorkspaceTest.startMcp")(function* (
             "content-type": "application/json",
             authorization: `Bearer ${threadId}`,
             "mcp-method": method,
-            ...(params.name === "tool_search" ? { "t3-tool-exposure": "deferred" } : {}),
+            ...(params.name === "tool_search" || params.name === "tool_call"
+              ? { "t3-tool-exposure": "deferred-proxy" }
+              : {}),
             ...(params.name === undefined ? {} : { "mcp-name": params.name }),
             "mcp-protocol-version": "2026-07-28",
           },
@@ -520,6 +522,21 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     yield* rejectsMutations();
     yield* updateAttempt({});
     yield* updateThread({ runtimeMode: "approval-required" });
+    const readOnlyTools = Object.keys(RemoteWorkspaceToolkit.tools)
+      .filter((name) => RemoteWorkspace.mutationToolForMcpName(name) === undefined)
+      .sort();
+    expect((yield* mcp.list(first)).result?.tools?.map(({ name }) => name).sort()).toEqual(
+      readOnlyTools,
+    );
+    const mutationSearch = yield* mcp.call(first, "tool_search", { query: "remote_edit_files" });
+    expect(mutationSearch.result?.structuredContent).toEqual({ tools: [] });
+    yield* rejects(
+      mcp,
+      first,
+      "tool_call",
+      { name: "remote_edit_files", arguments: edit },
+      /Remote edits need/,
+    );
     yield* rejectsMutations();
     yield* updateThread({ interactionMode: "plan" });
     yield* rejectsMutations();
@@ -538,6 +555,7 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     yield* updateAttempt({
       authorizedRemoteWorkspace: { project, originFingerprint: "previous-origin" },
     });
+    yield* rejects(mcp, first, "remote_read_files", { items }, /not authorized for this turn/);
     yield* rejects(mcp, first, "remote_edit_files", edit, /not authorized for this turn/);
     yield* updateAttempt({ authorizedRemoteWorkspace: "local-only" });
     yield* rejects(mcp, first, "remote_read_files", { items }, /restricted to its local workspace/);
@@ -548,6 +566,15 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
       projectId: ProjectId.make(first),
       target: "agent:runner:rebound",
     });
+    for (const [name, args] of [
+      ["remote_read_files", { items }],
+      ["remote_search", { queries }],
+      ["remote_review_changes", {}],
+      ["remote_list_jobs", {}],
+      ["remote_observe_job", { job_handle: handle }],
+    ] as const) {
+      yield* rejects(mcp, first, name, args, /not authorized for this turn/);
+    }
     yield* rejects(mcp, first, "remote_edit_files", edit, /not authorized for this turn/);
     yield* rejects(mcp, first, "remote_run", run, /not authorized for this turn/);
     yield* rejects(
@@ -574,13 +601,7 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
       pat: Redacted.make(pat),
     });
     yield* mcp.workspace.setProjectBinding({ projectId: ProjectId.make(first), target: null });
-    yield* rejects(
-      mcp,
-      first,
-      "remote_read_files",
-      { items },
-      /Check its project binding in Settings/,
-    );
+    yield* rejects(mcp, first, "remote_read_files", { items }, /not authorized for this turn/);
     expect((yield* search()).result?.structuredContent).toEqual({ tools: [] });
     yield* mcp.workspace.setProjectBinding({ projectId: ProjectId.make(first), target: project });
     expect(yield* call("remote_read_files", { items })).toBeDefined();
@@ -591,7 +612,7 @@ it.live("uses /mcp to edit and recover a remote check, and denies unauthorized d
     expect((yield* mcp.list(second)).result?.tools).toHaveLength(8);
     const denied = yield* mcp.call(first, "remote_read_files", { items });
     expect(denied.result?.isError).toBe(true);
-    expect(denied.result?.content?.[0]?.text).toMatch(/no configured WebCodex project/i);
+    expect(denied.result?.content?.[0]?.text).toMatch(/not authorized for this turn/);
     expect(runner.requests).toHaveLength(0);
   }).pipe(Effect.provide(fixtureLayer)),
 );
@@ -633,7 +654,8 @@ it.effect("rediscovers WebCodex tools immediately after binding changes and revo
     const { fs, patPath, writeBindings } = yield* files;
     yield* fs.writeFileString(patPath, pat, { mode: 0o600 });
     yield* writeBindings("https://webcodex.invalid", {});
-    yield* seedThread(first);
+    const { updateAttempt } = yield* seedThread(first);
+    yield* updateAttempt({ status: "completed" });
     const mcp = yield* startMcp();
     const projectId = ProjectId.make(first);
     expect((yield* mcp.list(first)).result?.tools).toEqual([]);

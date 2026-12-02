@@ -11,10 +11,29 @@ const decodeProxyConfig = Schema.decodeUnknownSync(
   ]),
 );
 /**
- * Reads the CLIProxyAPI provider from `$CODEX_HOME/config.toml` (default `~/.codex`): the one
- * `T3CODE_EVAL_MODEL_PROVIDER` names, else `model_provider` when it is custom, else `vibeproxy`.
+ * Uses an explicit Responses URL or the Codex provider selected by `T3CODE_EVAL_MODEL_PROVIDER`,
+ * `model_provider`, or the `vibeproxy` fallback in `$CODEX_HOME/config.toml`.
  */
-export const proxyConfig = () => {
+export const proxyConfig = (environment = process.env) => {
+  const endpoint = environment.T3CODE_EVAL_RESPONSES_URL?.trim();
+  if (endpoint) {
+    const url = new URL(endpoint);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new Error("T3CODE_EVAL_RESPONSES_URL must be an HTTP(S) endpoint without credentials.");
+    }
+    const keyEnv =
+      environment.T3CODE_EVAL_RESPONSES_KEY_ENV?.trim() || "T3CODE_EVAL_RESPONSES_API_KEY";
+    const key = environment[keyEnv];
+    if (!key && keyEnv !== "T3CODE_EVAL_RESPONSES_API_KEY") {
+      throw new Error(
+        `The eval Responses endpoint reads its key from ${keyEnv}, which is not set.`,
+      );
+    }
+    return {
+      responsesUrl: url.href,
+      headers: key ? { Authorization: `Bearer ${key}` } : {},
+    };
+  }
   const config = decodeProxyConfig(
     JSON.parse(
       NodeChildProcess.execFileSync(
@@ -47,10 +66,10 @@ if key: h['Authorization'] = 'Bearer ' + key
 print(json.dumps({'url': p['base_url'].rstrip('/'), 'headers': h}))
 `,
         ],
-        { encoding: "utf8" },
+        { encoding: "utf8", env: environment },
       ),
     ),
   );
   if ("error" in config) throw new Error(config.error);
-  return config;
+  return { responsesUrl: `${config.url}/responses`, headers: config.headers };
 };
