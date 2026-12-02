@@ -37,12 +37,43 @@ const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site) : undefin
     <link rel="icon" href="/favicon.ico" sizes="any" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   </head>
   <body>
-    <header class="frame"><a class="brand" href={localizedHref(locale,"/")}><img src={mark} alt="" width="34" height="34" />zxcz Code</a>
-      <nav><a href={localizedHref(locale,"/download")}>{t.setup}</a><a href={GITHUB_REPOSITORY_URL}>GitHub ↗</a>
-        {localizedPath && <details class="languages"><summary>{t.language}</summary><ul>{LOCALES.map(({code,name}) => <li><a lang={code} hreflang={code} aria-current={code === locale ? "true" : undefined} href={localizedHref(code, localizedPath)}>{name}</a></li>)}</ul></details>}
-      </nav>
+    <header class="site-header">
+      <div class="frame">
+        <a class="brand" href={localizedHref(locale, "/")}>
+          <img src={mark} alt="" width="30" height="30" />
+          <span>zxcz Code</span>
+          <span class="brand-domain">zxcz.de</span>
+        </a>
+        <nav>
+          <a href={localizedHref(locale, "/download")}>{t.setup}</a>
+          <a href={GITHUB_REPOSITORY_URL}>GitHub ↗</a>
+          {localizedPath && (
+            <details class="languages">
+              <summary>{t.language} ▾</summary>
+              <ul>
+                {LOCALES.map(({code, name}) => (
+                  <li>
+                    <a lang={code} hreflang={code} aria-current={code === locale ? "true" : undefined} href={localizedHref(code, localizedPath)}>
+                      {name}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </nav>
+      </div>
     </header>
     <main class="frame"><slot /></main>
-    <footer class="frame"><p>{t.notice}</p><nav><a href={FILE_URL + "LICENSE"}>MIT</a><a href="/legal">Legal</a><a href={GITHUB_REPOSITORY_URL + "/issues"}>{t.issue}</a></nav></footer>
+    <footer class="site-footer">
+      <div class="frame">
+        <p>{t.notice}</p>
+        <nav>
+          <a href={FILE_URL + "LICENSE"}>MIT</a>
+          <a href="/legal">Legal</a>
+          <a href={GITHUB_REPOSITORY_URL + "/issues"}>{t.issue}</a>
+        </nav>
+      </div>
+    </footer>
   </body>
 </html>
