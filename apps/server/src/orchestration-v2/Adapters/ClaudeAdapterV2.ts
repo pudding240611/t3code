@@ -2589,6 +2589,7 @@ export function makeClaudeQueryOptions(input: {
   /** The thread's other folders: listed in the system prompt and granted as directories. */
   readonly workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"];
   readonly workspaceInstructions?: string;
+  readonly resourceBudget?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["resourceBudget"];
   readonly attachmentsDir?: string;
   readonly settings?: ClaudeSettings;
   readonly promptSuggestions?: boolean;
@@ -2758,6 +2759,7 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
+          resourceBudget: input.resourceBudget,
           runtimePolicy: {
             cwd: input.cwd,
             workspace: input.workspace,
@@ -4132,10 +4134,12 @@ export function claudeEffectiveQueryPolicyKey(
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
   workspaceInstructions?: string,
+  resourceBudget?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["resourceBudget"],
 ): string {
   return JSON.stringify({
     workspace,
     workspaceInstructions,
+    resourceBudget,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -14069,6 +14073,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             mcpOverrides,
             turnInput.runtimePolicy.workspace,
             turnInput.runtimePolicy.workspaceInstructions,
+            turnInput.runtimePolicy.resourceBudget,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -14248,6 +14253,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resume: shouldResume,
             ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
             cwd: turnInput.runtimePolicy.cwd,
+            resourceBudget: turnInput.runtimePolicy.resourceBudget,
             ...(turnInput.runtimePolicy.workspace === undefined
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),

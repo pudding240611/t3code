@@ -16,6 +16,7 @@ import {
   ScheduledTaskId,
   ThreadId,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ProviderFailure,
 } from "@t3tools/contracts";
 import { type LegendListRef } from "@legendapp/list/react";
 import {
@@ -1414,8 +1415,8 @@ describe("MessagesTimeline messages", () => {
   });
 });
 
-function usageLimitEntries(resetAt: string) {
-  const threadId = ThreadId.make("usage-limit-thread");
+function failedTurnEntries(failure: OrchestrationV2ProviderFailure) {
+  const threadId = ThreadId.make("failed-turn-thread");
   const at = DateTime.makeUnsafe(CREATED_AT);
   return deriveTimelineEntriesFromVisibleTurnItems({
     visibleTurnItems: [
@@ -1423,11 +1424,11 @@ function usageLimitEntries(resetAt: string) {
         position: 0,
         visibility: "local",
         sourceThreadId: threadId,
-        sourceItemId: TurnItemId.make("usage-limit"),
+        sourceItemId: TurnItemId.make("failed-turn"),
         item: {
-          id: TurnItemId.make("usage-limit"),
+          id: TurnItemId.make("failed-turn"),
           threadId,
-          runId: RunId.make("usage-limit-run"),
+          runId: RunId.make("failed-turn-run"),
           nodeId: null,
           providerThreadId: null,
           providerTurnId: null,
@@ -1440,19 +1441,37 @@ function usageLimitEntries(resetAt: string) {
           updatedAt: at,
           type: "error",
           status: "failed",
-          failure: {
-            class: "usage_limit",
-            message: "You've hit your usage limit.",
-            code: null,
-            retryable: true,
-            resetAt,
-          },
+          failure,
         },
       },
     ],
     optimisticMessages: [],
   });
 }
+
+function usageLimitEntries(resetAt: string) {
+  return failedTurnEntries({
+    class: "usage_limit",
+    message: "You've hit your usage limit.",
+    code: null,
+    retryable: true,
+    resetAt,
+  });
+}
+
+it("renders recovery guidance for a stored OOM failure", async () => {
+  await using screen = await renderTimeline(
+    failedTurnEntries({
+      class: "provider_error",
+      message: "Killed: out of memory.",
+      code: "oom_kill",
+      retryable: null,
+    }),
+  );
+  expect(screen.text()).toContain("memory safety limit");
+  expect(screen.text()).toContain("--maxWorkers 1");
+  expect(screen.text()).not.toContain("Killed: out of memory.");
+});
 
 describe("MessagesTimeline usage limit notice", () => {
   it("labels the retry time with the viewer's timezone", async () => {

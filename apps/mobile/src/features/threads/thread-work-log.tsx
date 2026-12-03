@@ -95,6 +95,7 @@ import {
   toolGroupAction,
   type ToolGroupSummaryKind,
   workEntryViewedImagePath,
+  workLogFailureMessage,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
 import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText";
@@ -918,7 +919,9 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   );
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
-    const warning = failureItem.failure.class === "usage_limit";
+    const warning =
+      failureItem.failure.class === "usage_limit" && failureItem.failure.code !== "oom_kill";
+    const message = workLogFailureMessage(failureItem.failure, messages);
     const timestamp = new Date(row.createdAt);
     const resetAt = failureItem.failure.resetAt;
     // The reset time is the viewer's local time; naming the zone keeps it unambiguous.
@@ -942,7 +945,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             ? label
             : gt("{summary}: {message}", {
                 summary: row.summary,
-                message: failureItem.failure.message,
+                message,
               })
         }
         accessibilityHint={gt("Long press to copy.")}
@@ -985,7 +988,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           </View>
           {!warning ? (
             <Text selectable className="ml-7 text-sm text-foreground">
-              {failureItem.failure.message}
+              {message}
             </Text>
           ) : null}
           {failureItem.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE &&

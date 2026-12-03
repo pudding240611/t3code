@@ -64,7 +64,10 @@ import {
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildResourceBudgetInstructions,
+  buildWorkspaceInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   findReportedPiModel,
   makePiRpcConnection,
@@ -533,8 +536,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
       const updateWorkspaceInstructions = Effect.fn("PiAdapter.updateWorkspaceInstructions")(
         function* (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) {
-          const available = buildWorkspaceInstructions(policy);
-          const unavailable = buildWorkspaceInstructions(policy, false);
+          const budget = buildResourceBudgetInstructions(policy.resourceBudget);
+          const instructions = (hasMcp: boolean) =>
+            [buildWorkspaceInstructions(policy, hasMcp), budget].filter(Boolean).join("\n\n");
+          const available = instructions(true);
+          const unavailable = instructions(false);
           const next = yield* encodeWorkspaceInstructions({ available, unavailable }).pipe(
             Effect.mapError((cause) =>
               protocolError("Failed to encode Pi workspace instructions", cause),

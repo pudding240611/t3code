@@ -39,7 +39,10 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
+import {
+  makeProviderFailure,
+  makeProviderFailureTurnItem,
+} from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
@@ -708,7 +711,12 @@ export const layer: Layer.Layer<
               }
               const occurredAt = yield* DateTime.now;
               const reported = (yield* agentScope.oomKilled(input.threadId))
-                ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
+                ? makeProviderFailure({
+                    class: "provider_error",
+                    code: "oom_kill",
+                    message:
+                      "The agent exceeded its memory safety limit and was stopped to keep zxcz Code responsive. Run heavy checks one at a time and reduce worker concurrency (for example, --maxWorkers 1).",
+                  })
                 : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const endpoint =

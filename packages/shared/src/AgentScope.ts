@@ -1,7 +1,9 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import type { AgentResourceBudgetSummary } from "./resourceBudget.ts";
 
 export interface AgentScopeShape {
+  readonly resourceBudget: Effect.Effect<AgentResourceBudgetSummary | undefined>;
   readonly wrap: (input: {
     readonly command: string;
     readonly args: ReadonlyArray<string>;
@@ -45,6 +47,7 @@ export interface AgentScopeCommand {
 
 export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/AgentScope", {
   defaultValue: () => ({
+    resourceBudget: Effect.undefined,
     wrap: ({ command, args }) => Effect.succeed({ command, args }),
     oomKilled: () => Effect.succeed(false),
     stop: () => Effect.void,

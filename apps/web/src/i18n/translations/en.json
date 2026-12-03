@@ -1092,6 +1092,7 @@
   "d4d76679622159b1": "Voice recordings are limited to five minutes.",
   "c89f26f6281ae8e3": "Could not send microphone audio.",
   "a632405c369fa0cb": "Could not finish live transcription.",
+  "82763cc8a7a84356": "The agent exceeded its memory safety limit and was stopped to keep zxcz Code responsive. Run heavy checks one at a time and reduce worker concurrency (for example, {workerFlag}).",
   "4236c0d288853bf7": "Context compaction failed",
   "3277065a791a0e06": "Context compaction stopped",
   "2605da0149cd15f1": "Compacting context",

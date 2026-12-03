@@ -1092,6 +1092,7 @@
   "d4d76679622159b1": "Les enregistrements vocaux sont limités à cinq minutes.",
   "c89f26f6281ae8e3": "Impossible d’envoyer l’audio du microphone.",
   "a632405c369fa0cb": "Impossible de terminer la transcription en direct.",
+  "82763cc8a7a84356": "L’agent a dépassé sa limite de mémoire et a été arrêté pour que zxcz Code reste réactif. Lancez les vérifications gourmandes en ressources une par une et réduisez le nombre de processus en parallèle (par exemple, {workerFlag}).",
   "4236c0d288853bf7": "Échec du compactage du contexte",
   "3277065a791a0e06": "Compactage du contexte arrêté",
   "2605da0149cd15f1": "Compactage du contexte",

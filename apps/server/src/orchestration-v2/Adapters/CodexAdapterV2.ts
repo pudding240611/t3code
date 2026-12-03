@@ -173,7 +173,10 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildResourceBudgetInstructions,
+  buildWorkspaceInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -985,6 +988,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               model: input.modelSelection.model,
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
+              resourceBudget: input.runtimePolicy.resourceBudget,
             },
             {
               browser: input.browserToolsAvailable ?? true,
@@ -992,7 +996,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               nativeSubagents: input.subscriptionSharing !== true,
             },
           )
-        : undefined;
+        : input.runtimePolicy.resourceBudget === undefined
+          ? undefined
+          : {
+              t3_code_runtime: {
+                kind: "application" as const,
+                value: buildResourceBudgetInstructions(input.runtimePolicy.resourceBudget),
+              },
+            };
     // Its own entry, so the folder list reaches the model without zxcz Code's MCP tools too.
     const workspaceInstructions = buildWorkspaceInstructions(
       input.runtimePolicy,

@@ -395,6 +395,10 @@
       "types": "./src/AgentScope.ts",
       "import": "./src/AgentScope.ts"
     },
+    "./resourceBudget": {
+      "types": "./src/resourceBudget.ts",
+      "import": "./src/resourceBudget.ts"
+    },
     "./managedPolicyFile": {
       "types": "./src/managedPolicyFile.ts",
       "import": "./src/managedPolicyFile.ts"

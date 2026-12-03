@@ -44,9 +44,13 @@ T3CODE_HOST=127.0.0.1
 
 > Note: Signing out of T3 Connect does not stop or uninstall the background service.
 
-## Keep the server responsive under memory pressure (Linux)
+## Keep the server responsive under load (Linux)
 
-On Linux, agents run at lower priority than the server, but heavy memory use can still trigger the OOM killer. Run as your normal user:
+With systemd, zxcz Code limits the memory, swap, and CPU that agents share, taking the host's cgroup limits into account. If an agent hits the memory limit, run heavy checks one at a time and reduce the number of workers.
+
+To set your own limits, add `T3CODE_AGENT_MEMORY_MAX`, `T3CODE_AGENT_MEMORY_HIGH`, `T3CODE_AGENT_SWAP_MAX`, or `T3CODE_AGENT_CPU_QUOTA` to [the service environment](#configure-the-service-environment). Memory and swap accept byte sizes like `8G` and `512M`. CPU accepts percentages like `250%` (2.5 cores). Use `infinity` to remove a limit zxcz Code sets.
+
+For additional OOM protection for the server and remote access services, run as your normal user.
 
 ```sh
 t3 service protect

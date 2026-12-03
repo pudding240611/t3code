@@ -1,4 +1,5 @@
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   quotaLineage,
   quotaScheduleDue,
@@ -515,6 +516,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const agentScope = yield* AgentScope;
     const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
     const privateMemory = Option.getOrUndefined(
       yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
@@ -2388,11 +2390,16 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: run.startedAt ?? now,
       };
+      const resourceBudget = yield* agentScope.resourceBudget;
+      const policyWithBudget =
+        resourceBudget === undefined
+          ? resolvedRuntimePolicy
+          : { ...resolvedRuntimePolicy, resourceBudget };
       const turnRuntimePolicy =
         remoteTargetChange === undefined
-          ? resolvedRuntimePolicy
+          ? policyWithBudget
           : {
-              ...resolvedRuntimePolicy,
+              ...policyWithBudget,
               workspaceInstructions: [
                 remoteTargetChange,
                 buildWorkspaceInstructions(resolvedRuntimePolicy),

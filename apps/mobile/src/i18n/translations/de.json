@@ -1092,6 +1092,7 @@
   "d4d76679622159b1": "Sprachaufnahmen sind auf fünf Minuten begrenzt.",
   "c89f26f6281ae8e3": "Mikrofonaudio konnte nicht gesendet werden.",
   "a632405c369fa0cb": "Die Live-Transkription konnte nicht abgeschlossen werden.",
+  "82763cc8a7a84356": "Der Agent wurde gestoppt, weil er sein Speicherlimit überschritten hat. So bleibt zxcz Code reaktionsfähig. Führe rechenintensive Prüfungen nacheinander aus und verwende weniger parallele Worker (zum Beispiel {workerFlag}).",
   "4236c0d288853bf7": "Komprimieren des Kontexts fehlgeschlagen",
   "3277065a791a0e06": "Komprimieren des Kontexts gestoppt",
   "2605da0149cd15f1": "Kontext wird komprimiert",

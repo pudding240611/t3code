@@ -1092,6 +1092,7 @@
   "d4d76679622159b1": "Röstinspelningar är begränsade till fem minuter.",
   "c89f26f6281ae8e3": "Kunde inte skicka ljud från mikrofonen.",
   "a632405c369fa0cb": "Kunde inte slutföra livetranskriberingen.",
+  "82763cc8a7a84356": "Agenten överskred sin minnesgräns och stoppades så att zxcz Code fortsätter att svara. Kör resurskrävande kontroller en i taget och minska antalet parallella arbetsprocesser (till exempel {workerFlag}).",
   "4236c0d288853bf7": "Kontextkomprimeringen misslyckades",
   "3277065a791a0e06": "Kontextkomprimeringen stoppades",
   "2605da0149cd15f1": "Komprimerar kontext",

@@ -37,6 +37,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { AgentResourceBudgetSummary } from "@t3tools/shared/resourceBudget";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
@@ -78,6 +79,7 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   workspaceInstructions: Schema.optional(Schema.String),
   /** Workspace guidance for sessions that cannot register zxcz Code's MCP server. */
   workspaceInstructionsWithoutMcp: Schema.optional(Schema.String),
+  resourceBudget: Schema.optional(AgentResourceBudgetSummary),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 

@@ -9,8 +9,14 @@ import {
   type AgentSystemdScope,
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  agentResourceLimits,
+  probeResourceBudget,
+  type AgentResourceBudgetSummary,
+} from "@t3tools/shared/resourceBudget";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -31,20 +37,6 @@ const AGENTS_PARENT_PROPERTIES = ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"]
 export function ownedAgentSlice(stateDir: string): string {
   const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 12);
   return `app-t3code-agents-${hash}.slice`;
-}
-
-const GiB = 1024 ** 3;
-
-/**
- * Agents leave about 6 GB free before throttling and 4 GB before an OOM kill (at
- * least half and three quarters of RAM go to agents) so the server and sshd keep
- * working. Without swap, MemoryHigh stalls every agent and never reaches the kill.
- */
-function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean) {
-  return {
-    high: hasSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)) : "infinity",
-    max: Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.75)),
-  };
 }
 
 export interface ScopeState {
@@ -126,10 +118,12 @@ export const make = Effect.gen(function* () {
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
 
+  const readFile = (file: string) =>
+    fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
   const readCgroupFile = (controlGroup: string, file: string) =>
-    fileSystem
-      .readFileString(path.join("/sys/fs/cgroup", controlGroup, file))
-      .pipe(Effect.orElseSucceed(() => ""));
+    readFile(path.join("/sys/fs/cgroup", controlGroup, file)).pipe(
+      Effect.map((contents) => contents ?? ""),
+    );
 
   // Old agents keep their scopes when the server is killed, and the restarted
   // server resumes their sessions. Stop them first, so two copies of one
@@ -206,44 +200,86 @@ export const make = Effect.gen(function* () {
         });
         return false;
       });
-      // VMs and containers can resize RAM live, so each launch re-checks the total
-      // the limits came from. A failed update is retried by the next launch.
-      // An unreadable meminfo keeps the throttle, as before swap was checked.
-      const readHasSwap = fileSystem.readFileString("/proc/meminfo").pipe(
-        Effect.map((text) => /^SwapTotal:\s*0 kB$/m.exec(text) === null),
-        Effect.orElseSucceed(() => true),
-      );
-      let appliedTotal: number | undefined;
-      let appliedHasSwap: boolean | undefined;
-      const memoryLimitsLock = yield* Semaphore.make(1);
-      const applyMemoryLimits = memoryLimitsLock.withPermits(1)(
+      let appliedConfiguration:
+        | {
+            budget: Effect.Success<ReturnType<typeof probeResourceBudget>>;
+            overrides: ReturnType<typeof agentResourceLimits>["overrides"];
+          }
+        | undefined;
+      let appliedBudget: AgentResourceBudgetSummary | undefined;
+      let warnedOverrides: ReturnType<typeof agentResourceLimits>["invalidOverrides"] = {};
+      const resourceLimitsLock = yield* Semaphore.make(1);
+      const applyMemoryLimits = resourceLimitsLock.withPermits(1)(
         Effect.gen(function* () {
-          const total = NodeOS.totalmem();
-          const hasSwap = yield* readHasSwap;
-          if (total === appliedTotal && hasSwap === appliedHasSwap) return;
-          const limits = agentSliceMemoryLimits(total, hasSwap);
-          const applied = yield* setProperties(AGENT_SLICE, [
-            `MemoryHigh=${limits.high}`,
-            `MemoryMax=${limits.max}`,
-          ]);
-          if (!applied) return;
-          if (appliedTotal !== undefined) {
-            yield* Effect.logInfo("Agent memory limits follow a memory change", {
-              slice: AGENT_SLICE,
-              previousTotal: appliedTotal,
-              total,
-              ...limits,
+          const budget = yield* probeResourceBudget({
+            platform,
+            hostMemoryBytes: NodeOS.totalmem(),
+            hostCpuCores: NodeOS.availableParallelism(),
+            readFile,
+          });
+          const { limits, overrides, invalidOverrides } = agentResourceLimits(
+            budget,
+            hostEnvironment,
+          );
+          if (
+            !Equal.equals(invalidOverrides, warnedOverrides) &&
+            Object.keys(invalidOverrides).length > 0
+          ) {
+            yield* Effect.logWarning("Ignoring invalid agent resource limit overrides", {
+              invalidOverrides,
             });
           }
-          appliedTotal = total;
-          appliedHasSwap = hasSwap;
+          warnedOverrides = invalidOverrides;
+
+          const configuration = { budget, overrides };
+          if (Equal.equals(configuration, appliedConfiguration)) return appliedBudget;
+          const { memorySwapMaxBytes, cpuQuotaPercent } = limits;
+          // systemd rejects zero for memory limits. Linux rounds one byte down to zero pages.
+          const memoryLimits = {
+            effectiveCpuCores: limits.effectiveCpuCores,
+            memoryHighBytes: limits.memoryHighBytes === 0 ? 1 : limits.memoryHighBytes,
+            memoryMaxBytes: limits.memoryMaxBytes === 0 ? 1 : limits.memoryMaxBytes,
+          };
+          const properties = [
+            `MemoryHigh=${memoryLimits.memoryHighBytes}`,
+            `MemoryMax=${memoryLimits.memoryMaxBytes}`,
+          ];
+          // systemctl spells an unlimited CPUQuota as an empty assignment.
+          const full = yield* setProperties(AGENT_SLICE, [
+            ...properties,
+            `MemorySwapMax=${memorySwapMaxBytes}`,
+            `CPUQuota=${cpuQuotaPercent === "infinity" ? "" : `${cpuQuotaPercent}%`}`,
+          ]);
+          if (!full) {
+            yield* Effect.logWarning("Retrying agent resource limits with memory properties only", {
+              slice: AGENT_SLICE,
+            });
+            if (!(yield* setProperties(AGENT_SLICE, properties))) return appliedBudget;
+          }
+          appliedBudget = full
+            ? { ...memoryLimits, memorySwapMaxBytes, cpuQuotaPercent }
+            : memoryLimits;
+          appliedConfiguration = configuration;
+          yield* Effect.logInfo("Applied agent slice resource limits", {
+            slice: AGENT_SLICE,
+            ...budget,
+            MemoryHigh: memoryLimits.memoryHighBytes,
+            MemoryMax: memoryLimits.memoryMaxBytes,
+            MemorySwapMax: full ? memorySwapMaxBytes : undefined,
+            CPUQuota: full
+              ? cpuQuotaPercent === "infinity"
+                ? "infinity"
+                : `${cpuQuotaPercent}%`
+              : undefined,
+            ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+          });
+          return appliedBudget;
         }),
       );
       yield* applyMemoryLimits;
       yield* setProperties(AGENTS_PARENT_SLICE, AGENTS_PARENT_PROPERTIES);
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
-        ...agentSliceMemoryLimits(NodeOS.totalmem(), yield* readHasSwap),
         oomPolicy: supportsOomPolicy,
       });
       return {
@@ -332,6 +368,30 @@ export const make = Effect.gen(function* () {
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
   });
 
+  const readSlicePressure = Effect.fn("agentScope.readSlicePressure")(function* (
+    systemctl: string,
+  ) {
+    const shown = yield* run(systemctl, ["--user", "show", AGENT_SLICE, "--property=ControlGroup"]);
+    if (shown._tag === "None" || shown.value.code !== 0) return undefined;
+    const controlGroup = parseKeyValues(shown.value.stdout).get("ControlGroup");
+    if (!controlGroup) return undefined;
+    const [memory, swap, events] = yield* Effect.all([
+      readCgroupFile(controlGroup, "memory.current"),
+      readCgroupFile(controlGroup, "memory.swap.current"),
+      readCgroupFile(controlGroup, "memory.events"),
+    ]);
+    return {
+      memoryCurrentBytes: memory.trim() ? Number(memory) : undefined,
+      memorySwapCurrentBytes: swap.trim() ? Number(swap) : undefined,
+      memoryEvents: {
+        high: parseCgroupCounter(events, "high"),
+        max: parseCgroupCounter(events, "max"),
+        oom: parseCgroupCounter(events, "oom"),
+        oom_kill: parseCgroupCounter(events, "oom_kill"),
+      },
+    };
+  });
+
   const oomKilled: AgentScopeShape["oomKilled"] = Effect.fn("agentScope.oomKilled")(
     function* (threadId) {
       const tracked = scopeByThread.get(threadId);
@@ -350,11 +410,14 @@ export const make = Effect.gen(function* () {
         }
         yield* forget(scope.systemctl, tracked.unit);
         if (status === "gone") return false;
+        tracked.oomKilled = true;
+        const slicePressure = yield* readSlicePressure(scope.systemctl);
         yield* Effect.logWarning("Agent scope was killed: out of memory", {
           threadId,
           unit: tracked.unit,
+          slice: AGENT_SLICE,
+          slicePressure,
         });
-        tracked.oomKilled = true;
         return true;
       }
       return false;
@@ -428,6 +491,10 @@ export const make = Effect.gen(function* () {
   });
 
   return {
+    resourceBudget: Effect.flatMap(
+      systemd,
+      (scope) => scope?.applyMemoryLimits ?? Effect.undefined,
+    ),
     wrap: Effect.fn("AgentScope.wrap")(function* ({
       command,
       args,

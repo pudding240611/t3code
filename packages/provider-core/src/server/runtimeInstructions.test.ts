@@ -7,6 +7,32 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("appends a compact budget and preserves the text when the budget is omitted", () => {
+    const runtime = { harness: "Codex", model: "gpt-6.2-sol" };
+    const original = buildRuntimeInstructions(runtime);
+    assert.equal(buildRuntimeInstructions({ ...runtime, resourceBudget: undefined }), original);
+    const instructions = buildRuntimeInstructions({
+      ...runtime,
+      runtimePolicy: {
+        cwd: "/work/app",
+        resourceBudget: {
+          effectiveCpuCores: 2.75,
+          memoryMaxBytes: 8 * 1024 ** 3,
+          memoryHighBytes: "infinity",
+          memorySwapMaxBytes: 0,
+          cpuQuotaPercent: 225,
+        },
+      },
+    });
+    assert.isTrue(instructions.startsWith(`${original}\n\n<resource_budget>\n`));
+    const block = instructions.slice(original.length + 2);
+    assert.isAtMost(new TextEncoder().encode(block).length, 320);
+    assert.include(block, "2.75 cores. MemoryMax=8 GiB, MemorySwapMax=0 B, CPUQuota=225%.");
+    assert.include(block, "Run heavy builds, typechecks, linters and tests serially");
+    assert.include(block, "--maxWorkers 1 or --concurrency-limit 1");
+    assert.isTrue(block.endsWith("</resource_budget>"));
+  });
+
   it("leaves PR linking to a session that already carries it, and keeps runtime identity", () => {
     const instructions = buildRuntimeInstructions({
       harness: "Antigravity",

@@ -22,11 +22,27 @@ import * as ProviderProcesses from "./providerProcesses.ts";
 import { classifyScope, make, ownedAgentSlice, type ScopeState } from "./agentScope.ts";
 
 const GiB = 1024 ** 3;
-const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3, swapKb: 2 * 1024 ** 2 }));
 vi.mock("node:os", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:os")>()),
-  totalmem: () => memory.total,
+  totalmem: () => 24 * 1024 ** 3,
+  availableParallelism: () => 4,
 }));
+const userSlice = "/user.slice/user-1000.slice";
+const cgroupPath = `${userSlice}/user@1000.service/app.slice/t3code.service`;
+const agentSlice = "app-t3code-agents.slice";
+const memoryMaxBytes = 12 * GiB - Math.floor(12 * GiB * 0.22);
+const memoryHighBytes = Math.floor(memoryMaxBytes * 0.85);
+const defaultProperties = [
+  `MemoryHigh=${memoryHighBytes}`,
+  `MemoryMax=${memoryMaxBytes}`,
+  `MemorySwapMax=${GiB}`,
+  "CPUQuota=250%",
+];
+
+const propertiesOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
+  calls
+    .filter(([, verb, , slice]) => verb === "set-property" && slice === agentSlice)
+    .map((args) => args.slice(4));
 
 const running: ScopeState = {
   loadState: "loaded",
@@ -61,6 +77,8 @@ const withFakeSystemd = <A, E>(
     readonly failingVerbs: Set<string>;
     readonly stateDir: string;
     readonly cgroupRoot: string;
+    readonly cgroupFiles: Map<string, string>;
+    readonly env: NodeJS.ProcessEnv;
   }) => Effect.Effect<A, E>,
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
@@ -70,6 +88,7 @@ const withFakeSystemd = <A, E>(
     liveOwner = false,
     noBinSh = false,
     noScopes = false,
+    noSwapOrCpuController = false,
   }: {
     readonly oomPolicy?: boolean;
     readonly stopFails?: boolean;
@@ -77,6 +96,7 @@ const withFakeSystemd = <A, E>(
     readonly liveOwner?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
+    readonly noSwapOrCpuController?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -85,6 +105,15 @@ const withFakeSystemd = <A, E>(
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `0::${cgroupPath}\n`],
+      ["/proc/meminfo", `SwapTotal: ${(2 * GiB) / 1024} kB\n`],
+      [`/sys/fs/cgroup${userSlice}/memory.max`, String(12 * GiB)],
+      [`/sys/fs/cgroup${userSlice}/cpu.max`, "300000 100000"],
+    ]);
+    const env: NodeJS.ProcessEnv = noScopes
+      ? { PATH: bin }
+      : { PATH: bin, XDG_RUNTIME_DIR: "/run/user/1" };
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     const failingVerbs = new Set<string>();
@@ -107,6 +136,13 @@ const withFakeSystemd = <A, E>(
           }
           const [, verb, unit = ""] = args;
           if (failingVerbs.has(verb!)) return output("", 1);
+          if (
+            noSwapOrCpuController &&
+            verb === "set-property" &&
+            args.some((arg) => arg.startsWith("CPUQuota="))
+          ) {
+            return { ...output("", 1), stderr: "CPU controller unavailable" };
+          }
           if (stopFails && verb === "stop") {
             return {
               ...output(""),
@@ -134,23 +170,31 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(
-        HostProcess.Environment,
-        noScopes ? { PATH: bin } : { PATH: bin, XDG_RUNTIME_DIR: "/run/user/1" },
-      ),
+      Effect.provideService(HostProcess.Environment, env),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) =>
           noBinSh && path === "/bin/sh" ? Effect.succeed(false) : fileSystem.exists(path),
-        readFileString: (path, encoding) =>
-          path === "/proc/meminfo"
-            ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
-            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
+        readFileString: (path, encoding) => {
+          const contents = cgroupFiles.get(path);
+          return contents === undefined
+            ? fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding)
+            : Effect.succeed(contents);
+        },
         writeFileString: (path, data, options) =>
           fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
       }),
     );
-    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot }).pipe(
+    return yield* body({
+      scope,
+      units,
+      calls,
+      failingVerbs,
+      stateDir,
+      cgroupRoot,
+      cgroupFiles,
+      env,
+    }).pipe(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
     );
   }).pipe(
@@ -376,20 +420,13 @@ describe("AgentScope service", () => {
     ),
   );
 
-  it.effect("caps agent memory and yields CPU, disk, and tasks to the server", () =>
-    withFakeSystemd(({ scope, calls }) =>
+  it.effect("applies and logs the effective cgroup limits at startup", () => {
+    const messages: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => messages.push(message));
+    return withFakeSystemd(({ scope, calls }) =>
       Effect.gen(function* () {
-        yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-        const setProperties = calls.filter(([, verb]) => verb === "set-property");
-        expect(setProperties).toEqual([
-          [
-            "--user",
-            "set-property",
-            "--runtime",
-            "app-t3code-agents.slice",
-            expect.stringMatching(/^MemoryHigh=\d+$/),
-            expect.stringMatching(/^MemoryMax=\d+$/),
-          ],
+        expect(calls.filter(([, verb]) => verb === "set-property")).toEqual([
+          ["--user", "set-property", "--runtime", agentSlice, ...defaultProperties],
           [
             "--user",
             "set-property",
@@ -400,49 +437,146 @@ describe("AgentScope service", () => {
             "TasksMax=25%",
           ],
         ]);
+        expect(yield* scope.resourceBudget).toEqual({
+          effectiveCpuCores: 3,
+          memoryMaxBytes,
+          memoryHighBytes,
+          memorySwapMaxBytes: GiB,
+          cpuQuotaPercent: 250,
+        });
+        expect(messages).toContainEqual([
+          "Applied agent slice resource limits",
+          expect.objectContaining({
+            cgroupPath,
+            hostMemoryBytes: 24 * GiB,
+            effectiveMemoryBytes: 12 * GiB,
+            hostCpuCores: 4,
+            effectiveCpuCores: 3,
+            effectiveSwapBytes: 2 * GiB,
+            MemoryHigh: memoryHighBytes,
+            MemoryMax: memoryMaxBytes,
+            MemorySwapMax: GiB,
+            CPUQuota: "250%",
+          }),
+        ]);
+        expect(propertiesOf(calls)).toHaveLength(1);
       }),
-    ),
-  );
+    ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+  });
 
-  it.effect("follows a live memory or swap change at the next launch", () => {
-    memory.total = 16 * GiB;
-    memory.swapKb = 2 * 1024 ** 2;
-    return withFakeSystemd(({ scope, calls, failingVerbs }) =>
+  it.effect("applies memory alone if the other controllers reject configuration", () => {
+    const messages: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => messages.push(message));
+    return withFakeSystemd(
+      ({ scope, calls, env }) =>
+        Effect.gen(function* () {
+          env.T3CODE_AGENT_MEMORY_MAX = "8GB";
+          expect(yield* scope.resourceBudget).toEqual({
+            effectiveCpuCores: 3,
+            memoryMaxBytes,
+            memoryHighBytes,
+          });
+          expect(messages).toContainEqual([
+            "Ignoring invalid agent resource limit overrides",
+            { invalidOverrides: { T3CODE_AGENT_MEMORY_MAX: "8GB" } },
+          ]);
+          expect(propertiesOf(calls)).toEqual([defaultProperties, defaultProperties.slice(0, 2)]);
+          expect(messages.flat()).toContain(
+            "Retrying agent resource limits with memory properties only",
+          );
+        }),
+      { noSwapOrCpuController: true },
+    ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+  });
+
+  it.effect("retries failed updates and follows live memory, CPU, swap and override changes", () =>
+    withFakeSystemd(({ scope, calls, failingVerbs, cgroupFiles, env }) =>
       Effect.gen(function* () {
         const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-        const memoryLimits = () =>
-          calls
-            .filter(
-              ([, verb, , slice]) => verb === "set-property" && slice === "app-t3code-agents.slice",
-            )
-            .map((args) => args.slice(4));
         yield* launch;
-        yield* launch;
-        expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
+        expect(propertiesOf(calls)).toEqual([defaultProperties]);
 
-        // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
-        memory.total = 22 * GiB;
+        cgroupFiles.set(`/sys/fs/cgroup${userSlice}/memory.max`, String(8 * GiB));
+        const shrunk = [
+          `MemoryHigh=${Math.floor(6 * GiB * 0.85)}`,
+          `MemoryMax=${6 * GiB}`,
+          `MemorySwapMax=${GiB}`,
+          "CPUQuota=250%",
+        ];
         failingVerbs.add("set-property");
-        yield* launch;
         yield* launch;
         failingVerbs.delete("set-property");
         yield* launch;
         yield* launch;
-        const grown = [`MemoryHigh=${16 * GiB}`, `MemoryMax=${18 * GiB}`];
-        expect(memoryLimits()).toEqual([
-          [`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`],
-          grown,
-          grown,
-          grown,
+        expect(propertiesOf(calls)).toEqual([
+          defaultProperties,
+          shrunk,
+          shrunk.slice(0, 2),
+          shrunk,
         ]);
 
-        // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
-        memory.swapKb = 0;
+        cgroupFiles.set(`/sys/fs/cgroup${userSlice}/cpu.max`, "200000 100000");
+        expect((yield* scope.resourceBudget)?.cpuQuotaPercent).toBe(150);
+        expect(propertiesOf(calls).at(-1)).toEqual([...shrunk.slice(0, 3), "CPUQuota=150%"]);
+
+        cgroupFiles.set(`/sys/fs/cgroup${userSlice}/memory.swap.max`, "0");
         yield* launch;
-        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`]);
-        memory.swapKb = 2 * 1024 ** 2;
+        expect(propertiesOf(calls).at(-1)).toEqual([
+          "MemoryHigh=infinity",
+          shrunk[1],
+          "MemorySwapMax=0",
+          "CPUQuota=150%",
+        ]);
+
+        env.T3CODE_AGENT_CPU_QUOTA = "Infinity";
+        env.T3CODE_AGENT_MEMORY_MAX = "4G";
+        expect((yield* scope.resourceBudget)?.cpuQuotaPercent).toBe("infinity");
+        expect(propertiesOf(calls).at(-1)).toEqual([
+          "MemoryHigh=infinity",
+          `MemoryMax=${4 * GiB}`,
+          "MemorySwapMax=0",
+          "CPUQuota=",
+        ]);
       }),
-    );
+    ),
+  );
+
+  it.effect("logs slice memory, swap and pressure counters on an OOM kill", () => {
+    const messages: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => messages.push(message));
+    return withFakeSystemd(({ scope, units, cgroupFiles }) =>
+      Effect.gen(function* () {
+        const launch = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+        const unit = unitOf(launch);
+        const controlGroup = `/${agentSlice}`;
+        units.set(agentSlice, { activeState: "active", result: "success", controlGroup });
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
+        cgroupFiles.set(`/sys/fs/cgroup${controlGroup}/memory.current`, "4096\n");
+        cgroupFiles.set(`/sys/fs/cgroup${controlGroup}/memory.swap.current`, "512\n");
+        cgroupFiles.set(
+          `/sys/fs/cgroup${controlGroup}/memory.events`,
+          "low 0\nhigh 301\nmax 20\noom 3\noom_kill 2\n",
+        );
+        expect(yield* scope.oomKilled("a")).toBe(true);
+        expect(yield* scope.oomKilled("a")).toBe(true);
+        expect(messages).toContainEqual([
+          "Agent scope was killed: out of memory",
+          {
+            threadId: "a",
+            unit,
+            slice: agentSlice,
+            slicePressure: {
+              memoryCurrentBytes: 4096,
+              memorySwapCurrentBytes: 512,
+              memoryEvents: { high: 301, max: 20, oom: 3, oom_kill: 2 },
+            },
+          },
+        ]);
+        expect(
+          messages.flat().filter((message) => message === "Agent scope was killed: out of memory"),
+        ).toHaveLength(1);
+      }),
+    ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
   });
 
   it.effect("stops agents a killed server left before startup completes", () =>

@@ -1092,6 +1092,7 @@
   "d4d76679622159b1": "Las grabaciones de voz están limitadas a cinco minutos.",
   "c89f26f6281ae8e3": "No se pudo enviar el audio del micrófono.",
   "a632405c369fa0cb": "No se pudo terminar la transcripción en directo.",
+  "82763cc8a7a84356": "El agente superó su límite de memoria y se detuvo para que zxcz Code siga respondiendo. Ejecuta las comprobaciones pesadas de una en una y reduce el número de procesos de trabajo simultáneos (por ejemplo, {workerFlag}).",
   "4236c0d288853bf7": "Falló la compactación del contexto",
   "3277065a791a0e06": "Se detuvo la compactación del contexto",
   "2605da0149cd15f1": "Compactando el contexto",

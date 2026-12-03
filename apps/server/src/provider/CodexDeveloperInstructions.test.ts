@@ -32,6 +32,26 @@ describe("buildCodexAdditionalContext", () => {
 });
 
 describe("Codex runtime context", () => {
+  it("leaves room under the per-entry cap with both agent feedback and the resource budget", () => {
+    const instructions = runtimeInstructions({
+      model: "gpt-6.2-sol",
+      modelName: "Custom 🦊 Model",
+      reasoningEffort: "xhigh",
+      agentFeedback: "auto",
+      resourceBudget: {
+        effectiveCpuCores: 3,
+        memoryMaxBytes: 10 * 1024 ** 3,
+        memoryHighBytes: 8 * 1024 ** 3,
+        memorySwapMaxBytes: 1024 ** 3,
+        cpuQuotaPercent: 250,
+      },
+    });
+    NodeAssert.match(instructions, /<resource_budget>[\s\S]*CPUQuota=250%/);
+    NodeAssert.ok(
+      Buffer.byteLength(instructions, "utf8") < CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES - 500,
+    );
+  });
+
   it("flattens multiline metadata into single-line runtime info", () => {
     const instructions = runtimeInstructions({
       model: "gpt\n5.3\ncodex",

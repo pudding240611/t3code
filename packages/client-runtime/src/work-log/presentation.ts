@@ -7,6 +7,7 @@ import {
   type ToolActivitySurface,
   type ToolActivityIcon,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2ProviderFailure,
   type ThreadId,
 } from "@t3tools/contracts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
@@ -35,6 +36,20 @@ import { t3ToolSentence } from "./t3ToolSentences.ts";
 import type { MFunctionType } from "gt-i18n/types";
 
 export type WorkLogToolLifecycleStatus = RuntimeItemStatus | "stopped" | "idle";
+
+export function workLogFailureMessage(
+  failure: Pick<OrchestrationV2ProviderFailure, "code" | "message">,
+  resolve: MFunctionType = mFallback,
+): string {
+  return failure.code === "oom_kill"
+    ? resolve(
+        msg(
+          "The agent exceeded its memory safety limit and was stopped to keep zxcz Code responsive. Run heavy checks one at a time and reduce worker concurrency (for example, {workerFlag}).",
+        ),
+        { workerFlag: "--maxWorkers 1" },
+      )
+    : failure.message;
+}
 
 export function toolItemForDisplay(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {

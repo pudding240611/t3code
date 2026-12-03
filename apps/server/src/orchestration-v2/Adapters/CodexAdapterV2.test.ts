@@ -354,7 +354,7 @@ describe("CodexAdapterV2 runtime policy", () => {
     }),
   );
 
-  it.effect("preserves target-change guidance without MCP tools", () =>
+  it.effect("preserves target-change and resource guidance without MCP tools", () =>
     Effect.gen(function* () {
       const input = {
         nativeThreadId: "native-workspace-context",
@@ -365,6 +365,13 @@ describe("CodexAdapterV2 runtime policy", () => {
           cwd: null,
           workspaceInstructions: "Target changed. Use remote_read_files.",
           workspaceInstructionsWithoutMcp: "Target changed. WebCodex tools are unavailable.",
+          resourceBudget: {
+            effectiveCpuCores: 3,
+            memoryMaxBytes: 8 * 1024 ** 3,
+            memoryHighBytes: "infinity",
+            memorySwapMaxBytes: 0,
+            cpuQuotaPercent: 250,
+          },
         },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
       } as const;
@@ -376,6 +383,13 @@ describe("CodexAdapterV2 runtime policy", () => {
             ? input.runtimePolicy.workspaceInstructions
             : input.runtimePolicy.workspaceInstructionsWithoutMcp,
         );
+        assert.include(turn.additionalContext?.t3_code_runtime?.value, "<resource_budget>");
+        if (!hasT3Mcp) {
+          assert.deepEqual(Object.keys(turn.additionalContext ?? {}).sort(), [
+            "t3_code_runtime",
+            "t3_code_workspace",
+          ]);
+        }
       }
     }),
   );

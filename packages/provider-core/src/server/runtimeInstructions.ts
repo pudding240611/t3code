@@ -1,4 +1,5 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
+import type { AgentResourceBudgetSummary } from "@t3tools/shared/resourceBudget";
 
 import type { ProviderAdapterV2RuntimePolicy } from "./ProviderAdapter.ts";
 
@@ -25,11 +26,16 @@ export function buildRuntimeInstructions(runtime: {
   /** False when the session's system prompt already carries the linking instructions. */
   readonly pullRequestLinking?: boolean;
   readonly workspaceMcpAvailable?: boolean;
+  readonly resourceBudget?: AgentResourceBudgetSummary | undefined;
   /** Adds the folder list of a multi-folder thread. */
   readonly runtimePolicy?:
     | Pick<
         ProviderAdapterV2RuntimePolicy,
-        "cwd" | "workspace" | "workspaceInstructions" | "workspaceInstructionsWithoutMcp"
+        | "cwd"
+        | "workspace"
+        | "workspaceInstructions"
+        | "workspaceInstructionsWithoutMcp"
+        | "resourceBudget"
       >
     | undefined;
 }): string {
@@ -53,7 +59,31 @@ export function buildRuntimeInstructions(runtime: {
     runtime.pullRequestLinking === false
       ? runtimeInfo
       : `${runtimeInfo}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
-  return [linked + feedback, ...(workspace === "" ? [] : [workspace])].join("\n\n");
+  const resourceBudget = buildResourceBudgetInstructions(
+    runtime.resourceBudget ?? runtimePolicy?.resourceBudget,
+  );
+  return [linked + feedback, workspace, resourceBudget].filter(Boolean).join("\n\n");
+}
+
+const formatMemoryLimit = (bytes: number | "infinity" | undefined): string => {
+  if (bytes === undefined) return "unknown";
+  if (bytes === "infinity") return bytes;
+  if (bytes < 1024 ** 2) return `${bytes} B`;
+  if (bytes < 1024 ** 3) return `${Number((bytes / 1024 ** 2).toFixed(2))} MiB`;
+  return `${Number((bytes / 1024 ** 3).toFixed(2))} GiB`;
+};
+
+export function buildResourceBudgetInstructions(
+  budget: AgentResourceBudgetSummary | undefined,
+): string {
+  if (budget === undefined) return "";
+  const { effectiveCpuCores, memoryMaxBytes, memorySwapMaxBytes, cpuQuotaPercent } = budget;
+  const cpuQuota =
+    typeof cpuQuotaPercent === "number" ? `${cpuQuotaPercent}%` : (cpuQuotaPercent ?? "unknown");
+  return `<resource_budget>
+Effective CPU: ${Number(effectiveCpuCores.toPrecision(4))} cores. MemoryMax=${formatMemoryLimit(memoryMaxBytes)}, MemorySwapMax=${formatMemoryLimit(memorySwapMaxBytes)}, CPUQuota=${cpuQuota}.
+Run heavy builds, typechecks, linters and tests serially (tsrs, tsc, vitest, vp lint, knip, i18n:check). Cap workers (--maxWorkers 1 or --concurrency-limit 1).
+</resource_budget>`;
 }
 
 function toSingleLine(value: string): string {
