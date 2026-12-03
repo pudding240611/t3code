@@ -21,7 +21,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
-import { canReadLinkedQuota } from "../usage/quotaPolicy.ts";
+import { resolveLinkedQuotaSourceId } from "../usage/quotaPolicy.ts";
 import { isProjectPath } from "./WorkflowAgents.ts";
 import type { QuotaCandidate, QuotaReading, QuotaSnapshot } from "./workflowQuotaSelection.ts";
 
@@ -103,7 +103,7 @@ function instanceView(
   }
   const hubs = instanceHubs(provider, sources);
   if (hubs.length === 0) {
-    const native = reading(usageLimits);
+    const native = reading(provider.quotaMode === "linked_source" ? undefined : usageLimits);
     return {
       instanceId,
       driver,
@@ -147,6 +147,7 @@ function instanceView(
       incomplete: hubs.some(
         (hub) =>
           hub.error !== undefined ||
+          hub.routeCoverageUnknown === true ||
           hub.unreadModels === null ||
           (hub.unreadModels === undefined && !!hub.unreadProviders?.length),
       ),
@@ -191,7 +192,7 @@ const make = Effect.gen(function* () {
         (provider) => provider.enabled && (ids === undefined || ids.has(provider.instanceId)),
       );
     const cachedProviders = selected(yield* providers.getProviders);
-    const before = yield* sources.currentForWorkflows;
+    const before = yield* sources.current;
     if (options?.refresh === false || (ids !== undefined && cachedProviders.length === 0)) {
       return yield* instanceViews(cachedProviders, before);
     }
@@ -200,21 +201,23 @@ const make = Effect.gen(function* () {
       Effect.map(({ settings }) => settings),
       Effect.orElseSucceed(() => undefined),
     );
-    const endpoints = new Set(
-      cachedProviders.flatMap(({ auth, driver, instanceId, quotaMode }) =>
-        auth.endpoint !== undefined &&
-        (quotaMode === undefined || quotaMode === "linked_source") &&
-        quotaSettings !== undefined &&
-        canReadLinkedQuota(quotaSettings, driver, auth.endpoint, instanceId)
-          ? [auth.endpoint]
-          : [],
-      ),
+    const sourceIds = new Set(
+      cachedProviders.flatMap(({ auth, driver, instanceId, linkedUsageSourceInvalidated }) => {
+        if (!auth.endpoint || !quotaSettings || linkedUsageSourceInvalidated) return [];
+        const id = resolveLinkedQuotaSourceId(
+          quotaSettings,
+          driver,
+          auth.endpoint,
+          instanceId,
+          auth,
+        );
+        return id === undefined ? [] : [id];
+      }),
     );
-    const refreshSources = Effect.forEach(
-      endpoints,
-      (endpoint) => sources.refreshEndpoint(endpoint),
-      { concurrency: 4, discard: true },
-    );
+    const refreshSources = Effect.forEach(sourceIds, sources.refreshSource, {
+      concurrency: 4,
+      discard: true,
+    });
     const refreshProviders =
       ids === undefined
         ? providers.refreshUsageLimits()
@@ -228,7 +231,7 @@ const make = Effect.gen(function* () {
       discard: true,
     }).pipe(Effect.timeout("10 seconds"), Effect.ignore, Effect.interruptible);
 
-    const current = yield* sources.currentForWorkflows;
+    const current = yield* sources.current;
     return yield* instanceViews(selected(yield* providers.getProviders), current);
   });
 

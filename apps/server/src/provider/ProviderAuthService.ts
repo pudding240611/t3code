@@ -19,6 +19,7 @@ import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionMana
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
+import { ServerSettingsService } from "../serverSettings.ts";
 
 export type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 
@@ -76,6 +77,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const settings = yield* ServerSettingsService;
   const credentialChanges = yield* Semaphore.make(1);
 
   const getController = Effect.fn("ProviderAuthService.getController")(function* (
@@ -114,6 +116,22 @@ export const makeProviderAuthService = Effect.gen(function* () {
             )
             .map((instance) => instance.instanceId)),
     ]);
+    const current = yield* settings.getQuotaSettings.pipe(
+      Effect.mapError(() => failure("Could not check the provider's quota link. Try again.")),
+    );
+    if (
+      [...affectedIds].some(
+        (id) => current.settings.providerInstances[id]?.linkedUsageSourceId !== undefined,
+      )
+    ) {
+      yield* settings
+        .invalidateProviderQuotaLinks(affectedIds)
+        .pipe(
+          Effect.mapError(() =>
+            failure("Could not invalidate the provider's quota link. Try again."),
+          ),
+        );
+    }
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
       .pipe(

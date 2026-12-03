@@ -116,6 +116,43 @@ function shown(
 }
 
 describe("resolveThreadDetailsLimits", () => {
+  it("uses a saved mapping to another host and shows when the link can no longer report", () => {
+    const selected = hub(
+      "Management",
+      [{ id: "seat", limits: limitsAt(70) }],
+      "https://management.test",
+    );
+    const legacy = hub("Model route", [{ id: "seat", limits: limitsAt(10) }]);
+    const provider = {
+      ...claudeInstance(unsupported),
+      quotaMode: "linked_source",
+      linkedUsageSourceId: selected.id,
+    } as const;
+    const resolve = (sources: readonly UsageLimitSourceSnapshot[]) =>
+      resolveThreadDetailsLimits(instanceId, null, [provider], sources, now);
+    expect(resolve([legacy, selected])).toMatchObject({
+      kind: "pool",
+      windows: [{ remainingPercent: 30 }],
+    });
+    expect(resolve([legacy, { ...selected, paused: true }])).toEqual({
+      kind: "linkIssue",
+      issue: "paused",
+    });
+    expect(resolve([legacy, { ...selected, error: "Failed to connect" }])).toEqual({
+      kind: "linkIssue",
+      issue: "unavailable",
+    });
+    expect(resolve([legacy])).toEqual({ kind: "linkIssue", issue: "missing" });
+    expect(
+      resolveThreadDetailsLimits(
+        instanceId,
+        null,
+        [claudeInstance(unsupported)],
+        [legacy, { ...legacy, id: UsageLimitSourceId.make("duplicate") }],
+        now,
+      ),
+    ).toEqual({ kind: "linkIssue", issue: "ambiguous" });
+  });
   it("keeps an instance's failed reading instead of a hub it is not sent to", () => {
     const failed: ServerProviderUsageLimits = {
       checkedAt,

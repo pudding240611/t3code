@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { ForwardCompatibleOptional, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretReference } from "./secretReference.ts";
+import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
 const PROVIDER_SLUG_MAX_CHARS = 64;
 const PROVIDER_SLUG_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
@@ -135,6 +136,16 @@ export const ProviderInstanceConfig = Schema.Struct({
   usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
   // Preserve unknown modes across versions and let the policy treat them as Off.
   quotaMode: Schema.optionalKey(TrimmedNonEmptyString),
+  linkedUsageSourceId: Schema.optionalKey(UsageLimitSourceId),
+  linkedUsageSourceEndpoint: Schema.optionalKey(TrimmedNonEmptyString),
+  linkedUsageSourceAccount: Schema.optionalKey(
+    Schema.Struct({
+      email: Schema.optional(TrimmedNonEmptyString),
+      workspaceId: Schema.optional(TrimmedNonEmptyString),
+      profileId: Schema.optional(TrimmedNonEmptyString),
+    }),
+  ),
+  linkedUsageSourceInvalidated: Schema.optionalKey(Schema.Literals(["missing", "changed"])),
   config: Schema.optionalKey(Schema.Unknown),
 });
 export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
@@ -160,6 +171,7 @@ export const ProviderInstanceMutation = Schema.Union([
     driver: ProviderDriverKind,
     usageAccess: Schema.optionalKey(ProviderUsageAccess),
     quotaMode: Schema.optionalKey(ProviderQuotaMode),
+    linkedUsageSourceId: Schema.optionalKey(Schema.NullOr(UsageLimitSourceId)),
   }),
 ]);
 export type ProviderInstanceMutation = typeof ProviderInstanceMutation.Type;

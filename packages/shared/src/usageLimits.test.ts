@@ -20,6 +20,10 @@ import {
   collectLimitAccounts,
   collectExternalUsageLinks,
   collectLimitPools,
+  filterLimitPresentations,
+  nextQuotaSourceRefill,
+  quotaSourceOptions,
+  quotaSourceSummary,
   elapsedShare,
   exhaustedUsageWindow,
   paceOf,
@@ -56,6 +60,64 @@ function provider(overrides: Partial<ServerProvider>): ServerProvider {
     ...overrides,
   };
 }
+
+it("scopes a pool to one hub while retaining raw readings and reporting incomplete coverage", () => {
+  const environmentId = EnvironmentId.make("remote");
+  const driver = ProviderDriverKind.make("codex");
+  const secondary = {
+    ...window,
+    id: "secondary",
+    kind: "weekly",
+    usedPercent: 100,
+    resetsAt: "2026-09-03T16:00:00.000Z",
+    windowDurationMins: 10080,
+  } as const;
+  const readings = {
+    checkedAt: "2026-09-03T11:59:00.000Z",
+    windows: [{ ...window, id: "primary" }, secondary],
+  };
+  const source = {
+    id: UsageLimitSourceId.make("hub"),
+    label: "Codex · CPA",
+    kind: "cliproxy",
+    checkedAt: readings.checkedAt,
+    accounts: [{ id: "seat.json", driver, email: "hub@example.test", usageLimits: readings }],
+    routableAccountCount: 2,
+    unreadProviders: ["claude"],
+  } as const;
+  const presentations = new Map([
+    [
+      environmentId,
+      {
+        entry: { target: { label: "Remote" } },
+        serverConfig: {
+          providers: [
+            provider({
+              auth: { status: "authenticated", email: "native@example.test" },
+              usageLimits: readings,
+            }),
+          ],
+          usageLimitSources: [source],
+        },
+      },
+    ],
+  ]);
+  const collect = (filter: string) =>
+    collectLimitAccounts(filterLimitPresentations(presentations, filter));
+  expect(collect("all")).toHaveLength(2);
+  expect(collect("native").map(({ email }) => email)).toEqual(["native@example.test"]);
+  const option = quotaSourceOptions(presentations)[0]!;
+  const accounts = collect(option.key);
+  expect(accounts.map(({ email }) => email)).toEqual(["hub@example.test"]);
+  const pools = collectLimitPools(accounts, now);
+  expect(pools[0]?.windows.find(({ kind }) => kind === "session")?.remainingPercent).toBe(0);
+  expect(nextQuotaSourceRefill(pools, now)).toBe(Date.parse(secondary.resetsAt));
+  expect(quotaSourceSummary(option.source)).toMatchObject({
+    incomplete: true,
+    routableAccountCount: 2,
+    accounts: [{ limits: readings, stale: false }],
+  });
+});
 
 describe("new thread model fallback", () => {
   const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };

@@ -684,6 +684,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     withQuotaSettingsSnapshot: () => Effect.die("Unexpected quota settings read"),
     subscribeQuotaSettings: Effect.die("Unexpected quota settings subscription"),
     readUsageLimitSourceCredential: () => Effect.die("Unexpected quota credential read"),
+    invalidateProviderQuotaLinks: () => Effect.die("Unexpected quota link change"),
     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
     withSettingsSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
     streamChanges: Stream.fromPubSub(settingsChanges),

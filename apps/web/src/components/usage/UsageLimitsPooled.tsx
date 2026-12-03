@@ -4,6 +4,11 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  filterLimitPresentations,
+  hasUsageLimitSources,
+  nextQuotaSourceRefill,
+  quotaSourceOptions,
+  quotaSourceSummary,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -30,21 +35,32 @@ import {
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatFullTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
+import {
+  LimitWindows,
+  PaceIcon,
+  ResetCreditDialog,
+  ResetCredits,
+  barColor,
+  usePaceMark,
+  useResetCredit,
+} from "./UsageLimits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
+  limitsNotice,
+  quotaLinkIssueLabel,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
 
@@ -679,6 +695,120 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
   );
 }
 
+function QuotaSourceDetails({
+  option,
+  pools,
+  now,
+}: {
+  readonly option: ReturnType<typeof quotaSourceOptions>[number];
+  readonly pools: readonly LimitPool[];
+  readonly now: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const format = usePrimarySettings((settings) => settings.timestampFormat);
+  const { source, environmentId, label } = option;
+  const summary = quotaSourceSummary(source);
+  const nextRefill = summary.incomplete ? undefined : nextQuotaSourceRefill(pools, now);
+  return (
+    <section className="space-y-3 rounded-xl border p-4">
+      <h2 className="text-sm font-medium">{label}</h2>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        {!source.paused && !source.pending ? (
+          <span>
+            {gt("Last checked {time}", { time: formatFullTimestamp(source.checkedAt, format) })}
+          </span>
+        ) : null}
+        <span>
+          {summary.routableAccountCount === undefined
+            ? gt("Routable account count unknown")
+            : gt(
+                "{count, plural, one {{count} routable account} other {{count} routable accounts}}",
+                { count: summary.routableAccountCount },
+              )}
+        </span>
+        {nextRefill !== undefined ? (
+          <span>
+            {gt("Next eligible refill in {time}", { time: formatDuration(nextRefill - now, m) })}
+          </span>
+        ) : null}
+      </div>
+      {source.paused || source.pending ? (
+        <p className="text-xs text-muted-foreground">
+          {quotaLinkIssueLabel(source.paused ? "paused" : "unavailable", m)}
+        </p>
+      ) : summary.incomplete ? (
+        <p className="text-xs text-muted-foreground">
+          <T>
+            Quota coverage is incomplete. Some seats are disabled, excluded, or could not be
+            checked.
+          </T>
+        </p>
+      ) : null}
+      {summary.accounts.length > 0 ? (
+        <details className="space-y-3 text-sm">
+          <summary className="cursor-pointer font-medium">
+            <T>Account readings</T>
+          </summary>
+          {summary.accounts.map(({ account, name, limits, stale }) => {
+            const notice = limitsNotice(limits, m);
+            const creditId = account.usageLimits.resetCredits?.nextCreditId;
+            return (
+              <div
+                key={JSON.stringify([account.driver, account.id])}
+                className="space-y-2 border-t pt-3"
+              >
+                <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
+                  <span className="font-medium">
+                    {account.email ? (
+                      <RedactedSensitiveText
+                        value={name}
+                        ariaLabel={gt("Account email")}
+                        revealTooltip={gt("Reveal account email")}
+                        hideTooltip={gt("Hide account email")}
+                      />
+                    ) : (
+                      name
+                    )}
+                  </span>
+                  {account.plan ? (
+                    <span className="text-muted-foreground">{account.plan}</span>
+                  ) : null}
+                </div>
+                {stale ? (
+                  <p className="text-xs text-muted-foreground">
+                    {gt("Last known reading · {age} ago", {
+                      age: formatDuration(now - Date.parse(limits.checkedAt), m),
+                    })}
+                  </p>
+                ) : null}
+                {notice ? (
+                  <p className="text-xs text-muted-foreground">{notice}</p>
+                ) : (
+                  <LimitWindows
+                    driver={account.driver}
+                    windows={limits.windows}
+                    now={now}
+                    compact
+                  />
+                )}
+                {!stale && creditId && limits.resetCredits ? (
+                  <ResetCredits
+                    environmentId={environmentId}
+                    input={{ sourceId: source.id, accountId: account.id, creditId }}
+                    credits={limits.resetCredits}
+                    now={now}
+                  />
+                ) : null}
+              </div>
+            );
+          })}
+        </details>
+      ) : null}
+    </section>
+  );
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -689,14 +819,46 @@ export function UsageLimitsPooled({
   const gt = useGT();
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
+  const [filter, setFilter] = useState("all");
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  const quotaSources = collectHttpQuotaSources(presentations);
-  const notices = collectLimitNotices(presentations, m);
-  const externalLinks = collectExternalUsageLinks(presentations, m);
+  const options = quotaSourceOptions(presentations);
+  const option = options.find(({ key }) => key === filter);
+  const active = option?.key ?? (filter === "native" ? "native" : "all");
+  const filtered = filterLimitPresentations(presentations, active);
+  const pools = collectLimitPools(collectLimitAccounts(filtered), now);
+  const quotaSources = collectHttpQuotaSources(filtered);
+  const notices = collectLimitNotices(filtered, m);
+  const externalLinks = collectExternalUsageLinks(filtered, m);
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 &&
+      {active === "native" || hasUsageLimitSources(presentations) ? (
+        <div>
+          <Select value={active} onValueChange={(value) => setFilter(value ?? "all")}>
+            <SelectTrigger size="sm" aria-label={gt("Quota source filter")}>
+              <SelectValue>
+                {option?.label ??
+                  (active === "native" ? gt("Native providers") : gt("All sources"))}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              <SelectItem value="all">
+                <T>All sources</T>
+              </SelectItem>
+              <SelectItem value="native">
+                <T>Native providers</T>
+              </SelectItem>
+              {options.map(({ key, label }) => (
+                <SelectItem key={key} value={key}>
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+      ) : null}
+      {option ? <QuotaSourceDetails option={option} pools={pools} now={now} /> : null}
+      {!option &&
+      pools.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
       quotaSources.length === 0 ? (

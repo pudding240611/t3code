@@ -45,6 +45,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import { canonicalCpaManagementEndpoint } from "@t3tools/shared/usageLimits";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -202,9 +203,15 @@ function withoutUnknownSecretProviderConfigs(
   ) as ServerSettings["secretProviders"];
 }
 
+type QuotaLinkRoute = {
+  readonly endpoint: string;
+  readonly account?: ProviderInstanceConfig["linkedUsageSourceAccount"];
+};
+
 export function applyProviderInstanceMutation(
   settings: ServerSettings,
   mutation: ProviderInstanceMutation,
+  route?: QuotaLinkRoute,
 ): ServerSettings {
   const providerInstances = { ...settings.providerInstances };
   if (mutation.operation === "upsert" || mutation.operation === "create") {
@@ -212,14 +219,107 @@ export function applyProviderInstanceMutation(
   } else if (mutation.operation === "remove") {
     delete providerInstances[mutation.instanceId];
   } else {
-    const { instanceId, driver, usageAccess, quotaMode } = mutation;
+    const { instanceId, driver, usageAccess, quotaMode, linkedUsageSourceId } = mutation;
     const current = providerInstances[instanceId];
     if (current?.driver === driver || (current === undefined && String(instanceId) === driver)) {
-      providerInstances[instanceId] = {
+      const next = {
         ...(current ?? { driver }),
         ...(usageAccess === undefined ? {} : { usageAccess }),
         ...(quotaMode === undefined ? {} : { quotaMode }),
       };
+      if (linkedUsageSourceId !== undefined) {
+        delete next.linkedUsageSourceId;
+        delete next.linkedUsageSourceEndpoint;
+        delete next.linkedUsageSourceAccount;
+        delete next.linkedUsageSourceInvalidated;
+        if (linkedUsageSourceId === null) {
+          if (next.quotaMode === undefined || next.quotaMode === "linked_source") {
+            next.quotaMode = "off";
+          }
+        } else {
+          next.quotaMode = "linked_source";
+          next.linkedUsageSourceId = linkedUsageSourceId;
+          if (route !== undefined) next.linkedUsageSourceEndpoint = route.endpoint;
+          if (route?.account !== undefined) next.linkedUsageSourceAccount = route.account;
+        }
+      }
+      providerInstances[instanceId] = next;
+    }
+  }
+  return { ...settings, providerInstances };
+}
+
+function hasQuotaRouteChange(previous: ProviderInstanceConfig, next: ProviderInstanceConfig) {
+  const connectionFields = (config: unknown) => {
+    const values = typeof config === "object" && config !== null ? config : {};
+    const { launchArgs, homePath, shadowHomePath, binaryPath, setupMode } = values as Record<
+      string,
+      unknown
+    >;
+    return { launchArgs, homePath, shadowHomePath, binaryPath, setupMode };
+  };
+  return (
+    previous.driver !== next.driver ||
+    !Equal.equals(previous.environment ?? [], next.environment ?? []) ||
+    !Equal.equals(connectionFields(previous.config), connectionFields(next.config))
+  );
+}
+
+function reconcileQuotaLinks(
+  previous: ServerSettings,
+  proposed: ServerSettings,
+  settingsPath: string,
+): Effect.Effect<ServerSettings, ServerSettingsError> {
+  const providerInstances = { ...proposed.providerInstances };
+  for (const [rawId, instance] of Object.entries(providerInstances)) {
+    const id = ProviderInstanceId.make(rawId);
+    const sourceId = instance.linkedUsageSourceId;
+    if (sourceId === undefined) continue;
+    const before = previous.providerInstances[id];
+    const source = proposed.usageLimitSources[sourceId];
+    const previousSource = previous.usageLimitSources[sourceId];
+    const sameLink = before?.linkedUsageSourceId === sourceId;
+    const unchangedBinding =
+      sameLink && before.linkedUsageSourceInvalidated === instance.linkedUsageSourceInvalidated;
+    if (unchangedBinding && previousSource !== undefined && source === undefined) {
+      providerInstances[id] = { ...instance, linkedUsageSourceInvalidated: "missing" };
+    } else if (
+      unchangedBinding &&
+      (hasQuotaRouteChange(before, instance) ||
+        (previousSource !== undefined &&
+          source !== undefined &&
+          (source.kind !== "cliproxy" ||
+            canonicalCpaManagementEndpoint(previousSource.url) !==
+              canonicalCpaManagementEndpoint(source.url))))
+    ) {
+      providerInstances[id] = { ...instance, linkedUsageSourceInvalidated: "changed" };
+    } else if (
+      !unchangedBinding &&
+      (!["codex", "claudeAgent"].includes(instance.driver) ||
+        source?.kind !== "cliproxy" ||
+        canonicalCpaManagementEndpoint(source.url) === undefined)
+    ) {
+      return Effect.fail(
+        new ServerSettingsError({
+          settingsPath,
+          operation: "link-usage-source",
+          providerInstanceId: id,
+        }),
+      );
+    }
+  }
+  return Effect.succeed({ ...proposed, providerInstances });
+}
+
+function invalidateProviderQuotaLinks(
+  settings: ServerSettings,
+  ids: ReadonlySet<ProviderInstanceId>,
+): ServerSettings {
+  const providerInstances = { ...settings.providerInstances };
+  for (const id of ids) {
+    const instance = providerInstances[id];
+    if (instance?.linkedUsageSourceId !== undefined) {
+      providerInstances[id] = { ...instance, linkedUsageSourceInvalidated: "changed" };
     }
   }
   return { ...settings, providerInstances };
@@ -264,6 +364,18 @@ function ensureProviderInstanceMutationAllowed(
   mutation: ProviderInstanceMutation,
   settingsPath: string,
 ): Effect.Effect<void, ServerSettingsError> {
+  if (mutation.operation === "usagePolicy" && mutation.linkedUsageSourceId != null) {
+    const current = settings.providerInstances[mutation.instanceId];
+    if ((current?.driver ?? mutation.instanceId.toString()) !== mutation.driver) {
+      return Effect.fail(
+        new ServerSettingsError({
+          settingsPath,
+          operation: "link-usage-source",
+          providerInstanceId: mutation.instanceId,
+        }),
+      );
+    }
+  }
   if (
     mutation.operation === "create" &&
     Object.hasOwn(settings.providerInstances, mutation.instanceId)
@@ -300,6 +412,9 @@ export class ServerSettingsService extends Context.Service<
       Scope.Scope
     >;
     readonly readUsageLimitSourceCredential: (id: string) => Effect.Effect<string>;
+    readonly invalidateProviderQuotaLinks: (
+      ids: ReadonlySet<ProviderInstanceId>,
+    ) => Effect.Effect<void, ServerSettingsError>;
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
@@ -308,6 +423,7 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+      route?: QuotaLinkRoute,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
@@ -378,7 +494,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
-        Effect.flatMap(update),
+        Effect.flatMap((current) =>
+          update(current).pipe(
+            Effect.flatMap((next) => reconcileQuotaLinks(current, next, "test settings")),
+          ),
+        ),
         Effect.flatMap(normalizeServerSettings),
         Effect.tap((nextSettings) =>
           Ref.getAndSet(currentSettingsRef, nextSettings).pipe(
@@ -404,16 +524,20 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Effect.map(Stream.fromSubscription),
     ),
     readUsageLimitSourceCredential: () => Effect.succeed(""),
+    invalidateProviderQuotaLinks: (ids) =>
+      updateTestSettings((current) =>
+        Effect.succeed(invalidateProviderQuotaLinks(current, ids)),
+      ).pipe(Effect.asVoid),
     updateSettings: (patch) =>
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, route) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(patched, mutation, route);
         }),
       ),
     withSettingsSnapshot: (use) =>
@@ -1322,9 +1446,10 @@ const make = Effect.gen(function* () {
         }
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
+        const proposed = withEchoedSecretReferences(current, yield* update(current));
         const updated = withoutRedirectedSecrets(
           current,
-          withEchoedSecretReferences(current, yield* update(current)),
+          yield* reconcileQuotaLinks(current, proposed, settingsPath),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         if (managedPolicy?.lockedSettings.includes("autoResumeLimitedThreads")) {
@@ -1575,19 +1700,23 @@ const make = Effect.gen(function* () {
         Effect.map((value) => (Option.isSome(value) ? textDecoder.decode(value.value) : "")),
         Effect.orElseSucceed(() => ""),
       ),
+    invalidateProviderQuotaLinks: (ids) =>
+      updateAndPersistSettings({}, (current) =>
+        Effect.succeed(invalidateProviderQuotaLinks(current, ids)),
+      ).pipe(Effect.asVoid),
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, route) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(patched, mutation, route);
         }),
       ),
     withSettingsSnapshot,

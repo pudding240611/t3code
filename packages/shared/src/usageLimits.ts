@@ -14,6 +14,8 @@ import {
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
+  type UsageLimitSourceConfig,
+  type UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
@@ -171,6 +173,128 @@ export type LimitPresentations = ReadonlyMap<
     } | null;
   }
 >;
+
+export function quotaSourceChoices(
+  endpoint: string | undefined,
+  sources: Readonly<Record<string, UsageLimitSourceConfig>>,
+) {
+  const matching = matchingQuotaSourceIds(endpoint, sources);
+  return Object.entries(sources).flatMap(([rawId, source]) => {
+    const id = rawId as UsageLimitSourceId;
+    const url = source.kind === "cliproxy" ? parseQuotaUrl(source.url) : undefined;
+    return url
+      ? [
+          {
+            id,
+            label: source.label ?? (url.host || id),
+            enabled: source.enabled,
+            suggested: matching.length === 1 && matching[0] === id,
+          },
+        ]
+      : [];
+  });
+}
+
+export function quotaSourceOptions(presentations: LimitPresentations) {
+  return [...presentations].flatMap(([environmentId, presentation]) =>
+    (presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) =>
+      source.kind === "cliproxy"
+        ? [
+            {
+              key: JSON.stringify([environmentId, source.id]),
+              label:
+                presentations.size > 1
+                  ? `${presentation.entry.target.label} · ${source.label}`
+                  : source.label,
+              environmentId,
+              source,
+            },
+          ]
+        : [],
+    ),
+  );
+}
+
+export function hasUsageLimitSources(presentations: LimitPresentations) {
+  return [...presentations.values()].some(
+    ({ serverConfig }) => (serverConfig?.usageLimitSources?.length ?? 0) > 0,
+  );
+}
+
+export function filterLimitPresentations(presentations: LimitPresentations, filter: string) {
+  if (filter === "all") return presentations;
+  const choice = quotaSourceOptions(presentations).find(({ key }) => key === filter);
+  if (filter !== "native" && !choice) return presentations;
+  return new Map(
+    [...presentations].flatMap(([id, presentation]) => {
+      if (choice && choice.environmentId !== id) return [];
+      return [
+        [
+          id,
+          {
+            ...presentation,
+            serverConfig: presentation.serverConfig && {
+              providers: choice ? [] : presentation.serverConfig.providers,
+              usageLimitSources: choice
+                ? [
+                    {
+                      ...choice.source,
+                      accounts: choice.source.accounts.filter(
+                        (account) => account.models?.length !== 0,
+                      ),
+                    },
+                  ]
+                : [],
+            },
+          },
+        ] as const,
+      ];
+    }),
+  );
+}
+
+export function quotaSourceSummary(source: UsageLimitSourceSnapshot) {
+  const incomplete =
+    hubHasUnreadRoutes(source, null) ||
+    (source.disabledAccountCount ?? 0) > 0 ||
+    source.accounts.some(
+      (account) => account.models?.length !== 0 && limitsNotice(account.usageLimits) !== null,
+    );
+  return {
+    incomplete,
+    routableAccountCount:
+      source.routableAccountCount ??
+      (incomplete
+        ? undefined
+        : source.accounts.filter((account) => account.models?.length !== 0).length),
+    accounts: [...source.accounts, ...(source.staleAccounts ?? [])].map((account) => ({
+      account,
+      name: account.email ?? hubAccountName(account),
+      limits: account.lastKnownLimits ?? account.usageLimits,
+      stale: source.error !== undefined || account.lastKnownLimits !== undefined,
+    })),
+  };
+}
+
+export function nextQuotaSourceRefill(pools: readonly LimitPool[], now: number) {
+  const windows = pools.flatMap(displayLimitWindows);
+  const sessionAccounts = new Set(
+    windows.flatMap((window) =>
+      window.kind === "session" ? window.members.map(({ account }) => account.key) : [],
+    ),
+  );
+  const times = windows.flatMap((window) => {
+    if (window.kind !== "session" && window.kind !== "weekly") return [];
+    return window.resets.flatMap(({ at, member }) =>
+      at > now &&
+      member.refillPercent > 0 &&
+      (window.kind === "session" || !sessionAccounts.has(member.account.key))
+        ? [at]
+        : [],
+    );
+  });
+  return times.length > 0 ? Math.min(...times) : undefined;
+}
 
 export function collectExternalUsageLinks(
   presentations: LimitPresentations,
@@ -893,7 +1017,12 @@ export function withUsageLimitsCommands(
       provider.driver === "antigravity"
     )
       return provider;
-    if (!unreadableSource && !supportedDrivers.has(provider.driver)) return provider;
+    if (
+      provider.quotaMode !== "linked_source" &&
+      !unreadableSource &&
+      !supportedDrivers.has(provider.driver)
+    )
+      return provider;
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
       USAGE_LIMITS_COMMAND,
@@ -913,36 +1042,114 @@ export function withUsageLimitsCommands(
   });
 }
 
-/** The hubs an instance sends its requests through: those whose address is its endpoint. */
+function parseQuotaUrl(value: string): URL | undefined {
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function canonicalQuotaEndpoint(value: string): string | undefined {
+  const url = parseQuotaUrl(value);
+  if (!url) return undefined;
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
+  return `${url.origin}${path}`;
+}
+
+export function canonicalCpaManagementEndpoint(value: string): string | undefined {
+  const url = parseQuotaUrl(value);
+  if (!url) return undefined;
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/management\.html$/i, "");
+  return `${url.origin}${path}`;
+}
+
+export function matchingQuotaSourceIds(
+  endpoint: string | undefined,
+  sources: Readonly<Record<string, UsageLimitSourceConfig>>,
+): UsageLimitSourceId[] {
+  const route = endpoint === undefined ? undefined : canonicalQuotaEndpoint(endpoint);
+  if (route === undefined) return [];
+  return Object.entries(sources).flatMap(([id, source]) =>
+    source.kind === "cliproxy" &&
+    source.enabled &&
+    canonicalCpaManagementEndpoint(source.url) === route
+      ? [id as UsageLimitSourceId]
+      : [],
+  );
+}
+
+export function resolveInstanceQuotaSource(
+  provider: Pick<
+    ServerProvider,
+    "auth" | "quotaMode" | "linkedUsageSourceId" | "linkedUsageSourceInvalidated"
+  >,
+  sources: UsageLimitSourceSnapshots,
+): { readonly source?: UsageLimitSourceSnapshot; readonly issue?: UsageLimitsReport["linkIssue"] } {
+  if (provider.quotaMode !== undefined && provider.quotaMode !== "linked_source") return {};
+  if (provider.linkedUsageSourceInvalidated)
+    return { issue: provider.linkedUsageSourceInvalidated };
+  const id = provider.linkedUsageSourceId;
+  if (
+    id !== undefined &&
+    (provider.auth.endpoint === undefined || provider.auth.status === "unauthenticated")
+  )
+    return { issue: "unavailable" };
+  const matches =
+    id === undefined
+      ? matchingUsageLimitHubs(provider.auth.endpoint, sources)
+      : sources.filter((source) => source.kind === "cliproxy" && source.id === id);
+  if (matches.length > 1) return { issue: "ambiguous" };
+  const [source] = matches;
+  if (!source) return id === undefined ? {} : { issue: "missing" };
+  if (source.paused) return { source, issue: "paused" };
+  return source.error || source.pending || source.diagnostics?.failureStatus
+    ? { source, issue: "unavailable" }
+    : { source };
+}
+
 export function instanceHubs(
   provider: ServerProvider,
   sources: UsageLimitSourceSnapshots,
 ): UsageLimitSourceSnapshots {
-  return provider.quotaMode !== undefined && provider.quotaMode !== "linked_source"
-    ? []
-    : matchingUsageLimitHubs(provider.auth.endpoint, sources);
+  const { source, issue } = resolveInstanceQuotaSource(provider, sources);
+  return source && issue === undefined ? [source] : [];
 }
 
-export function matchingUsageLimitHubs(
+function matchingUsageLimitHubs(
   endpoint: string | undefined,
   sources: UsageLimitSourceSnapshots,
 ): UsageLimitSourceSnapshots {
-  const route = endpoint?.replace(/\/+$/, "");
+  const route = endpoint === undefined ? undefined : canonicalQuotaEndpoint(endpoint);
   if (route === undefined) return [];
-  const matches = sources.filter(
-    (source) => source.kind === "cliproxy" && (source.endpoint ?? source.origin) === route,
-  );
-  const newest = matches.reduce<UsageLimitSourceSnapshot | undefined>(
-    (previous, current) =>
-      previous === undefined ||
-      (previous.error !== undefined && current.error === undefined) ||
-      ((previous.error === undefined) === (current.error === undefined) &&
-        current.checkedAt > previous.checkedAt)
-        ? current
-        : previous,
-    undefined,
-  );
-  return newest === undefined ? [] : [newest];
+  return sources.filter((source) => {
+    const address = source.endpoint ?? source.origin;
+    return (
+      !source.paused &&
+      source.kind === "cliproxy" &&
+      address !== undefined &&
+      canonicalCpaManagementEndpoint(address) === route
+    );
+  });
+}
+
+export function hasInstanceUsageLimits(
+  provider: ServerProvider | undefined | null,
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+) {
+  if (
+    !provider ||
+    provider.driver === "antigravity" ||
+    provider.quotaMode === "off" ||
+    provider.quotaMode === "local_estimate"
+  )
+    return false;
+  if (provider.quotaMode === "linked_source" || provider.linkedUsageSourceId !== undefined)
+    return true;
+  if (provider.quotaMode === "provider_reported") return provider.usageLimits !== undefined;
+  return hasProviderUsageLimits(provider.driver, providers, sources);
 }
 
 export function hubModelIds(model: string | null) {
@@ -957,7 +1164,8 @@ export function hubHasUnreadRoutes(
   source: UsageLimitSourceSnapshot,
   model: string | null,
 ): boolean {
-  if (source.error !== undefined) return true;
+  if (source.paused || source.pending || source.error !== undefined || source.routeCoverageUnknown)
+    return true;
   if (!source.unreadProviders?.length) return false;
   if (model === null || source.unreadModels == null) return true;
   const { full, base } = hubModelIds(model);
@@ -1004,6 +1212,16 @@ export function collectProviderUsageLimits(
     return null;
   // Only an instance sent to a hub is known to reach the accounts that hub routes its model to.
   const hubs = instanceHubs(selected, sources);
+  const linked = resolveInstanceQuotaSource(selected, sources);
+  if (linked.issue !== undefined) {
+    return {
+      createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+      accounts: [],
+      notices: linked.source?.error ? [linked.source.error] : [],
+      linkIssue: linked.issue,
+      incomplete: true,
+    };
+  }
   if (selected.quotaMode === "linked_source" && hubs.length === 0) return null;
   const routes =
     hubs.length > 0
@@ -1146,7 +1364,13 @@ export function collectProviderUsageLimits(
       notices.push(`${source.label}: ${source.error}`);
     }
   }
-  const incomplete = hubs.some((source) => hubHasUnreadRoutes(source, model));
+  const incomplete = hubs.some(
+    (source) =>
+      hubHasUnreadRoutes(source, model) ||
+      source.accounts.some(
+        (account) => routes(account) && limitsNotice(account.usageLimits) !== null,
+      ),
+  );
   return accounts.length === 0 && notices.length === 0 && !incomplete
     ? null
     : {

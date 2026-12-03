@@ -18,6 +18,7 @@ import {
   SecretProviderId,
   ThreadId,
   TurnItemId,
+  UsageLimitSourceId,
   AuthOrchestrationOperateScope,
   AuthProposalsSubmitScope,
   OptimizationProposalId,
@@ -605,6 +606,12 @@ describe("settings mutation authorization", () => {
     operation: "remove" as const,
     instanceId: ProviderInstanceId.make("codex_work"),
   };
+  const quotaLink = {
+    operation: "usagePolicy" as const,
+    instanceId: providerInstanceMutation.instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    linkedUsageSourceId: UsageLimitSourceId.make("quota-hub"),
+  };
 
   it.effect("allows provider-only mutations while denying mixed settings without their grant", () =>
     Effect.gen(function* () {
@@ -645,6 +652,10 @@ describe("settings mutation authorization", () => {
         },
       });
       expect(handled).toBe(2);
+      yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {},
+        providerInstanceMutation: quotaLink,
+      });
       expect(
         yield* client[WS_METHODS.serverUpdateSettings]({
           patch: { defaultRuntimeMode: "full-access" },
@@ -657,7 +668,7 @@ describe("settings mutation authorization", () => {
           patch: { secretProviders: { [SecretProviderId.make("personal")]: null } },
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
-      expect(handled).toBe(2);
+      expect(handled).toBe(3);
     }),
   );
 
@@ -683,6 +694,21 @@ describe("settings mutation authorization", () => {
           yield* client[WS_METHODS.serverUpdateSettings]({
             patch: {},
             providerInstanceMutation,
+          }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+        expect(
+          yield* client[WS_METHODS.serverUpdateSettings]({
+            patch: {},
+            providerInstanceMutation: quotaLink,
+          }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+        expect(
+          yield* client[WS_METHODS.serverUpdateSettings]({
+            patch: {
+              usageLimitSources: {
+                [quotaLink.linkedUsageSourceId]: { operation: "setPolicy", enabled: false },
+              },
+            },
           }).pipe(Effect.flip),
         ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
         expect(

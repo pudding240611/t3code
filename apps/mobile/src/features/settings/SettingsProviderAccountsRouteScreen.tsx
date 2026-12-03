@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { linkQuotaSourceInput } from "@t3tools/client-runtime/state/usage";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -14,8 +15,10 @@ import {
   resolveProviderQuotaMode,
   type ProviderAuthResponse,
   type ServerProvider,
+  type UsageLimitSourceId,
 } from "@t3tools/contracts";
-import { quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
+import { quotaSourceChoices, resolveInstanceQuotaSource } from "@t3tools/shared/usageLimits";
+import { quotaLinkIssueLabel, quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
@@ -160,6 +163,8 @@ function ProviderUsageSettings({
   const modes = providerQuotaModes(driver);
   const mode = resolveProviderQuotaMode(driver, instance.quotaMode, provider.auth.endpoint);
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders);
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const mutation = { operation: "usagePolicy" as const, instanceId, driver };
   const canEdit = useAtomValue(
     serverEnvironment.mutateProviderInstance.permissionAtom(environmentId, {
@@ -170,6 +175,34 @@ function ProviderUsageSettings({
   const uneditable = saving || !canEdit;
   const name = provider.displayName ?? providerClients.get(driver)?.label ?? driver;
   const allow = instance.usageAccess === "allow";
+  const sources = environment.serverConfig.settings.usageLimitSources;
+  const linkedId = instance.linkedUsageSourceId;
+  const linked = linkedId === undefined ? undefined : sources[linkedId];
+  const endpoint = provider.auth.endpoint;
+  const resolved = resolveInstanceQuotaSource(
+    {
+      ...provider,
+      quotaMode: "linked_source",
+      ...(linkedId === undefined ? {} : { linkedUsageSourceId: linkedId }),
+      ...(instance.linkedUsageSourceInvalidated === undefined
+        ? {}
+        : {
+            linkedUsageSourceInvalidated: instance.linkedUsageSourceInvalidated,
+          }),
+    },
+    environment.serverConfig.usageLimitSources ?? [],
+  );
+  const canRelink = resolved.issue === "missing" || resolved.issue === "changed";
+  const choices =
+    environment.serverConfig.environment.capabilities.linkedQuotaSources &&
+    modes.includes("linked_source") &&
+    endpoint
+      ? quotaSourceChoices(endpoint, sources).sort(
+          (a, b) => Number(b.suggested) - Number(a.suggested),
+        )
+      : [];
+  const refreshSource = (sourceId: UsageLimitSourceId) =>
+    refresh({ environmentId, input: { limitsOnly: true, sourceId } });
   const actions: MenuAction[] = [
     ...(providerSupportsUsageHistory(driver)
       ? [
@@ -194,11 +227,61 @@ function ProviderUsageSettings({
           },
         ]
       : []),
+    ...(choices.length > 0 && (linkedId === undefined || canRelink)
+      ? [
+          {
+            id: "link",
+            title: gt("Link quota source"),
+            subactions: choices.map((choice) => ({
+              id: `source:${choice.id}`,
+              title: choice.enabled
+                ? choice.label
+                : gt("{source} · Paused", { source: choice.label }),
+            })),
+          },
+        ]
+      : []),
+    ...(linkedId !== undefined
+      ? [
+          ...(linked && !canRelink
+            ? [
+                {
+                  id: "refresh-link",
+                  title: gt("Refresh"),
+                  attributes: { disabled: !canRefresh || !linked.enabled },
+                },
+                { id: "pause-link", title: linked.enabled ? gt("Pause sync") : gt("Resume sync") },
+              ]
+            : []),
+          { id: "unlink", title: gt("Unlink") },
+        ]
+      : []),
   ];
   async function change(event: string) {
     if (uneditable) return;
+    if (event === "refresh-link" && linkedId !== undefined && linked?.enabled && canRefresh) {
+      setSaving(true);
+      await refreshSource(linkedId);
+      setSaving(false);
+      return;
+    }
+    if (event === "pause-link" && linkedId !== undefined && linked) {
+      setSaving(true);
+      const result = await mutate({
+        environmentId,
+        input: {
+          patch: {
+            usageLimitSources: { [linkedId]: { operation: "setPolicy", enabled: !linked.enabled } },
+          },
+        },
+      });
+      setSaving(false);
+      if (!linked.enabled && canRefresh && result._tag === "Success") void refreshSource(linkedId);
+      return;
+    }
+    const choice = choices.find(({ id }) => event === `source:${id}`);
     const selected = modes.find((item) => item === event);
-    if (event !== "history" && selected === undefined) return;
+    if (event !== "history" && selected === undefined && event !== "unlink" && !choice) return;
     const next =
       selected === undefined
         ? { ...mutation, usageAccess: allow ? ("deny" as const) : ("allow" as const) }
@@ -206,10 +289,13 @@ function ProviderUsageSettings({
     setSaving(true);
     await mutate({
       environmentId,
-      input: {
-        patch: {},
-        providerInstanceMutation: next,
-      },
+      input:
+        event === "unlink" || choice
+          ? linkQuotaSourceInput(instanceId, driver, choice?.id ?? null)
+          : {
+              patch: {},
+              providerInstanceMutation: next,
+            },
     });
     setSaving(false);
   }
@@ -222,10 +308,19 @@ function ProviderUsageSettings({
             history: allow
               ? gt("allowed", { $context: "history access" })
               : gt("blocked", { $context: "history access" }),
-            mode: quotaModeLabel(mode, resolve),
+            mode:
+              mode === "linked_source" && linkedId !== undefined
+                ? (resolved.source?.label ?? linked?.label ?? linkedId)
+                : quotaModeLabel(mode, resolve),
           })}
           meta={
-            driver === "antigravity" && mode !== "off" ? (
+            modes.includes("linked_source") &&
+            (endpoint || linkedId !== undefined) &&
+            resolved.issue ? (
+              <Text className="text-xs text-foreground-muted">
+                {resolved.source?.error ?? quotaLinkIssueLabel(resolved.issue, resolve)}
+              </Text>
+            ) : driver === "antigravity" && mode !== "off" ? (
               <Text className="text-xs text-foreground-muted">
                 <T>Quota collection for this mode is pending support.</T>
               </Text>

@@ -1,5 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { UsageLimitSourceId } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  UsageLimitSourceId,
+} from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -8,6 +13,83 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 import * as UsageQuotaRefresh from "./UsageQuotaRefresh.ts";
+
+it.effect(
+  "refreshes only the saved source and leaves ambiguous, paused and deleted routes idle",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("routed");
+      const driver = ProviderDriverKind.make("codex");
+      const route = "https://route.test/team";
+      const legacyId = UsageLimitSourceId.make("legacy");
+      const explicitId = UsageLimitSourceId.make("explicit");
+      const legacy = {
+        kind: "cliproxy",
+        url: `${route}/management.html`,
+        enabled: true,
+        managementKey: "",
+      } as const;
+      const sources = { [legacyId]: legacy };
+      const calls: UsageLimitSourceId[] = [];
+      const connected = yield* Deferred.make<void>();
+      const provider = {
+        instanceId,
+        driver,
+        enabled: true,
+        auth: { status: "authenticated", endpoint: `${route}/v1/` },
+      } as ServerProvider;
+      yield* Effect.gen(function* () {
+        const refresh = yield* UsageQuotaRefresh.make;
+        const save = yield* UsageQuotaRefresh.makeUpdateProviderInstance;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* refresh({ providerInstanceId: instanceId });
+        yield* settings.updateSettings({ usageLimitSources: { [explicitId]: legacy } });
+        yield* refresh({ providerInstanceId: instanceId });
+        expect(calls).toEqual([legacyId]);
+        const linked = yield* save(
+          {
+            operation: "usagePolicy",
+            instanceId,
+            driver,
+            linkedUsageSourceId: explicitId,
+          },
+          { usageLimitSources: { [explicitId]: { ...legacy, url: "https://management.test" } } },
+        );
+        expect(linked.providerInstances[instanceId]).toMatchObject({
+          linkedUsageSourceId: explicitId,
+          linkedUsageSourceEndpoint: route,
+          quotaMode: "linked_source",
+        });
+        yield* Deferred.await(connected);
+        yield* refresh({ providerInstanceId: instanceId });
+        yield* settings.updateSettings({
+          usageLimitSources: { [explicitId]: { operation: "setPolicy", enabled: false } },
+        });
+        yield* refresh({ providerInstanceId: instanceId });
+        yield* settings.updateSettings({ usageLimitSources: { [explicitId]: null } });
+        yield* refresh({ providerInstanceId: instanceId });
+        expect(calls).toEqual([legacyId, explicitId, explicitId]);
+      }).pipe(
+        Effect.provide([
+          ServerSettings.layerTest({
+            providerInstances: { [instanceId]: { driver } },
+            usageLimitSources: sources,
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([provider]),
+            refreshUsageLimits: () => Effect.void,
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({
+            refreshSource: (id) =>
+              Effect.gen(function* () {
+                calls.push(id);
+                if (id === explicitId) yield* Deferred.succeed(connected, undefined);
+              }),
+          }),
+        ]),
+      );
+    }),
+);
 
 it.effect("shares the environment refresh and releases a new configuration generation", () =>
   Effect.gen(function* () {

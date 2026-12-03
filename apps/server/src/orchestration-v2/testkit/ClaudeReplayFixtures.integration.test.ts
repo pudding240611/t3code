@@ -187,6 +187,14 @@ describe("Claude Agent SDK replay fixtures", () => {
                     quotaMode: "linked_source",
                   },
                 },
+                usageLimitSources: {
+                  [UsageLimitSourceId.make("home")]: {
+                    kind: "cliproxy",
+                    url: endpoint,
+                    enabled: true,
+                    managementKey: "",
+                  },
+                },
               }),
             ),
             Layer.provide(
@@ -201,7 +209,7 @@ describe("Claude Agent SDK replay fixtures", () => {
                     account("other", driver.modelSelection.model, 100, "2033-05-18T00:00:00.000Z"),
                   ]),
                 ]),
-                refreshEndpoint: () => Effect.void,
+                refreshSource: () => Effect.void,
               }),
             ),
           ),

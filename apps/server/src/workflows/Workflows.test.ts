@@ -1213,7 +1213,7 @@ it.effect("ranks only the project's available provider models and accepts unknow
               getProviders: Effect.succeed([provider, { ...provider, instanceId: disabled }]),
             }),
             Layer.mock(UsageLimitSources.UsageLimitSources)({
-              currentForWorkflows: Effect.succeed([]),
+              current: Effect.succeed([]),
             }),
             Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
               list: () => Effect.succeed([enabled, disabled]),
@@ -1245,7 +1245,7 @@ it.effect("ranks only the project's available provider models and accepts unknow
   );
 });
 
-it.effect("keeps cached hub quotas and limits unread routes to the models they serve", () => {
+it.effect("requires a single working hub and limits unread routes to the models they serve", () => {
   const checkedAt = "2026-11-29T12:00:00.000Z";
   const origin = "https://quota-gateway.example.test";
   const driver = ProviderDriverKind.make("codex");
@@ -1300,6 +1300,9 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
       const read = quota.read({ refresh: false });
       const now = Date.parse(checkedAt);
       const select = (snapshot: QuotaSnapshot) => selectQuotaCandidate([candidate], snapshot, now);
+      const [ambiguous] = yield* read;
+      assert.equal(ambiguous?.status, "unknown");
+      yield* Ref.set(current, [hub]);
       const [initial] = yield* read;
       assert.isDefined(initial?.pool);
       assert.isFalse(initial.pool.incomplete);
@@ -1332,8 +1335,8 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
         yield* Ref.set(current, [{ ...hub, checkedAt: "2026-11-29T12:01:00.000Z", error }]);
         const failed = yield* read;
         const [snapshot] = failed;
-        assert.equal(snapshot?.checkedAt, checkedAt);
-        assert.deepStrictEqual(snapshot?.pool, { ...initial.pool, incomplete: true });
+        assert.isNull(snapshot?.checkedAt);
+        assert.isUndefined(snapshot?.pool);
         assert.equal(select(failed).outcome, "unavailable");
       }
       yield* Ref.set(current, [hub]);
@@ -1347,7 +1350,7 @@ it.effect("keeps cached hub quotas and limits unread routes to the models they s
                 getProviders: Effect.succeed([provider]),
               }),
               Layer.mock(UsageLimitSources.UsageLimitSources)({
-                currentForWorkflows: Ref.get(current),
+                current: Ref.get(current),
               }),
               Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
               Layer.mock(ProjectService.ProjectService)({}),

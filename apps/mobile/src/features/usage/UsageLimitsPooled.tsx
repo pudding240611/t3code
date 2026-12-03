@@ -8,15 +8,23 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  filterLimitPresentations,
+  hasUsageLimitSources,
+  nextQuotaSourceRefill,
+  quotaSourceOptions,
+  quotaSourceSummary,
   paceRemainingPercent,
   remainingPercent,
   type LimitAccount,
+  type LimitPool,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
+  formatDuration,
+  quotaLinkIssueLabel,
 } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { Fragment, type ReactNode, useId, useState } from "react";
@@ -29,11 +37,14 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
+import { ControlPill } from "../../components/ui/ControlPill";
+import { Menu } from "../../components/ui/Menu";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
-import { refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
+import { AccountLimits, refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
+import { formatMessageTimestamp } from "../threads/messageTimestamp";
 import { usageProviderKind, useProviderColors } from "./usageProviders";
 
 const PACE_LABEL = {
@@ -175,6 +186,7 @@ function PoolWindowCard({
   color,
   now,
   environmentIds,
+  sourceFilter,
   label,
   description,
   wide,
@@ -183,6 +195,7 @@ function PoolWindowCard({
   readonly color: string;
   readonly now: number;
   readonly environmentIds: readonly string[] | null;
+  readonly sourceFilter?: string;
   readonly label?: string | null;
   readonly description?: string;
   readonly wide: boolean;
@@ -203,6 +216,7 @@ function PoolWindowCard({
       windowId: pool.id,
       windowKind: pool.kind,
       environmentIds,
+      ...(sourceFilter === undefined ? {} : { sourceFilter }),
     });
   const summary = (
     <>
@@ -466,6 +480,111 @@ function PoolWindowCard({
   );
 }
 
+function QuotaSourceDetails({
+  option,
+  pools,
+  now,
+}: {
+  readonly option: ReturnType<typeof quotaSourceOptions>[number];
+  readonly pools: readonly LimitPool[];
+  readonly now: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const [expanded, setExpanded] = useState(false);
+  const { source, environmentId, label } = option;
+  const summary = quotaSourceSummary(source);
+  const nextRefill = summary.incomplete ? undefined : nextQuotaSourceRefill(pools, now);
+  return (
+    <View className="gap-2 rounded-[24px] bg-grouped-card p-4">
+      <Text className="text-base font-t3-medium text-foreground">{label}</Text>
+      {!source.paused && !source.pending ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt("Last checked {time}", { time: formatMessageTimestamp(source.checkedAt, now) })}
+        </Text>
+      ) : null}
+      <Text className="text-xs text-foreground-muted">
+        {summary.routableAccountCount === undefined
+          ? gt("Routable account count unknown")
+          : gt(
+              "{count, plural, one {{count} routable account} other {{count} routable accounts}}",
+              { count: summary.routableAccountCount },
+            )}
+      </Text>
+      {nextRefill !== undefined ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt("Next eligible refill in {time}", { time: formatDuration(nextRefill - now, m) })}
+        </Text>
+      ) : null}
+      {source.paused || source.pending ? (
+        <Text className="text-xs text-foreground-muted">
+          {quotaLinkIssueLabel(source.paused ? "paused" : "unavailable", m)}
+        </Text>
+      ) : summary.incomplete ? (
+        <Text className="text-xs text-foreground-muted">
+          <T>
+            Quota coverage is incomplete. Some seats are disabled, excluded, or could not be
+            checked.
+          </T>
+        </Text>
+      ) : null}
+      {summary.accounts.length > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded(!expanded)}
+          className="min-h-11 flex-row items-center justify-between active:opacity-60"
+        >
+          <Text className="text-sm font-t3-medium text-foreground">
+            <T>Account readings</T>
+          </Text>
+          <SymbolView
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={14}
+            tintColorClassName="accent-icon-muted"
+          />
+        </Pressable>
+      ) : null}
+      {expanded
+        ? summary.accounts.map(({ account, name, limits, stale }) => {
+            const creditId = account.usageLimits.resetCredits?.nextCreditId;
+            const driver = providerClients.get(account.driver)?.label ?? account.driver;
+            return (
+              <AccountLimits
+                key={JSON.stringify([account.driver, account.id])}
+                driver={account.driver}
+                label={driver}
+                instanceLabel={name}
+                detail={account.plan}
+                limits={limits}
+                now={now}
+                first={false}
+                dense
+                footer={
+                  stale ? (
+                    <Text className="text-xs text-foreground-muted">
+                      {gt("Last known reading · {age} ago", {
+                        age: formatDuration(now - Date.parse(limits.checkedAt), m),
+                      })}
+                    </Text>
+                  ) : creditId && limits.resetCredits ? (
+                    <ResetCredits
+                      dense
+                      environmentId={environmentId}
+                      input={{ sourceId: source.id, accountId: account.id, creditId }}
+                      credits={limits.resetCredits}
+                      now={now}
+                    />
+                  ) : undefined
+                }
+              />
+            );
+          })
+        : null}
+    </View>
+  );
+}
+
 export function UsageLimitsSection({
   now,
   failedLabels,
@@ -482,16 +601,50 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const pools = collectLimitPools(collectLimitAccounts(selected), now);
-  const quotaSources = collectHttpQuotaSources(selected);
+  const [filter, setFilter] = useState("all");
+  const options = quotaSourceOptions(selected);
+  const option = options.find(({ key }) => key === filter);
+  const active = option?.key ?? (filter === "native" ? "native" : "all");
+  const filtered = filterLimitPresentations(selected, active);
+  const pools = collectLimitPools(collectLimitAccounts(filtered), now);
+  const quotaSources = collectHttpQuotaSources(filtered);
   const m = useMessages();
-  const notices = collectLimitNotices(selected, m);
-  const externalLinks = collectExternalUsageLinks(selected, m);
+  const notices = collectLimitNotices(filtered, m);
+  const externalLinks = collectExternalUsageLinks(filtered, m);
   const colors = useProviderColors();
   const gt = useGT();
+  const filters = [
+    { id: "all", title: gt("All sources") },
+    { id: "native", title: gt("Native providers") },
+    ...options.map(({ key, label }) => ({ id: key, title: label })),
+  ];
   return (
     <View className="gap-6">
-      {pools.length === 0 &&
+      {active === "native" || hasUsageLimitSources(selected) ? (
+        <View className="self-start">
+          <Menu
+            actions={filters.map((entry) => ({
+              ...entry,
+              state: entry.id === active ? "on" : "off",
+            }))}
+            onPressAction={({ nativeEvent }) => setFilter(nativeEvent.event)}
+          >
+            <ControlPill
+              icon="line.3.horizontal.decrease"
+              variant="pill"
+              label={
+                option?.label ?? (active === "native" ? gt("Native providers") : gt("All sources"))
+              }
+              accessibilityLabel={gt("Quota source filter")}
+            />
+          </Menu>
+        </View>
+      ) : null}
+      {option ? (
+        <QuotaSourceDetails key={option.key} option={option} pools={pools} now={now} />
+      ) : null}
+      {!option &&
+      pools.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
@@ -549,6 +702,7 @@ export function UsageLimitsSection({
                     environmentIds={
                       selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]
                     }
+                    sourceFilter={active}
                     label={details?.label}
                     description={details?.description}
                     wide={wide}
@@ -615,12 +769,13 @@ type AccountScreenProps = StaticScreenProps<{
   windowId: string;
   windowKind: LimitPoolWindow["kind"];
   environmentIds: readonly string[] | null;
+  sourceFilter?: string;
 }>;
 
 export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const insets = useSafeAreaInsets();
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  const { accountKey, windowId, windowKind, environmentIds } = route.params;
+  const { accountKey, windowId, windowKind, environmentIds, sourceFilter = "all" } = route.params;
   const now = useNowMinuteMs();
   const selectedIds =
     environmentIds === null ? null : new Set(environmentIds.map((id) => EnvironmentId.make(id)));
@@ -628,7 +783,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
     selectedIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
-  const accounts = collectLimitAccounts(selected);
+  const accounts = collectLimitAccounts(filterLimitPresentations(selected, sourceFilter));
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const pool = collectLimitPools(accounts, now)
     .find((candidate) => candidate.driver === account?.driver)

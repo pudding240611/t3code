@@ -445,6 +445,7 @@ function makeMutableServerSettingsService(
         ),
       subscribeQuotaSettings: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
       readUsageLimitSourceCredential: () => Effect.succeed(""),
+      invalidateProviderQuotaLinks: () => Effect.die("Unexpected quota link change"),
       updateSettings: (patch) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);

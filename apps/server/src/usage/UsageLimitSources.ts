@@ -13,9 +13,14 @@ import {
   ProviderDriverKind as DriverKind,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { hubHasUnreadRoutes, hubRoutes, matchingUsageLimitHubs } from "@t3tools/shared/usageLimits";
+import {
+  canonicalCpaManagementEndpoint,
+  hubHasUnreadRoutes,
+  hubRoutes,
+} from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -36,8 +41,8 @@ import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
-import { cliproxyEndpoint, makeCliproxyApi } from "./cliproxyApi.ts";
-import { canReadCpaQuota, canReadLinkedQuota } from "./quotaPolicy.ts";
+import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { canReadCpaQuota, resolveLinkedQuotaSourceId } from "./quotaPolicy.ts";
 import { makeQuotaSingleFlight } from "./quotaSingleFlight.ts";
 
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
@@ -71,11 +76,9 @@ export class UsageLimitSources extends Context.Service<
   UsageLimitSources,
   {
     readonly current: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
-    readonly currentForWorkflows: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly refresh: Effect.Effect<void>;
     readonly refreshSource: (sourceId: UsageLimitSourceId) => Effect.Effect<void>;
-    readonly refreshEndpoint: (endpoint: string) => Effect.Effect<void>;
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
@@ -106,8 +109,21 @@ function keepLastGoodReadings(
       (candidate) => candidate.id === source.id && candidate.endpoint === source.endpoint,
     );
     if (!before) return source;
+    const cached = before.staleAccounts ?? before.accounts;
+    const lastReading = (account: UsageLimitSourceSnapshot["accounts"][number]) =>
+      account.lastKnownLimits ??
+      (account.usageLimits.unavailable || account.usageLimits.windows.length === 0
+        ? undefined
+        : account.usageLimits);
     if (source.error !== undefined && source.kind === "cliproxy") {
-      return { ...source, accounts: before.accounts };
+      return {
+        ...source,
+        staleAccounts: cached.filter(
+          (account) =>
+            (account.email !== undefined || account.workspaceId !== undefined) &&
+            lastReading(account) !== undefined,
+        ),
+      };
     }
     return {
       ...source,
@@ -115,27 +131,20 @@ function keepLastGoodReadings(
         if (account.usageLimits.unavailable?.reason !== "probeFailed") return account;
         // Without a listed login, a reused auth file name cannot be told apart from the old one.
         if (account.email === undefined && account.workspaceId === undefined) return account;
-        const last = before.accounts.find(
+        const last = cached.find(
           (candidate) =>
             candidate.id === account.id &&
             candidate.driver === account.driver &&
-            // Fingerprinted Antigravity readings omit the listed identity, so they are never lent.
-            candidate.usageLimits.credentialFingerprint === undefined &&
             candidate.email === account.email &&
             candidate.workspaceId === account.workspaceId,
         );
-        if (!last || last.usageLimits.unavailable) return account;
-        // Only the reading is lent; an unread model list stays unknown.
-        return { ...last, models: account.models };
+        const lastKnownLimits = last && lastReading(last);
+        if (!lastKnownLimits) return account;
+        return { ...account, lastKnownLimits };
       }),
     };
   });
 }
-
-const visibleSources = (sources: ReadonlyArray<UsageLimitSourceSnapshot>) =>
-  sources.map((source) =>
-    source.error !== undefined && source.accounts.length > 0 ? { ...source, accounts: [] } : source,
-  );
 
 function missingManagementKey(config: UsageLimitSourceConfig): string {
   return typeof config.managementKey === "string"
@@ -164,7 +173,11 @@ export const make = Effect.gen(function* () {
     PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>(),
     PubSub.shutdown,
   );
-  type Generation = { readonly config: UsageLimitSourceConfig; readonly credentialVersion: number };
+  type Generation = {
+    readonly config: UsageLimitSourceConfig;
+    readonly credentialVersion: number;
+    readonly retired: Deferred.Deferred<void>;
+  };
   const generations = new Map<UsageLimitSourceId, Generation>();
   const sameConfig = (a: UsageLimitSourceConfig, b: UsageLimitSourceConfig | undefined) =>
     b?.enabled === true && Equal.equals(a, b);
@@ -175,11 +188,12 @@ export const make = Effect.gen(function* () {
     id: UsageLimitSourceId,
     config: UsageLimitSourceConfig,
     isCurrent: Effect.Effect<boolean>,
-  ) {
+  ): Effect.fn.Return<UsageLimitSourceSnapshot | undefined> {
     if (!config.enabled || !(yield* isCurrent)) return undefined;
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const url = URL.parse(config.url);
-    const endpoint = config.kind === "cliproxy" ? cliproxyEndpoint(config.url) : undefined;
+    const endpoint =
+      config.kind === "cliproxy" ? canonicalCpaManagementEndpoint(config.url) : undefined;
     const base = {
       id,
       kind: config.kind,
@@ -229,17 +243,33 @@ export const make = Effect.gen(function* () {
         allowedProviders: config.allowedProviders,
         isCurrent,
       })
-      .pipe(Effect.result);
+      .pipe(
+        Effect.timeoutOrElse({
+          duration: "25 seconds",
+          orElse: () =>
+            Effect.fail(new UsageLimitSourceError({ detail: "The hub quota check timed out." })),
+        }),
+        Effect.result,
+      );
     if (accounts._tag === "Failure") {
       yield* Effect.logDebug("usage limit source read failed", { id, cause: accounts.failure });
       return { ...base, accounts: [], error: accounts.failure.detail };
     }
-    const { unreadProviders, unreadModels } = accounts.success;
+    const {
+      unreadProviders,
+      unreadModels,
+      routeCoverageUnknown,
+      routableAccountCount,
+      disabledAccountCount,
+    } = accounts.success;
     return {
       ...base,
       accounts: accounts.success.accounts,
       ...(unreadProviders.length > 0 ? { unreadProviders } : {}),
       ...(unreadModels === undefined ? {} : { unreadModels }),
+      ...(routeCoverageUnknown ? { routeCoverageUnknown } : {}),
+      ...(routableAccountCount === undefined ? {} : { routableAccountCount }),
+      ...(disabledAccountCount > 0 ? { disabledAccountCount } : {}),
     };
   });
 
@@ -249,7 +279,7 @@ export const make = Effect.gen(function* () {
     const changed = yield* Ref.modify(stateRef, (previous) =>
       Equal.equals(previous, next) ? [false, previous] : [true, next],
     );
-    if (changed) yield* PubSub.publish(changes, visibleSources(next));
+    if (changed) yield* PubSub.publish(changes, next);
   });
 
   const syncGenerations = Effect.fn("UsageLimitSources.syncGenerations")(function* ({
@@ -265,14 +295,45 @@ export const make = Effect.gen(function* () {
         continue;
       removed.add(id);
       generations.delete(id);
+      yield* Deferred.succeed(generation.retired, undefined);
     }
     for (const [rawId, config] of Object.entries(settings.usageLimitSources)) {
       const id = rawId as UsageLimitSourceId;
       if (config.enabled && !generations.has(id))
-        generations.set(id, { config, credentialVersion: credentialVersion(id) });
+        generations.set(id, {
+          config,
+          credentialVersion: credentialVersion(id),
+          retired: Deferred.makeUnsafe(),
+        });
     }
-    if (removed.size > 0)
-      yield* publish((yield* Ref.get(stateRef)).filter(({ id }) => !removed.has(id)));
+    const previous = (yield* Ref.get(stateRef)).filter(
+      (source) => !source.paused && !source.pending && !removed.has(source.id),
+    );
+    const existing = new Set(previous.map(({ id }) => id));
+    const placeholders = Object.entries(settings.usageLimitSources).flatMap(([rawId, config]) => {
+      if (config.kind !== "cliproxy") return [];
+      const id = rawId as UsageLimitSourceId;
+      if (existing.has(id)) return [];
+      const endpoint = canonicalCpaManagementEndpoint(config.url);
+      return [
+        {
+          id,
+          kind: config.kind,
+          label: sourceLabel(id, config),
+          ...(endpoint === undefined ? {} : { endpoint }),
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(0)),
+          ...(config.enabled ? { pending: true } : { paused: true }),
+          accounts: [],
+        },
+      ];
+    });
+    const next = new Map([...previous, ...placeholders].map((source) => [source.id, source]));
+    yield* publish(
+      Object.keys(settings.usageLimitSources).flatMap((id) => {
+        const source = next.get(id as UsageLimitSourceId);
+        return source === undefined ? [] : [source];
+      }),
+    );
   });
   const runRefresh = yield* makeQuotaSingleFlight<object>();
   const redemptionLock = yield* Semaphore.make(1);
@@ -300,61 +361,64 @@ export const make = Effect.gen(function* () {
         ([id, generation]) =>
           runRefresh(
             generation,
-            refreshSlots.withPermit(
-              Effect.gen(function* () {
-                const snapshot = yield* readSource(
-                  id,
-                  generation.config,
-                  isCurrentGeneration(id, generation),
+            Effect.gen(function* () {
+              const snapshot = yield* refreshSlots
+                .withPermit(readSource(id, generation.config, isCurrentGeneration(id, generation)))
+                .pipe(
+                  Effect.raceFirst(Deferred.await(generation.retired).pipe(Effect.as(undefined))),
                 );
-                if (!snapshot) return;
-                yield* settingsService
-                  .withQuotaSettingsSnapshot(
-                    Effect.fnUntraced(function* (current) {
-                      yield* syncGenerations(current);
-                      if (generations.get(id) !== generation) return;
-                      const interval = resolveServerBackgroundActivitySettings(
-                        current.settings,
-                      ).providerHealthRefreshInterval;
-                      const nextAttemptAt = Duration.isPositive(interval)
-                        ? DateTime.formatIso(
-                            DateTime.makeUnsafe(
-                              Date.parse(snapshot.checkedAt) + Duration.toMillis(interval),
-                            ),
-                          )
-                        : undefined;
-                      const previous = yield* Ref.get(stateRef);
-                      const lastSuccessAt =
-                        "error" in snapshot
-                          ? previous.find((item) => item.id === id)?.diagnostics?.lastSuccessAt
-                          : snapshot.checkedAt;
-                      const [next] = keepLastGoodReadings(previous, [
-                        {
-                          ...snapshot,
-                          diagnostics: {
-                            ...(lastSuccessAt === undefined ? {} : { lastSuccessAt }),
-                            ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
-                            ...("error" in snapshot
-                              ? { failureStatus: "probeFailed" as const }
-                              : {}),
-                          },
+              if (!snapshot) return;
+              yield* settingsService
+                .withQuotaSettingsSnapshot(
+                  Effect.fnUntraced(function* (current) {
+                    yield* syncGenerations(current);
+                    if (generations.get(id) !== generation) return;
+                    const interval = resolveServerBackgroundActivitySettings(
+                      current.settings,
+                    ).providerHealthRefreshInterval;
+                    const nextAttemptAt = Duration.isPositive(interval)
+                      ? DateTime.formatIso(
+                          DateTime.makeUnsafe(
+                            Date.parse(snapshot.checkedAt) + Duration.toMillis(interval),
+                          ),
+                        )
+                      : undefined;
+                    const previous = yield* Ref.get(stateRef);
+                    const reported = snapshot.accounts.some(
+                      (account) => account.usageLimits.windows.length > 0,
+                    );
+                    const failed = snapshot.accounts.some(
+                      (account) => account.usageLimits.unavailable?.reason === "probeFailed",
+                    );
+                    const failureStatus =
+                      "error" in snapshot || (!reported && failed)
+                        ? "probeFailed"
+                        : !reported && snapshot.unreadProviders?.length
+                          ? "unsupported"
+                          : undefined;
+                    const lastSuccessAt =
+                      failureStatus !== undefined
+                        ? previous.find((item) => item.id === id)?.diagnostics?.lastSuccessAt
+                        : snapshot.checkedAt;
+                    const [next] = keepLastGoodReadings(previous, [
+                      {
+                        ...snapshot,
+                        diagnostics: {
+                          ...(lastSuccessAt === undefined ? {} : { lastSuccessAt }),
+                          ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+                          ...(failureStatus === undefined ? {} : { failureStatus }),
                         },
-                      ]);
-                      if (next) {
-                        const byId = new Map(previous.map((item) => [item.id, item]));
-                        byId.set(id, next);
-                        yield* publish(
-                          [...generations.keys()].flatMap((key) => {
-                            const item = byId.get(key);
-                            return item === undefined ? [] : [item];
-                          }),
-                        );
-                      }
-                    }),
-                  )
-                  .pipe(Effect.ignore);
-              }),
-            ),
+                      },
+                    ]);
+                    if (next) {
+                      const byId = new Map(previous.map((item) => [item.id, item]));
+                      byId.set(id, next);
+                      yield* publish([...byId.values()]);
+                    }
+                  }),
+                )
+                .pipe(Effect.ignore);
+            }),
           ),
         { concurrency: 4, discard: true },
       );
@@ -366,7 +430,7 @@ export const make = Effect.gen(function* () {
   const refreshEndpoint = (endpoint: string) =>
     refreshMatching(
       (_, config) =>
-        config.kind === "cliproxy" && cliproxyEndpoint(config.url) === endpoint.replace(/\/+$/, ""),
+        config.kind === "cliproxy" && canonicalCpaManagementEndpoint(config.url) === endpoint,
     );
 
   // A redemption retires earlier refreshes before rechecking the affected hub aliases.
@@ -399,7 +463,7 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
-    const endpoint = cliproxyEndpoint(config.url);
+    const endpoint = canonicalCpaManagementEndpoint(config.url);
     const result = yield* api
       .consume(
         { url: config.url, managementKey, allowedProviders: config.allowedProviders, isCurrent },
@@ -424,38 +488,47 @@ export const make = Effect.gen(function* () {
                     id === input.sourceId ||
                     (endpoint !== undefined &&
                       generation.config.kind === "cliproxy" &&
-                      cliproxyEndpoint(generation.config.url) === endpoint)
+                      canonicalCpaManagementEndpoint(generation.config.url) === endpoint)
                   ) {
-                    generations.set(id, { ...generation });
+                    generations.set(id, { ...generation, retired: Deferred.makeUnsafe() });
+                    yield* Deferred.succeed(generation.retired, undefined);
                   }
                 }
                 const previous = yield* Ref.get(stateRef);
                 const seat = previous
                   .find(({ id }) => id === input.sourceId)
                   ?.accounts.find(({ id }) => id === input.accountId);
+                const redeemed = (account: UsageLimitSourceSnapshot["accounts"][number]) =>
+                  account.driver === "codex" &&
+                  (seat === undefined ||
+                    account.id === input.accountId ||
+                    (seat.workspaceId !== undefined && seat.workspaceId === account.workspaceId) ||
+                    (seat.email !== undefined && seat.email === account.email));
                 yield* publish(
                   previous.map((source) =>
                     source.id === input.sourceId ||
                     (endpoint !== undefined && source.endpoint === endpoint)
                       ? {
                           ...source,
-                          accounts: source.accounts.map((account) =>
-                            account.driver === "codex" &&
-                            (seat === undefined ||
-                              account.id === input.accountId ||
-                              (seat?.workspaceId !== undefined &&
-                                seat.workspaceId === account.workspaceId) ||
-                              (seat?.email !== undefined && seat.email === account.email))
-                              ? {
-                                  ...account,
-                                  usageLimits: {
-                                    checkedAt: account.usageLimits.checkedAt,
-                                    windows: [],
-                                    unavailable: { reason: "probeFailed" },
-                                  },
-                                }
-                              : account,
-                          ),
+                          accounts: source.accounts.map((account) => {
+                            if (!redeemed(account)) return account;
+                            const { lastKnownLimits: _stale, ...current } = account;
+                            return {
+                              ...current,
+                              usageLimits: {
+                                checkedAt: account.usageLimits.checkedAt,
+                                windows: [],
+                                unavailable: { reason: "probeFailed" },
+                              },
+                            };
+                          }),
+                          ...(source.staleAccounts === undefined
+                            ? {}
+                            : {
+                                staleAccounts: source.staleAccounts.filter(
+                                  (account) => !redeemed(account),
+                                ),
+                              }),
                         }
                       : source,
                   ),
@@ -476,7 +549,9 @@ export const make = Effect.gen(function* () {
     Stream.runForEach(
       Effect.fnUntraced(function* () {
         yield* settingsService.withQuotaSettingsSnapshot(syncGenerations).pipe(Effect.ignore);
-        const cachedIds = new Set((yield* Ref.get(stateRef)).map(({ id }) => id));
+        const cachedIds = new Set(
+          (yield* Ref.get(stateRef)).filter((source) => !source.pending).map(({ id }) => id),
+        );
         yield* refreshMatching((id) => !cachedIds.has(id)).pipe(Effect.forkIn(scope));
       }),
     ),
@@ -511,17 +586,15 @@ export const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => []),
   );
   return {
-    current: Effect.map(current, visibleSources),
-    currentForWorkflows: current,
+    current,
     consumeResetCredit,
     refresh,
     refreshSource,
-    refreshEndpoint,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);
-          const snapshot = visibleSources(yield* current);
+          const snapshot = yield* current;
           return Stream.concat(Stream.make(snapshot), Stream.fromSubscription(subscription)).pipe(
             Stream.changes,
           );
@@ -580,23 +653,19 @@ export const layerResetFallback = Layer.effect(
     return {
       resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(
         function* (driver, endpoint, model, instanceId) {
-          const policyAllows = settings.getQuotaSettings.pipe(
+          const sourceId = settings.getQuotaSettings.pipe(
             Effect.map(({ settings: current }) =>
-              canReadLinkedQuota(current, driver, endpoint, instanceId),
+              resolveLinkedQuotaSourceId(current, driver, endpoint, instanceId),
             ),
-            Effect.orElseSucceed(() => false),
+            Effect.orElseSucceed(() => undefined),
           );
-          if (!(yield* policyAllows)) return null;
-          // Only the hub at the instance's endpoint serves its turns.
-          const atEndpoint = Effect.map(sources.current, (current) =>
-            matchingUsageLimitHubs(endpoint, current),
-          );
-          if ((yield* atEndpoint).length === 0) return null;
+          const id = yield* sourceId;
+          if (id === undefined) return null;
           // The pool usually ran out after the last poll, so the cached accounts still show room.
-          yield* sources.refreshEndpoint(endpoint).pipe(Effect.timeout("5 seconds"), Effect.ignore);
-          if (!(yield* policyAllows)) return null;
+          yield* sources.refreshSource(id).pipe(Effect.timeout("5 seconds"), Effect.ignore);
+          if ((yield* sourceId) !== id) return null;
           return hubPoolResetAt(
-            yield* atEndpoint,
+            (yield* sources.current).filter((source) => source.id === id),
             driver,
             model,
             DateTime.toEpochMillis(yield* DateTime.now),

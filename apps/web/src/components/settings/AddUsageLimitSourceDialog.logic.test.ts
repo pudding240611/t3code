@@ -1,10 +1,33 @@
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
+import { quotaSourceChoices } from "@t3tools/shared/usageLimits";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { sourceIdFromUrl } from "./AddUsageLimitSourceDialog.logic";
 
 describe("adding usage limit sources", () => {
+  it("suggests a single normalized route match and leaves multiple matches for the user to choose", () => {
+    const endpoint = "https://example.test/team/v1/";
+    const source = {
+      kind: "cliproxy",
+      url: "https://example.test/team/management.html",
+      managementKey: "",
+      enabled: true,
+    } as const;
+    expect(
+      quotaSourceChoices(endpoint, { a: source, b: { ...source, enabled: false } }),
+    ).toMatchObject([
+      { id: "a", suggested: true },
+      { id: "b", suggested: false },
+    ]);
+    expect(quotaSourceChoices(endpoint, { a: source, b: source })).toMatchObject([
+      { suggested: false },
+      { suggested: false },
+    ]);
+    expect(
+      quotaSourceChoices(endpoint, { a: { ...source, url: "https://management.test" } }),
+    ).toMatchObject([{ id: "a", suggested: false }]);
+  });
   it.each([
     ["http://proxy.test:8318/hub-a", "http://proxy.test:8318/hub-b"],
     ["localhost:8318", "localhost:9318"],

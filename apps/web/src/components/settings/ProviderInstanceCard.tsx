@@ -57,6 +57,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import type { ProviderQuotaMode, ProviderUsageAccess } from "@t3tools/contracts";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
+import { ProviderQuotaSourceSettings } from "./ProviderQuotaSourceSettings";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { disallowedProviderMessage, isManagedDriverAllowed } from "@t3tools/contracts";
@@ -1393,6 +1394,7 @@ export function ProviderInstanceCard({
           instanceId={instanceId}
           instance={instance}
           endpoint={liveProvider?.auth.endpoint}
+          provider={liveProvider}
           readOnly={readOnly}
         />
       )}
@@ -1527,12 +1529,14 @@ function ProviderUsageSettings({
   instanceId,
   instance,
   endpoint,
+  provider,
   readOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
   readonly instance: ProviderInstanceConfig;
   readonly endpoint: string | undefined;
+  readonly provider: ServerProvider | undefined;
   readonly readOnly: boolean | undefined;
 }) {
   const gt = useGT();
@@ -1615,6 +1619,16 @@ function ProviderUsageSettings({
               </SelectPopup>
             </Select>
           }
+        />
+      ) : null}
+      {modes.includes("linked_source") &&
+      (endpoint || instance.linkedUsageSourceId !== undefined) ? (
+        <ProviderQuotaSourceSettings
+          environmentId={environmentId}
+          instanceId={instanceId}
+          instance={instance}
+          provider={provider}
+          disabled={disabled}
         />
       ) : null}
     </SettingsSection>

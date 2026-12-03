@@ -1,4 +1,12 @@
-import type { EnvironmentId, UsageModelFilter, UsageSummaryInput } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  UsageLimitSourceConfig,
+  UsageLimitSourceId,
+  UsageModelFilter,
+  UsageSummaryInput,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
@@ -12,6 +20,23 @@ import { executeAtomQuery, runAtomCommand, squashAtomCommandFailure } from "./ru
 import type { createServerEnvironmentAtoms } from "./server.ts";
 
 const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
+
+export function linkQuotaSourceInput(
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  sourceId: UsageLimitSourceId | null,
+  source?: UsageLimitSourceConfig,
+) {
+  return {
+    patch: source && sourceId !== null ? { usageLimitSources: { [sourceId]: source } } : {},
+    providerInstanceMutation: {
+      operation: "usagePolicy" as const,
+      instanceId,
+      driver,
+      linkedUsageSourceId: sourceId,
+    },
+  };
+}
 
 /** The Usage tab asks each environment with that environment's configured model filter. */
 export function usageSummaryInput(

@@ -2,9 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import { ProviderDriverKind } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 
@@ -144,6 +145,22 @@ const unreachableHub = (
   );
 
 describe("CLIProxyAPI hub failures", () => {
+  it.effect("rejects management redirects without sending the key to the destination", () =>
+    Effect.gen(function* () {
+      const requests: Array<string> = [];
+      const api = yield* makeCliproxyApi.pipe(
+        Effect.provide(Layer.merge(FetchHttpClient.layer, NodeCrypto.layer)),
+        Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
+          requests.push(String(input));
+          expect(init?.redirect).toBe("manual");
+          return Promise.resolve(Response.redirect("https://unrelated.test/", 302));
+        }),
+      );
+      const failure = yield* Effect.flip(api.readAccounts(config));
+      expect(failure.detail).toContain("redirected");
+      expect(requests).toEqual([`${config.url}/v0/management/auth-files`]);
+    }),
+  );
   it.effect("names the TLS code when the hub's certificate is not trusted", () =>
     Effect.gen(function* () {
       const api = yield* unreachableHub(
@@ -278,8 +295,9 @@ describe("CLIProxyAPI built-in management API", () => {
               : Response.json({}, { status: 404 }),
       });
       const api = yield* test.api;
-      const { accounts: result } = yield* api.readAccounts(config);
+      const { accounts: result, routeCoverageUnknown } = yield* api.readAccounts(config);
       expect(result.map((account) => account.models)).toEqual([["gpt-5.6-sol"], undefined, []]);
+      expect(routeCoverageUnknown).toBe(true);
       expect(result[1]?.usageLimits.windows).toHaveLength(1);
     }),
   );
@@ -620,7 +638,11 @@ describe("CLIProxyAPI built-in management API", () => {
     Effect.gen(function* () {
       const test = fixture({ accounts: [{ ...accounts[0]!, disabled: true }] });
       const api = yield* test.api;
-      expect(yield* api.readAccounts(config)).toEqual({ accounts: [], unreadProviders: [] });
+      expect(yield* api.readAccounts(config)).toMatchObject({
+        accounts: [],
+        unreadProviders: [],
+        disabledAccountCount: 1,
+      });
       expect((yield* api.consume(config, "first.json", "credit").pipe(Effect.result))._tag).toBe(
         "Failure",
       );
@@ -654,10 +676,11 @@ describe("CLIProxyAPI built-in management API", () => {
           },
         });
         const api = yield* test.api;
-        expect(yield* api.readAccounts(config)).toEqual({
+        expect(yield* api.readAccounts(config)).toMatchObject({
           accounts: [],
           unreadProviders: ["antigravity", "devin"],
           unreadModels,
+          routeCoverageUnknown: missing,
         });
         expect(test.requests.map(({ path }) => path)).toEqual([
           "/v0/management/auth-files",

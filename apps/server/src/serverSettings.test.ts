@@ -656,10 +656,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             enabled: true,
           },
         };
-        const saved = yield* serverSettings.updateSettings({
-          usageModelAliases,
-          usageLimitSources,
-        });
+        const instanceId = ProviderInstanceId.make("codex");
+        const driver = ProviderDriverKind.make("codex");
+        const route = "https://model-route.example.test";
+        const mutation = {
+          operation: "usagePolicy",
+          instanceId,
+          driver,
+          linkedUsageSourceId: sourceId,
+        } as const;
+        const invalid = yield* serverSettings
+          .updateProviderInstance(mutation, {}, { endpoint: route })
+          .pipe(Effect.flip);
+        assert.equal(invalid.operation, "link-usage-source");
+        const saved = yield* serverSettings.updateProviderInstance(
+          mutation,
+          {
+            usageModelAliases,
+            usageLimitSources,
+          },
+          { endpoint: route },
+        );
         const updated = yield* serverSettings.updateSettings({
           storageCleanup: { worktreeSettledAfterDays: 0, worktreeKeepWhen: "any-local-files" },
         });
@@ -668,12 +685,35 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.deepStrictEqual(persisted.usagePriceOverrides, { "example-model": prices });
         assert.deepStrictEqual(persisted.usageModelAliases, usageModelAliases);
         assert.deepStrictEqual(persisted.usageLimitSources, usageLimitSources);
+        assert.deepStrictEqual(persisted.providerInstances[instanceId], {
+          driver,
+          quotaMode: "linked_source",
+          linkedUsageSourceId: sourceId,
+          linkedUsageSourceEndpoint: route,
+        });
         assert.equal(persisted.storageCleanup.worktreeSettledAfterDays, 0);
         assert.equal(persisted.storageCleanup.worktreeKeepWhen, "any-local-files");
 
         yield* serverSettings.updateSettings({ usagePriceOverrides: { "example-model": null } });
         const restored = yield* readPersisted;
         assert.deepStrictEqual(restored.usagePriceOverrides, {});
+        yield* serverSettings.invalidateProviderQuotaLinks(new Set([instanceId]));
+        assert.equal(
+          (yield* readPersisted).providerInstances[instanceId]?.linkedUsageSourceInvalidated,
+          "changed",
+        );
+        yield* serverSettings.updateProviderInstance(mutation, {}, { endpoint: route });
+        yield* serverSettings.updateSettings({ usageLimitSources: { [sourceId]: null } });
+        yield* serverSettings.updateSettings({ usageLimitSources });
+        assert.equal(
+          (yield* readPersisted).providerInstances[instanceId]?.linkedUsageSourceInvalidated,
+          "missing",
+        );
+        yield* serverSettings.updateProviderInstance({ ...mutation, linkedUsageSourceId: null });
+        assert.deepStrictEqual((yield* readPersisted).providerInstances[instanceId], {
+          driver,
+          quotaMode: "off",
+        });
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );

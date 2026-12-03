@@ -40,6 +40,7 @@ import {
 } from "./providerUsageLimits.ts";
 import { ServerSettings } from "./settings.ts";
 import { DesktopUpdateChannelSchema } from "./ipc.ts";
+import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -336,6 +337,8 @@ export const ServerProvider = Schema.Struct({
   usageLimits: Schema.optional(ServerProviderUsageLimits),
   usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
   quotaMode: ForwardCompatibleOptional(ProviderQuotaMode),
+  linkedUsageSourceId: Schema.optionalKey(UsageLimitSourceId),
+  linkedUsageSourceInvalidated: Schema.optionalKey(Schema.Literals(["missing", "changed"])),
   quotaDiagnostics: Schema.optionalKey(QuotaDiagnostics),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),

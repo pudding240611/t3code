@@ -12,7 +12,13 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import {
   GROK_USAGE_URL,
@@ -24,6 +30,7 @@ import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { canReadCpaQuota } from "./quotaPolicy.ts";
+import { canonicalCpaManagementEndpoint } from "@t3tools/shared/usageLimits";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -31,13 +38,6 @@ export interface CliproxyHub {
   readonly managementKey: string;
   readonly allowedProviders?: UsageLimitSourceConfig["allowedProviders"];
   readonly isCurrent?: Effect.Effect<boolean>;
-}
-
-export function cliproxyEndpoint(value: string): string | undefined {
-  const url = URL.parse(value);
-  if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password) return undefined;
-  const path = url.pathname.replace(/\/+$/, "").replace(/\/management\.html$/i, "");
-  return `${url.origin}${path}`;
 }
 
 const AuthFile = Schema.Struct({
@@ -154,6 +154,9 @@ const describeManagementFailure = (error: unknown) => {
   if (HttpClientError.isHttpClientError(error)) {
     const reason = error.reason;
     if (reason._tag === "StatusCodeError") {
+      if (reason.response.status >= 300 && reason.response.status < 400) {
+        return "The hub management endpoint redirected the request.";
+      }
       return `The hub answered with HTTP ${reason.response.status}.`;
     }
     const code = reason._tag === "TransportError" ? nodeErrorCode(reason.cause) : undefined;
@@ -380,7 +383,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     if (!(yield* hub.isCurrent ?? Effect.succeed(true))) {
       return yield* new UsageLimitSourceError({ detail: "The hub configuration changed." });
     }
-    const base = cliproxyEndpoint(hub.url);
+    const base = canonicalCpaManagementEndpoint(hub.url);
     if (base === undefined) {
       return yield* new UsageLimitSourceError({ detail: "The hub URL is not valid." });
     }
@@ -393,6 +396,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
         Effect.timeout("15 seconds"),
         Effect.mapError(
           (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
@@ -485,6 +489,9 @@ export const makeCliproxyApi = Effect.gen(function* () {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
       readonly unreadProviders: ReadonlyArray<string>;
       readonly unreadModels?: readonly string[] | null;
+      readonly routeCoverageUnknown: boolean;
+      readonly routableAccountCount?: number;
+      readonly disabledAccountCount: number;
     },
     UsageLimitSourceError
   > {
@@ -529,12 +536,24 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const unreadModels = unreadRoutes.includes(null)
       ? null
       : [...new Set(unreadRoutes.flatMap((models) => models ?? []))].toSorted();
+    const routeCoverageUnknown = accounts.some(
+      (account) => !account.disabled && models.get(account) == null,
+    );
     return {
       accounts: readings.map((reading, index) => {
         const listed = models.get(readable[index]!.account);
         return listed == null ? reading : { ...reading, models: listed };
       }),
       unreadProviders,
+      routeCoverageUnknown,
+      disabledAccountCount: accounts.filter((account) => account.disabled).length,
+      ...(routeCoverageUnknown
+        ? {}
+        : {
+            routableAccountCount: accounts.filter(
+              (account) => !account.disabled && models.get(account)!.length > 0,
+            ).length,
+          }),
       ...(unread.length > 0 ? { unreadModels } : {}),
     };
   });

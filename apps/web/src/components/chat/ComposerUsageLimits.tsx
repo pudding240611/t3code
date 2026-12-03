@@ -1,6 +1,6 @@
 import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { limitsNotice, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { GaugeIcon } from "lucide-react";
 
@@ -183,7 +183,11 @@ function UsageLimitsBannerBody({
             </div>
           );
         })}
-        {report.incomplete ? (
+        {report.linkIssue ? (
+          <span className="text-xs text-muted-foreground">
+            {quotaLinkIssueLabel(report.linkIssue, messages)}
+          </span>
+        ) : report.incomplete ? (
           <span className="text-xs text-muted-foreground">
             <T>Some accounts that may serve this model have unread quotas.</T>
           </span>

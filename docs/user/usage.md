@@ -45,7 +45,11 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 ## Connect a CLIProxyAPI hub
 
-Open **Settings → Providers → Usage providers → Add hub**, choose the environment, and enter the hub URL and management key. New hubs read Codex quota by default. You can add Claude and Grok through **Allowed providers** or pause the whole source. **Usage → Limits** shows the allowed accounts and indicates when other accounts may serve the same models. For chat limits, point the provider instance at the hub URL and select **Linked quota source**.
+In **Settings → Providers**, open a Codex or Claude instance routed through CLIProxyAPI and choose **Link quota source**. Select a hub on the same environment or add one on web or desktop. A new hub needs its own management address and management key or secret reference. **Connect and sync** saves the link and checks the allowed accounts. **Pause sync** pauses that hub for every linked instance on the environment.
+
+To change which accounts a hub can check, open **Settings → Providers → Usage providers** on web or desktop and edit **Allowed providers**.
+
+In **Usage → Limits**, select a hub in the source filter to see its latest check, quota coverage, and per-account readings. Use **All sources** to return to the global pool or **Native providers** for provider-reported quotas.
 
 ## Connect an HTTP quota source
 

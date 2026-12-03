@@ -30,7 +30,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
-import { resolveQuotaPolicy } from "../usage/quotaPolicy.ts";
+import { quotaLinkRouteChanged, resolveQuotaPolicy } from "../usage/quotaPolicy.ts";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -71,16 +71,20 @@ interface RegistryState {
 const entryEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(a, b);
 
-const withoutPresentation = ({
+const runtimeConfig = ({
   displayName: _displayName,
   accentColor: _accentColor,
   usageAccess: _usageAccess,
+  quotaMode: _quotaMode,
+  linkedUsageSourceId: _linkedUsageSourceId,
+  linkedUsageSourceEndpoint: _linkedUsageSourceEndpoint,
+  linkedUsageSourceAccount: _linkedUsageSourceAccount,
+  linkedUsageSourceInvalidated: _linkedUsageSourceInvalidated,
   ...runtime
 }: ProviderInstanceConfig) => runtime;
 
-// Display name and accent colour are only labels; changing them must not stop the instance's sessions.
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
-  Equal.equals(withoutPresentation(a), withoutPresentation(b));
+  Equal.equals(runtimeConfig(a), runtimeConfig(b));
 
 // Drivers stamp the presentation they were created with into every snapshot, so a renamed
 // instance kept live restamps what it reports.
@@ -101,6 +105,12 @@ const withLivePresentation = (
     }
     const policy = resolveQuotaPolicy(current, next.enabled, next.auth.endpoint);
     next.quotaMode = policy.mode;
+    if (current.linkedUsageSourceId !== undefined)
+      next.linkedUsageSourceId = current.linkedUsageSourceId;
+    const invalidated =
+      current.linkedUsageSourceInvalidated ??
+      (quotaLinkRouteChanged(current, next.auth) ? "changed" : undefined);
+    if (invalidated !== undefined) next.linkedUsageSourceInvalidated = invalidated;
     if (current.usageAccess !== undefined) next.usageAccess = current.usageAccess;
     if (!policy.readNative) {
       delete next.usageLimits;
@@ -403,11 +413,16 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     }),
   );
   const quotaAllowed = Effect.gen(function* () {
-    if (!active || !resolveQuotaPolicy(entry, enabled).readNative) return false;
+    if (!active) return false;
     const installed = (yield* Ref.get(configMapRef))[instanceId];
     if (installed === undefined || !runtimeEqual(installed, entry)) return false;
     const latest = (yield* latestConfigMap)[instanceId];
-    return latest !== undefined && runtimeEqual(latest, entry);
+    return (
+      latest !== undefined &&
+      runtimeEqual(latest, entry) &&
+      resolveQuotaPolicy(installed, enabled).readNative &&
+      resolveQuotaPolicy(latest, enabled).readNative
+    );
   });
 
   const createResult = yield* driver
@@ -487,9 +502,17 @@ const makeReconcile = <R>(input: {
           continue;
         }
         const nextEntry = configMap[instanceId];
+        const quotaChanged =
+          nextEntry !== undefined && live.entry.quotaMode !== nextEntry.quotaMode;
+        const snapshot = quotaChanged ? yield* live.instance.snapshot.getSnapshot : undefined;
         if (
           rebuild.has(instanceId) ||
-          (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry))
+          (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry)) ||
+          (snapshot &&
+            snapshot.auth.endpoint === undefined &&
+            nextEntry !== undefined &&
+            resolveQuotaPolicy(live.entry, snapshot.enabled, snapshot.auth.endpoint).readNative !==
+              resolveQuotaPolicy(nextEntry, snapshot.enabled, snapshot.auth.endpoint).readNative)
         ) {
           replacedIds.add(instanceId);
         }
@@ -576,7 +599,18 @@ const makeReconcile = <R>(input: {
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
         } else {
-          builtUnavailable.set(instanceId, result.snapshot);
+          builtUnavailable.set(instanceId, {
+            ...result.snapshot,
+            quotaMode: resolveQuotaPolicy(entry, false, entry.linkedUsageSourceEndpoint).mode,
+            ...(entry.linkedUsageSourceId === undefined
+              ? {}
+              : { linkedUsageSourceId: entry.linkedUsageSourceId }),
+            ...(entry.linkedUsageSourceInvalidated === undefined
+              ? {}
+              : {
+                  linkedUsageSourceInvalidated: entry.linkedUsageSourceInvalidated,
+                }),
+          });
           if (result.secretsUnreadable) builtSecretsUnreadable.set(instanceId, entry);
         }
       }

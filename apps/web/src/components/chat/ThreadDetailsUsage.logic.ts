@@ -13,11 +13,16 @@ import {
   hubHasUnreadRoutes,
   hubRoutes,
   instanceHubs,
+  resolveInstanceQuotaSource,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 
 export type ThreadDetailsLimits =
+  | {
+      readonly kind: "linkIssue";
+      readonly issue: NonNullable<ReturnType<typeof resolveInstanceQuotaSource>["issue"]>;
+    }
   | { readonly kind: "instance"; readonly limits: ServerProviderUsageLimits }
   | {
       readonly kind: "pool";
@@ -44,6 +49,7 @@ export function resolveThreadDetailsLimits(
   )
     return null;
   const report = collectProviderUsageLimits(provider.instanceId, providers, sources, now, model);
+  if (report?.linkIssue) return { kind: "linkIssue", issue: report.linkIssue };
   // Only this instance's data: the report keeps one instance per login, and any other entry may be
   // a different login or workspace, so fall back to the instance's own snapshot.
   const own =
@@ -53,6 +59,7 @@ export function resolveThreadDetailsLimits(
   if (hubs.length > 0 && (!own || limitsNotice(own) !== null)) {
     const pool = hubPool(provider.driver, model, providers, hubs, now);
     if (pool) return pool;
+    if (provider.quotaMode === "linked_source") return { kind: "linkIssue", issue: "unavailable" };
   }
   // An instance sent to a hub reads no limits of its own; its hub pools the accounts it spends.
   return own ? { kind: "instance", limits: own } : null;
@@ -121,7 +128,11 @@ function hubPool(
     ],
   ]);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  const incomplete = sources.some((source) => hubHasUnreadRoutes(source, model));
+  const incomplete =
+    sources.some((source) => hubHasUnreadRoutes(source, model)) ||
+    routed.some((source) =>
+      source.accounts.some((account) => limitsNotice(account.usageLimits) !== null),
+    );
   return pools.length > 0
     ? {
         kind: "pool",

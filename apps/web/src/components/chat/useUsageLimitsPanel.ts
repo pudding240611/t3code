@@ -6,7 +6,7 @@ import type {
   ServerProvider,
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
-import { collectProviderUsageLimits, hasProviderUsageLimits } from "@t3tools/shared/usageLimits";
+import { collectProviderUsageLimits, hasInstanceUsageLimits } from "@t3tools/shared/usageLimits";
 import { useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
@@ -22,20 +22,11 @@ export function useUsageLimitsPanel(input: {
   readonly panelKey: string | null;
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly model: string | null;
-  readonly providerDriver: ServerProvider["driver"] | null;
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
 }) {
-  const {
-    environmentId,
-    threadKey,
-    panelKey,
-    providerInstanceId,
-    model,
-    providerDriver,
-    providers,
-    sources,
-  } = input;
+  const { environmentId, threadKey, panelKey, providerInstanceId, model, providers, sources } =
+    input;
   const messages = useMessages();
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
@@ -63,8 +54,11 @@ export function useUsageLimitsPanel(input: {
         )
       : null;
   // Intercept /usage-limits only when Limits has selected-provider data.
-  const offered =
-    providerDriver !== null && hasProviderUsageLimits(providerDriver, providers, sources);
+  const offered = hasInstanceUsageLimits(
+    providers.find(({ instanceId }) => instanceId === providerInstanceId),
+    providers,
+    sources,
+  );
 
   const open = useStableCallback(() => {
     if (providerInstanceId !== null && canRefresh) {

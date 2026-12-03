@@ -12,7 +12,7 @@ import {
   paceRemainingPercent,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration, limitsNotice, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, T, useGT, useLocale, useMessages } from "gt-react";
 import type { ReactNode } from "react";
@@ -63,6 +63,7 @@ export function ThreadDetailsUsage({
   sources,
 }: Omit<ThreadDetailsUsageInput, "contextWindow">) {
   const gt = useGT();
+  const m = useMessages();
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
@@ -84,7 +85,7 @@ export function ThreadDetailsUsage({
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         {resolved?.kind === "pool"
           ? resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
-          : resolved &&
+          : resolved?.kind === "instance" &&
             (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
               <InstanceRows limits={resolved.limits} now={now} />
             )}
@@ -92,6 +93,9 @@ export function ThreadDetailsUsage({
           <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
         ))}
       </div>
+      {resolved?.kind === "linkIssue" ? (
+        <p className="text-xs text-muted-foreground">{quotaLinkIssueLabel(resolved.issue, m)}</p>
+      ) : null}
       {resolved?.kind === "pool" && resolved.incomplete ? (
         <p className="mt-2 text-xs text-muted-foreground">
           <T>Some accounts that may serve this model have unread quotas.</T>

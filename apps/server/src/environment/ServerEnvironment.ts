@@ -235,6 +235,7 @@ export const make = Effect.gen(function* () {
       linkedThreadRefreshes: true,
       issueLinkedThreads: true,
       issueTrackerAccounts: true,
+      linkedQuotaSources: true,
       sideChats: true,
       vcsBranchStatus: true,
       inlineMessageContext: true,

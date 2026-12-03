@@ -87,6 +87,7 @@ export const UsageLimitSourceAccount = Schema.Struct({
   /** The models the hub routes to this account. */
   models: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   usageLimits: ServerProviderUsageLimits,
+  lastKnownLimits: Schema.optionalKey(ServerProviderUsageLimits),
 });
 export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
 
@@ -119,8 +120,14 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   /** Origin and base path of the hub, which tell apart hubs served from one origin. */
   endpoint: Schema.optional(TrimmedNonEmptyString),
   checkedAt: IsoDateTime,
+  paused: Schema.optionalKey(Schema.Boolean),
+  pending: Schema.optionalKey(Schema.Boolean),
+  routeCoverageUnknown: Schema.optionalKey(Schema.Boolean),
+  routableAccountCount: Schema.optionalKey(NonNegativeInt),
+  disabledAccountCount: Schema.optionalKey(NonNegativeInt),
   diagnostics: Schema.optionalKey(QuotaDiagnostics),
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
+  staleAccounts: Schema.optionalKey(ForwardCompatibleArray(UsageLimitSourceAccount)),
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
   /** Hub provider names of enabled accounts that zxcz Code cannot read. */
   unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -176,6 +183,9 @@ export type ProviderConsumeResetCreditResult = typeof ProviderConsumeResetCredit
 export const UsageLimitsReport = Schema.Struct({
   createdAt: IsoDateTime,
   incomplete: Schema.optionalKey(Schema.Boolean),
+  linkIssue: Schema.optionalKey(
+    Schema.Literals(["missing", "paused", "unavailable", "ambiguous", "changed"]),
+  ),
   accounts: Schema.Array(
     Schema.Struct({
       id: TrimmedNonEmptyString,

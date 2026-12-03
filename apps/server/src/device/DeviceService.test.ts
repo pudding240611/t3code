@@ -432,6 +432,7 @@ const fixture = Effect.fn("fixture")(function* (
         withQuotaSettingsSnapshot: () => Effect.die("Unexpected quota settings read"),
         subscribeQuotaSettings: Effect.die("Unexpected quota settings subscription"),
         readUsageLimitSourceCredential: () => Effect.die("Unexpected quota credential read"),
+        invalidateProviderQuotaLinks: () => Effect.die("Unexpected quota link change"),
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,

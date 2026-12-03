@@ -719,13 +719,16 @@ export const layer: Layer.Layer<
                   })
                 : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
-              const endpoint =
+              const provider =
                 reported.class === "usage_limit" && reported.resetAt == null
-                  ? (yield* Effect.flatMap(
+                  ? yield* Effect.flatMap(
                       instances.getInstance(input.providerInstanceId),
                       (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                    ))?.auth.endpoint
+                    )
                   : undefined;
+              const endpoint = provider?.linkedUsageSourceInvalidated
+                ? undefined
+                : provider?.auth.endpoint;
               const hubResetAt =
                 endpoint === undefined
                   ? null

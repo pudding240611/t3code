@@ -23,7 +23,7 @@ import {
 } from "@t3tools/contracts";
 import {
   collectProviderUsageLimits,
-  hasProviderUsageLimits,
+  hasInstanceUsageLimits,
   isUsageLimitsCommand,
 } from "@t3tools/shared/usageLimits";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
@@ -370,13 +370,13 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   };
   const { onSendMessage, onChangeDraftMessage, onShowUsageLimits } = props;
-  const usageLimitsOffered =
-    selectedProviderStatus !== null &&
-    hasProviderUsageLimits(
-      selectedProviderStatus.driver,
-      props.serverConfig?.providers ?? [],
-      props.serverConfig?.usageLimitSources ?? [],
-    );
+  const usageLimitsOffered = hasInstanceUsageLimits(
+    props.serverConfig?.providers.find(
+      ({ instanceId }) => instanceId === currentModelSelection.instanceId,
+    ),
+    props.serverConfig?.providers ?? [],
+    props.serverConfig?.usageLimitSources ?? [],
+  );
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
     holdsOnlyText: draftAttachments.length === 0,

@@ -3,11 +3,14 @@ import {
   type EnvironmentId,
   type SecretReference,
   type UnifiedSettings,
+  UsageLimitSourceId,
+  type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
 import { T, useGT, Var } from "gt-react";
 import { useId, useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
+import { randomUUID } from "../../lib/utils";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -31,6 +34,7 @@ export function AddUsageLimitSourceDialog({
   environmentLabel,
   sources,
   kind = "cliproxy",
+  link,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -38,12 +42,18 @@ export function AddUsageLimitSourceDialog({
   readonly environmentLabel: string;
   readonly kind?: "cliproxy" | "http";
   readonly sources: UnifiedSettings["usageLimitSources"];
+  readonly link?: {
+    readonly endpoint: string;
+    readonly driver: ProviderDriverKind;
+    readonly save: (id: UsageLimitSourceId, source: UsageLimitSourceConfig) => Promise<boolean>;
+  };
 }) {
   const gt = useGT();
   const formId = useId();
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const [label, setLabel] = useState("");
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(link?.endpoint ?? "");
+  const [saving, setSaving] = useState(false);
   const secretSources = useSecretSources(environmentId);
   const [keyDraft, setKeyDraft] = useState<string | SecretReference>("");
   const [keyValid, setKeyValid] = useState(true);
@@ -62,26 +72,33 @@ export function AddUsageLimitSourceDialog({
 
   const reset = () => {
     setLabel("");
-    setUrl("");
+    setUrl(link?.endpoint ?? "");
     setKeyDraft("");
     setKeyValid(true);
   };
 
-  const save = () => {
-    if (!canSave) return;
-    const id = sourceIdFromUrl(trimmedUrl, sources, kind);
-    updateSettings({
-      usageLimitSources: {
-        [id]: {
-          kind,
-          ...(label.trim() ? { label: label.trim() } : {}),
-          url: trimmedUrl,
-          managementKey,
-          enabled: true,
-          ...(kind === "cliproxy" ? { allowedProviders: [ProviderDriverKind.make("codex")] } : {}),
-        },
-      },
-    });
+  const save = async () => {
+    if (!canSave || saving) return;
+    const baseId = sourceIdFromUrl(trimmedUrl, sources, kind);
+    const id = link ? UsageLimitSourceId.make(`${baseId}-${randomUUID()}`) : baseId;
+    const source = {
+      kind,
+      ...(label.trim() ? { label: label.trim() } : {}),
+      url: trimmedUrl,
+      managementKey,
+      enabled: true,
+      ...(kind === "cliproxy"
+        ? { allowedProviders: [link?.driver ?? ProviderDriverKind.make("codex")] }
+        : {}),
+    };
+    if (link) {
+      setSaving(true);
+      const saved = await link.save(id, source);
+      setSaving(false);
+      if (!saved) return;
+    } else {
+      updateSettings({ usageLimitSources: { [id]: source } });
+    }
     reset();
     onOpenChange(false);
   };
@@ -118,12 +135,12 @@ export function AddUsageLimitSourceDialog({
             className="grid gap-4"
             onSubmit={(event) => {
               event.preventDefault();
-              save();
+              void save();
             }}
           >
             <div className="grid gap-1.5">
               <Label htmlFor="usage-source-url">
-                {http ? <T>Endpoint URL</T> : <T>Hub URL</T>}
+                {http ? <T>Endpoint URL</T> : link ? <T>Management address</T> : <T>Hub URL</T>}
               </Label>
               <Input
                 id="usage-source-url"
@@ -171,8 +188,8 @@ export function AddUsageLimitSourceDialog({
           >
             <T>Cancel</T>
           </Button>
-          <Button type="submit" form={formId} disabled={!canSave}>
-            {http ? <T>Add source</T> : <T>Add hub</T>}
+          <Button type="submit" form={formId} disabled={!canSave || saving}>
+            {http ? <T>Add source</T> : link ? <T>Connect and sync</T> : <T>Add hub</T>}
           </Button>
         </DialogFooter>
       </DialogPopup>

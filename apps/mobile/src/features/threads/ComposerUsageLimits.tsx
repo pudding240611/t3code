@@ -1,6 +1,7 @@
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
-import { T, useGT } from "gt-react-native";
+import { quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
+import { T, useGT, useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -19,6 +20,7 @@ export function ComposerUsageLimits({
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const now = Date.parse(report.createdAt);
   const close = (
     <Pressable
@@ -81,7 +83,11 @@ export function ComposerUsageLimits({
             {close}
           </View>
         ) : null}
-        {report.incomplete ? (
+        {report.linkIssue ? (
+          <Text className="px-4 py-3 text-xs text-foreground-muted">
+            {quotaLinkIssueLabel(report.linkIssue, m)}
+          </Text>
+        ) : report.incomplete ? (
           <Text className="px-4 py-3 text-xs text-foreground-muted">
             <T>Some accounts that may serve this model have unread quotas.</T>
           </Text>

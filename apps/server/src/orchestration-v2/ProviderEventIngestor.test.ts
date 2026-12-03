@@ -277,7 +277,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       },
     };
     const lookups: ProviderInstanceId[] = [];
-    const hubLookups: Array<[string, string, string | null]> = [];
+    const hubLookups: Array<[string, string, string | null, ProviderInstanceId | undefined]> = [];
     const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Effect.sync(() => {
@@ -337,14 +337,16 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
         }
       }
       assert.deepEqual(lookups, [instance.instanceId, instance.instanceId]);
-      assert.deepEqual(hubLookups, [["cursor", "http://hub.test:8317", "gpt-5.4"]]);
+      assert.deepEqual(hubLookups, [
+        ["cursor", "http://hub.test:8317", "gpt-5.4", instance.instanceId],
+      ]);
       yield* Deferred.await(refreshed);
     }).pipe(
       Effect.provide(makeLayerTest(layerTestEventSink, instances)),
       Effect.provideService(UsageLimitResetFallback, {
-        resetAt: (driver, endpoint, model) =>
+        resetAt: (driver, endpoint, model, instanceId) =>
           Effect.sync(() => {
-            hubLookups.push([driver, endpoint, model]);
+            hubLookups.push([driver, endpoint, model, instanceId]);
             return "2026-11-13T18:00:00.000Z";
           }),
       }),

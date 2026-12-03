@@ -4,6 +4,7 @@ import type {
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
+  UsageLimitsReport,
 } from "@t3tools/contracts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -36,6 +37,24 @@ export function quotaModeLabel(
       return resolve(msg("Provider-reported quota"));
     case "linked_source":
       return resolve(msg("Linked quota source"));
+  }
+}
+
+export function quotaLinkIssueLabel(
+  issue: NonNullable<UsageLimitsReport["linkIssue"]>,
+  resolve: MFunctionType = mFallback,
+) {
+  switch (issue) {
+    case "missing":
+      return resolve(msg("Linked quota source is missing."));
+    case "paused":
+      return resolve(msg("Quota sync is paused."));
+    case "unavailable":
+      return resolve(msg("Linked quota source is unavailable."));
+    case "ambiguous":
+      return resolve(msg("Multiple hubs match this route. Choose a quota source."));
+    case "changed":
+      return resolve(msg("The provider route or account changed. Link the quota source again."));
   }
 }
 
@@ -124,6 +143,8 @@ export function collectLimitNotices(
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
         notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
+      } else if (source.paused || source.pending) {
+        continue;
       } else if (source.unreadProviders?.length) {
         notices.add(
           resolve(
