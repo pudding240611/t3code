@@ -1,4 +1,7 @@
 import {
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
+  type AuthSessionState,
   EnvironmentId,
   ProviderDriverKind,
   ServerSelfUpdateError,
@@ -76,6 +79,28 @@ import {
 import { errorDisplayMessage, errorI18nMessage } from "../errors/translatable.ts";
 import { runAtomCommand } from "./runtime.ts";
 import { applyServerConfigProjection } from "./serverConfigProjection.ts";
+
+vi.mock("./session.ts", () => ({
+  createEnvironmentSessionAtoms: () => ({
+    sessionStateAtom: grantedSessions,
+    initialConfigValueAtom: initialConfigs,
+  }),
+}));
+const initialConfigs = Atom.family((_id: EnvironmentId) => Atom.make<ServerConfig | null>(null));
+const grantedSessions = Atom.family((_id: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(
+    AsyncResult.success({
+      authenticated: true,
+      auth: {
+        policy: "remote-reachable" as const,
+        bootstrapMethods: [],
+        sessionMethods: [],
+        sessionCookieName: "test",
+      },
+      scopes: [AuthProvidersManageScope, AuthSettingsWriteScope],
+    }),
+  ),
+);
 
 const CONFIG = {
   availableEditors: [],
