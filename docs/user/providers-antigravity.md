@@ -52,6 +52,6 @@ Add a separate Antigravity instance in **Settings → Providers** for each Googl
 
 ## Usage and troubleshooting
 
-- zxcz Code does not read your Google account's Antigravity allowances; **Usage** shows tokens and cost from Antigravity's local history.
+- Antigravity quota checks are off by default. Choose **Local estimate** for an approximation based on activity in this environment, or opt in to official Google readings with **Provider-reported**. See [Antigravity quota modes](usage.md#antigravity-quota-modes).
 - Use **Refresh provider status** (web/desktop) or **Refresh models** (mobile) to reload models and access.
 - For `SUBSCRIPTION_REQUIRED` or account restriction errors, see [Google's account plans](https://antigravity.google/docs/plans).

@@ -18,7 +18,14 @@ import {
   remainingPercent,
   resetCountdown,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import {
+  formatDuration,
+  limitsNotice,
+  providerReportedQuotaTitle,
+  quotaCheckedLabel,
+  quotaWindowLabel,
+  resetCreditChoices,
+} from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { type ReactNode, useContext, useRef, useState } from "react";
 import { Atom } from "effect/reactivity";
@@ -33,6 +40,7 @@ import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useNowMinuteMs } from "../../lib/clock";
+import { formatMessageTimestamp } from "../threads/messageTimestamp";
 import {
   limitsAutoRefreshSetAtom,
   limitsRefreshFailuresAtom,
@@ -56,6 +64,7 @@ function useBarColor(driver: Driver): string | null {
 
 function WindowRow(props: {
   readonly window: ServerProviderUsageWindow;
+  readonly driver: Driver;
   readonly color: string | null;
   readonly now: number;
 }) {
@@ -94,7 +103,7 @@ function WindowRow(props: {
   return (
     <View className="gap-1">
       <View className="flex-row items-baseline justify-between gap-3">
-        <Text className="text-sm text-foreground">{window.label}</Text>
+        <Text className="text-sm text-foreground">{quotaWindowLabel(props.driver, window, m)}</Text>
         <Text className="text-sm font-t3-medium tabular-nums text-foreground">
           <T>
             <Var>{remaining}</Var>% left
@@ -199,7 +208,11 @@ export function AccountLimits(props: {
       <View className="flex-row items-center gap-2">
         <ProviderIcon provider={props.driver} size={16} />
         <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
-          <Text className="text-base font-t3-medium text-foreground">{props.label}</Text>
+          <Text className="shrink text-base font-t3-medium text-foreground">
+            {props.driver === "antigravity"
+              ? providerReportedQuotaTitle(props.label, m)
+              : props.label}
+          </Text>
           {props.instanceLabel !== props.label ? (
             <AccountInstanceLabel key={props.instanceLabel} value={props.instanceLabel} />
           ) : null}
@@ -216,10 +229,21 @@ export function AccountLimits(props: {
       ) : (
         <View className="gap-3">
           {limits.windows.map((window) => (
-            <WindowRow key={window.id} window={window} color={color} now={now} />
+            <WindowRow
+              key={window.id}
+              window={window}
+              driver={props.driver}
+              color={color}
+              now={now}
+            />
           ))}
         </View>
       )}
+      {props.driver === "antigravity" && !notice ? (
+        <Text className="text-xs text-foreground-muted">
+          {quotaCheckedLabel(limits.checkedAt, (value) => formatMessageTimestamp(value, now), m)}
+        </Text>
+      ) : null}
       {externalUsage ? (
         <Pressable
           accessibilityRole="link"

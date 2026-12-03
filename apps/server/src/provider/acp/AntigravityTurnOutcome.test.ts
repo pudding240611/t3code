@@ -126,9 +126,14 @@ describe("watchAntigravityPromptOutcome", () => {
         steps: ReadonlyArray<readonly [number, Uint8Array]>,
         result: EffectAcpSchema.PromptResponse = { stopReason: "end_turn" },
         options?: { readonly retired?: boolean },
+        observeQuota = false,
       ) =>
         Effect.gen(function* () {
-          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const check = yield* watchAntigravityPromptOutcome(
+            profileDirectory,
+            sessionId,
+            observeQuota,
+          );
           appendSteps(steps);
           return yield* check(result, options);
         });
@@ -330,6 +335,69 @@ describe("watchAntigravityPromptOutcome", () => {
           code: "QUOTA_EXHAUSTED",
           retryable: true,
         }),
+      );
+      for (const [payload, options, expected] of [
+        [
+          QUOTA_ERROR,
+          undefined,
+          { kind: "exhausted", reachedModel: false, retry: { at: 3_600_000, source: "relative" } },
+        ],
+        [
+          RETIRED_QUOTA_ERROR,
+          { retired: true },
+          {
+            kind: "exhausted",
+            reachedModel: false,
+            retry: { at: Date.parse("2026-11-09T01:05:00Z"), source: "absolute" },
+          },
+        ],
+        [
+          STATUS_QUOTA_ERROR,
+          undefined,
+          { kind: "exhausted", reachedModel: false, retry: { at: 282_000, source: "relative" } },
+        ],
+        [
+          RATE_LIMIT_ERROR,
+          undefined,
+          { kind: "transient", reachedModel: false, retry: { at: 42_000, source: "relative" } },
+        ],
+        [RATE_LIMIT_ERROR, { retired: true }, { kind: "transient", reachedModel: false }],
+        [INVALID_ARGUMENT_ERROR, undefined, { kind: "ambiguous", reachedModel: false }],
+      ] as const) {
+        assert.deepEqual(
+          (yield* turn([[ERROR_MESSAGE, payload]], undefined, options, true))?.quotaEvidence,
+          expected,
+        );
+      }
+      assert.deepEqual(
+        (yield* turn([], { stopReason: "refusal" }, undefined, true))?.quotaEvidence,
+        { kind: "ambiguous", reachedModel: undefined },
+      );
+      const quotaJson = JSON.stringify({
+        error: {
+          code: 429,
+          status: "RESOURCE_EXHAUSTED",
+          details: [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              reason: "QUOTA_EXHAUSTED",
+              metadata: { quotaResetTimeStamp: "1970-01-01T03:00:00Z", quotaResetDelay: "1s" },
+            },
+          ],
+        },
+      });
+      assert.deepEqual(
+        (yield* turn(
+          [],
+          { stopReason: "error", error: { code: 429, message: quotaJson } },
+          undefined,
+          true,
+        ))?.quotaEvidence,
+        {
+          kind: "exhausted",
+          reachedModel: undefined,
+          retry: { at: 10_800_000, source: "absolute" },
+        },
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );

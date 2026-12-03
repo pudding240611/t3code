@@ -31,12 +31,17 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as AntigravityUsageEstimate from "../../usage/AntigravityUsageEstimate.ts";
 import {
   isAntigravityTextGenerationAvailable,
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import {
+  makeAntigravityUsageLimits,
+  type AntigravityUsageLimits,
+} from "../AntigravityUsageLimits.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -141,6 +146,8 @@ export const AntigravityDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaMode,
+    quotaAllowed = Effect.succeed(quotaMode === "provider_reported"),
     config,
   }) {
     const digest = yield* Digest.Digest;
@@ -188,6 +195,7 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    const quotaTempDirectory = `${directories.runtimeTemp}-quota`;
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
@@ -575,14 +583,35 @@ export const AntigravityDriver: ProviderDriver<
       yield* runtime.drainEvents;
     }, Effect.scoped);
 
+    const estimate = yield* Effect.serviceOption(AntigravityUsageEstimate.AntigravityUsageEstimate);
+    const resetAccount = Option.isSome(estimate)
+      ? estimate.value.resetAccount(instanceId)
+      : Effect.void;
+    let usage: AntigravityUsageLimits | undefined;
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      onAuthenticated: publishCatalog,
+      onAccountChanging: resetAccount.pipe(
+        Effect.andThen(Effect.suspend(() => usage?.clear ?? Effect.void)),
+      ),
+      onAuthenticated: (started, runtime) =>
+        resetAccount.pipe(Effect.andThen(publishCatalog(started, runtime))),
+      onAuthenticationFinished: Effect.suspend(() => usage?.refresh(true) ?? Effect.void),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
     });
+    if (enabled && quotaMode === "provider_reported") {
+      usage = yield* makeAntigravityUsageLimits({
+        profileDirectory,
+        usageDirectory: quotaTempDirectory,
+        authMethod: auth.authMethod,
+        environment: processEnvironment,
+        executable: installation.acquire(settings.binaryPath, processEnvironment),
+        quotaAllowed,
+        withProcess: authFlow.withProcess,
+      });
+    }
 
     // The probe must not spawn. The agent is a PyInstaller one-file bundle
     // that unpacks about 1 GB per launch, and the health check runs every
@@ -654,6 +683,8 @@ export const AntigravityDriver: ProviderDriver<
       environment: processEnvironment,
       stampIdentity: classifyModels,
       probe,
+      ...(usage === undefined ? {} : { usage }),
+      onAccountReset: resetAccount,
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>
@@ -697,7 +728,10 @@ export const AntigravityDriver: ProviderDriver<
       onSessionStarted: (started, cwd, session) =>
         provider
           .onSessionStarted(started, cwd, session)
-          .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+          .pipe(
+            Effect.andThen(authFlow.onSignedInElsewhere),
+            Effect.andThen(usage?.refresh(true) ?? Effect.void),
+          ),
       onSessionEvent: (event, cwd) => {
         if (event._tag === "ConfigOptionsUpdated") {
           return provider.onConfigOptionsUpdated(event.configOptions);

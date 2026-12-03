@@ -1,6 +1,11 @@
 import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { limitsNotice, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
+import {
+  limitsNotice,
+  localUsageEstimateTitle,
+  providerReportedQuotaTitle,
+  quotaLinkIssueLabel,
+} from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { GaugeIcon } from "lucide-react";
 
@@ -10,6 +15,8 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
+import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
 import { LimitWindows, ResetCredits } from "../usage/UsageLimits";
 import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
@@ -56,7 +63,11 @@ export function usageLimitsBannerItem(
 ): ComposerBannerStackItem {
   const [first] = report.accounts;
   const single = report.accounts.length === 1 && first ? first : null;
-  const summary = single ? (
+  const summary = report.usageEstimate ? (
+    localUsageEstimateTitle(resolve)
+  ) : single?.driver === "antigravity" ? (
+    providerReportedQuotaTitle("Antigravity", resolve)
+  ) : single ? (
     <AccountSummary account={single} />
   ) : (
     resolve(
@@ -138,6 +149,9 @@ function UsageLimitsBannerBody({
   return (
     <ComposerBanner.Scroll>
       <ComposerBanner.Body className="flex flex-col gap-2 pt-1 pb-1.5 pe-2">
+        {report.usageEstimate ? (
+          <LocalUsageEstimate estimate={report.usageEstimate} showTitle={false} />
+        ) : null}
         {report.accounts.map((account) => {
           const resetCreditInput =
             account.resetCreditInput ??
@@ -162,6 +176,9 @@ function UsageLimitsBannerBody({
                   now={now}
                 />
               )}
+              {account.driver === "antigravity" && !notice ? (
+                <ProviderReportedCheck checkedAt={account.limits.checkedAt} />
+              ) : null}
               {externalUsage ? (
                 <Button
                   size="sm"

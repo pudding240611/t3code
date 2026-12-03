@@ -44,6 +44,8 @@ import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { LocalUsageEstimate } from "./LocalUsageEstimate";
+import { ProviderReportedCheck } from "./ProviderReportedCheck";
 import {
   LimitWindows,
   PaceIcon,
@@ -56,11 +58,17 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
+  latestAntigravityQuotaCheck,
+  linkedQuotaSourceLabels,
+  linkedQuotaSourceTitle,
   limitsNotice,
+  providerReportedQuotaTitle,
   quotaLinkIssueLabel,
+  quotaWindowLabel,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
 
@@ -216,6 +224,9 @@ function SegmentPopover({
       </div>
       <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         <Row label={gt("Left", { $context: "remaining usage" })}>{remaining}%</Row>
+        {account.driver === "antigravity" ? (
+          <ProviderReportedCheck checkedAt={account.limits.checkedAt} />
+        ) : null}
         {window.resetsAt ? (
           <Row label={gt("Resets", { $context: "when the usage window resets" })}>
             {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)}
@@ -660,11 +671,25 @@ function PoolWindowCard({
   );
 }
 
-function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
+function PoolSection({
+  pool,
+  now,
+  linkedSources,
+}: {
+  readonly pool: LimitPool;
+  readonly now: number;
+  readonly linkedSources: readonly string[];
+}) {
   const color = barColor(pool.driver);
   const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const windows = displayLimitWindows(pool);
   const m = useMessages();
+  const latestCheck = latestAntigravityQuotaCheck(pool);
+  const native = pool.accounts.filter(({ environments }) => environments.length > 0);
+  const showReported =
+    (pool.driver === "antigravity" || pool.driver === "codex") && native.length > 0;
+  const reportedTitle = showReported ? providerReportedQuotaTitle(label, m) : null;
+  const entirelyNative = native.length === pool.accounts.length && linkedSources.length === 0;
   return (
     <section className="flex flex-col gap-3">
       <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
@@ -675,8 +700,19 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           className="size-5"
           iconClassName="size-4 text-foreground/80"
         />
-        {label}
+        {entirelyNative ? (reportedTitle ?? label) : label}
       </h2>
+      {latestCheck ? (
+        <ProviderReportedCheck checkedAt={latestCheck} multiple={pool.accounts.length > 1} />
+      ) : null}
+      {!entirelyNative && (reportedTitle || linkedSources.length > 0) ? (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {reportedTitle ? <span>{reportedTitle}</span> : null}
+          {linkedSources.map((source) => (
+            <span key={source}>{linkedQuotaSourceTitle(source, m)}</span>
+          ))}
+        </div>
+      ) : null}
       {windows.map((window) => {
         const details =
           pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
@@ -686,7 +722,7 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
             pool={window}
             color={color}
             now={now}
-            label={details?.label}
+            label={details?.label ?? quotaWindowLabel(pool.driver, window, m)}
             description={details?.description}
           />
         );
@@ -829,6 +865,7 @@ export function UsageLimitsPooled({
   const quotaSources = collectHttpQuotaSources(filtered);
   const notices = collectLimitNotices(filtered, m);
   const externalLinks = collectExternalUsageLinks(filtered, m);
+  const estimates = collectLocalUsageEstimates(filtered);
   return (
     <div className="flex flex-col gap-8">
       {active === "native" || hasUsageLimitSources(presentations) ? (
@@ -861,15 +898,32 @@ export function UsageLimitsPooled({
       pools.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
-      quotaSources.length === 0 ? (
+      quotaSources.length === 0 &&
+      estimates.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
+      {estimates.map(({ key, estimate, environmentLabel, instanceLabel }) => (
+        <section key={key} className="space-y-2 rounded-xl border border-dashed p-4">
+          <LocalUsageEstimate estimate={estimate} />
+          <p className="text-xs text-muted-foreground">
+            {instanceLabel.toLowerCase() === "antigravity"
+              ? environmentLabel
+              : `${instanceLabel} · ${environmentLabel}`}
+          </p>
+        </section>
+      ))}
       <SegmentPopoverContext value={segmentPopover}>
         {pools.map((pool) => (
           <Fragment key={pool.driver}>
-            <PoolSection pool={pool} now={now} />
+            <PoolSection
+              pool={pool}
+              now={now}
+              linkedSources={
+                active === "all" ? linkedQuotaSourceLabels(presentations, options, pool.driver) : []
+              }
+            />
           </Fragment>
         ))}
       </SegmentPopoverContext>

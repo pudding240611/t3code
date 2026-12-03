@@ -50,6 +50,36 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
   }),
 );
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
+const INDIVIDUAL_QUOTA_REACHED = /^Individual quota reached\b/i;
+const decodeQuotaError = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      error: Schema.Struct({
+        code: Schema.Number,
+        status: Schema.optionalKey(Schema.String),
+        details: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+      }),
+    }),
+  ),
+);
+const decodeQuotaErrorInfo = Schema.decodeUnknownOption(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.ErrorInfo"),
+    reason: Schema.String,
+    metadata: Schema.optionalKey(
+      Schema.Struct({
+        quotaResetTimeStamp: Schema.optionalKey(Schema.String),
+        quotaResetDelay: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  }),
+);
+const decodeRetryInfo = Schema.decodeUnknownOption(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.RetryInfo"),
+    retryDelay: Schema.String,
+  }),
+);
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
@@ -134,18 +164,16 @@ const lastStepAfter =
     };
   };
 
-function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | undefined {
-  // makeProviderFailure drops a timestamp that does not parse, so fall back to the delay.
-  const timestamp = RESET_TIMESTAMP.exec(text)?.[1];
-  if (timestamp !== undefined && Option.isSome(DateTime.make(timestamp))) return timestamp;
-  const delay =
-    RESET_DELAY.exec(text)?.[1] ?? RETRY_DELAY.exec(text)?.[1] ?? RESETS_IN.exec(text)?.[1];
+function delayAt(delay: string | undefined, now: DateTime.Utc | undefined) {
   if (delay === undefined || now === undefined) return undefined;
+  if (!/^(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+$/.test(delay)) return undefined;
   let delayMs = 0;
   for (const [, amount, unit] of delay.matchAll(GO_DURATION_PART)) {
     delayMs += Number(amount) * (GO_DURATION_UNIT_MS[unit!] ?? 0);
   }
-  return delayMs > 0 ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs })) : undefined;
+  return Number.isFinite(delayMs) && delayMs > 0
+    ? DateTime.add(now, { milliseconds: delayMs })
+    : undefined;
 }
 
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
@@ -196,27 +224,115 @@ function verificationErrorInfo(text: string) {
   return undefined;
 }
 
-function turnFailure(
-  stopReason: EffectAcpSchema.StopReason,
+function quotaErrorInfo(text: string) {
+  for (const match of text.matchAll(ERROR_JSON_START)) {
+    const json = balancedJsonObject(text, match.index);
+    const response = json === undefined ? undefined : Option.getOrUndefined(decodeQuotaError(json));
+    if (response?.error.code !== 429 && response?.error.status !== "RESOURCE_EXHAUSTED") continue;
+    const details = response.error.details ?? [];
+    const info = details.map((detail) => Option.getOrUndefined(decodeQuotaErrorInfo(detail)));
+    const retry = details.map((detail) => Option.getOrUndefined(decodeRetryInfo(detail)));
+    return {
+      quota: info.find((entry) => entry?.reason === "QUOTA_EXHAUSTED"),
+      retryDelay: retry.find((entry) => entry !== undefined)?.retryDelay,
+    };
+  }
+  return undefined;
+}
+
+function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | undefined {
+  // makeProviderFailure drops a timestamp that does not parse, so fall back to the delay.
+  const timestamp = RESET_TIMESTAMP.exec(text)?.[1];
+  if (timestamp !== undefined && Option.isSome(DateTime.make(timestamp))) return timestamp;
+  const delay = delayAt(
+    RESET_DELAY.exec(text)?.[1] ?? RETRY_DELAY.exec(text)?.[1] ?? RESETS_IN.exec(text)?.[1],
+    now,
+  );
+  return delay === undefined ? undefined : DateTime.formatIso(delay);
+}
+
+function quotaEvidence(
+  text: string,
   step: LastStep | undefined,
   now: DateTime.Utc | undefined,
+  code?: number,
+) {
+  const api = API_ERROR.exec(text) ?? statusError(text);
+  const structured = quotaErrorInfo(text);
+  const exhausted =
+    QUOTA_EXHAUSTED.test(text) ||
+    structured?.quota !== undefined ||
+    (api?.[1] === "429" && INDIVIDUAL_QUOTA_REACHED.test(api[2] ?? ""));
+  const providerRetry = structured?.retryDelay ?? RETRY_DELAY.exec(text)?.[1];
+  const rateLimited =
+    code === 429 ||
+    api?.[1] === "429" ||
+    api?.[3] === "RESOURCE_EXHAUSTED" ||
+    structured !== undefined ||
+    providerRetry !== undefined;
+  const timestamp =
+    structured?.quota?.metadata?.quotaResetTimeStamp ?? RESET_TIMESTAMP.exec(text)?.[1];
+  const absolute =
+    timestamp !== undefined && /T.*(?:Z|[+-]\d\d:\d\d)$/.test(timestamp)
+      ? Option.getOrUndefined(DateTime.make(timestamp))
+      : undefined;
+  const delay = exhausted
+    ? (structured?.quota?.metadata?.quotaResetDelay ??
+      RESET_DELAY.exec(text)?.[1] ??
+      RESETS_IN.exec(text)?.[1] ??
+      providerRetry)
+    : providerRetry;
+  const relative = delayAt(delay, now);
+  const retry =
+    absolute !== undefined
+      ? { at: DateTime.toEpochMillis(absolute), source: "absolute" as const }
+      : relative === undefined
+        ? undefined
+        : { at: DateTime.toEpochMillis(relative), source: "relative" as const };
+  return {
+    kind: exhausted
+      ? ("exhausted" as const)
+      : rateLimited
+        ? ("transient" as const)
+        : ("ambiguous" as const),
+    reachedModel: step?.reachedModel,
+    ...((!exhausted && !rateLimited) || retry === undefined ? {} : { retry }),
+  };
+}
+
+interface AntigravityOutcomeOptions {
+  readonly retired?: boolean;
+}
+
+function turnFailure(
+  result: EffectAcpSchema.PromptResponse,
+  step: LastStep | undefined,
+  now: DateTime.Utc | undefined,
+  observeQuota: boolean,
 ):
   | {
       readonly failure: OrchestrationV2ProviderFailure;
       readonly threadDisposition: "reusable" | "broken";
       readonly resumeWith?: string;
+      readonly quotaEvidence?: ReturnType<typeof quotaEvidence>;
     }
   | undefined {
   const errorText =
     step?.type === ERROR_STEP_TYPE
       ? new TextDecoder().decode(step.payload ?? new Uint8Array())
-      : undefined;
+      : observeQuota && result.stopReason === "error"
+        ? result.error?.message?.slice(0, MAX_ERROR_PAYLOAD_BYTES)
+        : undefined;
+  const stopReason = result.stopReason;
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
   const text = errorText ?? "";
   const apiError = API_ERROR.exec(text) ?? statusError(text);
+  const evidence = observeQuota
+    ? { quotaEvidence: quotaEvidence(text, step, now, result.error?.code) }
+    : {};
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
-    ({ failure, threadDisposition: "reusable" }) as const;
+    ({ failure, threadDisposition: "reusable", ...evidence }) as const;
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
     return reusable(
       makeProviderFailure({
@@ -238,6 +354,7 @@ function turnFailure(
         retryable: true,
       }),
       threadDisposition: "broken",
+      ...evidence,
     };
   }
   const verification = verificationErrorInfo(text);
@@ -272,7 +389,7 @@ function turnFailure(
     resetAt: resetAtFrom(text, now) ?? null,
   });
   return transientNotFound
-    ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
+    ? { failure, threadDisposition: "reusable", resumeWith: "continue", ...evidence }
     : reusable(failure);
 }
 
@@ -287,9 +404,14 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
   sessionId: string,
+  observeQuota = false,
 ) {
-  const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
-    DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
+  const typedOnly = (result: EffectAcpSchema.PromptResponse, options?: AntigravityOutcomeOptions) =>
+    DateTime.now.pipe(
+      Effect.map((now) =>
+        turnFailure(result, undefined, options?.retired === true ? undefined : now, observeQuota),
+      ),
+    );
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...conversationSegments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise({
@@ -328,7 +450,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   }
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
-    options?: { readonly retired?: boolean },
+    options?: AntigravityOutcomeOptions,
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
@@ -349,6 +471,6 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const now = options?.retired === true ? undefined : yield* DateTime.now;
-    return turnFailure(result.stopReason, step, now);
+    return turnFailure(result, step, now, observeQuota);
   });
 });

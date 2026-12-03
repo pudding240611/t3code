@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   type ProviderInstanceId,
   type ServerProvider,
+  type ServerProviderUsageEstimate,
   type ServerProviderUsageLimits,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
@@ -16,7 +17,7 @@ import {
   resolveInstanceQuotaSource,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
-import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { limitsNotice, localUsageEstimate } from "@t3tools/shared/usageLimitsCopy";
 
 export type ThreadDetailsLimits =
   | {
@@ -24,6 +25,7 @@ export type ThreadDetailsLimits =
       readonly issue: NonNullable<ReturnType<typeof resolveInstanceQuotaSource>["issue"]>;
     }
   | { readonly kind: "instance"; readonly limits: ServerProviderUsageLimits }
+  | { readonly kind: "estimate"; readonly estimate: ServerProviderUsageEstimate }
   | {
       readonly kind: "pool";
       readonly windows: readonly LimitPoolWindow[];
@@ -41,13 +43,16 @@ export function resolveThreadDetailsLimits(
   now: number,
 ): ThreadDetailsLimits | null {
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
-  if (
-    !provider ||
-    provider.quotaMode === "off" ||
-    provider.quotaMode === "local_estimate" ||
-    provider.driver === "antigravity"
-  )
-    return null;
+  if (!provider || provider.quotaMode === "off") return null;
+  if (provider.driver === "antigravity") {
+    if (!provider.enabled) return null;
+    const estimate = localUsageEstimate(provider);
+    if (estimate) return { kind: "estimate", estimate };
+    return provider.quotaMode === "provider_reported" && provider.usageLimits
+      ? { kind: "instance", limits: provider.usageLimits }
+      : null;
+  }
+  if (provider.quotaMode === "local_estimate") return null;
   const report = collectProviderUsageLimits(provider.instanceId, providers, sources, now, model);
   if (report?.linkIssue) return { kind: "linkIssue", issue: report.linkIssue };
   // Only this instance's data: the report keeps one instance per login, and any other entry may be

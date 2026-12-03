@@ -3,8 +3,8 @@ import { ProviderDriverKind } from "@t3tools/contracts";
 import { resolveQuotaPolicy } from "./quotaPolicy.ts";
 
 describe("quota acquisition policy", () => {
-  it.each([undefined, "off", "local_estimate", "provider_reported", "linked_source"])(
-    "forbids every Antigravity acquisition in mode %s",
+  it.each([undefined, "off", "local_estimate", "linked_source"])(
+    "forbids Antigravity network and subprocess acquisition in mode %s",
     (quotaMode) => {
       const instance = {
         driver: ProviderDriverKind.make("antigravity"),
@@ -16,6 +16,22 @@ describe("quota acquisition policy", () => {
       });
     },
   );
+  it("allows Antigravity native agy usage acquisition only when enabled and explicitly provider_reported", () => {
+    const instance = {
+      driver: ProviderDriverKind.make("antigravity"),
+      quotaMode: "provider_reported",
+    };
+    expect(resolveQuotaPolicy(instance, true, "https://gateway.test")).toEqual({
+      mode: "provider_reported",
+      readNative: true,
+      readLinked: false,
+    });
+    expect(resolveQuotaPolicy(instance, false, "https://gateway.test")).toEqual({
+      mode: "provider_reported",
+      readNative: false,
+      readLinked: false,
+    });
+  });
   it("preserves default native and linked Codex while disabling unknown modes", () => {
     const driver = ProviderDriverKind.make("codex");
     expect(resolveQuotaPolicy({ driver }, true)).toEqual({

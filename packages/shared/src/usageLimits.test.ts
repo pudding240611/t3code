@@ -14,6 +14,7 @@ import {
   displayLimitWindows,
   cursorUsageWindowDetails,
   collectProviderUsageLimits,
+  hasInstanceUsageLimits,
   hasProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -60,6 +61,63 @@ function provider(overrides: Partial<ServerProvider>): ServerProvider {
     ...overrides,
   };
 }
+
+it("shows local Antigravity estimates in chat while pooling only authoritative accounts", () => {
+  const checkedAt = "2026-09-03T12:00:00.000Z";
+  const codex = provider({ usageLimits: { checkedAt, windows: [window] } });
+  const antigravity = provider({
+    driver: ProviderDriverKind.make("antigravity"),
+    instanceId: ProviderInstanceId.make("antigravity"),
+    quotaMode: "local_estimate",
+    usageEstimate: {
+      scope: "environment_local",
+      state: "exhausted",
+      usedPercent: 100,
+      confidence: "medium",
+      localTokens: 40_000,
+      localCalls: 10,
+      calibrationCycles: 4,
+      modelFamily: "gemini",
+      reset: { kind: "direct", retryAfterAt: window.resetsAt },
+      updatedAt: checkedAt,
+    },
+  });
+  const providers = [antigravity, codex];
+  const accounts = collectLimitAccounts(
+    new Map([
+      [
+        EnvironmentId.make("remote"),
+        { entry: { target: { label: "Remote" } }, serverConfig: { providers } },
+      ],
+    ]),
+  );
+  expect(collectLimitPools(accounts, now).map(({ driver }) => driver)).toEqual(["codex"]);
+  expect(exhaustedUsageWindow(antigravity, now, "gemini-pro")).toBeUndefined();
+  expect(hasInstanceUsageLimits(antigravity, providers, [])).toBe(true);
+  expect(withUsageLimitsCommands(providers, [])[0]?.slashCommands[0]?.name).toBe("usage-limits");
+  expect(collectProviderUsageLimits(antigravity.instanceId, providers, [], now)).toEqual({
+    createdAt: checkedAt,
+    usageEstimate: antigravity.usageEstimate,
+    accounts: [],
+    notices: [],
+  });
+
+  const official = {
+    ...antigravity,
+    quotaMode: "provider_reported" as const,
+    usageLimits: { checkedAt, windows: [{ ...window, id: "gemini-5h", usedPercent: 100 }] },
+  };
+  expect(collectProviderUsageLimits(official.instanceId, [official, codex], [], now)).toMatchObject(
+    {
+      accounts: [{ instanceId: official.instanceId, limits: official.usageLimits }],
+    },
+  );
+  expect(
+    collectProviderUsageLimits(official.instanceId, [official], [], now)?.usageEstimate,
+  ).toBeUndefined();
+  expect(exhaustedUsageWindow(official, now, "gemini-pro")).toBeDefined();
+  expect(exhaustedUsageWindow(official, now, "claude-opus")).toBeUndefined();
+});
 
 it("scopes a pool to one hub while retaining raw readings and reporting incomplete coverage", () => {
   const environmentId = EnvironmentId.make("remote");
@@ -467,6 +525,7 @@ describe("pools", () => {
     const local = provider({
       driver: antigravity,
       instanceId: ProviderInstanceId.make("antigravity"),
+      quotaMode: "provider_reported",
       auth: { status: "authenticated" },
       usageLimits: {
         checkedAt,

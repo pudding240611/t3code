@@ -12,7 +12,12 @@ import {
   paceRemainingPercent,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
+import {
+  formatDuration,
+  limitsNotice,
+  providerReportedQuotaTitle,
+  quotaLinkIssueLabel,
+} from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, T, useGT, useLocale, useMessages } from "gt-react";
 import type { ReactNode } from "react";
@@ -24,6 +29,8 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
@@ -82,17 +89,35 @@ export function ThreadDetailsUsage({
       title={gt("Usage limits")}
       showHeading={false}
     >
-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
-        {resolved?.kind === "pool"
-          ? resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
-          : resolved?.kind === "instance" &&
-            (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
-              <InstanceRows limits={resolved.limits} now={now} />
-            )}
-        {quotas.map(({ key, accountLabel, window }) => (
-          <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
-        ))}
-      </div>
+      {resolved?.kind === "instance" && provider?.driver === "antigravity" ? (
+        <div className="mb-2 space-y-0.5 px-2.5">
+          <p className="text-xs font-medium text-foreground">
+            {providerReportedQuotaTitle("Antigravity", m)}
+          </p>
+          {resolved.limits.windows.length > 0 ? (
+            <ProviderReportedCheck checkedAt={resolved.limits.checkedAt} />
+          ) : null}
+        </div>
+      ) : null}
+      {resolved?.kind === "estimate" ? (
+        <div className="px-2.5">
+          <LocalUsageEstimate estimate={resolved.estimate} />
+        </div>
+      ) : (
+        <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+          {resolved?.kind === "pool"
+            ? resolved.windows.map((window) => (
+                <PoolRow key={window.id} window={window} now={now} />
+              ))
+            : resolved?.kind === "instance" &&
+              (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
+                <InstanceRows limits={resolved.limits} now={now} />
+              )}
+          {quotas.map(({ key, accountLabel, window }) => (
+            <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
+          ))}
+        </div>
+      )}
       {resolved?.kind === "linkIssue" ? (
         <p className="text-xs text-muted-foreground">{quotaLinkIssueLabel(resolved.issue, m)}</p>
       ) : null}

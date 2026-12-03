@@ -15,7 +15,7 @@ import * as OptimizationProposals from "./OptimizationProposals.ts";
 export const projectId = ProjectId.make("proposals-test");
 export const otherProjectId = ProjectId.make("proposals-other-test");
 
-export const layerDatabase = Layer.effectDiscard(
+const layerDatabase = Layer.effectDiscard(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`PRAGMA foreign_keys = ON`;

@@ -40,6 +40,7 @@ import { lock } from "proper-lockfile";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { sweepAntigravityUsageProfiles } from "./AntigravityUsageLimits.ts";
 import {
   ANTIGRAVITY_CLI_MANIFEST_BASE,
   antigravityCliTarget,
@@ -133,6 +134,7 @@ export class AntigravityInstallation extends Context.Service<
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const settings = yield* ServerSettings.ServerSettingsService;
+      yield* sweepAntigravityUsageProfiles(config.stateDir);
       return yield* makeAntigravityInstallation({
         baseDir: config.baseDir,
         updateChecksEnabled: settings.getSettings.pipe(

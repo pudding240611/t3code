@@ -78,6 +78,41 @@ describe("provider status deltas", () => {
 });
 
 describe("server config forward compatibility", () => {
+  it("round-trips local estimates and drops unknown estimate variants independently of limits", () => {
+    const base = { ...baseProviderSnapshot, instanceId: "antigravity", driver: "antigravity" };
+    const estimate = {
+      scope: "environment_local",
+      state: "estimated",
+      confidence: "medium",
+      usedPercent: 50,
+      minPercent: 40,
+      maxPercent: 60,
+      localTokens: 2500,
+      localCalls: 5,
+      calibrationCycles: 3,
+      reset: { kind: "estimated", estimatedResetAt: "2026-04-10T01:00:00.000Z" },
+      updatedAt: base.checkedAt,
+    };
+    const limits = { checkedAt: base.checkedAt, windows: [] };
+    const codec = Schema.toCodecJson(ServerProvider);
+    const withEstimate = decodeServerProvider({ ...base, usageEstimate: estimate });
+    const wire = JSON.parse(JSON.stringify(Schema.encodeSync(codec)(withEstimate)));
+    expect(Schema.decodeUnknownSync(codec)(wire).usageEstimate).toEqual(estimate);
+    expect(withEstimate.usageLimits).toBeUndefined();
+    for (const unrecognized of [
+      { ...estimate, scope: "account" },
+      { ...estimate, usedPercent: 120 },
+    ]) {
+      const parsed = decodeServerProvider({
+        ...base,
+        usageEstimate: unrecognized,
+        usageLimits: limits,
+      });
+      expect(parsed.usageEstimate).toBeUndefined();
+      expect(parsed.usageLimits).toEqual(limits);
+    }
+  });
+
   it("drops providers this build cannot decode instead of failing the whole array", () => {
     const decodedBase = decodeServerProvider(baseProviderSnapshot);
 

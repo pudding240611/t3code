@@ -7,6 +7,7 @@ import {
   MessageId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   RunAttemptId,
@@ -47,6 +48,8 @@ import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
+import * as Sqlite from "../../persistence/Sqlite.ts";
+import * as AntigravityUsageEstimate from "../../usage/AntigravityUsageEstimate.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
@@ -1725,11 +1728,21 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
   // with no prompt open.
   it.effect("continues in one run when a finished daemon wakes the agent", () =>
     Effect.gen(function* () {
+      const estimate = yield* AntigravityUsageEstimate.AntigravityUsageEstimate;
+      const instanceId = ProviderInstanceId.make("antigravity-wake-test");
+      yield* estimate.configure({
+        [instanceId]: {
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          quotaMode: "local_estimate",
+        },
+      });
       const { command, usage, offers, send, startTurn, throughTerminal, requestPermission } =
         yield* openSessionWithRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
       yield* startTurn(1, false);
       const promptTerminal = (yield* throughTerminal).at(-1);
       assert.equal(promptTerminal?.type === "turn.terminal" && promptTerminal.status, "completed");
+      assert.include(yield* estimate.read(instanceId), { localCalls: 1, state: "calibrating" });
 
       yield* send({
         sessionUpdate: "tool_call_update",
@@ -1789,7 +1802,15 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.equal(finished?.type === "turn_item.updated" && finished.turnItem.status, "completed");
       assert.lengthOf(offers, 1, "one wake is one run");
-    }).pipe(Effect.provide(layerSession)),
+      assert.include(yield* estimate.read(instanceId), { localCalls: 1 });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerSession,
+          AntigravityUsageEstimate.layer.pipe(Layer.provide(Sqlite.layerMemory)),
+        ),
+      ),
+    ),
   );
 
   // Frames as agy 1.5.11 sent them for `run_command` with `WaitMsBeforeAsync`: the prompt returns

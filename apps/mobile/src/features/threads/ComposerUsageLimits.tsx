@@ -1,12 +1,13 @@
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
-import { quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
+import { localUsageEstimateTitle, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
 import { T, useGT, useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
+import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 
 export function ComposerUsageLimits({
   report,
@@ -78,9 +79,14 @@ export function ComposerUsageLimits({
         {report.accounts.length === 0 ? (
           <View className="flex-row items-center gap-3 px-4 pt-3">
             <Text className="min-w-0 flex-1 text-base text-foreground">
-              <T>Usage limits</T>
+              {report.usageEstimate ? localUsageEstimateTitle(m) : <T>Usage limits</T>}
             </Text>
             {close}
+          </View>
+        ) : null}
+        {report.usageEstimate ? (
+          <View className="px-4 pt-2 pb-3">
+            <LocalUsageEstimate estimate={report.usageEstimate} now={now} showTitle={false} />
           </View>
         ) : null}
         {report.linkIssue ? (

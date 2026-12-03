@@ -15,7 +15,7 @@ export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";
 export const SERVICE_ENV_FILE = "service.env";
 export const SERVICE_STATE_FILE = "service-state.json";
 export const SERVICE_LEDGER_MARKER = ".service-ledger-v5";
-export const SERVICE_STATE_LEDGER_PROTOCOL = 5;
+const SERVICE_STATE_LEDGER_PROTOCOL = 5;
 export const PROBATION_CAPABILITY = "probation-v1";
 export const SERVICE_HEALTH_PROBE_HEADER = "x-t3-service-health-probe";
 /** Set by the unit or launch agent to its own file name, so the launcher can

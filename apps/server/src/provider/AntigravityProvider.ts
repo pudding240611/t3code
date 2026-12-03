@@ -40,6 +40,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import { antigravityThinkingConfig } from "./acp/AntigravityAcpSupport.ts";
+import type { AntigravityUsageLimits } from "./AntigravityUsageLimits.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -204,6 +205,8 @@ interface AntigravityProviderOptions {
     EffectAcpErrors.AcpError | ProviderSetupError | AntigravityProbeIncompatibility
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
+  readonly usage?: AntigravityUsageLimits;
+  readonly onAccountReset?: Effect.Effect<void>;
   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
   readonly auth?: { readonly type: string; readonly label: string };
   /** Modes the last session advertised, saved because initialize alone does not report them. */
@@ -302,12 +305,20 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       yield* options.rememberRuntimeModes(next);
     }
   });
-  const getSnapshot = SubscriptionRef.get(metadata).pipe(
+  const getDraftSnapshot = SubscriptionRef.get(metadata).pipe(
     Effect.flatMap((state) => options.stampIdentity(state.draft)),
   );
+  const usage = options.usage;
+  const withUsage = (snapshot: ServerProvider): Effect.Effect<ServerProvider> =>
+    usage === undefined
+      ? Effect.succeed(snapshot)
+      : usage.get.pipe(
+          Effect.map((quota) => (quota === undefined ? snapshot : { ...snapshot, ...quota })),
+        );
+  const getSnapshot = getDraftSnapshot.pipe(Effect.flatMap(withUsage));
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
-    if (!settings.enabled) return yield* getSnapshot;
+    if (!settings.enabled) return yield* getDraftSnapshot;
     const before = yield* SubscriptionRef.get(metadata);
     const timeoutMs = resolveProviderProbeTimeoutMs(
       "antigravity",
@@ -383,6 +394,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
       return [checked, stored === state ? Option.none() : Option.some(stored)];
     });
+    if (usage !== undefined && next.draft.auth.status !== "unauthenticated") {
+      if (missingInstallation && before.draft.installed) yield* usage.clear;
+      yield* usage.refresh(true);
+    }
     return yield* options.stampIdentity(next.draft);
   });
 
@@ -397,7 +412,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     getSettings: Effect.succeed(settings),
     streamSettings: Stream.empty,
     haveSettingsChanged: () => false,
-    initialSnapshot: () => getSnapshot,
+    initialSnapshot: () => getDraftSnapshot,
     checkProvider: checkProvider(),
     enrichSnapshot: ({ publishSnapshot }) =>
       SubscriptionRef.changes(metadata).pipe(
@@ -531,8 +546,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     });
   });
 
-  const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* () {
+  const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* (
+    signedOut: boolean,
+  ) {
     if (!settings.enabled) return;
+    const before = yield* SubscriptionRef.get(metadata);
+    if (signedOut || before.draft.auth.status !== "unauthenticated") {
+      yield* usage?.clear ?? Effect.void;
+      yield* options.onAccountReset ?? Effect.void;
+    }
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const previousModes = yield* SubscriptionRef.modify(metadata, (state) => [
       state.draft.supportedRuntimeModes,
@@ -595,12 +617,24 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   return {
-    snapshot: { ...managed, getSnapshot },
+    snapshot: {
+      ...managed,
+      getSnapshot,
+      ...(usage === undefined
+        ? {}
+        : {
+            refresh: managed.refresh.pipe(Effect.flatMap(withUsage)),
+            refreshUsage: usage.refresh(false),
+            streamChanges: Stream.merge(managed.streamChanges, usage.changes.pipe(Stream.drop(1)), {
+              haltStrategy: "left",
+            }).pipe(Stream.mapEffect(() => getSnapshot)),
+          }),
+    },
     onSessionStarted,
     onConfigOptionsUpdated,
     onAvailableCommands,
-    onSignedOut: clearAccountMetadata(),
-    onAuthRequired: clearAccountMetadata(),
+    onSignedOut: clearAccountMetadata(true),
+    onAuthRequired: clearAccountMetadata(false),
     snapshotForCwd,
   };
 });

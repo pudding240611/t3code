@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import {
   ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
   TrimmedNonEmptyString,
@@ -14,6 +15,14 @@ export const QuotaDiagnostics = Schema.Struct({
   nextAttemptAt: Schema.optionalKey(IsoDateTime),
   failureStatus: Schema.optionalKey(Schema.Literals(["probeFailed", "unsupported"])),
 });
+
+const UsageLimitDiagnosticCode = Schema.Literals([
+  "antigravity_cli_missing",
+  "antigravity_cli_unsupported",
+  "antigravity_sign_in_required",
+  "antigravity_oauth_required",
+  "antigravity_usage_failed",
+]);
 
 /** Stable per-provider ids let sparse updates merge with full probes. */
 export const ServerProviderUsageWindow = Schema.Struct({
@@ -67,10 +76,33 @@ export const ServerProviderUsageLimits = Schema.Struct({
     Schema.Struct({
       reason: Schema.Literals(["unsupported", "probeFailed"]),
       message: Schema.optional(TrimmedNonEmptyString),
+      diagnosticCode: ForwardCompatibleOptional(UsageLimitDiagnosticCode),
     }),
   ),
 });
 export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
+
+const UsageEstimatePercent = Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 }));
+
+export const ServerProviderUsageEstimate = Schema.Struct({
+  scope: Schema.Literal("environment_local"),
+  state: Schema.Literals(["calibrating", "estimated", "exhausted"]),
+  usedPercent: Schema.optionalKey(UsageEstimatePercent),
+  minPercent: Schema.optionalKey(UsageEstimatePercent),
+  maxPercent: Schema.optionalKey(UsageEstimatePercent),
+  confidence: Schema.Literals(["low", "medium"]),
+  localTokens: NonNegativeInt,
+  localCalls: NonNegativeInt,
+  calibrationCycles: NonNegativeInt,
+  modelFamily: Schema.optionalKey(TrimmedNonEmptyString),
+  reset: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("unknown") }),
+    Schema.Struct({ kind: Schema.Literal("direct"), retryAfterAt: IsoDateTime }),
+    Schema.Struct({ kind: Schema.Literal("estimated"), estimatedResetAt: IsoDateTime }),
+  ]),
+  updatedAt: IsoDateTime,
+});
+export type ServerProviderUsageEstimate = typeof ServerProviderUsageEstimate.Type;
 
 /** Partial updates merge windows by id; omitted windows remain unchanged. */
 export const ProviderUsageLimitsUpdate = Schema.Struct({
@@ -182,6 +214,7 @@ export type ProviderConsumeResetCreditResult = typeof ProviderConsumeResetCredit
 
 export const UsageLimitsReport = Schema.Struct({
   createdAt: IsoDateTime,
+  usageEstimate: ForwardCompatibleOptional(ServerProviderUsageEstimate),
   incomplete: Schema.optionalKey(Schema.Boolean),
   linkIssue: Schema.optionalKey(
     Schema.Literals(["missing", "paused", "unavailable", "ambiguous", "changed"]),

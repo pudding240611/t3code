@@ -26,11 +26,21 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
+export function antigravityUsageWindowMatchesModel(id: string, model: string): boolean {
+  const bucket = id.match(/^(gemini|3p)-/)?.[1];
+  if (bucket === undefined) return true;
+  const family = model.match(/^(gemini|claude|gpt)-/i)?.[1]?.toLowerCase();
+  return family !== undefined && (bucket === "gemini") === (family === "gemini");
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,
   model?: string,
 ) {
+  if (provider?.driver === "antigravity" && provider.quotaMode !== "provider_reported") {
+    return undefined;
+  }
   const windows = provider?.usageLimits?.windows ?? [];
   const exhausted = windows.filter(
     (window) =>
@@ -45,6 +55,8 @@ export function exhaustedUsageWindow(
   );
   if (model === undefined) return exhausted[0];
   switch (provider?.driver) {
+    case "antigravity":
+      return exhausted.find((window) => antigravityUsageWindowMatchesModel(window.id, model));
     case "cursor": {
       const api = exhausted.find((window) => window.id === "apiPercentUsed");
       const auto = exhausted.find((window) => window.id === "autoPercentUsed");
@@ -155,11 +167,12 @@ export function providersWithLimits(
   return providers.filter(
     (provider) =>
       provider.enabled &&
-      provider.installed &&
-      provider.driver !== "antigravity" &&
-      (provider.quotaMode === undefined || provider.quotaMode === "provider_reported") &&
-      isProviderAvailable(provider) &&
-      provider.usageLimits !== undefined,
+      provider.usageLimits !== undefined &&
+      (provider.driver === "antigravity"
+        ? provider.quotaMode === "provider_reported"
+        : provider.installed &&
+          (provider.quotaMode === undefined || provider.quotaMode === "provider_reported") &&
+          isProviderAvailable(provider)),
   );
 }
 
@@ -978,10 +991,11 @@ export function hasProviderUsageLimits(
 ): boolean {
   return (
     providersWithLimits(providers).some((provider) => provider.driver === driver) ||
-    sources.some(
-      (source) =>
-        source.accounts.some((account) => account.driver === driver) || unreadableHub(source),
-    )
+    (driver !== "antigravity" &&
+      sources.some(
+        (source) =>
+          source.accounts.some((account) => account.driver === driver) || unreadableHub(source),
+      ))
   );
 }
 
@@ -1011,18 +1025,17 @@ export function withUsageLimitsCommands(
   ]);
   const unreadableSource = sources.some(unreadableHub);
   return providers.map((provider) => {
-    if (
+    if (provider.driver === "antigravity") {
+      if (!hasInstanceUsageLimits(provider, providers, sources)) return provider;
+    } else if (
       provider.quotaMode === "off" ||
       provider.quotaMode === "local_estimate" ||
-      provider.driver === "antigravity"
-    )
+      (provider.quotaMode !== "linked_source" &&
+        !unreadableSource &&
+        !supportedDrivers.has(provider.driver))
+    ) {
       return provider;
-    if (
-      provider.quotaMode !== "linked_source" &&
-      !unreadableSource &&
-      !supportedDrivers.has(provider.driver)
-    )
-      return provider;
+    }
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
       USAGE_LIMITS_COMMAND,
@@ -1139,13 +1152,16 @@ export function hasInstanceUsageLimits(
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
 ) {
-  if (
-    !provider ||
-    provider.driver === "antigravity" ||
-    provider.quotaMode === "off" ||
-    provider.quotaMode === "local_estimate"
-  )
-    return false;
+  if (!provider || provider.quotaMode === "off") return false;
+  if (provider.driver === "antigravity") {
+    return (
+      provider.enabled &&
+      (provider.quotaMode === "local_estimate"
+        ? provider.usageEstimate !== undefined
+        : provider.quotaMode === "provider_reported" && provider.usageLimits !== undefined)
+    );
+  }
+  if (provider.quotaMode === "local_estimate") return false;
   if (provider.quotaMode === "linked_source" || provider.linkedUsageSourceId !== undefined)
     return true;
   if (provider.quotaMode === "provider_reported") return provider.usageLimits !== undefined;
@@ -1203,13 +1219,18 @@ export function collectProviderUsageLimits(
   model: string | null = null,
 ): UsageLimitsReport | null {
   const selected = providers.find((provider) => provider.instanceId === instanceId);
-  if (
-    !selected ||
-    selected.quotaMode === "off" ||
-    selected.quotaMode === "local_estimate" ||
-    selected.driver === "antigravity"
-  )
-    return null;
+  if (!selected || selected.quotaMode === "off") return null;
+  if (selected.quotaMode === "local_estimate") {
+    return selected.enabled && selected.driver === "antigravity" && selected.usageEstimate
+      ? {
+          createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+          usageEstimate: selected.usageEstimate,
+          accounts: [],
+          notices: [],
+        }
+      : null;
+  }
+  if (selected.driver === "antigravity" && selected.quotaMode !== "provider_reported") return null;
   // Only an instance sent to a hub is known to reach the accounts that hub routes its model to.
   const hubs = instanceHubs(selected, sources);
   const linked = resolveInstanceQuotaSource(selected, sources);
@@ -1322,14 +1343,18 @@ export function collectProviderUsageLimits(
       label: `${provider.displayName?.trim() || String(provider.driver)} [${provider.instanceId}]`,
       ...(provider.auth.label ? { plan: provider.auth.label } : {}),
       instanceId: provider.instanceId,
-      resetCreditInput:
-        hubCreditId && hubCredits
-          ? {
-              sourceId: hubCredits.source.id,
-              accountId: hubCredits.account.id,
-              creditId: hubCreditId,
-            }
-          : { instanceId: credits?.provider.instanceId ?? provider.instanceId },
+      ...(provider.driver === "antigravity"
+        ? {}
+        : {
+            resetCreditInput:
+              hubCreditId && hubCredits
+                ? {
+                    sourceId: hubCredits.source.id,
+                    accountId: hubCredits.account.id,
+                    creditId: hubCreditId,
+                  }
+                : { instanceId: credits?.provider.instanceId ?? provider.instanceId },
+          }),
       ...(provider.displayName ? { displayName: provider.displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),

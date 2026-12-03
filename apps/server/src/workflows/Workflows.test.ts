@@ -1363,6 +1363,93 @@ it.effect("requires a single working hub and limits unread routes to the models 
   });
 });
 
+it.effect(
+  "keeps Antigravity estimates out of workflow quota and scopes official buckets by model",
+  () => {
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const checkedAt = "2026-11-29T12:00:00.000Z";
+    const resetsAt = "2026-11-29T14:00:00.000Z";
+    const now = Date.parse(checkedAt);
+    const local = {
+      instanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      quotaMode: "local_estimate",
+      usageEstimate: {
+        scope: "environment_local",
+        state: "exhausted",
+        usedPercent: 100,
+        confidence: "low",
+        localTokens: 3_000,
+        localCalls: 9,
+        calibrationCycles: 3,
+        modelFamily: "gemini",
+        reset: { kind: "estimated", estimatedResetAt: resetsAt },
+        updatedAt: checkedAt,
+      },
+    } as const satisfies ServerProvider;
+    return Effect.gen(function* () {
+      const providers = yield* Ref.make<readonly ServerProvider[]>([local]);
+      yield* Effect.gen(function* () {
+        const quota = yield* WorkflowQuota.WorkflowQuota;
+        const gemini = [{ instanceId, model: "gemini-pro" }];
+        const claude = [{ instanceId, model: "claude-opus" }];
+        const localSnapshot = yield* quota.read({ refresh: true });
+        assert.deepStrictEqual(localSnapshot, [
+          { instanceId, driver: local.driver, status: "unknown", checkedAt: null, windows: [] },
+        ]);
+        assert.equal(selectQuotaCandidate(gemini, localSnapshot, now).outcome, "selected");
+        yield* Ref.set(providers, [
+          {
+            ...local,
+            quotaMode: "provider_reported",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini · 5-hour",
+                  usedPercent: 100,
+                  resetsAt,
+                },
+              ],
+            },
+          },
+        ]);
+        const official = yield* quota.read({ refresh: true });
+        assert.equal(selectQuotaCandidate(gemini, official, now).outcome, "unavailable");
+        assert.equal(selectQuotaCandidate(claude, official, now).outcome, "selected");
+      }).pipe(
+        Effect.provide(
+          WorkflowQuota.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Ref.get(providers),
+                  refreshUsageLimits: () => Effect.void,
+                }),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                Layer.mock(ProjectService.ProjectService)({}),
+                ServerSettings.layerTest({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+  },
+);
+
 it.effect("cancels a v3 personal-development run and releases its lease after a cold upgrade", () =>
   Effect.gen(function* () {
     if ((yield* HostProcess.Platform) === "win32") return;

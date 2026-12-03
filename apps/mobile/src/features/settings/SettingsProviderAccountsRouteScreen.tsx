@@ -9,6 +9,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthProvidersManageScope,
+  ProviderDriverKind,
   isManagedDriverAllowed,
   providerQuotaModes,
   providerSupportsUsageHistory,
@@ -18,12 +19,18 @@ import {
   type UsageLimitSourceId,
 } from "@t3tools/contracts";
 import { quotaSourceChoices, resolveInstanceQuotaSource } from "@t3tools/shared/usageLimits";
-import { quotaLinkIssueLabel, quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
+import {
+  antigravityQuotaModeDescription,
+  localUsageEstimate,
+  quotaLinkIssueLabel,
+  quotaModeLabel,
+} from "@t3tools/shared/usageLimitsCopy";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { useNowMinuteMs } from "../../lib/clock";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { m } from "../../i18n/messages";
 
@@ -41,6 +48,8 @@ import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import { AccountLimits } from "../usage/UsageLimitsSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -162,6 +171,12 @@ function ProviderUsageSettings({
   const instance = environment.serverConfig.settings.providerInstances[instanceId] ?? { driver };
   const modes = providerQuotaModes(driver);
   const mode = resolveProviderQuotaMode(driver, instance.quotaMode, provider.auth.endpoint);
+  const antigravity = driver === "antigravity";
+  const estimate = mode === "local_estimate" ? localUsageEstimate(provider) : undefined;
+  const reported =
+    antigravity && mode === "provider_reported" && provider.enabled
+      ? provider.usageLimits
+      : undefined;
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
   const refresh = useAtomCommand(serverEnvironment.refreshProviders);
   const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
@@ -221,6 +236,7 @@ function ProviderUsageSettings({
             subactions: modes.map((item) => ({
               id: item,
               title: quotaModeLabel(item, resolve),
+              subtitle: antigravity ? antigravityQuotaModeDescription(item, resolve) : undefined,
               state: item === mode ? ("on" as const) : ("off" as const),
               attributes: { disabled: uneditable },
             })),
@@ -300,42 +316,80 @@ function ProviderUsageSettings({
     setSaving(false);
   }
   return (
-    <View className="flex-row items-center bg-grouped-card pe-3">
-      <View className="min-w-0 flex-1">
-        <ListRowLayout
-          label={gt("{provider} usage and quota", { provider: name })}
-          description={gt("History {history} · {mode}", {
-            history: allow
-              ? gt("allowed", { $context: "history access" })
-              : gt("blocked", { $context: "history access" }),
-            mode:
-              mode === "linked_source" && linkedId !== undefined
-                ? (resolved.source?.label ?? linked?.label ?? linkedId)
-                : quotaModeLabel(mode, resolve),
-          })}
-          meta={
-            modes.includes("linked_source") &&
-            (endpoint || linkedId !== undefined) &&
-            resolved.issue ? (
-              <Text className="text-xs text-foreground-muted">
-                {resolved.source?.error ?? quotaLinkIssueLabel(resolved.issue, resolve)}
-              </Text>
-            ) : driver === "antigravity" && mode !== "off" ? (
-              <Text className="text-xs text-foreground-muted">
-                <T>Quota collection for this mode is pending support.</T>
-              </Text>
-            ) : undefined
-          }
-        />
+    <>
+      <View className="flex-row items-center bg-grouped-card pe-3">
+        <View className="min-w-0 flex-1">
+          <ListRowLayout
+            label={gt("{provider} usage and quota", { provider: name })}
+            description={gt("History {history} · {mode}", {
+              history: allow
+                ? gt("allowed", { $context: "history access" })
+                : gt("blocked", { $context: "history access" }),
+              mode:
+                mode === "linked_source" && linkedId !== undefined
+                  ? (resolved.source?.label ?? linked?.label ?? linkedId)
+                  : quotaModeLabel(mode, resolve),
+            })}
+            meta={
+              modes.includes("linked_source") &&
+              (endpoint || linkedId !== undefined) &&
+              resolved.issue ? (
+                <Text className="text-xs text-foreground-muted">
+                  {resolved.source?.error ?? quotaLinkIssueLabel(resolved.issue, resolve)}
+                </Text>
+              ) : antigravity ? (
+                <Text className="text-xs text-foreground-muted">
+                  {antigravityQuotaModeDescription(mode, resolve)}
+                </Text>
+              ) : undefined
+            }
+          />
+        </View>
+        <Menu actions={actions} onPressAction={({ nativeEvent }) => void change(nativeEvent.event)}>
+          <ControlPill
+            icon="ellipsis"
+            disabled={uneditable}
+            accessibilityLabel={gt("{provider} usage and quota", { provider: name })}
+          />
+        </Menu>
       </View>
-      <Menu actions={actions} onPressAction={({ nativeEvent }) => void change(nativeEvent.event)}>
-        <ControlPill
-          icon="ellipsis"
-          disabled={uneditable}
-          accessibilityLabel={gt("{provider} usage and quota", { provider: name })}
+      {estimate || reported ? (
+        <AntigravityQuotaReading
+          estimate={estimate}
+          reported={reported}
+          accentColor={provider.accentColor}
         />
-      </Menu>
+      ) : null}
+    </>
+  );
+}
+
+function AntigravityQuotaReading({
+  estimate,
+  reported,
+  accentColor,
+}: {
+  readonly estimate: ServerProvider["usageEstimate"];
+  readonly reported: ServerProvider["usageLimits"];
+  readonly accentColor: string | undefined;
+}) {
+  const now = useNowMinuteMs();
+  return estimate ? (
+    <View className="mx-4 my-2 rounded-xl border border-dashed border-border-subtle p-3">
+      <LocalUsageEstimate estimate={estimate} now={now} />
     </View>
+  ) : (
+    <AccountLimits
+      first
+      dense
+      driver={ProviderDriverKind.make("antigravity")}
+      label="Antigravity"
+      instanceLabel="Antigravity"
+      detail={undefined}
+      limits={reported}
+      now={now}
+      accentColor={accentColor}
+    />
   );
 }
 

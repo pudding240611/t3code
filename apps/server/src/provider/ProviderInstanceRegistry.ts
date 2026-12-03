@@ -30,6 +30,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as AntigravityUsageEstimate from "../usage/AntigravityUsageEstimate.ts";
 import { quotaLinkRouteChanged, resolveQuotaPolicy } from "../usage/quotaPolicy.ts";
 
 export class ProviderInstanceRegistry extends Context.Service<
@@ -132,7 +133,7 @@ const withLivePresentation = (
       getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
       refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.map(restamp)),
       streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.map(restamp)),
-      ...(snapshot.refreshUsage === undefined
+      ...(snapshot?.refreshUsage === undefined
         ? {}
         : {
             refreshUsage: Effect.gen(function* () {
@@ -432,6 +433,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       environment: secrets.environment,
       enabled,
+      quotaMode: resolveQuotaPolicy(entry, enabled).mode,
       quotaAllowed,
       config:
         secrets.config.length === 0
@@ -476,19 +478,23 @@ const makeReconcile = <R>(input: {
   readonly parentScope: Scope.Scope;
   readonly configMapRef: Ref.Ref<ProviderInstanceConfigMap>;
   readonly latestConfigMap: Effect.Effect<ProviderInstanceConfigMap>;
+  readonly usageEstimate: AntigravityUsageEstimate.AntigravityUsageEstimate["Service"] | undefined;
 }): ((
   configMap: ProviderInstanceConfigMap,
   rebuild?: ReadonlySet<ProviderInstanceId>,
   deferSecrets?: boolean,
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
-  const { state, driversById, blockedReason, parentScope } = input;
+  const { state, driversById, blockedReason, parentScope, usageEstimate } = input;
   return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
       const previousUnavailable = yield* Ref.get(state.unavailable);
       const previousSecretsUnreadable = yield* Ref.get(state.secretsUnreadable);
       const nextRaw = Object.entries(configMap);
+      if (usageEstimate && (!deferSecrets || nextRaw.length > 0)) {
+        yield* usageEstimate.configure(configMap);
+      }
       const nextKeys = new Set<ProviderInstanceId>(
         nextRaw.map(([raw]) => ProviderInstanceId.make(raw)),
       );
@@ -496,6 +502,7 @@ const makeReconcile = <R>(input: {
       // Close changed/removed scopes before replacements to preserve one live scope per id.
       const removedIds: Array<ProviderInstanceId> = [];
       const replacedIds = new Set<ProviderInstanceId>();
+      const replacementSecrets = new Map(carried);
       for (const [instanceId, live] of previousEntries) {
         if (!nextKeys.has(instanceId)) {
           removedIds.push(instanceId);
@@ -505,16 +512,23 @@ const makeReconcile = <R>(input: {
         const quotaChanged =
           nextEntry !== undefined && live.entry.quotaMode !== nextEntry.quotaMode;
         const snapshot = quotaChanged ? yield* live.instance.snapshot.getSnapshot : undefined;
-        if (
-          rebuild.has(instanceId) ||
-          (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry)) ||
-          (snapshot &&
-            snapshot.auth.endpoint === undefined &&
-            nextEntry !== undefined &&
-            resolveQuotaPolicy(live.entry, snapshot.enabled, snapshot.auth.endpoint).readNative !==
-              resolveQuotaPolicy(nextEntry, snapshot.enabled, snapshot.auth.endpoint).readNative)
-        ) {
+        const runtimeChanged = nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry);
+        const nativePolicyChanged =
+          snapshot &&
+          snapshot.auth.endpoint === undefined &&
+          nextEntry !== undefined &&
+          resolveQuotaPolicy(live.entry, snapshot.enabled).readNative !==
+            resolveQuotaPolicy(nextEntry, snapshot.enabled).readNative;
+        if (rebuild.has(instanceId) || runtimeChanged || nativePolicyChanged) {
           replacedIds.add(instanceId);
+          if (
+            live.entry.driver === "antigravity" &&
+            nativePolicyChanged &&
+            !runtimeChanged &&
+            !rebuild.has(instanceId)
+          ) {
+            replacementSecrets.set(instanceId, live.secrets);
+          }
         }
       }
       const retiredIds = [...removedIds, ...replacedIds];
@@ -527,6 +541,17 @@ const makeReconcile = <R>(input: {
         const live = previousEntries.get(id);
         if (live) {
           yield* Scope.close(live.scope, Exit.void).pipe(Effect.ignore);
+          const next = configMap[id];
+          const secrets = carried.get(id);
+          if (
+            usageEstimate &&
+            live.entry.driver === "antigravity" &&
+            next !== undefined &&
+            (!runtimeEqual(live.entry, next) ||
+              (secrets !== undefined && !Equal.equals(live.secrets, secrets)))
+          ) {
+            yield* usageEstimate.resetAccount(id);
+          }
         }
       }
 
@@ -543,7 +568,7 @@ const makeReconcile = <R>(input: {
           const instanceId = ProviderInstanceId.make(rawInstanceId);
           const kept = previousEntries.has(instanceId) && !replacedIds.has(instanceId);
           return kept ||
-            carried.has(instanceId) ||
+            replacementSecrets.has(instanceId) ||
             parkedSnapshot(instanceId, entry) !== undefined ||
             !(yield* isEntryEnabled(driversById, entry))
             ? []
@@ -592,7 +617,7 @@ const makeReconcile = <R>(input: {
           rawInstanceId,
           entry,
           deferSecrets,
-          carriedSecrets: carried.get(instanceId),
+          carriedSecrets: replacementSecrets.get(instanceId),
           configMapRef: input.configMapRef,
           latestConfigMap: input.latestConfigMap,
         });
@@ -688,6 +713,9 @@ export const makeProviderInstanceRegistry = Effect.fn(
 
   const state: RegistryState = { entries, unavailable, secretsUnreadable, changes };
   const configMapRef = yield* Ref.make(input.configMap);
+  const usageEstimate = Option.getOrUndefined(
+    yield* Effect.serviceOption(AntigravityUsageEstimate.AntigravityUsageEstimate),
+  );
   const reconcileWithR = makeReconcile({
     state,
     driversById,
@@ -695,6 +723,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
     parentScope,
     configMapRef,
     latestConfigMap: input.latestConfigMap ?? Ref.get(configMapRef),
+    usageEstimate,
   });
   const semaphore = yield* Semaphore.make(1);
   const reconcile: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["reconcile"] =
@@ -765,6 +794,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
         // A failed re-read keeps the working instance and the value it already holds.
         if (unreadable.length === 0 && !Equal.equals(secrets, current.secrets)) {
           rebuild.add(current.instance.instanceId);
+          carried.set(current.instance.instanceId, secrets);
         }
       }
       yield* reconcileWithR(configMap, rebuild, false, carried);

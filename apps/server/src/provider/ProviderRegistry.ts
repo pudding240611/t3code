@@ -1,4 +1,5 @@
 import { makeQuotaSingleFlight } from "../usage/quotaSingleFlight.ts";
+import * as AntigravityUsageEstimate from "../usage/AntigravityUsageEstimate.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -487,6 +488,25 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const usageEstimate = Option.getOrUndefined(
+      yield* Effect.serviceOption(AntigravityUsageEstimate.AntigravityUsageEstimate),
+    );
+    const withUsageEstimates = (providers: readonly ServerProvider[]) =>
+      usageEstimate === undefined
+        ? Effect.succeed(providers)
+        : Effect.forEach(providers, (provider) =>
+            provider.driver === "antigravity" &&
+            provider.enabled &&
+            provider.quotaMode === "local_estimate"
+              ? usageEstimate
+                  .read(provider.instanceId)
+                  .pipe(
+                    Effect.map((estimate) =>
+                      estimate === undefined ? provider : { ...provider, usageEstimate: estimate },
+                    ),
+                  )
+              : Effect.succeed(provider),
+          );
 
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
@@ -1092,7 +1112,13 @@ export const layer = Layer.effect(
         for (const [, instance] of newlyAdded) {
           const source = buildSnapshotSource(instance);
           yield* Stream.runForEach(source.streamChanges, (provider) =>
-            correlateSnapshotWithSource(source, provider).pipe(Effect.flatMap(syncProvider)),
+            isCurrentInstance(instance).pipe(
+              Effect.andThen((current) =>
+                current
+                  ? correlateSnapshotWithSource(source, provider).pipe(Effect.flatMap(syncProvider))
+                  : Effect.void,
+              ),
+            ),
           ).pipe(Effect.forkScoped);
           if (instance.workspaceRescans) {
             yield* Stream.runForEach(instance.workspaceRescans, (cwd) =>
@@ -1136,7 +1162,8 @@ export const layer = Layer.effect(
               if (
                 previous?.displayName !== provider.displayName ||
                 previous?.accentColor !== provider.accentColor ||
-                previous?.usageAccess !== provider.usageAccess
+                previous?.usageAccess !== provider.usageAccess ||
+                previous?.quotaMode !== provider.quotaMode
               ) {
                 yield* syncProvider(provider);
               }
@@ -1481,22 +1508,50 @@ export const layer = Layer.effect(
       );
     });
 
+    const getProviders = Ref.get(providersRef).pipe(Effect.flatMap(withUsageEstimates));
+    const providerChanges = Stream.fromPubSub(changesPubSub);
+    const streamChanges =
+      usageEstimate === undefined
+        ? providerChanges
+        : providerChanges.pipe(
+            Stream.as(undefined),
+            Stream.merge(usageEstimate.changes.pipe(Stream.as(undefined))),
+            Stream.mapEffect(() => getProviders),
+            Stream.changesWith((previous, next) => Equal.equals(previous, next)),
+          );
     return {
-      getProviders: Ref.get(providersRef),
+      getProviders,
       refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refresh(provider).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withUsageEstimates),
+        ),
       refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refreshInstance(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withUsageEstimates),
+        ),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
-        reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        reloadSecretsAndRefresh(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withUsageEstimates),
+        ),
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
         Effect.catchCause(recoverRefreshFailure),
+        Effect.flatMap(withUsageEstimates),
       ),
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
-        applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
+        applySecretAndRefresh(reference, value).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withUsageEstimates),
+        ),
       refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshAfterUpdate,
+        refreshWorkspaceSnapshot(input).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withUsageEstimates),
+        ),
+      refreshAfterUpdate: (provider, instanceId) =>
+        refreshAfterUpdate(provider, instanceId).pipe(Effect.flatMap(withUsageEstimates)),
       runtimeModeLimits,
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(
@@ -1509,10 +1564,9 @@ export const layer = Layer.effect(
           Effect.asVoid,
         ),
       getProviderMaintenanceCapabilitiesForInstance,
-      setProviderMaintenanceActionState,
-      get streamChanges() {
-        return Stream.fromPubSub(changesPubSub);
-      },
+      setProviderMaintenanceActionState: (input) =>
+        setProviderMaintenanceActionState(input).pipe(Effect.flatMap(withUsageEstimates)),
+      streamChanges,
     } satisfies ProviderRegistry["Service"];
   }),
 );

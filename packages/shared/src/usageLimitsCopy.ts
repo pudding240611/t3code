@@ -1,7 +1,9 @@
 import type {
   ProviderQuotaMode,
   ProviderConsumeResetCreditInput,
+  ServerProvider,
   ServerProviderResetCredits,
+  ServerProviderUsageEstimate,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
   UsageLimitsReport,
@@ -12,9 +14,11 @@ import type { MFunctionType } from "gt-i18n/types";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
+  instanceHubs,
   type LimitPool,
   type LimitPresentations,
   providersWithLimits,
+  type quotaSourceOptions,
   type ResetCreditChoice,
   resetCountdown,
   unshownFailedHubAccounts,
@@ -38,6 +42,174 @@ export function quotaModeLabel(
     case "linked_source":
       return resolve(msg("Linked quota source"));
   }
+}
+
+export function antigravityQuotaModeDescription(
+  mode: ProviderQuotaMode,
+  resolve: MFunctionType = mFallback,
+) {
+  switch (mode) {
+    case "off":
+      return resolve(msg("Quota checks are off."));
+    case "local_estimate":
+      return resolve(msg("Estimates usage from this environment with zero quota requests."));
+    case "provider_reported":
+      return resolve(
+        msg("Checks your Google quota with the official {command} command.", {
+          command: "agy usage --json",
+        }),
+      );
+    case "linked_source":
+      return undefined;
+  }
+}
+
+export function providerReportedQuotaTitle(provider: string, resolve: MFunctionType = mFallback) {
+  return resolve(msg("{provider} · Provider-reported", { provider }));
+}
+
+export function quotaWindowLabel(
+  driver: ServerProvider["driver"] | undefined,
+  window: Pick<ServerProviderUsageWindow, "id" | "kind" | "label">,
+  resolve: MFunctionType = mFallback,
+) {
+  if (driver !== "antigravity" || !/^(?:gemini|3p)-/.test(window.id)) return window.label;
+  const group = window.label.replace(/ · (?:5-hour|Weekly)$/, "");
+  if (!group || group === window.label) return window.label;
+  if (window.kind === "session") return resolve(msg("{group} · 5-hour", { group }));
+  if (window.kind === "weekly") return resolve(msg("{group} · Weekly", { group }));
+  return window.label;
+}
+
+export function linkedQuotaSourceTitle(source: string, resolve: MFunctionType = mFallback) {
+  return resolve(msg("{source} · Linked source", { source }));
+}
+
+export function latestAntigravityQuotaCheck({ driver, accounts }: LimitPool) {
+  if (driver !== "antigravity") return undefined;
+  let latest = accounts[0]?.limits.checkedAt;
+  for (const { limits } of accounts) {
+    if (latest !== undefined && Date.parse(limits.checkedAt) > Date.parse(latest)) {
+      latest = limits.checkedAt;
+    }
+  }
+  return latest;
+}
+
+export function linkedQuotaSourceLabels(
+  presentations: LimitPresentations,
+  options: ReturnType<typeof quotaSourceOptions>,
+  driver: ServerProvider["driver"],
+) {
+  return [
+    ...new Set(
+      options.flatMap(({ environmentId, source, label }) => {
+        const config = presentations.get(environmentId)?.serverConfig;
+        if (!config) return [];
+        const linked = config.providers.some(
+          (provider) =>
+            provider.enabled &&
+            provider.driver === driver &&
+            instanceHubs(provider, config.usageLimitSources ?? []).some(
+              (hub) => hub.id === source.id,
+            ),
+        );
+        return linked ? [label] : [];
+      }),
+    ),
+  ];
+}
+
+export function localUsageEstimateTitle(resolve: MFunctionType = mFallback) {
+  return resolve(msg("{provider} · Local estimate", { provider: "Antigravity" }));
+}
+
+export function localUsageEstimate(provider: ServerProvider | undefined) {
+  return provider?.driver === "antigravity" &&
+    provider.enabled &&
+    provider.quotaMode === "local_estimate" &&
+    provider.usageEstimate?.scope === "environment_local"
+    ? provider.usageEstimate
+    : undefined;
+}
+
+export function collectLocalUsageEstimates(presentations: LimitPresentations) {
+  return [...presentations].flatMap(([environmentId, { entry, serverConfig }]) =>
+    (serverConfig?.providers ?? []).flatMap((provider) => {
+      const estimate = localUsageEstimate(provider);
+      return estimate
+        ? [
+            {
+              key: JSON.stringify([environmentId, provider.instanceId]),
+              environmentLabel: entry.target.label,
+              instanceLabel:
+                !provider.displayName || provider.displayName.includes("@")
+                  ? String(provider.instanceId)
+                  : provider.displayName,
+              estimate,
+            },
+          ]
+        : [];
+    }),
+  );
+}
+
+export function localUsageEstimateDetails(
+  estimate: ServerProviderUsageEstimate,
+  formatTimestamp: (value: string) => string,
+  resolve: MFunctionType = mFallback,
+) {
+  const percent = estimate.usedPercent === undefined ? undefined : Math.round(estimate.usedPercent);
+  const summary =
+    percent === undefined
+      ? resolve(msg("Calibrating · this environment only"))
+      : resolve(msg("≈{used}% used · this environment only", { used: percent }));
+  const range =
+    estimate.minPercent === undefined || estimate.maxPercent === undefined
+      ? undefined
+      : resolve(
+          msg("Estimated range {min}–{max}%", {
+            min: Math.floor(estimate.minPercent),
+            max: Math.ceil(estimate.maxPercent),
+          }),
+        );
+  const observation =
+    estimate.state === "exhausted" ? resolve(msg("Quota exhaustion observed")) : undefined;
+  const reset =
+    estimate.reset.kind === "direct"
+      ? resolve(msg("Retry after {time}", { time: formatTimestamp(estimate.reset.retryAfterAt) }))
+      : estimate.reset.kind === "estimated"
+        ? resolve(
+            msg("Estimated reset around {time}", {
+              time: formatTimestamp(estimate.reset.estimatedResetAt),
+            }),
+          )
+        : resolve(msg("Reset unknown"));
+  const counters =
+    estimate.state === "calibrating" || percent === undefined
+      ? resolve(
+          msg(
+            "{calls, plural, one {{calls} local call} other {{calls} local calls}} · {tokens, plural, one {{tokens} token} other {{tokens} tokens}}",
+            {
+              calls: estimate.localCalls,
+              tokens: estimate.localTokens,
+            },
+          ),
+        )
+      : undefined;
+  return { percent, summary, range, observation, reset, counters };
+}
+
+export function quotaCheckedLabel(
+  checkedAt: string,
+  formatTimestamp: (value: string) => string,
+  resolve: MFunctionType = mFallback,
+  multiple = false,
+) {
+  const time = formatTimestamp(checkedAt);
+  return multiple
+    ? resolve(msg("Latest check {time}", { time }))
+    : resolve(msg("Last checked {time}", { time }));
 }
 
 export function quotaLinkIssueLabel(
@@ -106,6 +278,20 @@ export function limitsNotice(
   limits: ServerProviderUsageLimits,
   resolve: MFunctionType = mFallback,
 ): string | null {
+  switch (limits.unavailable?.diagnosticCode) {
+    case "antigravity_cli_missing":
+      return resolve(msg("Install the Antigravity CLI in provider settings to see limits."));
+    case "antigravity_cli_unsupported":
+      return resolve(
+        msg("Update Antigravity to {version} or newer to see limits.", { version: "1.5.22" }),
+      );
+    case "antigravity_sign_in_required":
+      return resolve(msg("Sign in with Google to see Antigravity limits."));
+    case "antigravity_oauth_required":
+      return resolve(msg("Antigravity limits require Google sign-in."));
+    case "antigravity_usage_failed":
+      return resolve(msg("Could not read Antigravity limits. Refresh limits to try again."));
+  }
   if (limits.unavailable?.reason === "unsupported") {
     return limits.unavailable.message ?? resolve(msg("This account has no subscription limits."));
   }
@@ -132,7 +318,8 @@ export function collectLimitNotices(
       // A bare unsupported means the account has no limits; an external usage link shows its message.
       if (
         limits?.unavailable?.reason === "unsupported" &&
-        (!limits.unavailable.message || limits.externalUsage)
+        ((!limits.unavailable.message && !limits.unavailable.diagnosticCode) ||
+          limits.externalUsage)
       ) {
         continue;
       }

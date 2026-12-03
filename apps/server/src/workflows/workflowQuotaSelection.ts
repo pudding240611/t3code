@@ -4,7 +4,12 @@ import {
   UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
-import { elapsedShare, hubModelIds, hubRoutes } from "@t3tools/shared/usageLimits";
+import {
+  antigravityUsageWindowMatchesModel,
+  elapsedShare,
+  hubModelIds,
+  hubRoutes,
+} from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -149,6 +154,7 @@ function assessReading(
       windowLimitsModel(window, model) &&
       (!hasCodexPlan || window.id !== "individual") &&
       (!hasClaudePlan || window.id !== "monthly_spend") &&
+      (driver !== "antigravity" || antigravityUsageWindowMatchesModel(window.id, model)) &&
       (driver !== "opencode" || !window.id.startsWith("go_") || model.startsWith("opencode-go/")) &&
       (window.modelIds === undefined || window.modelIds.includes(model)) &&
       (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? "")),

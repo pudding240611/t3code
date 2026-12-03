@@ -19,7 +19,7 @@ export function resolveQuotaPolicy(
   const mode = resolveProviderQuotaMode(instance.driver, instance.quotaMode, endpoint);
   return {
     mode,
-    readNative: enabled && instance.driver !== "antigravity" && mode === "provider_reported",
+    readNative: enabled && mode === "provider_reported",
     readLinked: enabled && instance.driver !== "antigravity" && mode === "linked_source",
   };
 }

@@ -760,6 +760,7 @@ describe("openCodeUsageReader", () => {
           windowStartMs: 0,
           retentionCutoffMs: 0,
           awaitRefresh: true,
+          isCurrent: Effect.succeed(true),
         })
         .pipe(
           Effect.provideService(HostProcess.Environment, {}),

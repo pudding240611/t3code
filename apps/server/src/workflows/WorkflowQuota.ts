@@ -97,7 +97,7 @@ function instanceView(
   if (
     provider.quotaMode === "off" ||
     provider.quotaMode === "local_estimate" ||
-    driver === "antigravity"
+    (driver === "antigravity" && provider.quotaMode !== "provider_reported")
   ) {
     return { instanceId, driver, status: "unknown", checkedAt: null, windows: [] };
   }

@@ -337,7 +337,10 @@ it("lists the ignored inputs that main's pathspecs list, without entering node_m
     NodeFS.mkdirSync(NodePath.dirname(NodePath.join(project.root, file)), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(project.root, file), content);
   };
-  write(".gitignore", "node_modules/\ndist/\n.generated/\n.env*\n*.gen.d.ts\nreplaced/\nskipped/");
+  write(
+    ".gitignore",
+    "node_modules/\n.t3/\n.repos/\ndist/\n.generated/\n.env*\n*.gen.d.ts\nreplaced/\nskipped/",
+  );
   for (const file of ["replaced", "skipped"]) write(file);
   git("add", ".");
   git("commit", "-m", "files that directories replace");
@@ -350,6 +353,8 @@ it("lists the ignored inputs that main's pathspecs list, without entering node_m
     "dist/index.d.ts",
     "dist/node_modules/pkg/index.d.ts",
     "node_modules/pkg/index.d.ts",
+    ".t3/state.d.ts",
+    ".repos/effect/index.d.ts",
     // A package folder left behind by a branch switch.
     "old/dist/a.d.ts",
     "old/node_modules/pkg/index.d.ts",
@@ -358,7 +363,7 @@ it("lists the ignored inputs that main's pathspecs list, without entering node_m
   ])
     write(file);
   const command =
-    "ls-files -o -i --exclude-standard -- :(glob)**/.generated/** :(glob)**/.astro/** :(glob)**/*.d.ts :(glob)**/.env* :(exclude,glob)**/node_modules/**";
+    "ls-files -o -i --exclude-standard -- :(glob)**/.generated/** :(glob)**/.astro/** :(glob)**/*.d.ts :(glob)**/.env* :(exclude,glob)**/node_modules/** :(exclude,glob).t3/** :(exclude,glob).repos/**";
   const old = git(...command.split(" "))
     .split("\n")
     .filter(Boolean)

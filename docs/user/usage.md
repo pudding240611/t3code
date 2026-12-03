@@ -32,8 +32,8 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 **Usage → Limits** pools subscription quotas per provider across connected environments and hubs (deduplicating the same account signed in on multiple machines).
 
-- **Quota mode** is set per provider instance in **Settings → Providers**, independently of history access. The available modes depend on the provider. Antigravity starts with quota off. Its local estimate and provider-reported options are reserved for future support.
-- **In chat**: Run `/usage-limits` in the composer to view the current model's snapshot without running the agent, or enable **Settings → Appearance → Thread details → Usage limits** (web/desktop).
+- **Quota mode** is set per provider instance in **Settings → Providers**, independently of history access. The available modes depend on the provider.
+- **In chat**: Run `/usage-limits` in the composer to view limits or a local estimate without running the agent, or enable **Settings → Appearance → Thread details → Usage limits** (web/desktop).
 - **Reset credits**: Click an account segment/row to inspect plan details and redeem banked Codex/Claude reset credits via **Use reset** (Claude resets unavailable on macOS Keychain logins).
 - **Provider notes**:
   - **OpenCode**: OpenCode 2 servers with usage reporting show Go allowances and Console budgets for the connected workspace. Local servers can also report Go usage from a Go API key (`OPENCODE_API_KEY`).
@@ -43,13 +43,19 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
   - Pure API-key accounts generally do not report subscription limits.
 - **Mobile widget**: Add the **Subscription usage** widget on iOS or Android to monitor Codex and Claude quotas from your home screen.
 
+### Antigravity quota modes
+
+- **Off** is the default and makes no quota checks.
+- **Local estimate** uses activity and quota failures observed in this environment and makes zero quota requests. It shows local counters while calibrating and an approximate percentage once it has observed enough comparable cycles. Other devices or apps can consume the same Google quota, so the estimate appears outside the subscription pools.
+- **Provider-reported** opts in to Google quota checks through the official `agy usage --json` command. Sign in with a Google account and use Antigravity CLI 1.5.22 or later to see the 5-hour and weekly readings and when they were last checked.
+
 ## Connect a CLIProxyAPI hub
 
 In **Settings → Providers**, open a Codex or Claude instance routed through CLIProxyAPI and choose **Link quota source**. Select a hub on the same environment or add one on web or desktop. A new hub needs its own management address and management key or secret reference. **Connect and sync** saves the link and checks the allowed accounts. **Pause sync** pauses that hub for every linked instance on the environment.
 
 To change which accounts a hub can check, open **Settings → Providers → Usage providers** on web or desktop and edit **Allowed providers**.
 
-In **Usage → Limits**, select a hub in the source filter to see its latest check, quota coverage, and per-account readings. Use **All sources** to return to the global pool or **Native providers** for provider-reported quotas.
+In **Usage → Limits**, select a hub in the source filter to see its latest check, quota coverage, and per-account readings. Use **All sources** to return to the global pool or **Native providers** for readings from your provider instances.
 
 ## Connect an HTTP quota source
 

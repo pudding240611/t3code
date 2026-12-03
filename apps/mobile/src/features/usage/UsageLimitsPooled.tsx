@@ -22,8 +22,15 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
+  latestAntigravityQuotaCheck,
+  linkedQuotaSourceLabels,
+  linkedQuotaSourceTitle,
+  providerReportedQuotaTitle,
+  quotaCheckedLabel,
+  quotaWindowLabel,
   quotaLinkIssueLabel,
 } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
@@ -43,6 +50,7 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
+import { LocalUsageEstimate } from "./LocalUsageEstimate";
 import { AccountLimits, refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
 import { formatMessageTimestamp } from "../threads/messageTimestamp";
 import { usageProviderKind, useProviderColors } from "./usageProviders";
@@ -611,6 +619,7 @@ export function UsageLimitsSection({
   const m = useMessages();
   const notices = collectLimitNotices(filtered, m);
   const externalLinks = collectExternalUsageLinks(filtered, m);
+  const estimates = collectLocalUsageEstimates(filtered);
   const colors = useProviderColors();
   const gt = useGT();
   const filters = [
@@ -648,13 +657,27 @@ export function UsageLimitsSection({
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
-      quotaSources.length === 0 ? (
+      quotaSources.length === 0 &&
+      estimates.length === 0 ? (
         <Text className="py-12 text-center text-base text-foreground-muted">
           {selected.size === 0
             ? gt("Select an environment to see limits.")
             : gt("No provider on the selected environments reports subscription limits.")}
         </Text>
       ) : null}
+      {estimates.map(({ key, estimate, environmentLabel, instanceLabel }) => (
+        <View
+          key={key}
+          className="gap-2 rounded-[24px] border border-dashed border-border-subtle p-4"
+        >
+          <LocalUsageEstimate estimate={estimate} now={now} />
+          <Text className="text-xs text-foreground-muted">
+            {instanceLabel.toLowerCase() === "antigravity"
+              ? environmentLabel
+              : `${instanceLabel} · ${environmentLabel}`}
+          </Text>
+        </View>
+      ))}
       {quotaSources.map((source) => (
         <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
           <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
@@ -679,15 +702,46 @@ export function UsageLimitsSection({
       ))}
       {pools.map((pool) => {
         const windows = displayLimitWindows(pool);
+        const label = providerClients.get(pool.driver)?.label ?? pool.driver;
+        const latestCheck = latestAntigravityQuotaCheck(pool);
+        const linkedSources =
+          active === "all" ? linkedQuotaSourceLabels(selected, options, pool.driver) : [];
+        const native = pool.accounts.filter(({ environments }) => environments.length > 0);
+        const showReported =
+          (pool.driver === "antigravity" || pool.driver === "codex") && native.length > 0;
+        const reportedTitle = showReported ? providerReportedQuotaTitle(label, m) : null;
+        const entirelyNative = native.length === pool.accounts.length && linkedSources.length === 0;
         return (
           <Fragment key={pool.driver}>
             <View className="gap-3">
               <View className="flex-row items-center gap-2 px-1">
                 <ProviderIcon provider={pool.driver} size={18} />
                 <Text className="text-base font-t3-medium text-foreground">
-                  {providerClients.get(pool.driver)?.label ?? pool.driver}
+                  {entirelyNative ? (reportedTitle ?? label) : label}
                 </Text>
               </View>
+              {latestCheck ? (
+                <Text className="px-1 text-xs text-foreground-muted">
+                  {quotaCheckedLabel(
+                    latestCheck,
+                    (value) => formatMessageTimestamp(value, now),
+                    m,
+                    pool.accounts.length > 1,
+                  )}
+                </Text>
+              ) : null}
+              {!entirelyNative && (reportedTitle || linkedSources.length > 0) ? (
+                <View className="flex-row flex-wrap gap-x-4 gap-y-1 px-1">
+                  {reportedTitle ? (
+                    <Text className="text-xs text-foreground-muted">{reportedTitle}</Text>
+                  ) : null}
+                  {linkedSources.map((source) => (
+                    <Text key={source} className="text-xs text-foreground-muted">
+                      {linkedQuotaSourceTitle(source, m)}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
               {windows.map((window) => {
                 const details =
                   pool.driver === "cursor"
@@ -703,7 +757,7 @@ export function UsageLimitsSection({
                       selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]
                     }
                     sourceFilter={active}
-                    label={details?.label}
+                    label={details?.label ?? quotaWindowLabel(pool.driver, window, m)}
                     description={details?.description}
                     wide={wide}
                   />
@@ -793,6 +847,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
   const [revealed, setRevealed] = useState(false);
   const gt = useGT();
+  const m = useMessages();
   return (
     <SettingsScreen title={gt("Account", { $context: "screen title" })}>
       <ScrollView
@@ -834,9 +889,20 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                   {account.plan}
                 </Text>
               ) : null}
+              {account.driver === "antigravity" ? (
+                <Text className="text-xs text-foreground-muted">
+                  {quotaCheckedLabel(
+                    account.limits.checkedAt,
+                    (value) => formatMessageTimestamp(value, now),
+                    m,
+                  )}
+                </Text>
+              ) : null}
             </View>
             <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">{window.label}</Text>
+              <Text className="text-sm font-t3-medium text-foreground">
+                {quotaWindowLabel(account.driver, window, m)}
+              </Text>
               <Text className="text-3xl font-t3-bold tabular-nums text-foreground">
                 <T>
                   <Var>{remainingPercent(window)}</Var>% left

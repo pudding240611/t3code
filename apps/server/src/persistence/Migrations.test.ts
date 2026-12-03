@@ -212,6 +212,7 @@ describe("runMigrations", () => {
         [122, "CrossProjectMemory"],
         [123, "CrossProjectMemoryContainment"],
         [124, "AutonomousIteration"],
+        [125, "AntigravityQuotaObservations"],
       ]);
       for (const table of [
         "cross_project_memories",
@@ -226,7 +227,7 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [124, "AutonomousIteration"]);
+      assert.deepEqual((yield* history).at(-1), [125, "AntigravityQuotaObservations"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -250,7 +251,9 @@ describe("runMigrations", () => {
         if (mode === "upgrade") {
           yield* runMigrations({ toMigrationInclusive: 123 });
           yield* proposal;
-          assert.deepEqual(yield* runMigrations(), [[124, "AutonomousIteration"]]);
+          assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 124 }), [
+            [124, "AutonomousIteration"],
+          ]);
         } else {
           yield* runMigrations();
           yield* proposal;

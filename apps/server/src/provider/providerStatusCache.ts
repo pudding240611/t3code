@@ -137,8 +137,14 @@ export const writeProviderStatusCache = (input: {
   readonly provider: ServerProvider;
 }) => {
   const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  const {
+    usageLimits: _usageLimits,
+    quotaDiagnostics: _quotaDiagnostics,
+    usageEstimate: _usageEstimate,
+    ...health
+  } = cacheableProvider;
   return writeFileStringAtomically({
     filePath: input.filePath,
-    contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
+    contents: `${JSON.stringify(cacheableProvider.driver === "antigravity" ? health : cacheableProvider, null, 2)}\n`,
   });
 };

@@ -110,6 +110,8 @@ export interface AntigravityAuthOptions<
     result: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     runtime: Runtime,
   ) => Effect.Effect<void>;
+  readonly onAccountChanging?: Effect.Effect<void>;
+  readonly onAuthenticationFinished?: Effect.Effect<void>;
   readonly onSignedOut: Effect.Effect<void>;
   readonly forwardCallback?: (callback: URL) => Effect.Effect<void, ProviderSetupError>;
   readonly usesBrowser?: boolean;
@@ -271,25 +273,32 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     );
 
   const finishFlow = (flow: AuthFlow, result: Exit.Exit<void, unknown>) =>
-    lock.withPermits(1)(
-      Effect.gen(function* () {
-        if (activeFlow !== flow) return;
-        activeFlow = undefined;
-        operation = "idle";
-        flow.pending = undefined;
-        yield* publishFlow(flow, {
-          ...flow.state,
-          phase: Exit.isSuccess(result) ? "succeeded" : "failed",
-          authorizationUrl: null,
-          expiresAt: null,
-          message: Exit.isSuccess(result)
-            ? usesBrowser
-              ? "Signed in with Google."
-              : "Connected to Antigravity."
-            : safeAuthFailure(result.cause, usesBrowser),
-        });
-      }),
-    );
+    lock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          if (activeFlow !== flow) return false;
+          activeFlow = undefined;
+          operation = "idle";
+          flow.pending = undefined;
+          yield* publishFlow(flow, {
+            ...flow.state,
+            phase: Exit.isSuccess(result) ? "succeeded" : "failed",
+            authorizationUrl: null,
+            expiresAt: null,
+            message: Exit.isSuccess(result)
+              ? usesBrowser
+                ? "Signed in with Google."
+                : "Connected to Antigravity."
+              : safeAuthFailure(result.cause, usesBrowser),
+          });
+          return Exit.isSuccess(result);
+        }),
+      )
+      .pipe(
+        Effect.flatMap((succeeded) =>
+          succeeded ? (options.onAuthenticationFinished ?? Effect.void) : Effect.void,
+        ),
+      );
 
   const receiveAuthorizationUrl = (flow: AuthFlow, url: string, redirect: "loopback" | "code") =>
     parseAntigravityAuthorizationUrl(url, redirect).pipe(
@@ -335,6 +344,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
 
   const runSignIn = Effect.fn("AntigravityAuth.runSignIn")(
     function* (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) {
+      yield* options.onAccountChanging ?? Effect.void;
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
       const signedIn = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -613,6 +623,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
           });
           const result = yield* restore(
             Effect.gen(function* () {
+              yield* options.onAccountChanging ?? Effect.void;
               yield* stopSessions.pipe(Effect.ensuring(stopRemaining));
               const runtime = yield* options.makeRuntime({});
               const initialized = yield* runtime.initialize();

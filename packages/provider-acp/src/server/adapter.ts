@@ -436,9 +436,20 @@ export function acpPerTurnPromptUsage(
 interface AcpPromptOutcomeFailure {
   readonly failure: OrchestrationV2ProviderFailure;
   readonly threadDisposition: "reusable" | "broken";
+  readonly quotaEvidence?: {
+    readonly kind: "exhausted" | "transient" | "ambiguous";
+    readonly reachedModel: boolean | undefined;
+    readonly retry?: { readonly at: number; readonly source: "absolute" | "relative" };
+  };
   /** The native session can carry on: the turn resends this prompt once before failing. */
   readonly resumeWith?: string;
 }
+
+type AcpPromptTurnObserver = (input: {
+  readonly turn: OrchestrationV2ProviderTurn;
+  readonly promptCount: number;
+  readonly quotaEvidence: AcpPromptOutcomeFailure["quotaEvidence"];
+}) => Effect.Effect<void>;
 
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
@@ -457,12 +468,16 @@ export interface AcpAdapterV2Flavor {
    */
   readonly watchPromptOutcome?: (
     sessionId: string,
+    options?: { readonly observeQuota: boolean },
   ) => Effect.Effect<
     (
       result: EffectAcpSchema.PromptResponse,
       options?: { readonly retired?: boolean },
     ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
   >;
+  readonly observePromptTurn?: (input: {
+    readonly runtimeModel: Effect.Effect<string | undefined>;
+  }) => Effect.Effect<AcpPromptTurnObserver | undefined>;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
@@ -1909,6 +1924,8 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  readonly observePromptTurn?: AcpPromptTurnObserver | undefined;
+  quotaEvidence?: AcpPromptOutcomeFailure["quotaEvidence"];
   backgroundFinalizeGeneration: number;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
@@ -9688,6 +9705,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             threadId: context.input.threadId,
             providerTurn: turn,
           });
+          if (context.observePromptTurn !== undefined && context.promptSequence > 0) {
+            yield* context.observePromptTurn({
+              turn,
+              promptCount: context.promptSequence,
+              quotaEvidence: context.quotaEvidence,
+            });
+          }
           const updatedProviderThread: OrchestrationV2ProviderThread = {
             ...context.input.providerThread,
             providerSessionId: input.providerSessionId,
@@ -9909,6 +9933,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ),
                     );
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              context.quotaEvidence = recorded?.quotaEvidence;
               yield* finalizeTurn(
                 context,
                 "failed",
@@ -10288,13 +10313,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   if (context.finalized || followsAgentWorkState || superseded()) return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
-                  const hiddenFailure =
+                  const watchedOutcome =
                     settle.checkPromptOutcome === undefined ||
                     context.interrupted ||
-                    result.stopReason === "error" ||
+                    (result.stopReason === "error" && context.observePromptTurn === undefined) ||
                     result.stopReason === "cancelled"
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
+                  const hiddenFailure = result.stopReason === "error" ? undefined : watchedOutcome;
+                  context.quotaEvidence = watchedOutcome?.quotaEvidence;
                   const resumeWith = hiddenFailure?.resumeWith;
                   if (
                     hiddenFailure !== undefined &&
@@ -10576,6 +10603,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const startedAt = yield* DateTime.now;
             const nativeTurnId = `${requestedSessionId}:turn:${turnInput.providerTurnOrdinal}`;
             const providerTurnId = deriveProviderTurnId(nativeTurnId);
+            const observeTurn = flavor.observePromptTurn;
+            const observePromptTurn =
+              observeTurn === undefined ||
+              isContinuationTurn ||
+              isAppOwnedWakeTurn ||
+              turnInput.message.text.trimStart().startsWith("/")
+                ? undefined
+                : yield* observeTurn({
+                    runtimeModel: Effect.gen(function* () {
+                      const option = findModelConfigOption(yield* runtime.getConfigOptions);
+                      const modelState = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult
+                        .models;
+                      return option?.type === "select"
+                        ? option.currentValue
+                        : modelState?.currentModelId;
+                    }),
+                  });
             const completed = yield* Deferred.make<void, never>();
             const promptWireSettled = yield* Deferred.make<void, never>();
             const promptDispatched = yield* Deferred.make<void, never>();
@@ -10660,6 +10704,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              observePromptTurn,
               backgroundFinalizeGeneration: 0,
               replyOpen: false,
               nativePromptId: undefined,
@@ -10811,7 +10856,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const checkPromptOutcome =
               flavor.watchPromptOutcome === undefined
                 ? undefined
-                : yield* flavor.watchPromptOutcome(requestedSessionId);
+                : yield* flavor.watchPromptOutcome(requestedSessionId, {
+                    observeQuota: context.observePromptTurn !== undefined,
+                  });
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const promptOptions = {
               dispatched: context.promptDispatched,
@@ -10919,7 +10966,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const checkPromptOutcome =
                 flavor.watchPromptOutcome === undefined
                   ? undefined
-                  : yield* flavor.watchPromptOutcome(context.nativeThreadId);
+                  : yield* flavor.watchPromptOutcome(context.nativeThreadId, {
+                      observeQuota: context.observePromptTurn !== undefined,
+                    });
               const dispatched = yield* Deferred.make<void, never>();
               const steered = yield* runRuntimeCallbackAtGeneration(
                 generation,

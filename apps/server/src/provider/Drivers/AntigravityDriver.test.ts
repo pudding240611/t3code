@@ -14,9 +14,11 @@ import {
   RunId,
   ThreadId,
   type AntigravitySettings,
+  type ProviderQuotaMode,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -26,6 +28,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
@@ -44,7 +47,19 @@ import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failu
 import { resolveProviderCompatibility } from "../providerCompatibility.ts";
 import { AntigravityDriver } from "./AntigravityDriver.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
+import * as ProviderInstanceRegistry from "../ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryMutator from "../ProviderInstanceRegistryMutator.ts";
+import * as ProviderRegistry from "../ProviderRegistry.ts";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as UsageLimitSources from "../../usage/UsageLimitSources.ts";
+import * as UsageQuotaRefresh from "../../usage/UsageQuotaRefresh.ts";
+import * as WorkflowQuota from "../../workflows/WorkflowQuota.ts";
+import * as AntigravityUsageEstimate from "../../usage/AntigravityUsageEstimate.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const windowsHost = hostPlatform === "win32";
@@ -71,6 +86,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   options: {
     readonly config?: Partial<AntigravitySettings>;
     readonly enabled?: boolean;
+    readonly quotaMode?: ProviderQuotaMode;
     /** Extra instance variables, such as ones a parent zxcz Code turn already exported. */
     readonly environment?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
   } = {},
@@ -228,27 +244,53 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       return handle;
     }),
   );
-  const instance = yield* AntigravityDriver.create({
-    instanceId,
-    displayName: "Google test account",
-    enabled: options.enabled ?? true,
-    config: { ...AntigravityDriver.defaultConfig(), ...options.config },
-    environment: [
-      { name: "PATH", value: instancePath },
-      { name: "T3_ACP_ANTIGRAVITY", value: "1" },
-      { name: "T3_ACP_REQUEST_LOG_PATH", value: requestLog },
-      { name: "GEMINI_API_KEY", value: "must-not-be-used" },
-      { name: "google_api_key", value: "must-not-be-used" },
-      { name: "GOOGLE_APPLICATION_CREDENTIALS", value: "/must-not-be-used.json" },
-      { name: "GOOGLE_GENAI_USE_VERTEXAI", value: "true" },
-      { name: "GEMINI_HOME", value: "/must-not-be-used" },
-      { name: "BROWSER", value: "must-not-run" },
-      ...(options.environment ?? []),
-    ].map((variable) => ({ ...variable, sensitive: false })),
-  }).pipe(
-    Effect.provide(layerInstallation),
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
-  );
+  const settings = { ...AntigravityDriver.defaultConfig(), ...options.config };
+  const environment = [
+    { name: "PATH", value: instancePath },
+    { name: "T3_ACP_ANTIGRAVITY", value: "1" },
+    { name: "T3_ACP_REQUEST_LOG_PATH", value: requestLog },
+    { name: "GEMINI_API_KEY", value: "must-not-be-used" },
+    { name: "google_api_key", value: "must-not-be-used" },
+    { name: "GOOGLE_APPLICATION_CREDENTIALS", value: "/must-not-be-used.json" },
+    { name: "GOOGLE_GENAI_USE_VERTEXAI", value: "true" },
+    { name: "GEMINI_HOME", value: "/must-not-be-used" },
+    { name: "BROWSER", value: "must-not-run" },
+    ...(options.environment ?? []),
+  ];
+  const driver = {
+    ...AntigravityDriver,
+    create: (input: Parameters<typeof AntigravityDriver.create>[0]) =>
+      AntigravityDriver.create(input).pipe(
+        Effect.provide(layerInstallation),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
+      ),
+  };
+  const instanceRegistry =
+    options.quotaMode === undefined
+      ? undefined
+      : yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: {
+            [instanceId]: {
+              driver: driver.driverKind,
+              enabled: true,
+              config: { ...settings, enabled: true },
+              environment: environment.map((variable) => ({ ...variable, sensitive: false })),
+              quotaMode: options.quotaMode,
+            },
+          },
+        }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({})));
+  const instance =
+    instanceRegistry === undefined
+      ? yield* driver.create({
+          instanceId,
+          displayName: "Google test account",
+          enabled: options.enabled ?? true,
+          config: settings,
+          environment: environment.map((variable) => ({ ...variable, sensitive: false })),
+        })
+      : (yield* instanceRegistry.registry.listInstances)[0];
+  if (instance === undefined) return yield* Effect.die("Expected a fixture provider instance.");
   const refresh = instance.refreshModels;
   if (!refresh) return yield* Effect.die("Antigravity does not expose model refresh.");
   const readRequests = Effect.gen(function* () {
@@ -268,6 +310,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   });
   return {
     instance,
+    instanceRegistry,
     refresh,
     makeExecutable,
     fs,
@@ -313,6 +356,97 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  for (const quotaMode of ["off", "local_estimate"] as const) {
+    it.effect.skipIf(windowsHost)(`makes zero Antigravity quota requests in ${quotaMode}`, () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ quotaMode });
+        if (!h.instanceRegistry)
+          return yield* Effect.die("Expected the provider registry fixture.");
+        const instanceId = h.instance.instanceId;
+        yield* Effect.gen(function* () {
+          const providers = yield* ProviderRegistry.ProviderRegistry;
+          const refresh = yield* UsageQuotaRefresh.make;
+          const workflowQuota = yield* WorkflowQuota.WorkflowQuota;
+          const verify = Effect.gen(function* () {
+            const current = yield* providers.getProviders;
+            const provider = current.find((row) => row.instanceId === instanceId);
+            const report = collectProviderUsageLimits(instanceId, current, [], 0);
+            expect(provider?.usageLimits).toBeUndefined();
+            if (quotaMode === "local_estimate") {
+              expect(report?.usageEstimate?.state).toBe("calibrating");
+              expect(report?.accounts).toEqual([]);
+            } else {
+              expect(report).toBeNull();
+            }
+            // Both environment Limits and the thread card use the limits-only refresh service.
+            yield* refresh({});
+            yield* refresh({ providerInstanceId: instanceId });
+            expect((yield* workflowQuota.read({ instanceIds: [instanceId] }))[0]).toMatchObject({
+              status: "unknown",
+              windows: [],
+            });
+          });
+          yield* providers.refreshInstance(instanceId);
+          yield* verify;
+          yield* h.refresh();
+          h.controls.selected = h.signedOut;
+          yield* h.refresh().pipe(Effect.flip);
+          yield* verify;
+          h.controls.selected = h.first;
+          yield* h.refresh();
+          yield* verify;
+          expect(
+            h.launches.flatMap(({ args }) => args).filter((argument) => argument === "usage"),
+          ).toEqual([]);
+          expect(
+            (yield* h.readRequests)
+              .map(({ method }) => method)
+              .filter((method) => /GetUserStatus|RetrieveUserQuotaSummary/i.test(method ?? "")),
+          ).toEqual([]);
+          yield* h.assertClosed;
+        }).pipe(
+          Effect.provide(
+            WorkflowQuota.layer.pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  ProviderRegistry.layer.pipe(
+                    Layer.provide(
+                      Layer.mergeAll(
+                        Layer.succeed(
+                          ProviderInstanceRegistry.ProviderInstanceRegistry,
+                          h.instanceRegistry.registry,
+                        ),
+                        Layer.succeed(
+                          ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                          h.instanceRegistry.mutator,
+                        ),
+                        ProviderLatestVersions.layer,
+                      ),
+                    ),
+                  ),
+                  Layer.mock(UsageLimitSources.UsageLimitSources)({
+                    current: Effect.succeed([]),
+                    refresh: Effect.void,
+                  }),
+                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          AntigravityUsageEstimate.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+        ),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => Effect.die(`Unexpected quota HTTP request: ${request.url}`)),
+        ),
+      ),
+    );
+  }
+
   it.effect.skipIf(windowsHost)(
     "reports an incompatible managed runtime during a health check",
     () =>

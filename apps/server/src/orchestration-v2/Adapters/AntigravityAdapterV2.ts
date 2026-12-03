@@ -7,10 +7,12 @@ import {
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -55,6 +57,7 @@ import {
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import * as AntigravityUsageEstimate from "../../usage/AntigravityUsageEstimate.ts";
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
@@ -147,12 +150,13 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly usageEstimate?: AntigravityUsageEstimate.AntigravityUsageEstimate["Service"] | undefined;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
-  const { profileDirectory } = options;
+  const { instanceId, profileDirectory, usageEstimate } = options;
   const antigravityClientFileRoots = (cwd: string | null) =>
     cwd === null ? [options.host.paths.attachmentsDir] : [cwd, options.host.paths.attachmentsDir];
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
@@ -315,11 +319,51 @@ export function makeAntigravityAcpAdapterFlavor(
     promptInactivityTimeout: "5 minutes",
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
+    ...(usageEstimate === undefined
+      ? {}
+      : {
+          observePromptTurn: Effect.fn("AntigravityAdapterV2.observePromptTurn")(function* ({
+            runtimeModel,
+          }) {
+            const generation = yield* usageEstimate.begin(instanceId);
+            if (generation === undefined) return undefined;
+            const model = yield* runtimeModel;
+            return ({ turn, promptCount, quotaEvidence }) => {
+              if (turn.startedAt === null || turn.completedAt === null) return Effect.void;
+              const usage = turn.turnTokenUsage;
+              const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
+              const completed = turn.status === "completed";
+              const untouched =
+                quotaEvidence !== undefined &&
+                quotaEvidence.kind !== "ambiguous" &&
+                quotaEvidence.reachedModel === false &&
+                tokens === 0;
+              return usageEstimate.record({
+                instanceId,
+                generation,
+                attemptId: `${turn.runAttemptId ?? ""}:${turn.id}`,
+                model,
+                startedAt: DateTime.toEpochMillis(turn.startedAt),
+                observedAt: DateTime.toEpochMillis(turn.completedAt),
+                outcome: completed ? "success" : (quotaEvidence?.kind ?? "ambiguous"),
+                tokens,
+                calls: completed || quotaEvidence?.reachedModel === true || tokens > 0 ? 1 : 0,
+                complete:
+                  promptCount === 1 &&
+                  usage?.hasSubagents !== true &&
+                  (usage?.usageStatus === "complete" || untouched),
+                retryAt:
+                  quotaEvidence?.retry === undefined ? null : Math.ceil(quotaEvidence.retry.at),
+                retrySource: quotaEvidence?.retry?.source ?? null,
+              });
+            };
+          }),
+        }),
     ...(profileDirectory === undefined
       ? {}
       : {
-          watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
+          watchPromptOutcome: (sessionId: string, evidence) =>
+            watchAntigravityPromptOutcome(profileDirectory, sessionId, evidence?.observeQuota),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,
@@ -360,6 +404,9 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    usageEstimate: Option.getOrUndefined(
+      yield* Effect.serviceOption(AntigravityUsageEstimate.AntigravityUsageEstimate),
+    ),
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,

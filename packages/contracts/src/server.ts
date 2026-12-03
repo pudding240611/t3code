@@ -35,6 +35,7 @@ import {
 } from "./providerInstance.ts";
 import {
   QuotaDiagnostics,
+  ServerProviderUsageEstimate,
   ServerProviderUsageLimits,
   UsageLimitSourceSnapshots,
 } from "./providerUsageLimits.ts";
@@ -335,6 +336,7 @@ export const ServerProvider = Schema.Struct({
    */
   workspaceRescannedAt: Schema.optionalKey(IsoDateTime),
   usageLimits: Schema.optional(ServerProviderUsageLimits),
+  usageEstimate: ForwardCompatibleOptional(ServerProviderUsageEstimate),
   usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
   quotaMode: ForwardCompatibleOptional(ProviderQuotaMode),
   linkedUsageSourceId: Schema.optionalKey(UsageLimitSourceId),

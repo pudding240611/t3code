@@ -52,7 +52,26 @@ function presentations(providers: readonly ServerProvider[] = [provider()]) {
 describe("subscription widget snapshots", () => {
   it("uses provider data and its observation time without exposing account emails", () => {
     const snapshot = buildSubscriptionUsageSnapshot(
-      presentations([provider({ displayName: "private@example.com" })]),
+      presentations([
+        provider({ displayName: "private@example.com" }),
+        provider({
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          quotaMode: "local_estimate",
+          usageLimits: undefined,
+          usageEstimate: {
+            scope: "environment_local",
+            state: "estimated",
+            usedPercent: 65,
+            confidence: "medium",
+            localTokens: 4230,
+            localCalls: 14,
+            calibrationCycles: 3,
+            reset: { kind: "unknown" },
+            updatedAt: "2026-09-05T12:05:00.000Z",
+          },
+        }),
+      ]),
       deepLink,
     );
     expect(snapshot.checkedAt).toBe(now);
@@ -61,6 +80,7 @@ describe("subscription widget snapshots", () => {
       windows: [{ remaining: 60 }],
       expiresAt: now + 10 * 60_000,
     });
+    expect(snapshot.providers).toHaveLength(1);
     expect(snapshot.url).toBe(deepLink);
     expect(JSON.stringify(snapshot)).not.toContain("private@example.com");
   });

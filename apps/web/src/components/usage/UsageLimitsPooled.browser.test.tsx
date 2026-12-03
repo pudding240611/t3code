@@ -3,9 +3,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  UsageLimitSourceId,
 } from "@t3tools/contracts";
 import { CHATGPT_USAGE_URL } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -102,4 +104,144 @@ describe("UsageLimitsPooled next refill", () => {
     );
     await expect.element(screen.getByText(/^↻ \+\d+%$/)).not.toBeInTheDocument();
   });
+});
+
+it("shows the local estimate alongside native and linked quotas and scopes it to native readings", async () => {
+  const quota = {
+    checkedAt,
+    windows: [{ id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 20 }],
+  } as const;
+  const sourceId = UsageLimitSourceId.make("phi-cpa-codex");
+  const direct = {
+    ...managedChatGpt("codex", "Codex"),
+    usageLimits: quota,
+    quotaMode: "provider_reported",
+  } as const;
+  const presentations = new Map([
+    [
+      EnvironmentId.make("desk"),
+      {
+        entry: { target: { label: "Desk" } },
+        serverConfig: {
+          providers: [
+            direct,
+            {
+              ...direct,
+              instanceId: ProviderInstanceId.make("phi-cpa-codex"),
+              quotaMode: "linked_source",
+              linkedUsageSourceId: sourceId,
+              auth: { status: "authenticated", endpoint: "https://phi.example" },
+            },
+            {
+              ...direct,
+              instanceId: ProviderInstanceId.make("antigravity"),
+              driver: ProviderDriverKind.make("antigravity"),
+              displayName: "Antigravity",
+              quotaMode: "local_estimate",
+              usageEstimate: {
+                scope: "environment_local",
+                state: "estimated",
+                usedPercent: 65,
+                minPercent: 57,
+                maxPercent: 73,
+                confidence: "medium",
+                localCalls: 12,
+                localTokens: 8300,
+                calibrationCycles: 3,
+                reset: { kind: "unknown" },
+                updatedAt: checkedAt,
+              },
+            },
+          ],
+          usageLimitSources: [
+            {
+              id: sourceId,
+              label: "phi-cpa-codex",
+              kind: "cliproxy",
+              checkedAt,
+              accounts: [{ id: "seat", driver: direct.driver, usageLimits: quota }],
+            },
+          ],
+        },
+      },
+    ],
+  ] as const);
+  await using screen = await render(
+    <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+  );
+  await expect.element(screen.getByText("≈65% used · this environment only")).toBeVisible();
+  await expect.element(screen.getByText("Estimated range 57–73%")).toBeVisible();
+  await expect.element(screen.getByText("Codex · Provider-reported")).toBeVisible();
+  await expect.element(screen.getByText("phi-cpa-codex · Linked source")).toBeVisible();
+
+  await screen.getByRole("combobox", { name: "Quota source filter" }).click();
+  await page.getByRole("option", { name: "phi-cpa-codex" }).click();
+  await expect
+    .element(screen.getByText("≈65% used · this environment only"))
+    .not.toBeInTheDocument();
+});
+
+it("renders cold-start calibrating estimates with direct retry and official Antigravity pools", async () => {
+  const retryAfterAt = "2026-10-25T17:00:00.000Z";
+  const presentations = new Map([
+    [
+      EnvironmentId.make("desk"),
+      {
+        entry: { target: { label: "Desk" } },
+        serverConfig: {
+          providers: [
+            {
+              ...managedChatGpt("antigravity_local", "Antigravity Local"),
+              driver: ProviderDriverKind.make("antigravity"),
+              quotaMode: "local_estimate",
+              usageLimits: undefined,
+              usageEstimate: {
+                scope: "environment_local",
+                state: "calibrating",
+                confidence: "low",
+                localCalls: 12,
+                localTokens: 8300,
+                calibrationCycles: 0,
+                reset: { kind: "direct", retryAfterAt },
+                updatedAt: checkedAt,
+              },
+            },
+            {
+              ...managedChatGpt("antigravity_official", "Antigravity Official"),
+              driver: ProviderDriverKind.make("antigravity"),
+              quotaMode: "provider_reported",
+              usageLimits: {
+                checkedAt,
+                windows: [
+                  {
+                    id: "gemini-5h",
+                    kind: "session",
+                    label: "Gemini Models · 5-hour",
+                    usedPercent: 35,
+                  },
+                  {
+                    id: "3p-weekly",
+                    kind: "weekly",
+                    label: "Claude and GPT models · Weekly",
+                    usedPercent: 10,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+  ] as const);
+
+  await using screen = await render(
+    <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+  );
+  await expect.element(screen.getByText("Calibrating · this environment only")).toBeVisible();
+  await expect.element(screen.getByText("12 local calls · 8300 tokens")).toBeVisible();
+  await expect.element(screen.getByText(/^Retry after /)).toBeVisible();
+  await expect.element(screen.getByText("Antigravity · Provider-reported")).toBeVisible();
+  await expect.element(screen.getByText(/^Last checked /)).toBeVisible();
+  await expect.element(screen.getByText("Gemini Models · 5-hour")).toBeVisible();
+  await expect.element(screen.getByText("Claude and GPT models · Weekly")).toBeVisible();
 });

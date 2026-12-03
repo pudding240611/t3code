@@ -20,6 +20,7 @@ import { Fragment, useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
+  ProviderDriverKind,
   providerQuotaModes,
   providerSupportsUsageHistory,
   resolveProviderQuotaMode,
@@ -30,7 +31,6 @@ import {
   type AcpRegistryUrlAuthAction,
   type EnvironmentId,
   type ProjectId,
-  type ProviderDriverKind,
   type SecretReference,
   type ServerProvider,
   type ServerProviderModel,
@@ -56,7 +56,17 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ProviderQuotaMode, ProviderUsageAccess } from "@t3tools/contracts";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
+import {
+  antigravityQuotaModeDescription,
+  limitsNotice,
+  localUsageEstimate,
+  providerReportedQuotaTitle,
+  quotaModeLabel,
+} from "@t3tools/shared/usageLimitsCopy";
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
+import { LimitWindows } from "../usage/UsageLimits";
 import { ProviderQuotaSourceSettings } from "./ProviderQuotaSourceSettings";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
@@ -1557,6 +1567,12 @@ function ProviderUsageSettings({
   const modes = providerQuotaModes(instance.driver);
   const history = providerSupportsUsageHistory(instance.driver);
   const mode = resolveProviderQuotaMode(instance.driver, instance.quotaMode, endpoint);
+  const antigravity = instance.driver === "antigravity";
+  const estimate = mode === "local_estimate" ? localUsageEstimate(provider) : undefined;
+  const reported =
+    antigravity && mode === "provider_reported" && provider?.enabled
+      ? provider.usageLimits
+      : undefined;
   if (!history && modes.length < 2) return null;
   const disabled = readOnly || !canEdit || saving;
   async function update(change: {
@@ -1594,11 +1610,7 @@ function ProviderUsageSettings({
       {modes.length > 1 ? (
         <SettingsRow
           title={gt("Quota mode")}
-          description={
-            instance.driver === "antigravity" && mode !== "off"
-              ? gt("Quota collection for this mode is pending support.")
-              : undefined
-          }
+          description={antigravity ? antigravityQuotaModeDescription(mode, resolve) : undefined}
           control={
             <Select
               value={mode}
@@ -1614,6 +1626,11 @@ function ProviderUsageSettings({
                 {modes.map((value) => (
                   <SelectItem key={value} value={value}>
                     {quotaModeLabel(value, resolve)}
+                    {antigravity ? (
+                      <span className="block max-w-56 whitespace-normal text-xs text-muted-foreground">
+                        {antigravityQuotaModeDescription(value, resolve)}
+                      </span>
+                    ) : null}
                   </SelectItem>
                 ))}
               </SelectPopup>
@@ -1621,6 +1638,12 @@ function ProviderUsageSettings({
           }
         />
       ) : null}
+      {estimate ? (
+        <div className="rounded-lg border border-dashed p-3">
+          <LocalUsageEstimate estimate={estimate} />
+        </div>
+      ) : null}
+      {reported ? <AntigravityReportedQuota limits={reported} /> : null}
       {modes.includes("linked_source") &&
       (endpoint || instance.linkedUsageSourceId !== undefined) ? (
         <ProviderQuotaSourceSettings
@@ -1632,5 +1655,33 @@ function ProviderUsageSettings({
         />
       ) : null}
     </SettingsSection>
+  );
+}
+
+function AntigravityReportedQuota({
+  limits,
+}: {
+  readonly limits: NonNullable<ServerProvider["usageLimits"]>;
+}) {
+  const m = useMessages();
+  const nowMinute = useNowMinute();
+  const notice = limitsNotice(limits, m);
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3">
+      <p className="text-xs font-medium">{providerReportedQuotaTitle("Antigravity", m)}</p>
+      {notice ? (
+        <p className="text-xs text-muted-foreground">{notice}</p>
+      ) : (
+        <>
+          <ProviderReportedCheck checkedAt={limits.checkedAt} />
+          <LimitWindows
+            driver={ProviderDriverKind.make("antigravity")}
+            windows={limits.windows}
+            now={Date.parse(`${nowMinute}:00Z`)}
+            compact
+          />
+        </>
+      )}
+    </div>
   );
 }

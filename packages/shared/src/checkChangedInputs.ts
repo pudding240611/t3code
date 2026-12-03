@@ -4,7 +4,7 @@ export const installCheckInputs = ["node_modules/.modules.yaml", "node_modules/.
 
 // Ignored files that checks read: generated sources, declarations, and env files.
 const checkInput = /(^|\/)\.(generated|astro)\/|\.d\.ts$|(^|\/)\.env[^/]*$/;
-const inNodeModules = /(^|\/)node_modules\//;
+const skippedIgnoredPath = /^(?:\.t3|\.repos)\/|(^|\/)node_modules\//;
 
 // Pathspecs don't stop git from walking an ignored directory, and on Windows it follows pnpm's
 // junctions in node_modules until MAX_PATH. `--directory` lists one without entering it.
@@ -27,7 +27,9 @@ export const ignoredCheckInputs = Effect.fn("checkChangedInputs.ignoredCheckInpu
   // listing it again would walk its node_modules.
   const directories = entries.filter(
     (entry, index) =>
-      entry.endsWith("/") && !inNodeModules.test(entry) && !entries[index + 1]?.startsWith(entry),
+      entry.endsWith("/") &&
+      !skippedIgnoredPath.test(entry) &&
+      !entries[index + 1]?.startsWith(entry),
   );
   const files = entries.filter((entry) => !entry.endsWith("/"));
   // Calls fit Windows' 32,767-character command line: 16 covers `:(literal)`, quotes, a space.
@@ -36,10 +38,14 @@ export const ignoredCheckInputs = Effect.fn("checkChangedInputs.ignoredCheckInpu
   const size = Math.max(1, Math.floor(30_000 / (longest + 16)));
   for (let start = 0; start < directories.length; start += size) {
     const batch = directories.slice(start, start + size).map((dir) => `:(literal)${dir}`);
-    files.push(...(yield* list([...ignored, "--", ":(literal).git/", ...batch])));
+    for (const file of yield* list([...ignored, "--", ":(literal).git/", ...batch])) {
+      files.push(file);
+    }
   }
   // A nested repository is listed by its directory, as the old pathspecs listed it.
   return files
-    .filter((file) => !inNodeModules.test(file) && (file.endsWith("/") || checkInput.test(file)))
+    .filter(
+      (file) => !skippedIgnoredPath.test(file) && (file.endsWith("/") || checkInput.test(file)),
+    )
     .sort();
 });

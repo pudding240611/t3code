@@ -116,6 +116,35 @@ function shown(
 }
 
 describe("resolveThreadDetailsLimits", () => {
+  it("uses only Antigravity's selected reading when snapshots include a previous mode", () => {
+    const provider = {
+      ...claudeInstance(limitsAt(10)),
+      driver: ProviderDriverKind.make("antigravity"),
+      usageEstimate: {
+        scope: "environment_local",
+        state: "estimated",
+        confidence: "medium",
+        usedPercent: 65,
+        localCalls: 14,
+        localTokens: 4230,
+        calibrationCycles: 3,
+        reset: { kind: "unknown" },
+        updatedAt: checkedAt,
+      },
+    } as const;
+    const resolve = (quotaMode: ServerProvider["quotaMode"]) =>
+      resolveThreadDetailsLimits(instanceId, null, [{ ...provider, quotaMode }], [], now);
+    expect(resolve("local_estimate")).toEqual({
+      kind: "estimate",
+      estimate: provider.usageEstimate,
+    });
+    expect(resolve("provider_reported")).toEqual({
+      kind: "instance",
+      limits: provider.usageLimits,
+    });
+    expect(resolve("off")).toBeNull();
+  });
+
   it("uses a saved mapping to another host and shows when the link can no longer report", () => {
     const selected = hub(
       "Management",
