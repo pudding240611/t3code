@@ -29,6 +29,7 @@ export interface EnvironmentUsageStatus {
   readonly isConnected: boolean;
   readonly error: string | null;
   readonly summary: UsageSummary | null;
+  readonly historyScope?: string;
 }
 
 const usageByWindowAtom = Atom.family((windowKey: string) =>
@@ -55,12 +56,14 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
         });
         continue;
       }
+      const historyScope = get(serverEnvironment.usageHistoryScopeAtom(environmentId));
       const result = get(
         serverEnvironment.usageSummary({
           environmentId,
           input: usageSummaryInput(
             input,
             get(serverEnvironment.usageModelFilterAtom(environmentId)),
+            historyScope,
           ),
         }),
       );
@@ -74,10 +77,23 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
         error:
           result._tag === "Failure" ? m(msg("This environment could not report usage.")) : null,
         summary,
+        historyScope,
       });
     }
     return statuses;
   }).pipe(Atom.withLabel(`web-usage:window:${windowKey}`)),
+);
+
+const usageEnvironmentsAtom = Atom.make((get): readonly EnvironmentUsageStatus[] =>
+  [...get(environmentPresentations.presentationsAtom)].map(([environmentId, presentation]) => ({
+    environmentId,
+    label: presentation.entry.target.label,
+    isPending: false,
+    isConnected: presentation.connection.phase === "connected",
+    canReadDiagnostics: false,
+    error: null,
+    summary: null,
+  })),
 );
 
 export interface UsageView {
@@ -158,6 +174,7 @@ export function useUsage(
   input: UsageSummaryInput,
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null = null,
   hiddenProviders: ReadonlySet<UsageProviderKind> = NO_HIDDEN_PROVIDERS,
+  load = true,
 ): UsageView {
   const windowKey = JSON.stringify({
     sinceDay: input.sinceDay,
@@ -168,7 +185,7 @@ export function useUsage(
     untilTime: input.untilTime,
   });
   const atom = usageByWindowAtom(windowKey);
-  const environments = useAtomValue(atom);
+  const environments = useAtomValue(load ? atom : usageEnvironmentsAtom);
   // Identity-based render sync needs a derivation retained by inputs across renders.
   const [derived, setDerived] = useState(() =>
     deriveSelection(environments, selectedEnvironmentIds, hiddenProviders),
@@ -183,6 +200,9 @@ export function useUsage(
     setDerived(current);
   }
   const { selectedEnvironments, merged } = current;
+  const scopeKey = JSON.stringify(
+    selectedEnvironments.map(({ environmentId, historyScope }) => [environmentId, historyScope]),
+  );
 
   const refresh = (nextInput?: UsageSummaryInput) =>
     refreshUsage({
@@ -197,6 +217,8 @@ export function useUsage(
         )
         .map(({ environmentId }) => environmentId),
       input: nextInput ?? (JSON.parse(windowKey) as UsageSummaryInput),
+      historyScope: (environmentId) =>
+        appAtomRegistry.get(serverEnvironment.usageHistoryScopeAtom(environmentId)),
     });
 
   const answeredCount = selectedEnvironments.filter(
@@ -211,6 +233,7 @@ export function useUsage(
     | (NonNullable<UsageView["shown"]> & {
         readonly selection: typeof selectedEnvironmentIds;
         readonly hidden: typeof hiddenProviders;
+        readonly scopeKey: string;
       })
     | null
   >(null);
@@ -219,6 +242,7 @@ export function useUsage(
     (lastAnswered?.merged !== merged ||
       lastAnswered.window !== input ||
       lastAnswered.selection !== selectedEnvironmentIds ||
+      lastAnswered.scopeKey !== scopeKey ||
       lastAnswered.hidden !== hiddenProviders)
   ) {
     setLastAnswered({
@@ -226,10 +250,13 @@ export function useUsage(
       merged,
       selection: selectedEnvironmentIds,
       hidden: hiddenProviders,
+      scopeKey,
     });
   }
   const kept =
-    lastAnswered?.selection === selectedEnvironmentIds && lastAnswered.hidden === hiddenProviders
+    lastAnswered?.selection === selectedEnvironmentIds &&
+    lastAnswered.hidden === hiddenProviders &&
+    lastAnswered.scopeKey === scopeKey
       ? lastAnswered
       : null;
   const shown =

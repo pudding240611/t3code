@@ -274,6 +274,7 @@ export const OpenCodeDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaAllowed = Effect.succeed(true),
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -573,13 +574,18 @@ export const OpenCodeDriver: ProviderDriver<
     );
     let unsupportedUsageVersion: string | undefined;
     const checkUsageLimits = Effect.gen(function* () {
+      if (!(yield* quotaAllowed)) return undefined;
       if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
       const runtime = yield* runtimeProbe.get;
       if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
         return yield* legacyUsageLimits;
       const limits = yield* openCode2Server.withConnection((connection) =>
-        connection.usageLimits(machineDirectory(connection)),
+        Effect.gen(function* () {
+          if (!(yield* quotaAllowed)) return undefined;
+          return yield* connection.usageLimits(machineDirectory(connection));
+        }),
       );
+      if (!(yield* quotaAllowed)) return undefined;
       if (limits === undefined) unsupportedUsageVersion = runtime.version;
       if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
       // Without a Console workspace the server reports nothing, but a local Go key still has usage.
@@ -756,6 +762,8 @@ export const OpenCodeDriver: ProviderDriver<
         makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
       checkUsageLimits,
+      quotaAllowed,
+      recoverUsageOnInterval: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) => {
         let enriched = snapshot;
         let catalog: ReadonlyArray<OpenCode2Model> | undefined;

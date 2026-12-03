@@ -490,8 +490,11 @@ const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
   environment?: NodeJS.ProcessEnv,
   cwd?: string,
-  includeStatus = true,
+  includeStatus: boolean | "usageOnly" = true,
+  quotaAllowed = Effect.succeed(true),
 ) => {
+  const includeUsage = includeStatus !== false;
+  const includeSettings = includeStatus === true;
   const abort = new AbortController();
   const abortProbe = Effect.sync(() => {
     if (!abort.signal.aborted) abort.abort();
@@ -503,13 +506,16 @@ const probeClaudeCapabilities = (
       claudeEnvironment,
     );
     const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
-    // Workspace probes (no usage) discard models; the machine probe refreshes the shared cache.
-    const graceMs = includeStatus
-      ? claudeGatewayDiscoveryGraceMs({
+    // Workspace and usage-only probes discard models; the machine probe refreshes the shared cache.
+    const effectiveEnvironment = includeUsage
+      ? {
           ...claudeEnvironment,
           ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
-        })
-      : 0;
+        }
+      : claudeEnvironment;
+    const nativeEndpoint =
+      customClaudeApiEndpointHost(effectiveEnvironment.ANTHROPIC_BASE_URL) === undefined;
+    const graceMs = includeSettings ? claudeGatewayDiscoveryGraceMs(effectiveEnvironment) : 0;
     const platform = yield* HostProcess.Platform;
     const spawnVia =
       platform === "win32"
@@ -534,7 +540,7 @@ const probeClaudeCapabilities = (
           }),
         });
         const init = await q.initializationResult();
-        return { q, init, graceMs };
+        return { q, init, graceMs, nativeEndpoint };
       },
       catch: (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "initialize", cause }),
     });
@@ -542,7 +548,7 @@ const probeClaudeCapabilities = (
     Effect.timeout(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
     ),
-    Effect.flatMap(({ q, init, graceMs }) =>
+    Effect.flatMap(({ q, init, graceMs, nativeEndpoint }) =>
       Effect.gen(function* () {
         // Usage has its own deadline so a slow optional request cannot discard initialization.
         // Only the rate limits are read, so skip the local transcript scan that fills
@@ -552,7 +558,7 @@ const probeClaudeCapabilities = (
         const { getSettings } = q as ClaudeSettingsQuery;
         const [usageResult, settingsResult] = yield* Effect.all(
           [
-            includeStatus
+            includeUsage && nativeEndpoint && (yield* quotaAllowed)
               ? Effect.tryPromise({
                   try: () =>
                     q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
@@ -562,7 +568,7 @@ const probeClaudeCapabilities = (
                     new ClaudeCapabilitiesProbeSdkError({ operation: "usage", cause }),
                 }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
               : Effect.undefined,
-            includeStatus && getSettings
+            includeSettings && getSettings
               ? Effect.tryPromise({
                   try: () => getSettings.call(q),
                   catch: (cause) =>

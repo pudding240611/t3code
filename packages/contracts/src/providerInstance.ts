@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ForwardCompatibleOptional, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretReference } from "./secretReference.ts";
 
 const PROVIDER_SLUG_MAX_CHARS = 64;
@@ -21,6 +21,60 @@ export const isProviderDriverKind = Schema.is(ProviderDriverKind);
 
 export const ProviderInstanceId = slugSchema.pipe(Schema.brand("ProviderInstanceId"));
 export type ProviderInstanceId = typeof ProviderInstanceId.Type;
+
+export const ProviderUsageAccess = Schema.Literals(["allow", "deny"]);
+export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
+
+export function providerSupportsUsageHistory(driver: ProviderDriverKind): boolean {
+  return [
+    "antigravity",
+    "claudeAgent",
+    "codex",
+    "cursor",
+    "grok",
+    "muse",
+    "opencode",
+    "pi",
+  ].includes(driver);
+}
+
+export const ProviderQuotaMode = Schema.Literals([
+  "off",
+  "local_estimate",
+  "provider_reported",
+  "linked_source",
+]);
+export type ProviderQuotaMode = typeof ProviderQuotaMode.Type;
+
+export function providerQuotaModes(driver: ProviderDriverKind): readonly ProviderQuotaMode[] {
+  switch (driver) {
+    case "antigravity":
+      return ["off", "local_estimate", "provider_reported"];
+    case "codex":
+    case "claudeAgent":
+      return ["off", "provider_reported", "linked_source"];
+    case "cursor":
+    case "grok":
+    case "muse":
+    case "opencode":
+      return ["off", "provider_reported"];
+    default:
+      return ["off"];
+  }
+}
+
+export function resolveProviderQuotaMode(
+  driver: ProviderDriverKind,
+  mode: string | undefined,
+  endpoint?: string,
+): ProviderQuotaMode {
+  const supported = providerQuotaModes(driver);
+  if (mode !== undefined) return supported.find((candidate) => candidate === mode) ?? "off";
+  if ((driver === "codex" || driver === "claudeAgent") && endpoint) return "linked_source";
+  return driver !== "antigravity" && supported.includes("provider_reported")
+    ? "provider_reported"
+    : "off";
+}
 
 export const ProviderInstanceEnvironmentVariableName = TrimmedNonEmptyString.check(
   Schema.isMaxLength(ENVIRONMENT_VARIABLE_NAME_MAX_CHARS),
@@ -78,6 +132,9 @@ export const ProviderInstanceConfig = Schema.Struct({
   accentColor: Schema.optional(TrimmedNonEmptyString),
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
   enabled: Schema.optionalKey(Schema.Boolean),
+  usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
+  // Preserve unknown modes across versions and let the policy treat them as Off.
+  quotaMode: Schema.optionalKey(TrimmedNonEmptyString),
   config: Schema.optionalKey(Schema.Unknown),
 });
 export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
@@ -96,6 +153,13 @@ export const ProviderInstanceMutation = Schema.Union([
   Schema.Struct({
     operation: Schema.Literal("remove"),
     instanceId: ProviderInstanceId,
+  }),
+  Schema.Struct({
+    operation: Schema.Literal("usagePolicy"),
+    instanceId: ProviderInstanceId,
+    driver: ProviderDriverKind,
+    usageAccess: Schema.optionalKey(ProviderUsageAccess),
+    quotaMode: Schema.optionalKey(ProviderQuotaMode),
   }),
 ]);
 export type ProviderInstanceMutation = typeof ProviderInstanceMutation.Type;

@@ -23,6 +23,7 @@ import {
   codexAppServerEnvironment,
   codexDefaultReasoningEffortOverride,
   resolveCodexAppServerArgs,
+  routesToNativeOpenai,
 } from "../../provider/CodexProvider.ts";
 import {
   codexRateLimitsToUpdate,
@@ -2074,7 +2075,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    "onUsageLimits" | "quotaAllowed" | "resolveRuntime" | "compatibility" | "models"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2128,6 +2129,7 @@ export interface CodexAdapterV2Options {
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly quotaAllowed?: Effect.Effect<boolean>;
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
@@ -2397,6 +2399,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           now,
         });
         const rateLimitSnapshot = yield* Ref.make<CodexRateLimitSnapshot | undefined>(undefined);
+        let workspaceQuotaIsNative = adapterOptions.quotaAllowed === undefined;
+        const quotaAllowed = Effect.gen(function* () {
+          return (
+            workspaceQuotaIsNative && (yield* adapterOptions.quotaAllowed ?? Effect.succeed(true))
+          );
+        });
+        const currentRateLimits = Effect.gen(function* () {
+          if (!(yield* quotaAllowed)) return undefined;
+          return yield* Ref.get(rateLimitSnapshot);
+        });
         const limitedTurnItems = yield* Ref.make(
           new Map<ProviderThreadId, Extract<OrchestrationV2TurnItem, { type: "error" }>>(),
         );
@@ -5415,6 +5427,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("account/rateLimits/updated", (payload) =>
           Effect.gen(function* () {
+            if (!(yield* quotaAllowed)) return;
             const previous = yield* Ref.getAndUpdate(rateLimitSnapshot, (previous) =>
               mergeCodexRateLimits(previous, payload.rateLimits),
             );
@@ -5446,11 +5459,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         // A run's first request can 429 before Codex pushes a codex snapshot.
         const readUsageLimitReset = Effect.gen(function* () {
+          if (!(yield* quotaAllowed)) return;
           const sent = yield* Ref.get(rateLimitSnapshot);
           const response = yield* client
             .request("account/rateLimits/read", null)
             .pipe(Effect.timeout("10 seconds"));
           const read = response.rateLimitsByLimitId?.codex ?? response.rateLimits;
+          if (!(yield* quotaAllowed)) return;
           // A notification that landed during the read is newer than it.
           yield* Ref.update(rateLimitSnapshot, (current) =>
             current === sent ? mergeCodexRateLimits(current, read) : current,
@@ -7012,7 +7027,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   failure.class === "usage_limit"
                     ? {
                         ...failure,
-                        resetAt: failureResetAt(failure, yield* Ref.get(rateLimitSnapshot), {
+                        resetAt: failureResetAt(failure, yield* currentRateLimits, {
                           failedAt: input.completedAt,
                           zone: codexZone,
                         }),
@@ -7056,7 +7071,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ...event.failure,
                     resetAt:
                       event.failure.resetAt ??
-                      failureResetAt(event.failure, yield* Ref.get(rateLimitSnapshot)),
+                      failureResetAt(event.failure, yield* currentRateLimits),
                   },
                 }
               : event;
@@ -7090,6 +7105,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             event.failure.resetAt == null &&
             // The account read only reports the ordinary allowance, never a sharing cap's reset.
             !classifyCodexManagedError(event.failure.code)?.usageLimit &&
+            (yield* quotaAllowed) &&
             codexUsageLimitResetAt(yield* Ref.get(rateLimitSnapshot)) === null;
           if (!awaitsReset) yield* publishRootTerminal(context, event);
           const continued = continuedRuns.get(context.providerTurnId) ?? [context];
@@ -8172,15 +8188,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            const configuredReasoningSummary = yield* client
+            const workspaceConfig = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
-                Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                Effect.map((response) => response.config),
                 Effect.catch(() =>
                   Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
                 ),
                 withAppServerDeadline("config/read"),
               );
+            const configuredReasoningSummary =
+              workspaceConfig?.model_reasoning_summary ?? undefined;
+            if (adapterOptions.quotaAllowed !== undefined) {
+              workspaceQuotaIsNative =
+                workspaceConfig !== undefined && routesToNativeOpenai(workspaceConfig);
+              if (!workspaceQuotaIsNative) yield* Ref.set(rateLimitSnapshot, undefined);
+            }
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,

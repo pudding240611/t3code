@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -29,6 +30,105 @@ import * as WorkflowQuota from "../workflows/WorkflowQuota.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
+
+it.effect("skips disabled sources before resolving management credentials", () =>
+  Effect.gen(function* () {
+    const sources = yield* UsageLimitSources.make;
+    yield* sources.refresh;
+    yield* sources.refreshSource(UsageLimitSourceId.make("paused"));
+    expect(yield* sources.current).toEqual([]);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({
+        usageLimitSources: {
+          [UsageLimitSourceId.make("paused")]: {
+            kind: "cliproxy",
+            url: "https://hub.test",
+            enabled: false,
+            managementKey: { provider: SecretProviderId.make("vault"), reference: "management" },
+          },
+        },
+      }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(false),
+      }),
+      Layer.mock(SecretResolver.SecretResolver)({
+        read: () => Effect.die("Unexpected credential lookup"),
+      }),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("Unexpected network request")),
+      ),
+      NodeCrypto.layer,
+    ]),
+  ),
+);
+
+it.effect("coalesces a targeted refresh with startup and discards a replaced endpoint", () => {
+  const id = UsageLimitSourceId.make("hub");
+  const initial = {
+    kind: "cliproxy",
+    url: "https://old.test",
+    managementKey: "test-token",
+    enabled: true,
+  } as const;
+  return Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const releaseOld = yield* Deferred.make<void>();
+    const newStarted = yield* Deferred.make<void>();
+    const releaseNew = yield* Deferred.make<void>();
+    const seen: string[] = [];
+    const sources = yield* UsageLimitSources.make.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request, url) =>
+          Effect.gen(function* () {
+            seen.push(url.hostname);
+            if (url.hostname === "old.test") {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(releaseOld);
+            } else {
+              yield* Deferred.succeed(newStarted, undefined);
+              yield* Deferred.await(releaseNew);
+            }
+            return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
+          }),
+        ),
+      ),
+    );
+    yield* Deferred.await(started);
+    const same = yield* sources
+      .refreshSource(id)
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    expect(seen).toEqual(["old.test"]);
+    const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({
+      usageLimitSources: { [id]: { ...initial, url: "https://new.test" } },
+    });
+    yield* Deferred.succeed(releaseOld, undefined);
+    yield* Fiber.join(same);
+    expect(yield* sources.current).toEqual([]);
+    const replaced = yield* sources
+      .refreshSource(id)
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(newStarted);
+    yield* Deferred.succeed(releaseNew, undefined);
+    yield* Fiber.join(replaced);
+    expect(seen).toEqual(["old.test", "new.test"]);
+    expect((yield* sources.current).map(({ endpoint }) => endpoint)).toEqual(["https://new.test"]);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({ usageLimitSources: { [id]: initial } }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(false),
+      }),
+      Layer.mock(SecretResolver.SecretResolver)({
+        read: (references) => Effect.succeed(references.map(() => undefined)),
+      }),
+      NodeCrypto.layer,
+    ]),
+  );
+});
 
 it.effect("keeps malformed source URLs encodable for config subscribers", () =>
   Effect.gen(function* () {
@@ -200,7 +300,7 @@ it.effect("reads a management key from its secret provider", () => {
   return Effect.gen(function* () {
     const sources = yield* UsageLimitSources.make;
     const snapshots = yield* sources.streamChanges.pipe(
-      Stream.filter((next) => next.length > 0),
+      Stream.filter((next) => next.length === 2),
       Stream.runHead,
       Effect.flatMap(Effect.fromOption),
     );
@@ -631,9 +731,11 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
       ),
       Effect.provide(
         UsageLimitSources.layerResetFallback.pipe(
+          Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
             Layer.mock(UsageLimitSources.UsageLimitSources)({
               current: Effect.sync(() => current),
+              refreshEndpoint: () => Effect.suspend(() => refresh),
               refresh: Effect.suspend(() => refresh),
             }),
           ),
@@ -758,7 +860,11 @@ it.effect(
               Layer.mergeAll(
                 Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
                 Layer.mock(ProjectService.ProjectService)({}),
-                ServerSettings.layerTest({}),
+                ServerSettings.layerTest({
+                  providerInstances: {
+                    [gatewayId]: { driver: provider.driver, quotaMode: "linked_source" },
+                  },
+                }),
               ),
             ),
             Layer.provide(
@@ -782,6 +888,7 @@ it.effect(
             Layer.provide(
               Layer.mock(UsageLimitSources.UsageLimitSources)({
                 currentForWorkflows: Effect.sync(() => current),
+                refreshEndpoint: () => Effect.suspend(() => refresh),
                 refresh: Effect.suspend(() => refresh),
               }),
             ),

@@ -21,6 +21,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
+import { canReadLinkedQuota } from "../usage/quotaPolicy.ts";
 import { isProjectPath } from "./WorkflowAgents.ts";
 import type { QuotaCandidate, QuotaReading, QuotaSnapshot } from "./workflowQuotaSelection.ts";
 
@@ -93,6 +94,13 @@ function instanceView(
   domain?: string,
 ): QuotaSnapshot[number] {
   const { instanceId, driver, usageLimits } = provider;
+  if (
+    provider.quotaMode === "off" ||
+    provider.quotaMode === "local_estimate" ||
+    driver === "antigravity"
+  ) {
+    return { instanceId, driver, status: "unknown", checkedAt: null, windows: [] };
+  }
   const hubs = instanceHubs(provider, sources);
   if (hubs.length === 0) {
     const native = reading(usageLimits);
@@ -188,20 +196,37 @@ const make = Effect.gen(function* () {
       return yield* instanceViews(cachedProviders, before);
     }
 
-    const refreshSources =
-      ids === undefined || cachedProviders.some(({ auth }) => auth.endpoint !== undefined);
+    const quotaSettings = yield* settings.getQuotaSettings.pipe(
+      Effect.map(({ settings }) => settings),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const endpoints = new Set(
+      cachedProviders.flatMap(({ auth, driver, instanceId, quotaMode }) =>
+        auth.endpoint !== undefined &&
+        (quotaMode === undefined || quotaMode === "linked_source") &&
+        quotaSettings !== undefined &&
+        canReadLinkedQuota(quotaSettings, driver, auth.endpoint, instanceId)
+          ? [auth.endpoint]
+          : [],
+      ),
+    );
+    const refreshSources = Effect.forEach(
+      endpoints,
+      (endpoint) => sources.refreshEndpoint(endpoint),
+      { concurrency: 4, discard: true },
+    );
     const refreshProviders =
       ids === undefined
-        ? providers.refresh().pipe(Effect.ignoreCause)
+        ? providers.refreshUsageLimits()
         : Effect.forEach(
             cachedProviders,
-            ({ instanceId }) => providers.refreshInstance(instanceId).pipe(Effect.ignoreCause),
+            ({ instanceId }) => providers.refreshUsageLimits(instanceId),
             { concurrency: 4, discard: true },
           );
-    yield* Effect.all(
-      [refreshProviders, refreshSources ? sources.refresh.pipe(Effect.ignoreCause) : Effect.void],
-      { concurrency: "unbounded", discard: true },
-    ).pipe(Effect.timeout("10 seconds"), Effect.ignore, Effect.interruptible);
+    yield* Effect.all([refreshProviders, refreshSources], {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(Effect.timeout("10 seconds"), Effect.ignore, Effect.interruptible);
 
     const current = yield* sources.currentForWorkflows;
     return yield* instanceViews(selected(yield* providers.getProviders), current);

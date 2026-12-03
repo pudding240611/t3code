@@ -1,5 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { T, useGT, Var } from "gt-react-native";
+import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
   isAtomCommandInterrupted,
@@ -9,9 +9,14 @@ import {
 import {
   AuthProvidersManageScope,
   isManagedDriverAllowed,
+  providerQuotaModes,
+  providerSupportsUsageHistory,
+  resolveProviderQuotaMode,
   type ProviderAuthResponse,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
+import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
@@ -32,6 +37,7 @@ import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -122,7 +128,119 @@ function EnvironmentProviders({
         <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
       ))}
       {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
+      {providers
+        .filter(
+          ({ driver }) =>
+            providerSupportsUsageHistory(driver) || providerQuotaModes(driver).length > 1,
+        )
+        .map((provider) => (
+          <ProviderUsageSettings
+            key={provider.instanceId}
+            environment={environment}
+            provider={provider}
+          />
+        ))}
     </>
+  );
+}
+
+function ProviderUsageSettings({
+  environment,
+  provider,
+}: {
+  readonly environment: SettingsTarget;
+  readonly provider: ServerProvider;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const [saving, setSaving] = useState(false);
+  const { environmentId } = environment;
+  const { instanceId, driver } = provider;
+  const instance = environment.serverConfig.settings.providerInstances[instanceId] ?? { driver };
+  const modes = providerQuotaModes(driver);
+  const mode = resolveProviderQuotaMode(driver, instance.quotaMode, provider.auth.endpoint);
+  const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
+  const mutation = { operation: "usagePolicy" as const, instanceId, driver };
+  const canEdit = useAtomValue(
+    serverEnvironment.mutateProviderInstance.permissionAtom(environmentId, {
+      patch: {},
+      providerInstanceMutation: mutation,
+    }),
+  );
+  const uneditable = saving || !canEdit;
+  const name = provider.displayName ?? providerClients.get(driver)?.label ?? driver;
+  const allow = instance.usageAccess === "allow";
+  const actions: MenuAction[] = [
+    ...(providerSupportsUsageHistory(driver)
+      ? [
+          {
+            id: "history",
+            title: allow ? gt("Deny usage history access") : gt("Allow usage history access"),
+            attributes: { disabled: uneditable },
+          },
+        ]
+      : []),
+    ...(modes.length > 1
+      ? [
+          {
+            id: "quota",
+            title: gt("Quota mode"),
+            subactions: modes.map((item) => ({
+              id: item,
+              title: quotaModeLabel(item, resolve),
+              state: item === mode ? ("on" as const) : ("off" as const),
+              attributes: { disabled: uneditable },
+            })),
+          },
+        ]
+      : []),
+  ];
+  async function change(event: string) {
+    if (uneditable) return;
+    const selected = modes.find((item) => item === event);
+    if (event !== "history" && selected === undefined) return;
+    const next =
+      selected === undefined
+        ? { ...mutation, usageAccess: allow ? ("deny" as const) : ("allow" as const) }
+        : { ...mutation, quotaMode: selected };
+    setSaving(true);
+    await mutate({
+      environmentId,
+      input: {
+        patch: {},
+        providerInstanceMutation: next,
+      },
+    });
+    setSaving(false);
+  }
+  return (
+    <View className="flex-row items-center bg-grouped-card pe-3">
+      <View className="min-w-0 flex-1">
+        <ListRowLayout
+          label={gt("{provider} usage and quota", { provider: name })}
+          description={gt("History {history} · {mode}", {
+            history: allow
+              ? gt("allowed", { $context: "history access" })
+              : gt("blocked", { $context: "history access" }),
+            mode: quotaModeLabel(mode, resolve),
+          })}
+          meta={
+            driver === "antigravity" && mode !== "off" ? (
+              <Text className="text-xs text-foreground-muted">
+                <T>Quota collection for this mode is pending support.</T>
+              </Text>
+            ) : undefined
+          }
+        />
+      </View>
+      <Menu actions={actions} onPressAction={({ nativeEvent }) => void change(nativeEvent.event)}>
+        <ControlPill
+          icon="ellipsis"
+          disabled={uneditable}
+          accessibilityLabel={gt("{provider} usage and quota", { provider: name })}
+        />
+      </Menu>
+    </View>
   );
 }
 

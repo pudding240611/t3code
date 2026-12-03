@@ -21,6 +21,8 @@ import {
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
+import { requiredScopesForServerSettingsPatch, ServerSettingsPatch } from "./settings.ts";
+import { ProviderInstanceMutation } from "./providerInstance.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
@@ -90,6 +92,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,
@@ -182,12 +185,29 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
+const decodeSettingsUpdate = Schema.decodeUnknownSync(
+  Schema.toType(
+    Schema.Struct({
+      patch: ServerSettingsPatch,
+      providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
+    }),
+  ),
+);
 
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
   switch (method) {
+    case WS_METHODS.serverUpdateSettings: {
+      if (input === undefined) return [AuthSettingsWriteScope];
+      const { patch, providerInstanceMutation } = decodeSettingsUpdate(input);
+      const scopes = requiredScopesForServerSettingsPatch(patch);
+      if (!providerInstanceMutation) return scopes;
+      return Object.values(patch).every((value) => value === undefined)
+        ? [AuthProvidersManageScope]
+        : [...new Set([...scopes, AuthProvidersManageScope])];
+    }
     case WS_METHODS.memorySave:
     case WS_METHODS.memoryUpdate:
     case WS_METHODS.memoryArchive:

@@ -1,4 +1,5 @@
 import type {
+  ProviderQuotaMode,
   ProviderConsumeResetCreditInput,
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
@@ -21,6 +22,22 @@ import {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+export function quotaModeLabel(
+  mode: ProviderQuotaMode,
+  resolve: MFunctionType = mFallback,
+): string {
+  switch (mode) {
+    case "off":
+      return resolve(msg("Off", { $context: "disabled quota mode" }));
+    case "local_estimate":
+      return resolve(msg("Local estimate"));
+    case "provider_reported":
+      return resolve(msg("Provider-reported quota"));
+    case "linked_source":
+      return resolve(msg("Linked quota source"));
+  }
+}
 
 const CURSOR_USAGE_WINDOW_COPY: Readonly<
   Record<string, { readonly label: string; readonly description: string }>
@@ -107,10 +124,10 @@ export function collectLimitNotices(
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
         notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
-      } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
+      } else if (source.unreadProviders?.length) {
         notices.add(
           resolve(
-            msg("{source}: No Codex, Claude, or Grok accounts. Skipped {providers}.", {
+            msg("{source}: Quotas are unread for {providers} accounts.", {
               source: label(environmentLabel, source.label),
               providers: source.unreadProviders.join(", "),
             }),

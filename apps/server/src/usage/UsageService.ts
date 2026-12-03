@@ -1,6 +1,7 @@
 import {
   type ProviderInstanceConfig,
   ProviderInstanceId,
+  resolveProviderInstanceEnabled,
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
   type UsageProviderKind,
@@ -25,6 +26,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as Equal from "effect/Equal";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -158,8 +161,38 @@ const decodeCachedSources = Schema.decodeUnknownOption(
   Schema.Struct({
     sources: Schema.Record(Schema.String, CachedSource),
     coveredSince: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
+    allowedInstances: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   }),
 );
+
+const historyAccessEntries = (
+  settings: ServerSettingsValue,
+  driver: ProviderInstanceConfig["driver"],
+) =>
+  Object.entries(settings.providerInstances).filter(
+    ([, instance]) =>
+      instance.driver === driver &&
+      instance.usageAccess === "allow" &&
+      resolveProviderInstanceEnabled(instance),
+  );
+
+const historyScopes = (settings: ServerSettingsValue) =>
+  new Map(
+    BUILT_IN_USAGE_DRIVERS.flatMap(({ driverKind, usage }) =>
+      usage === undefined
+        ? []
+        : [
+            [
+              usage.provider,
+              historyAccessEntries(settings, driverKind).map(([id, { config, environment }]) => ({
+                id,
+                config,
+                environment,
+              })),
+            ] as const,
+          ],
+    ),
+  );
 
 export class UsageService extends Context.Service<
   UsageService,
@@ -174,6 +207,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const settingsService = yield* ServerSettings.ServerSettingsService;
+  const settingsChanges = yield* settingsService.subscribeChanges;
   const httpClient = yield* HttpClient.HttpClient;
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
@@ -208,6 +242,48 @@ export const make = Effect.gen(function* () {
   const coveredSince = new Map<string, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
+  let historyGeneration = 0;
+  let currentScopes: ReturnType<typeof historyScopes> | undefined;
+  let savedAllowedInstances: Readonly<Record<string, readonly string[]>> | undefined;
+  let writeScanCache = makeScanCacheWriter();
+  const accessLock = yield* Semaphore.make(1);
+  const syncHistoryScopes = Effect.fn("UsageService.syncHistoryScopes")(function* (
+    settings: ServerSettingsValue,
+  ) {
+    const next = historyScopes(settings);
+    const before = currentScopes;
+    currentScopes = next;
+    if (before && Equal.equals(before, next)) return historyGeneration;
+    historyGeneration += 1;
+    const revoked = new Set(
+      [...next].flatMap(([provider, entries]) => {
+        const previous = before?.get(provider);
+        const saved = savedAllowedInstances?.[provider];
+        return entries.length === 0 ||
+          (saved && saved.some((id) => !entries.some((entry) => entry.id === id))) ||
+          previous?.some((entry) => !entries.some((current) => Equal.equals(entry, current)))
+          ? [provider]
+          : [];
+      }),
+    );
+    savedAllowedInstances = undefined;
+    if (revoked.size > 0) writeScanCache = makeScanCacheWriter();
+    for (const [file, { provider }] of fileCache) {
+      if (revoked.has(provider) && fileCache.delete(file)) cacheDirty = true;
+    }
+    for (const cache of [sourceCache, coveredSince]) {
+      for (const key of cache.keys()) {
+        if ([...revoked].some((provider) => key.startsWith(`${provider}\0`)) && cache.delete(key))
+          cacheDirty = true;
+      }
+    }
+    for (const { reader } of scanReaders) {
+      if (revoked.has(reader.provider) && reader.invalidateHistory) {
+        yield* reader.invalidateHistory.pipe(Effect.provideContext(readerContext));
+      }
+    }
+    return historyGeneration;
+  }, accessLock.withPermit);
   const cover = (source: TranscriptSource, windowStartMs: number) => {
     if ((coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs) return;
     coveredSince.set(coverageKey(source), windowStartMs);
@@ -365,25 +441,18 @@ export const make = Effect.gen(function* () {
     driver: ProviderDriver<Config, unknown, unknown>,
     settings: ServerSettingsValue,
   ) {
-    const entries: Array<
-      readonly [ProviderInstanceId, Pick<ProviderInstanceConfig, "config" | "environment">, boolean]
-    > = Object.entries(settings.providerInstances)
-      .filter(([, instance]) => instance.driver === driver.driverKind)
-      .map(([id, instance]) => [ProviderInstanceId.make(id), instance, true] as const);
-    // History in the driver's default home stays counted after every instance moves elsewhere; readers dedupe shared directories.
-    entries.push([ProviderInstanceId.make(driver.driverKind), {}, false]);
     const decodeConfig = Schema.decodeUnknownOption(driver.configSchema);
     return yield* Effect.forEach(
-      entries,
-      Effect.fnUntraced(function* ([instanceId, instance, configured]) {
+      historyAccessEntries(settings, driver.driverKind),
+      Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
-          instanceId,
+          instanceId: ProviderInstanceId.make(id),
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
             instance.environment,
             hostEnvironment,
           ),
-          configured,
+          configured: true,
         };
         return instanceConfig;
       }),
@@ -394,6 +463,7 @@ export const make = Effect.gen(function* () {
     settings: ServerSettingsValue,
     retentionCutoffMs: number,
     awaitRefresh: boolean,
+    generation: number,
   ) {
     const dirs: Array<TranscriptSource> = [];
     const pending: Array<ScannedDir> = [];
@@ -432,7 +502,10 @@ export const make = Effect.gen(function* () {
           previous?.dir === dir && (hasRetainedHistory || !currentVolumeId)
             ? previous.volumeId || currentVolumeId
             : currentVolumeId;
-        if (previous?.dir !== dir || previous.volumeId !== volumeId) {
+        if (
+          generation === historyGeneration &&
+          (previous?.dir !== dir || previous.volumeId !== volumeId)
+        ) {
           sourceCache.set(sourceKey, { dir, volumeId });
           cacheDirty = true;
         }
@@ -476,6 +549,7 @@ export const make = Effect.gen(function* () {
         typeof saved === "object" && saved !== null && Object.keys(saved).length === decoded.size;
       const sources = decodeCachedSources(document);
       if (Option.isSome(sources)) {
+        savedAllowedInstances = sources.value.allowedInstances;
         for (const [key, source] of Object.entries(sources.value.sources))
           sourceCache.set(key, source);
         // Coverage describes the saved files, so it needs every one, in this version's format.
@@ -487,7 +561,6 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  const writeScanCache = makeScanCacheWriter();
   // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
   const persistLock = yield* Semaphore.make(1);
 
@@ -525,6 +598,12 @@ export const make = Effect.gen(function* () {
         writeScanCache(fileCache, {
           sources: Object.fromEntries(sourceCache),
           coveredSince: Object.fromEntries(coveredSince),
+          allowedInstances: Object.fromEntries(
+            [...(currentScopes ?? [])].map(([provider, entries]) => [
+              provider,
+              entries.map(({ id }) => id),
+            ]),
+          ),
         }),
       ).pipe(
         Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
@@ -555,6 +634,18 @@ export const make = Effect.gen(function* () {
     Effect.asVoid,
   );
   yield* Effect.addFinalizer(() => awaitPersisted);
+  yield* settingsChanges.pipe(
+    Stream.map(historyScopes),
+    Stream.changes,
+    Stream.runForEach(() =>
+      ensureScanCacheLoaded.pipe(
+        Effect.andThen(settingsService.withSettingsSnapshot(syncHistoryScopes)),
+        Effect.andThen(persistCaches),
+        Effect.ignore,
+      ),
+    ),
+    Effect.forkScoped,
+  );
 
   /**
    * Reads run concurrently, and the caller stores updates in walk order rather
@@ -566,6 +657,7 @@ export const make = Effect.gen(function* () {
     filePath: string,
     size: number,
     mtimeMs: number,
+    fileId: string,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
   ): Effect.fn.Return<{
@@ -581,6 +673,7 @@ export const make = Effect.gen(function* () {
       cached &&
       cached.size === size &&
       cached.mtimeMs === mtimeMs &&
+      cached.position.fileId === fileId &&
       cached.provider === provider
     ) {
       return {
@@ -705,6 +798,7 @@ export const make = Effect.gen(function* () {
     source: TranscriptSource,
     windowStartMs: number,
     fromMemory: boolean,
+    generation: number,
   ) {
     const { provider, format, dir, volumeId, physicalSourceId, fileName } = source;
     const identity = {
@@ -717,7 +811,7 @@ export const make = Effect.gen(function* () {
       .exists(dir)
       .pipe(Effect.catchCause(() => Effect.succeed(false)));
     if (!exists) {
-      cover(source, windowStartMs);
+      if (generation === historyGeneration) cover(source, windowStartMs);
       return { ...identity, files: null } satisfies ScannedDir;
     }
     // scanSummary aggregates the saved files, as it does for a deleted directory.
@@ -728,13 +822,14 @@ export const make = Effect.gen(function* () {
     const read = yield* Effect.forEach(
       files,
       (file) =>
-        readFileRecords(file.path, file.size, file.mtimeMs, provider, format).pipe(
+        readFileRecords(file.path, file.size, file.mtimeMs, file.fileId, provider, format).pipe(
           Effect.map((result) => ({ path: file.path, ...result })),
         ),
       { concurrency: TRANSCRIPT_READ_CONCURRENCY },
     );
     const parsedFiles = read.map(({ path, records, malformedRecords, update }) => {
-      if (update === undefined) return { path, records, malformedRecords };
+      if (generation !== historyGeneration || update === undefined)
+        return { path, records, malformedRecords };
       // A scan of another window may have cached its own read of this file
       // meanwhile. Then keep whichever read saw the later file, so a slower
       // scan never replaces newer usage with older.
@@ -755,13 +850,14 @@ export const make = Effect.gen(function* () {
     });
     const livePaths = new Set(files.map((file) => file.path));
     for (const file of read) {
-      if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
+      if (generation !== historyGeneration || file.failed || !file.path.endsWith(".jsonl.zst"))
+        continue;
       const originalPath = file.path.slice(0, -4);
       // A successfully read archive replaces the original's saved records and diagnostics.
       if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
     }
     const unread = failedPaths + read.filter((file) => file.failed).length;
-    if (unread === 0) cover(source, windowStartMs);
+    if (generation === historyGeneration && unread === 0) cover(source, windowStartMs);
     yield* Effect.annotateCurrentSpan({
       "usage.files": files.length,
       "usage.files_parsed": read.filter((file) => file.update !== undefined).length,
@@ -786,13 +882,33 @@ export const make = Effect.gen(function* () {
     retentionCutoffMs: number,
     awaitRefresh: boolean,
     fromMemory: boolean,
+    generation: number,
   ) {
     const scans = Effect.forEach(
       scanReaders,
       ({ driver, reader }) =>
         usageInstances(driver, settings).pipe(
           Effect.flatMap((instances) =>
-            reader.scan({ instances, settings, windowStartMs, retentionCutoffMs, awaitRefresh }),
+            instances.length === 0 || generation !== historyGeneration
+              ? Effect.succeed([])
+              : reader.scan({
+                  instances,
+                  settings,
+                  windowStartMs,
+                  retentionCutoffMs,
+                  awaitRefresh,
+                  isCurrent: readSettings.pipe(
+                    Effect.map(
+                      (latest) =>
+                        generation === historyGeneration &&
+                        Equal.equals(
+                          historyScopes(latest).get(reader.provider),
+                          currentScopes?.get(reader.provider),
+                        ),
+                    ),
+                    Effect.orElseSucceed(() => false),
+                  ),
+                }),
           ),
           Effect.flatMap((sources) =>
             Effect.forEach(sources, ({ volumeId, ...source }) =>
@@ -821,7 +937,12 @@ export const make = Effect.gen(function* () {
 
     // Scan independent sources together, directories sequentially to bound open files; keep order, since the first copy decides a duplicate's bucket.
     const [transcripts, scanDirs] = yield* Effect.all(
-      [Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs, fromMemory)), scans],
+      [
+        Effect.forEach(dirs, (dir) =>
+          scanTranscriptDir(dir, windowStartMs, fromMemory, generation),
+        ),
+        scans,
+      ],
       { concurrency: "unbounded" },
     );
     const scanned: readonly ScannedDir[] = [...transcripts, ...pending, ...scanDirs.flat()];
@@ -832,14 +953,8 @@ export const make = Effect.gen(function* () {
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
     provisional: boolean,
+    generation: number,
   ) {
-    if (input.sinceDay > input.untilDay) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `sinceDay '${input.sinceDay}' is after untilDay '${input.untilDay}'`,
-      });
-    }
-
     let hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null = null;
     if (input.resolution === "hour") {
       const sinceTime =
@@ -889,9 +1004,12 @@ export const make = Effect.gen(function* () {
 
     const awaitRefresh = input.awaitRefresh === true;
     const collect = Effect.gen(function* () {
-      const resolved = yield* resolveTranscriptDirs(settings, retentionCutoffMs, awaitRefresh).pipe(
-        Effect.provideContext(readerContext),
-      );
+      const resolved = yield* resolveTranscriptDirs(
+        settings,
+        retentionCutoffMs,
+        awaitRefresh,
+        generation,
+      ).pipe(Effect.provideContext(readerContext));
       // A window no complete scan has read would show partial totals, so every directory must cover it.
       // Saved files are keyed by path, so two providers reading one directory keep only one parse.
       const fromMemory =
@@ -911,6 +1029,7 @@ export const make = Effect.gen(function* () {
             retentionCutoffMs,
             awaitRefresh,
             fromMemory,
+            generation,
           ),
         ],
         { concurrency: 2 },
@@ -1207,11 +1326,12 @@ export const make = Effect.gen(function* () {
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
     provisional: boolean,
+    generation: number,
   ) {
-    const { summary, fromMemory } = yield* scanSummary(input, settings, provisional);
+    const { summary, fromMemory } = yield* scanSummary(input, settings, provisional, generation);
     // With nothing marked refreshing the client would keep a saved answer as final.
     return fromMemory && !summary.sources.some((source) => source.refreshing === true)
-      ? (yield* scanSummary(input, settings, false)).summary
+      ? (yield* scanSummary(input, settings, false, generation)).summary
       : summary;
   });
 
@@ -1238,35 +1358,47 @@ export const make = Effect.gen(function* () {
   const readSummary = Effect.fn("UsageService.readSummary")(function* (
     requested: UsageSummaryInput,
   ) {
+    if (requested.sinceDay > requested.untilDay) {
+      return yield* new UsageReadError({
+        reason: "invalidWindow",
+        detail: `sinceDay '${requested.sinceDay}' is after untilDay '${requested.untilDay}'`,
+      });
+    }
     const { modelFilter: requestedFilter, ...unfiltered } = requested;
     const modelFilter = canonicalModelFilter(requestedFilter);
     const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
-    const settings = yield* readSettings;
     const provisional = input.provisional === true && input.awaitRefresh !== true;
-    const key = scanKey(input, settings, provisional);
-    const deferred = yield* Effect.uninterruptible(
-      Effect.gen(function* () {
-        const existing = inflightScans.get(key);
-        if (existing !== undefined) return existing;
+    yield* ensureScanCacheLoaded;
+    for (;;) {
+      const settings = yield* readSettings;
+      const generation = yield* syncHistoryScopes(settings);
+      const key = `${generation}:${scanKey(input, settings, provisional)}`;
+      const deferred = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const existing = inflightScans.get(key);
+          if (existing !== undefined) return existing;
 
-        // Register and fork atomically so cancellation cannot leave a Deferred without a scan.
-        const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
-        inflightScans.set(key, created);
-        // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
-        // Register writes before releasing waiters, but start writing after delivering their summary.
-        yield* readWindow(input, settings, provisional).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => inflightScans.delete(key)).pipe(
-              Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
-              Effect.andThen(Deferred.done(created, exit)),
+          // Register and fork atomically so cancellation cannot leave a Deferred without a scan.
+          const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
+          inflightScans.set(key, created);
+          // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
+          // Register writes before releasing waiters, but start writing after delivering their summary.
+          yield* readWindow(input, settings, provisional, generation).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => inflightScans.delete(key)).pipe(
+                Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
+                Effect.andThen(Deferred.done(created, exit)),
+              ),
             ),
-          ),
-          Effect.forkDetach,
-        );
-        return created;
-      }),
-    );
-    return yield* Deferred.await(deferred);
+            Effect.forkDetach,
+          );
+          return created;
+        }),
+      );
+      const summary = yield* Deferred.await(deferred);
+      const latest = yield* readSettings;
+      if ((yield* syncHistoryScopes(latest)) === generation) return summary;
+    }
   });
 
   return { readSummary, refreshRates, awaitPersisted } as const;

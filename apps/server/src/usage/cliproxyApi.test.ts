@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
+import { ProviderDriverKind } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -204,6 +205,34 @@ describe("CLIProxyAPI hub failures", () => {
 });
 
 describe("CLIProxyAPI built-in management API", () => {
+  it.effect("reads only allowed quota adapters and retains excluded model routes", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          accounts[0]!,
+          { id: "claude", auth_index: "c", provider: "claude" },
+          { id: "antigravity", auth_index: "g", provider: "antigravity" },
+        ],
+        models: (name) => Response.json({ models: [{ id: `${name}-model` }] }),
+      });
+      const api = yield* test.api;
+      const result = yield* api.readAccounts({
+        ...config,
+        allowedProviders: [
+          ProviderDriverKind.make("codex"),
+          ProviderDriverKind.make("antigravity"),
+        ],
+      });
+      expect(result.accounts.map(({ driver }) => driver)).toEqual(["codex"]);
+      expect(result.unreadProviders).toEqual(["antigravity", "claude"]);
+      expect(result.unreadModels).toEqual(["antigravity-model", "claude-model"]);
+      expect(
+        test.requests
+          .filter(({ path }) => path.endsWith("/api-call"))
+          .map(({ body }) => body?.auth_index),
+      ).toEqual(["a", "a"]);
+    }),
+  );
   it.effect(
     "reads both accounts and their earliest unexpired credits without plugin endpoints",
     () =>

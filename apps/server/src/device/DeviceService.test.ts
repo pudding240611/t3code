@@ -428,6 +428,10 @@ const fixture = Effect.fn("fixture")(function* (
         start: Effect.void,
         ready: Effect.void,
         getSettings: Ref.get(settings),
+        getQuotaSettings: Effect.die("Unexpected quota settings read"),
+        withQuotaSettingsSnapshot: () => Effect.die("Unexpected quota settings read"),
+        subscribeQuotaSettings: Effect.die("Unexpected quota settings subscription"),
+        readUsageLimitSourceCredential: () => Effect.die("Unexpected quota credential read"),
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,

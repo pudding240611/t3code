@@ -18,6 +18,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../UserFacingErrors.ts";
 import * as UsageLimitSources from "../../usage/UsageLimitSources.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { claudeUsageLimitFailure } from "./fixtures/usage_limit/claude_output.ts";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import { subagentInput } from "./fixtures/subagent/input.ts";
@@ -179,6 +180,16 @@ describe("Claude Agent SDK replay fixtures", () => {
         Effect.provide(
           UsageLimitSources.layerResetFallback.pipe(
             Layer.provide(
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [driver.modelSelection.instanceId]: {
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    quotaMode: "linked_source",
+                  },
+                },
+              }),
+            ),
+            Layer.provide(
               Layer.mock(UsageLimitSources.UsageLimitSources)({
                 current: Effect.succeed([
                   hub("home", endpoint, [
@@ -190,7 +201,7 @@ describe("Claude Agent SDK replay fixtures", () => {
                     account("other", driver.modelSelection.model, 100, "2033-05-18T00:00:00.000Z"),
                   ]),
                 ]),
-                refresh: Effect.void,
+                refreshEndpoint: () => Effect.void,
               }),
             ),
           ),

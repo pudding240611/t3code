@@ -69,6 +69,7 @@ import {
   withoutRemovedSecretProviderReferences,
   withoutRedirectedSecrets,
   SECRET_REDACTED,
+  usageLimitSourceSecretName,
   type SettingsSecret,
 } from "./settingsSecrets.ts";
 
@@ -208,8 +209,18 @@ export function applyProviderInstanceMutation(
   const providerInstances = { ...settings.providerInstances };
   if (mutation.operation === "upsert" || mutation.operation === "create") {
     providerInstances[mutation.instanceId] = mutation.instance;
-  } else {
+  } else if (mutation.operation === "remove") {
     delete providerInstances[mutation.instanceId];
+  } else {
+    const { instanceId, driver, usageAccess, quotaMode } = mutation;
+    const current = providerInstances[instanceId];
+    if (current?.driver === driver || (current === undefined && String(instanceId) === driver)) {
+      providerInstances[instanceId] = {
+        ...(current ?? { driver }),
+        ...(usageAccess === undefined ? {} : { usageAccess }),
+        ...(quotaMode === undefined ? {} : { quotaMode }),
+      };
+    }
   }
   return { ...settings, providerInstances };
 }
@@ -279,6 +290,16 @@ export class ServerSettingsService extends Context.Service<
     readonly managedPolicy?: ManagedPolicySummary | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+    readonly getQuotaSettings: Effect.Effect<QuotaSettings, ServerSettingsError>;
+    readonly withQuotaSettingsSnapshot: <A, E, R>(
+      use: (snapshot: QuotaSettings) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | ServerSettingsError, R>;
+    readonly subscribeQuotaSettings: Effect.Effect<
+      Stream.Stream<ServerSettings>,
+      never,
+      Scope.Scope
+    >;
+    readonly readUsageLimitSourceCredential: (id: string) => Effect.Effect<string>;
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
@@ -305,6 +326,25 @@ export class ServerSettingsService extends Context.Service<
   ) => layerTest(overrides, managedPolicy);
 }
 
+export interface QuotaSettings {
+  readonly settings: ServerSettings;
+  readonly credentialVersion: (id: string) => number;
+}
+
+function bumpChangedQuotaSources(
+  versions: Map<string, number>,
+  before: ServerSettings,
+  after: ServerSettings,
+) {
+  const previous = new Map(Object.entries(before.usageLimitSources));
+  const next = new Map(Object.entries(after.usageLimitSources));
+  for (const id of new Set([...previous.keys(), ...next.keys()])) {
+    if (Equal.equals(previous.get(id), next.get(id))) continue;
+    const key = usageLimitSourceSecretName(id);
+    versions.set(key, (versions.get(key) ?? 0) + 1);
+  }
+}
+
 const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   overrides: DeepPartial<ServerSettings> = {},
   managedPolicy?: ManagedPolicySummary,
@@ -324,6 +364,14 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
+  const quotaChanges = yield* PubSub.unbounded<ServerSettings>();
+  const sourceVersions = new Map<string, number>();
+  const getQuotaSettings = getSettings.pipe(
+    Effect.map((settings) => ({
+      settings,
+      credentialVersion: (id: string) => sourceVersions.get(usageLimitSourceSecretName(id)) ?? 0,
+    })),
+  );
 
   const updateTestSettings = (
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -332,7 +380,14 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
         Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
+        Effect.tap((nextSettings) =>
+          Ref.getAndSet(currentSettingsRef, nextSettings).pipe(
+            Effect.tap((before) =>
+              Effect.sync(() => bumpChangedQuotaSources(sourceVersions, before, nextSettings)),
+            ),
+            Effect.andThen(PubSub.publish(quotaChanges, nextSettings)),
+          ),
+        ),
         Effect.map(resolveTextGenerationProvider),
       ),
     );
@@ -342,6 +397,13 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getQuotaSettings,
+    withQuotaSettingsSnapshot: (use) =>
+      writeSemaphore.withPermit(getQuotaSettings.pipe(Effect.flatMap(use))),
+    subscribeQuotaSettings: PubSub.subscribe(quotaChanges).pipe(
+      Effect.map(Stream.fromSubscription),
+    ),
+    readUsageLimitSourceCredential: () => Effect.succeed(""),
     updateSettings: (patch) =>
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
@@ -977,6 +1039,14 @@ const make = Effect.gen(function* () {
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
   );
+  const credentialVersions = new Map<string, number>();
+  const getQuotaSettings = getSettingsFromCache.pipe(
+    Effect.map((stored) => ({
+      settings: toEffective(stored),
+      credentialVersion: (id: string) =>
+        credentialVersions.get(usageLimitSourceSecretName(id)) ?? 0,
+    })),
+  );
   const reloadSettings = Cache.invalidate(settingsCache, cacheKey).pipe(
     Effect.andThen(Cache.get(settingsCache, cacheKey)),
   );
@@ -985,8 +1055,14 @@ const make = Effect.gen(function* () {
     function* (settings: ServerSettings): Effect.fn.Return<ServerSettings, ServerSettingsError> {
       const storedSecrets = new Map<string, string>();
       const pending = new Map<string, SettingsSecret>();
+      const pausedSources = new Set(
+        Object.entries(settings.usageLimitSources).flatMap(([id, source]) =>
+          source.enabled ? [] : [usageLimitSourceSecretName(id)],
+        ),
+      );
       mapSettingsSecrets(settings, (secret) => {
-        if (secret.sensitive && secret.redacted) pending.set(secret.secretName, secret);
+        if (secret.sensitive && secret.redacted && !pausedSources.has(secret.secretName))
+          pending.set(secret.secretName, secret);
         return secret;
       });
       for (const secret of pending.values()) {
@@ -1007,13 +1083,17 @@ const make = Effect.gen(function* () {
           Option.isSome(value) ? textDecoder.decode(value.value) : "",
         );
       }
-      return mapSettingsSecrets(settings, (secret) => ({
-        value:
-          secret.sensitive && secret.redacted
-            ? (storedSecrets.get(secret.secretName) ?? "")
-            : secret.value,
-        redacted: secret.sensitive && secret.kind === "environment" && secret.redacted,
-      }));
+      return mapSettingsSecrets(settings, (secret) =>
+        pausedSources.has(secret.secretName)
+          ? secret
+          : {
+              value:
+                secret.sensitive && secret.redacted
+                  ? (storedSecrets.get(secret.secretName) ?? "")
+                  : secret.value,
+              redacted: secret.sensitive && secret.kind === "environment" && secret.redacted,
+            },
+      );
     },
   );
 
@@ -1318,6 +1398,15 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.ensuring(invalidateMaterialized)),
         );
         yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
+        bumpChangedQuotaSources(credentialVersions, current, next);
+        for (const change of persisted.changes) {
+          if (change.secretName.startsWith("usage-limit-source-")) {
+            credentialVersions.set(
+              change.secretName,
+              (credentialVersions.get(change.secretName) ?? 0) + 1,
+            );
+          }
+        }
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
@@ -1330,7 +1419,9 @@ const make = Effect.gen(function* () {
 
   const revalidateAndEmit = writeSemaphore.withPermits(1)(
     Effect.gen(function* () {
+      const before = yield* getSettingsFromCache;
       const { settings } = yield* reloadSettings;
+      bumpChangedQuotaSources(credentialVersions, before, settings);
       yield* emitChange(settings);
     }),
   );
@@ -1471,6 +1562,19 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getQuotaSettings,
+    withQuotaSettingsSnapshot: (use) =>
+      writeSemaphore.withPermit(getQuotaSettings.pipe(Effect.flatMap(use))),
+    subscribeQuotaSettings: PubSub.subscribe(changesPubSub).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.map(toEffective)),
+      ),
+    ),
+    readUsageLimitSourceCredential: (id) =>
+      secretStore.get(usageLimitSourceSecretName(id)).pipe(
+        Effect.map((value) => (Option.isSome(value) ? textDecoder.decode(value.value) : "")),
+        Effect.orElseSucceed(() => ""),
+      ),
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(

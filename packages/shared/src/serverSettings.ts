@@ -22,6 +22,7 @@ import {
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
+  type UsageLimitSourceId,
   withIdleCompaction,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -616,7 +617,14 @@ export function applyServerSettingsPatch(
       ? {
           usageLimitSources: mergeSettingsEntries(
             current.usageLimitSources,
-            usageLimitSourcesPatch,
+            Object.fromEntries(
+              Object.entries(usageLimitSourcesPatch).flatMap(([id, patch]) => {
+                if (patch === null || "kind" in patch) return [[id, patch] as const];
+                const existing = current.usageLimitSources[id as UsageLimitSourceId];
+                const { operation: _operation, ...policy } = patch;
+                return existing === undefined ? [] : [[id, { ...existing, ...policy }] as const];
+              }),
+            ),
           ),
         }
       : {}),

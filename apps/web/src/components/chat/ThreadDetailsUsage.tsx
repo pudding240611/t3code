@@ -14,7 +14,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
-import { msg, useGT, useLocale, useMessages } from "gt-react";
+import { msg, T, useGT, useLocale, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -66,7 +66,13 @@ export function ThreadDetailsUsage({
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
+  const provider = providers.find(({ instanceId }) => instanceId === providerInstanceId);
+  const quotas =
+    provider?.quotaMode === "off" ||
+    provider?.quotaMode === "local_estimate" ||
+    provider?.driver === "antigravity"
+      ? []
+      : resolveThreadHttpQuotas(providerInstanceId, sources);
   if (!resolved && quotas.length === 0) return null;
 
   return (
@@ -86,6 +92,11 @@ export function ThreadDetailsUsage({
           <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
         ))}
       </div>
+      {resolved?.kind === "pool" && resolved.incomplete ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          <T>Some accounts that may serve this model have unread quotas.</T>
+        </p>
+      ) : null}
     </ThreadDetailsSection>
   );
 }
@@ -254,6 +265,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
       label={window.label}
       fill={left}
       tone={limitTone(left)}
+      tick={window.paceRemainingPercent}
       value={`${left}%`}
       ariaValue={gt("{left}% left", { left })}
       opensUsage

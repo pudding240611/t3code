@@ -1401,12 +1401,28 @@ export function createServerEnvironmentAtoms<R, E>(
       );
     }).pipe(Atom.withLabel(`environment-data:server:usage-prices:${environmentId}`)),
   );
+  let nextHistoryScope = 0;
+  const usageHistoryAccessAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      Object.entries(get(settingsValueAtom(environmentId))?.providerInstances ?? {})
+        .filter(([, instance]) => instance.usageAccess === "allow")
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, { enabled, config, environment }]) => [id, enabled, config, environment]),
+    ).pipe(Atom.withEquality(Equal.equals)),
+  );
+  const usageHistoryScopeAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      get(usageHistoryAccessAtom(environmentId));
+      return String(++nextHistoryScope);
+    }).pipe(Atom.withLabel(`environment-data:server:usage-history-scope:${environmentId}`)),
+  );
   const usageScanSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const settings = get(settingsValueAtom(environmentId));
       const aliases = settings?.usageModelAliases ?? {};
       return JSON.stringify([
         get(usagePricesAtom(environmentId)),
+        settings?.usageHistoryRetentionDays,
         Object.keys(aliases)
           .sort()
           .map((model) => [model, aliases[model]]),
@@ -1549,6 +1565,7 @@ export function createServerEnvironmentAtoms<R, E>(
     settingsValueAtom,
     hiddenThreadTagsAtom,
     usageModelFilterAtom,
+    usageHistoryScopeAtom,
     providersValueAtom,
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
@@ -1848,6 +1865,9 @@ export function createServerEnvironmentAtoms<R, E>(
             input.fresh ?? false,
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
+            input.limitsOnly ?? false,
+            input.providerInstanceId ?? null,
+            input.sourceId ?? null,
           ]),
       },
     }),

@@ -27,7 +27,9 @@ export class AntigravityUsage extends Context.Service<
     readonly scan: (input: {
       readonly instances: ReadonlyArray<ProviderUsageInstance<AntigravitySettings>>;
       readonly windowStartMs: number;
+      readonly isCurrent: Effect.Effect<boolean>;
     }) => Effect.Effect<ReadonlyArray<ProviderUsageScan>, UsageReadError>;
+    readonly invalidateHistory: Effect.Effect<void>;
   }
 >()("t3/provider/Drivers/AntigravityUsage") {}
 
@@ -36,7 +38,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
-  const cache = makeAntigravityUsageCache();
+  let cache = makeAntigravityUsageCache();
 
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
     environment: NodeJS.ProcessEnv,
@@ -65,9 +67,24 @@ const make = Effect.gen(function* () {
   const scan: AntigravityUsage["Service"]["scan"] = Effect.fn("AntigravityUsage.scan")(function* ({
     instances,
     windowStartMs,
+    isCurrent,
   }) {
-    const roots: Array<string> = [];
-    for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
+    const managedRoot = path.join(host.paths.stateDir, "providers", "antigravity");
+    const canonical = (dir: string) =>
+      fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => dir));
+    const managed = yield* canonical(managedRoot);
+    const within = (dir: string, root: string) => {
+      const relative = path.relative(root, dir);
+      return (
+        relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+      );
+    };
+    const roots = new Set<string>();
+    for (const instance of instances) {
+      for (const root of yield* dataRoots(instance.environment)) {
+        if (!within(root, managed) && !within(managed, root)) roots.add(root);
+      }
+    }
     for (const { instanceId } of instances) {
       const directories = yield* resolveAntigravityInstanceDirectories(
         host.paths.stateDir,
@@ -84,15 +101,12 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      roots.push(path.join(directories.profile, "antigravity-acp"));
-    }
-    // Profiles of removed or renamed instances keep their history on disk; keep counting it.
-    const profilesDir = path.join(host.paths.stateDir, "providers", "antigravity");
-    const profiles = yield* fileSystem
-      .readDirectory(profilesDir)
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-    for (const profile of profiles) {
-      roots.push(path.join(profilesDir, profile, "antigravity-acp"));
+      const profile = path.join(
+        managed,
+        path.relative(managedRoot, directories.profile),
+        "antigravity-acp",
+      );
+      if ((yield* canonical(profile)) === profile) roots.add(profile);
     }
     const conversationDirs = new Set<string>();
     for (const root of roots) {
@@ -103,8 +117,15 @@ const make = Effect.gen(function* () {
         .pipe(Effect.catchCause(() => Effect.succeed(false))))
         ? nested
         : resolvedRoot;
-      conversationDirs.add(yield* fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => dir)));
+      const canonicalDir = yield* canonical(dir);
+      if (
+        !within(canonicalDir, managed) ||
+        (within(resolvedRoot, managed) && canonicalDir === dir)
+      ) {
+        conversationDirs.add(canonicalDir);
+      }
     }
+    if (!(yield* isCurrent)) return [];
     const result = yield* readAntigravityUsage([...conversationDirs], windowStartMs, cache).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -127,7 +148,12 @@ const make = Effect.gen(function* () {
     return scanned;
   });
 
-  return AntigravityUsage.of({ scan });
+  return AntigravityUsage.of({
+    scan,
+    invalidateHistory: Effect.sync(() => {
+      cache = makeAntigravityUsageCache();
+    }),
+  });
 });
 
 export const layer = Layer.effect(AntigravityUsage, make);
@@ -136,6 +162,9 @@ export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, An
   kind: "scan",
   provider: "antigravity",
   rateModel: antigravityRateModel,
-  scan: ({ instances, windowStartMs }) =>
-    AntigravityUsage.pipe(Effect.flatMap((usage) => usage.scan({ instances, windowStartMs }))),
+  invalidateHistory: AntigravityUsage.pipe(Effect.flatMap((usage) => usage.invalidateHistory)),
+  scan: ({ instances, windowStartMs, isCurrent }) =>
+    AntigravityUsage.pipe(
+      Effect.flatMap((usage) => usage.scan({ instances, windowStartMs, isCurrent })),
+    ),
 };

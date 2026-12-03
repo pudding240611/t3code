@@ -17,8 +17,11 @@ const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 export function usageSummaryInput(
   input: UsageSummaryInput,
   modelFilter: UsageModelFilter | undefined,
+  historyScope?: string,
 ): UsageSummaryInput {
-  return modelFilter === undefined ? input : { ...input, modelFilter };
+  // The RPC codec omits the client-only scope. It separates cached queries after access changes.
+  const scoped = historyScope === undefined ? input : { ...input, historyScope };
+  return modelFilter === undefined ? scoped : { ...scoped, modelFilter };
 }
 
 /** The server's reason a reset credit could not be used, or a generic line when it gave none. */
@@ -32,6 +35,12 @@ export function resetCreditFailureText(
     (failed ? errorDisplayMessage(squashAtomCommandFailure(result), resolve) : null) ??
     resolve(msg("Could not use the reset credit."))
   );
+}
+
+/** One key per environment selection; JSON keeps an id containing a comma whole. */
+export function environmentIdsKey(environmentIds: Iterable<EnvironmentId>): string {
+  const sorted = [...environmentIds].sort();
+  return sorted.length === 0 ? "" : JSON.stringify(sorted);
 }
 
 const limitsRefreshAfter = new Map<EnvironmentId, number>();
@@ -66,12 +75,14 @@ export async function refreshUsage({
   presentations,
   environmentIds,
   input,
+  historyScope,
 }: {
   registry: AtomRegistry.AtomRegistry;
   server: Pick<
     ReturnType<typeof createServerEnvironmentAtoms>,
     "usageSummary" | "refreshUsageRates" | "usageModelFilterAtom"
   >;
+  historyScope?: (environmentId: EnvironmentId) => string;
   presentations: Pick<ReturnType<typeof createEnvironmentPresentationAtoms>, "presentationAtom">;
   environmentIds: readonly EnvironmentId[];
   input: UsageSummaryInput;
@@ -80,7 +91,11 @@ export async function refreshUsage({
     environmentIds.map(async (environmentId) => {
       const query = server.usageSummary({
         environmentId,
-        input: usageSummaryInput(input, registry.get(server.usageModelFilterAtom(environmentId))),
+        input: usageSummaryInput(
+          input,
+          registry.get(server.usageModelFilterAtom(environmentId)),
+          historyScope?.(environmentId),
+        ),
       });
       const presentation = presentations.presentationAtom(environmentId);
       const controller = new AbortController();

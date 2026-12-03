@@ -1,9 +1,17 @@
-import type { EnvironmentId, UnifiedSettings } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  UsageLimitSourceId,
+  type EnvironmentId,
+  type UnifiedSettings,
+} from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, Var } from "gt-react";
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -14,11 +22,18 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { Menu, MenuCheckboxItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Switch } from "../ui/switch";
 import { AddUsageLimitSourceDialog } from "./AddUsageLimitSourceDialog";
 import { useSearchableSetting } from "./settingsSearch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
 const CLI_PROXY_NAME = "CLI Proxy";
+const CPA_DRIVERS = [
+  { id: ProviderDriverKind.make("codex"), label: "Codex" },
+  { id: ProviderDriverKind.make("claudeAgent"), label: "Claude" },
+  { id: ProviderDriverKind.make("grok"), label: "Grok" },
+];
 
 export function UsageProviderSettings({
   environmentId,
@@ -34,6 +49,8 @@ export function UsageProviderSettings({
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders);
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const [adding, setAdding] = useState<"cliproxy" | "http" | null>(null);
   const entries = Object.entries(sources);
 
@@ -59,9 +76,11 @@ export function UsageProviderSettings({
         {entries.length === 0 ? (
           <SettingsRow title={gt("No usage sources configured.")} />
         ) : (
-          entries.map(([id, source]) => {
+          entries.map(([rawId, source]) => {
+            const id = UsageLimitSourceId.make(rawId);
             const kindLabel = source.kind === "http" ? gt("HTTP quota source") : CLI_PROXY_NAME;
             const label = source.label?.trim() || source.url;
+            const allowed = source.allowedProviders ?? CPA_DRIVERS.map(({ id }) => id);
             return (
               <SettingsRow
                 key={id}
@@ -74,10 +93,63 @@ export function UsageProviderSettings({
                 }
                 control={
                   !readOnly ? (
-                    <RemoveUsageProviderButton
-                      label={label}
-                      onConfirm={() => updateSettings({ usageLimitSources: { [id]: null } })}
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Switch
+                        size="sm"
+                        aria-label={gt("Enable usage source {source}", { source: label })}
+                        checked={source.enabled}
+                        onCheckedChange={(enabled) =>
+                          updateSettings({
+                            usageLimitSources: { [id]: { operation: "setPolicy", enabled } },
+                          })
+                        }
+                      />
+                      {source.kind === "cliproxy" ? (
+                        <Menu>
+                          <MenuTrigger render={<Button size="xs" variant="outline" />}>
+                            <T>Allowed providers</T>
+                          </MenuTrigger>
+                          <MenuPopup>
+                            {CPA_DRIVERS.map(({ id: driver, label }) => (
+                              <MenuCheckboxItem
+                                key={driver}
+                                checked={allowed.includes(driver)}
+                                onCheckedChange={(checked) => {
+                                  const allowedProviders = checked
+                                    ? [...allowed, driver]
+                                    : allowed.filter((value) => value !== driver);
+                                  updateSettings({
+                                    usageLimitSources: {
+                                      [id]: { operation: "setPolicy", allowedProviders },
+                                    },
+                                  });
+                                }}
+                              >
+                                {label}
+                              </MenuCheckboxItem>
+                            ))}
+                          </MenuPopup>
+                        </Menu>
+                      ) : null}
+                      {source.enabled && canRefresh ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            void refresh({
+                              environmentId,
+                              input: { limitsOnly: true, sourceId: id },
+                            })
+                          }
+                        >
+                          <T>Refresh limits</T>
+                        </Button>
+                      ) : null}
+                      <RemoveUsageProviderButton
+                        label={label}
+                        onConfirm={() => updateSettings({ usageLimitSources: { [id]: null } })}
+                      />
+                    </div>
                   ) : null
                 }
               />

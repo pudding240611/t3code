@@ -222,6 +222,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    ...(input.quotaAllowed === undefined ? {} : { quotaAllowed: input.quotaAllowed }),
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -245,6 +246,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
   const orchestrationAdapter = yield* createCodexAdapterV2(input, {
     onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+    ...(input.quotaAllowed === undefined ? {} : { quotaAllowed: input.quotaAllowed }),
     models,
     resolveRuntime: runtime.resolve,
   }).pipe(

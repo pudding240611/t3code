@@ -81,6 +81,11 @@ export function ComposerUsageLimits({
             {close}
           </View>
         ) : null}
+        {report.incomplete ? (
+          <Text className="px-4 py-3 text-xs text-foreground-muted">
+            <T>Some accounts that may serve this model have unread quotas.</T>
+          </Text>
+        ) : null}
         {report.notices.map((notice) => (
           <Text
             key={notice}

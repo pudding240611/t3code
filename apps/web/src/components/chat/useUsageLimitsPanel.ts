@@ -8,6 +8,9 @@ import type {
 } from "@t3tools/contracts";
 import { collectProviderUsageLimits, hasProviderUsageLimits } from "@t3tools/shared/usageLimits";
 import { useState } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { toastManager } from "../ui/toast";
 import { usageLimitsBannerItem } from "./ComposerUsageLimits";
@@ -34,6 +37,8 @@ export function useUsageLimitsPanel(input: {
     sources,
   } = input;
   const messages = useMessages();
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const [panel, setPanel] = useState<{
     readonly key: string;
     readonly threadKey: string;
@@ -62,6 +67,9 @@ export function useUsageLimitsPanel(input: {
     providerDriver !== null && hasProviderUsageLimits(providerDriver, providers, sources);
 
   const open = useStableCallback(() => {
+    if (providerInstanceId !== null && canRefresh) {
+      void refresh({ environmentId, input: { limitsOnly: true, providerInstanceId } });
+    }
     const now = Date.now();
     const nextReport =
       providerInstanceId !== null && panelKey !== null

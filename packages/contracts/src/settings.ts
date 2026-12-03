@@ -14,6 +14,7 @@ import * as Struct from "effect/Struct";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   EnvironmentId,
+  ForwardCompatibleArray,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
   OmittedWhenNull,
@@ -974,6 +975,7 @@ export const UsageLimitSourceConfig = Schema.Struct({
     secretSetting,
   ),
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  allowedProviders: Schema.optionalKey(ForwardCompatibleArray(ProviderDriverKind)),
 });
 export type UsageLimitSourceConfig = typeof UsageLimitSourceConfig.Type;
 
@@ -2036,7 +2038,19 @@ export const ServerSettingsPatch = Schema.Struct({
   providerInstances: Schema.optionalKey(Schema.Record(ProviderInstanceId, ProviderInstanceConfig)),
   // Merge per source to avoid racing other edits; null removes an entry.
   usageLimitSources: Schema.optionalKey(
-    Schema.Record(UsageLimitSourceId, Schema.NullOr(UsageLimitSourceConfig)),
+    Schema.Record(
+      UsageLimitSourceId,
+      Schema.NullOr(
+        Schema.Union([
+          UsageLimitSourceConfig,
+          Schema.Struct({
+            operation: Schema.Literal("setPolicy"),
+            enabled: Schema.optionalKey(Schema.Boolean),
+            allowedProviders: Schema.optionalKey(ForwardCompatibleArray(ProviderDriverKind)),
+          }),
+        ]),
+      ),
+    ),
   ),
   // Merge per entry like usageLimitSources; null removes an entry.
   textGenerators: Schema.optionalKey(

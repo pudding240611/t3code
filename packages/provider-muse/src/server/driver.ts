@@ -75,6 +75,7 @@ export const MuseDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaAllowed = Effect.succeed(true),
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -169,6 +170,7 @@ export const MuseDriver: ProviderDriver<
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+      quotaAllowed,
       initialSnapshot: (settings) =>
         makePendingMuseProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider: checkMuseProviderStatus(effectiveConfig, processEnvironment, cwd).pipe(
@@ -214,6 +216,7 @@ export const MuseDriver: ProviderDriver<
       onUsageLimits: (report) =>
         usagePermit.withPermits(1)(
           Effect.gen(function* () {
+            if (!(yield* quotaAllowed)) return;
             const previous = yield* Ref.get(latestUsage);
             if (previous && Date.parse(report.checkedAt) < Date.parse(previous.checkedAt)) return;
             yield* Ref.set(latestUsage, report);

@@ -154,6 +154,8 @@ export function providersWithLimits(
     (provider) =>
       provider.enabled &&
       provider.installed &&
+      provider.driver !== "antigravity" &&
+      (provider.quotaMode === undefined || provider.quotaMode === "provider_reported") &&
       isProviderAvailable(provider) &&
       provider.usageLimits !== undefined,
   );
@@ -508,6 +510,7 @@ export interface LimitPoolWindow {
   readonly remainingPercent: number;
   readonly usedPercent: number;
   readonly pace: LimitPace | null;
+  readonly paceRemainingPercent: number | null;
   readonly resets: ReadonlyArray<{
     readonly member: LimitPoolMember;
     readonly at: number;
@@ -746,6 +749,7 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       usedPercent: Math.round(usedPercent),
       remainingPercent: Math.round(100 - usedPercent),
       pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
+      paceRemainingPercent: meanElapsed === null ? null : Math.round((1 - meanElapsed) * 100),
       resets,
     };
   });
@@ -883,6 +887,12 @@ export function withUsageLimitsCommands(
   ]);
   const unreadableSource = sources.some(unreadableHub);
   return providers.map((provider) => {
+    if (
+      provider.quotaMode === "off" ||
+      provider.quotaMode === "local_estimate" ||
+      provider.driver === "antigravity"
+    )
+      return provider;
     if (!unreadableSource && !supportedDrivers.has(provider.driver)) return provider;
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
@@ -908,7 +918,9 @@ export function instanceHubs(
   provider: ServerProvider,
   sources: UsageLimitSourceSnapshots,
 ): UsageLimitSourceSnapshots {
-  return matchingUsageLimitHubs(provider.auth.endpoint, sources);
+  return provider.quotaMode !== undefined && provider.quotaMode !== "linked_source"
+    ? []
+    : matchingUsageLimitHubs(provider.auth.endpoint, sources);
 }
 
 export function matchingUsageLimitHubs(
@@ -939,6 +951,17 @@ export function hubModelIds(model: string | null) {
   // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
   const base = full?.replace(/\([^)]*\)$/, "");
   return { full, base };
+}
+
+export function hubHasUnreadRoutes(
+  source: UsageLimitSourceSnapshot,
+  model: string | null,
+): boolean {
+  if (source.error !== undefined) return true;
+  if (!source.unreadProviders?.length) return false;
+  if (model === null || source.unreadModels == null) return true;
+  const { full, base } = hubModelIds(model);
+  return source.unreadModels.some((id) => id === full || id === base);
 }
 
 /** The hub accounts that serve a model: those that list it, else every account of the driver. */
@@ -972,19 +995,29 @@ export function collectProviderUsageLimits(
   model: string | null = null,
 ): UsageLimitsReport | null {
   const selected = providers.find((provider) => provider.instanceId === instanceId);
-  if (!selected) return null;
+  if (
+    !selected ||
+    selected.quotaMode === "off" ||
+    selected.quotaMode === "local_estimate" ||
+    selected.driver === "antigravity"
+  )
+    return null;
   // Only an instance sent to a hub is known to reach the accounts that hub routes its model to.
   const hubs = instanceHubs(selected, sources);
+  if (selected.quotaMode === "linked_source" && hubs.length === 0) return null;
   const routes =
     hubs.length > 0
       ? hubRoutes(hubs, selected.driver, model)
       : (account: UsageLimitSourceAccount) => account.driver === selected.driver;
-  const shownHubs = hubs.length > 0 ? hubs : sources;
+  const shownHubs = hubs.length > 0 || selected.quotaMode !== undefined ? hubs : sources;
   const drivers = new Set(
     shownHubs.flatMap((source) => source.accounts.filter(routes).map((account) => account.driver)),
   );
   if (drivers.size === 0) drivers.add(selected.driver);
-  if (![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources))) {
+  if (
+    !hubs.some((source) => hubHasUnreadRoutes(source, model)) &&
+    ![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources))
+  ) {
     return null;
   }
   const resolveKey = accountKeyResolver([
@@ -1003,6 +1036,7 @@ export function collectProviderUsageLimits(
   >();
   for (const provider of providersWithLimits(providers)) {
     if (!drivers.has(provider.driver) || !provider.usageLimits) continue;
+    if (selected.quotaMode === "provider_reported" && provider.instanceId !== instanceId) continue;
     const accountKey = resolveKey(nativeReport(provider));
     if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
     const snapshot = { provider, limits: provider.usageLimits };
@@ -1112,5 +1146,13 @@ export function collectProviderUsageLimits(
       notices.push(`${source.label}: ${source.error}`);
     }
   }
-  return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+  const incomplete = hubs.some((source) => hubHasUnreadRoutes(source, model));
+  return accounts.length === 0 && notices.length === 0 && !incomplete
+    ? null
+    : {
+        createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+        accounts,
+        notices,
+        ...(incomplete ? { incomplete } : {}),
+      };
 }

@@ -28,8 +28,10 @@ import { ProviderDriverError } from "../Errors.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import {
   checkCodexProviderStatus,
+  makeCodexAppServerHelper,
   makePendingCodexProvider,
   makeCodexSkillsProbe,
+  probeCodexUsageLimits,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
@@ -166,6 +168,7 @@ export const CodexDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaAllowed = Effect.succeed(true),
     config,
   }) {
     if (config.setupMode === "managed")
@@ -175,6 +178,7 @@ export const CodexDriver: ProviderDriver<
         accentColor,
         environment,
         enabled,
+        quotaAllowed,
         config,
       });
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -253,6 +257,20 @@ export const CodexDriver: ProviderDriver<
       },
       {
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+        quotaAllowed: quotaAllowed.pipe(
+          Effect.flatMap((allowed) =>
+            allowed
+              ? snapshot.getSnapshot.pipe(
+                  Effect.map(
+                    ({ auth, usageLimits }) =>
+                      auth.status === "authenticated" &&
+                      auth.endpoint === undefined &&
+                      usageLimits?.unavailable?.reason !== "unsupported",
+                  ),
+                )
+              : Effect.succeed(false),
+          ),
+        ),
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
         ),
@@ -275,7 +293,7 @@ export const CodexDriver: ProviderDriver<
     const checkProvider = modelCatalog.refreshInBackground.pipe(
       Effect.andThen(
         Effect.zipWith(
-          checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
+          checkCodexProviderStatus(effectiveConfig, undefined, processEnv, undefined, quotaAllowed),
           currentCatalog,
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },
@@ -285,6 +303,15 @@ export const CodexDriver: ProviderDriver<
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
     );
+    const codexHelper = yield* makeCodexAppServerHelper().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const checkUsageLimits = probeCodexUsageLimits({
+      helper: codexHelper,
+      codexSettings: effectiveConfig,
+      environment: processEnv,
+      quotaAllowed,
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
@@ -298,6 +325,8 @@ export const CodexDriver: ProviderDriver<
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
         ),
       checkProvider,
+      checkUsageLimits,
+      quotaAllowed,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
@@ -325,7 +354,7 @@ export const CodexDriver: ProviderDriver<
       processEnv,
       snapshot.getSnapshot.pipe(Effect.map((value) => value.models)),
     );
-    const probeSkills = yield* makeCodexSkillsProbe().pipe(
+    const probeSkills = yield* makeCodexSkillsProbe(codexHelper).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const snapshotForCwd = (cwd: string) =>
@@ -361,6 +390,7 @@ export const CodexDriver: ProviderDriver<
       resetCreditCoordinator
         .redeem(accountKey, (idempotencyKey) =>
           Effect.gen(function* () {
+            if (!(yield* quotaAllowed)) return "noCredit" as const;
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
@@ -368,6 +398,7 @@ export const CodexDriver: ProviderDriver<
               cwd: process.cwd(),
               environment: processEnv,
             });
+            if (!(yield* quotaAllowed)) return "noCredit" as const;
             const response = yield* client.request("account/rateLimitResetCredit/consume", {
               idempotencyKey,
             });
@@ -410,7 +441,12 @@ export const CodexDriver: ProviderDriver<
       yield* fileSystem.watch(accountKey).pipe(
         Stream.filter((event) => pathService.basename(event.path) === "auth.json"),
         Stream.debounce(Duration.millis(250)),
-        Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
+        Stream.runForEach(() =>
+          codexHelper.invalidateAll.pipe(
+            Effect.andThen(snapshot.refresh),
+            Effect.ignoreCause({ log: true }),
+          ),
+        ),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
         Effect.ignoreCause({ log: true }),
         Effect.forkScoped,

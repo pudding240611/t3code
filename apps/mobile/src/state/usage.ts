@@ -61,6 +61,7 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
           input: usageSummaryInput(
             input,
             get(serverEnvironment.usageModelFilterAtom(environmentId)),
+            get(serverEnvironment.usageHistoryScopeAtom(environmentId)),
           ),
         }),
       );
@@ -164,6 +165,8 @@ export function useUsage(
           )
           .map(({ environmentId }) => environmentId),
         input: nextInput ?? (JSON.parse(windowKey) as UsageSummaryInput),
+        historyScope: (environmentId) =>
+          appAtomRegistry.get(serverEnvironment.usageHistoryScopeAtom(environmentId)),
       }),
     [selectedEnvironments, windowKey],
   );

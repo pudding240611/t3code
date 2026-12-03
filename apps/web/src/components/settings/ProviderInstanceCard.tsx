@@ -20,6 +20,9 @@ import { Fragment, useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
+  providerQuotaModes,
+  providerSupportsUsageHistory,
+  resolveProviderQuotaMode,
   resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
@@ -48,6 +51,12 @@ import { DraftInput } from "../ui/draft-input";
 import { SecretSourceInput, type SecretSource } from "./SecretSourceInput";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import type { ProviderQuotaMode, ProviderUsageAccess } from "@t3tools/contracts";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { quotaModeLabel } from "@t3tools/shared/usageLimitsCopy";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { disallowedProviderMessage, isManagedDriverAllowed } from "@t3tools/contracts";
@@ -1378,6 +1387,16 @@ export function ProviderInstanceCard({
         />
       </SettingsSection>
 
+      {environmentId === undefined ? null : (
+        <ProviderUsageSettings
+          environmentId={environmentId}
+          instanceId={instanceId}
+          instance={instance}
+          endpoint={liveProvider?.auth.endpoint}
+          readOnly={readOnly}
+        />
+      )}
+
       {setup || environmentFields.length > 0 ? (
         <SettingsSection title={gt("Setup")}>
           {setup}
@@ -1500,5 +1519,104 @@ export function ProviderInstanceCard({
         </SettingsSection>
       ) : null}
     </>
+  );
+}
+
+function ProviderUsageSettings({
+  environmentId,
+  instanceId,
+  instance,
+  endpoint,
+  readOnly,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly instance: ProviderInstanceConfig;
+  readonly endpoint: string | undefined;
+  readonly readOnly: boolean | undefined;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const [saving, setSaving] = useState(false);
+  const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
+  const input = {
+    patch: {},
+    providerInstanceMutation: {
+      operation: "usagePolicy" as const,
+      instanceId,
+      driver: instance.driver,
+    },
+  };
+  const canEdit = useAtomValue(
+    serverEnvironment.mutateProviderInstance.permissionAtom(environmentId, input),
+  );
+  const modes = providerQuotaModes(instance.driver);
+  const history = providerSupportsUsageHistory(instance.driver);
+  const mode = resolveProviderQuotaMode(instance.driver, instance.quotaMode, endpoint);
+  if (!history && modes.length < 2) return null;
+  const disabled = readOnly || !canEdit || saving;
+  async function update(change: {
+    readonly usageAccess?: ProviderUsageAccess;
+    readonly quotaMode?: ProviderQuotaMode;
+  }) {
+    setSaving(true);
+    await mutate({
+      environmentId,
+      input: {
+        ...input,
+        providerInstanceMutation: { ...input.providerInstanceMutation, ...change },
+      },
+    });
+    setSaving(false);
+  }
+  return (
+    <SettingsSection title={gt("Usage and quota")}>
+      {history ? (
+        <SettingsRow
+          title={gt("Usage history access")}
+          description={gt("Allow this environment to read this provider’s usage history.")}
+          control={
+            <Switch
+              aria-label={gt("Usage history access")}
+              checked={instance.usageAccess === "allow"}
+              disabled={disabled}
+              onCheckedChange={(checked) =>
+                void update({ usageAccess: checked ? "allow" : "deny" })
+              }
+            />
+          }
+        />
+      ) : null}
+      {modes.length > 1 ? (
+        <SettingsRow
+          title={gt("Quota mode")}
+          description={
+            instance.driver === "antigravity" && mode !== "off"
+              ? gt("Quota collection for this mode is pending support.")
+              : undefined
+          }
+          control={
+            <Select
+              value={mode}
+              disabled={disabled}
+              onValueChange={(value) => {
+                if (value !== null) void update({ quotaMode: value });
+              }}
+            >
+              <SelectTrigger size="sm" aria-label={gt("Quota mode")}>
+                <SelectValue>{quotaModeLabel(mode, resolve)}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                {modes.map((value) => (
+                  <SelectItem key={value} value={value}>
+                    {quotaModeLabel(value, resolve)}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          }
+        />
+      ) : null}
+    </SettingsSection>
   );
 }

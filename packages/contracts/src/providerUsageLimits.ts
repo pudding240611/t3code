@@ -9,6 +9,12 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
+export const QuotaDiagnostics = Schema.Struct({
+  lastSuccessAt: Schema.optionalKey(IsoDateTime),
+  nextAttemptAt: Schema.optionalKey(IsoDateTime),
+  failureStatus: Schema.optionalKey(Schema.Literals(["probeFailed", "unsupported"])),
+});
+
 /** Stable per-provider ids let sparse updates merge with full probes. */
 export const ServerProviderUsageWindow = Schema.Struct({
   id: TrimmedNonEmptyString,
@@ -113,6 +119,7 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   /** Origin and base path of the hub, which tell apart hubs served from one origin. */
   endpoint: Schema.optional(TrimmedNonEmptyString),
   checkedAt: IsoDateTime,
+  diagnostics: Schema.optionalKey(QuotaDiagnostics),
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
   /** Hub provider names of enabled accounts that zxcz Code cannot read. */
@@ -168,6 +175,7 @@ export type ProviderConsumeResetCreditResult = typeof ProviderConsumeResetCredit
 
 export const UsageLimitsReport = Schema.Struct({
   createdAt: IsoDateTime,
+  incomplete: Schema.optionalKey(Schema.Boolean),
   accounts: Schema.Array(
     Schema.Struct({
       id: TrimmedNonEmptyString,

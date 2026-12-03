@@ -55,6 +55,7 @@ const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
 const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConfig);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
+export const usageLimitSourceSecretName = (id: string) => `usage-limit-source-${encode(id)}`;
 
 export interface SettingsSecret {
   readonly secretName: string;
@@ -206,7 +207,7 @@ function mapSecretFieldGroups(
         source,
         usageLimitSecretFields,
         (field, serverHost) =>
-          `usage-limit-source-${encode(id)}` +
+          usageLimitSourceSecretName(id) +
           (field === "managementKey" && serverHost === null
             ? ""
             : `-${encode(field)}${serverHost === null ? "" : `-${encode(serverHost)}`}`),

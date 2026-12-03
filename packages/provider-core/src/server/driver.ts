@@ -120,6 +120,7 @@ export interface ProviderDriverCreateInput<Config> {
   readonly accentColor?: string | undefined;
   readonly environment: ResolvedProviderInstanceEnvironment;
   readonly enabled: boolean;
+  readonly quotaAllowed?: Effect.Effect<boolean>;
   readonly config: Config;
 }
 

@@ -75,7 +75,10 @@ export const CursorDriver: ProviderDriver<
     kind: "scan",
     provider: "cursor",
     rateModel: cursorRateModel,
-    scan: ({ instances, windowStartMs, retentionCutoffMs, awaitRefresh }) =>
+    invalidateHistory: CursorUsageAccounts.CursorUsageAccounts.pipe(
+      Effect.flatMap((accounts) => accounts.invalidateHistory),
+    ),
+    scan: ({ instances, windowStartMs, retentionCutoffMs, awaitRefresh, isCurrent }) =>
       CursorUsageAccounts.CursorUsageAccounts.pipe(
         Effect.flatMap((accounts) =>
           accounts.scan({
@@ -83,6 +86,7 @@ export const CursorDriver: ProviderDriver<
             windowStartMs,
             retentionCutoffMs,
             awaitRefresh,
+            isCurrent,
           }),
         ),
       ),
@@ -93,6 +97,7 @@ export const CursorDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    quotaAllowed = Effect.succeed(true),
     config,
   }) {
     const host = yield* ProviderHost.ProviderHost;
@@ -237,10 +242,14 @@ export const CursorDriver: ProviderDriver<
                 snapshot.auth.status === "authenticated"
               ),
             (snapshot) =>
-              readCursorUsageLimits(effectiveConfig, {
-                ...processEnv,
-                CURSOR_API_KEY: apiKey,
-              }).pipe(Effect.map((usageLimits) => ({ ...snapshot, usageLimits }))),
+              Effect.gen(function* () {
+                if (!(yield* quotaAllowed)) return snapshot;
+                const usageLimits = yield* readCursorUsageLimits(effectiveConfig, {
+                  ...processEnv,
+                  CURSOR_API_KEY: apiKey,
+                });
+                return { ...snapshot, usageLimits };
+              }),
           ),
         ),
       ),
@@ -272,6 +281,17 @@ export const CursorDriver: ProviderDriver<
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
+    const checkUsageLimits = auth.readApiKey.pipe(
+      Effect.orElseSucceed(() => undefined),
+      Effect.flatMap((apiKey) =>
+        readCursorUsageLimits(effectiveConfig, {
+          ...processEnv,
+          CURSOR_API_KEY: apiKey,
+        }),
+      ),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CursorSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE_CAPABILITIES),
@@ -281,6 +301,8 @@ export const CursorDriver: ProviderDriver<
       initialSnapshot: (settings) =>
         buildInitialCursorProviderSnapshot(settings.provider).pipe(Effect.map(stampSnapshot)),
       checkProvider,
+      checkUsageLimits,
+      quotaAllowed,
     }).pipe(
       Effect.mapError(
         (cause) =>

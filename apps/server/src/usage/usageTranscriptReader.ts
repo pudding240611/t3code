@@ -22,10 +22,13 @@ export interface TranscriptFile {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
+  readonly fileId: string;
 }
 
-/** Resume only if bytes before resumeOffset match the guard hash; rewritten files would corrupt totals. */
+/** Resume only if the same file's bytes before resumeOffset match the guard hash; rewritten files would corrupt totals. */
 export interface TranscriptParsePosition {
+  /** Device and inode, so a file renamed over the path never resumes on a matching guard. */
+  readonly fileId?: string;
   readonly resumeOffset: number;
   readonly guardLength: number;
   readonly guardHash: number;
@@ -126,8 +129,14 @@ export async function listTranscriptFiles(
     for (const [index, path] of queue) {
       try {
         const stats = await statFile(path);
-        if (stats.mtimeMs >= sinceMs) {
-          found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
+        // Opening a FIFO or device for reading can block forever; stat still follows symlinks.
+        if (stats.isFile() && stats.mtimeMs >= sinceMs) {
+          found[index] = {
+            path,
+            size: stats.size,
+            mtimeMs: stats.mtimeMs,
+            fileId: `${stats.dev}:${stats.ino}`,
+          };
         }
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
@@ -341,7 +350,7 @@ export async function readTranscriptRecords<State>(
   const compressed = filePath.endsWith(".jsonl.zst");
   let handle: NodeFSP.FileHandle;
   try {
-    handle = await NodeFSP.open(filePath, "r");
+    handle = await NodeFSP.open(filePath, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK);
   } catch {
     return null;
   }
@@ -351,6 +360,9 @@ export async function readTranscriptRecords<State>(
     const decodeState = codec === undefined ? undefined : Schema.decodeUnknownOption(codec.schema);
     const encodeState = codec === undefined ? undefined : Schema.encodeSync(codec.schema);
     let state = codec === undefined ? (undefined as State) : codec.initial();
+    const stats = await handle.stat({ bigint: true });
+    if (!stats.isFile()) return null;
+    const fileId = `${stats.dev}:${stats.ino}`;
     let resumed = false;
     let start = 0;
     const savedState =
@@ -360,6 +372,7 @@ export async function readTranscriptRecords<State>(
     if (
       !compressed &&
       resumeFrom !== undefined &&
+      resumeFrom.fileId === fileId &&
       resumeFrom.resumeOffset > 0 &&
       (codec === undefined || Option.isSome(savedState)) &&
       (await guardMatches(handle, resumeFrom))
@@ -466,6 +479,7 @@ export async function readTranscriptRecords<State>(
       tailRecords,
       malformedRecords: format.readMalformedRecords?.(tailState) ?? [],
       position: {
+        fileId,
         resumeOffset: compressed ? 0 : resumeOffset,
         guardLength,
         guardHash,

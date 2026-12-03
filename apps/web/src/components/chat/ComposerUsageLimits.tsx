@@ -183,6 +183,11 @@ function UsageLimitsBannerBody({
             </div>
           );
         })}
+        {report.incomplete ? (
+          <span className="text-xs text-muted-foreground">
+            <T>Some accounts that may serve this model have unread quotas.</T>
+          </span>
+        ) : null}
         {report.notices.map((notice) => (
           <span key={notice} className="text-xs text-muted-foreground">
             {notice}

@@ -10,6 +10,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
@@ -22,11 +23,14 @@ import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import { canReadCpaQuota } from "./quotaPolicy.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
   readonly url: UsageLimitSourceConfig["url"];
   readonly managementKey: string;
+  readonly allowedProviders?: UsageLimitSourceConfig["allowedProviders"];
+  readonly isCurrent?: Effect.Effect<boolean>;
 }
 
 export function cliproxyEndpoint(value: string): string | undefined {
@@ -241,7 +245,17 @@ const CODEX_HUB: HubProvider = {
       : {}),
   }),
   read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
-    const usage = yield* decodeCodexUsage(yield* call(`${CODEX_BASE}/usage`));
+    const [usage, available] = yield* Effect.all(
+      [
+        call(`${CODEX_BASE}/usage`).pipe(Effect.flatMap(decodeCodexUsage)),
+        credits(call).pipe(
+          Effect.timeoutOption("2 seconds"),
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        ),
+      ],
+      { concurrency: 2 },
+    );
     const toWindow = (window: typeof CodexWindow.Type | null | undefined) =>
       window
         ? {
@@ -252,7 +266,6 @@ const CODEX_HUB: HubProvider = {
               : { windowDurationMins: window.limit_window_seconds / 60 }),
           }
         : null;
-    const available = yield* credits(call).pipe(Effect.orElseSucceed(() => undefined));
     const next = available?.[0];
     const planType =
       usage.plan_type ?? account.id_token?.plan_type ?? account.id_token?.chatgpt_plan_type;
@@ -364,6 +377,9 @@ export const makeCliproxyApi = Effect.gen(function* () {
     path: string,
     body?: unknown,
   ) {
+    if (!(yield* hub.isCurrent ?? Effect.succeed(true))) {
+      return yield* new UsageLimitSourceError({ detail: "The hub configuration changed." });
+    }
     const base = cliproxyEndpoint(hub.url);
     if (base === undefined) {
       return yield* new UsageLimitSourceError({ detail: "The hub URL is not valid." });
@@ -415,6 +431,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
     url: string,
     data?: unknown,
   ) {
+    const provider = HUB_PROVIDERS.get(account.provider);
+    if (!provider || !canReadCpaQuota(hub, provider.driver)) {
+      return yield* new UsageLimitSourceError({
+        detail: "Quota reads are disabled for this provider.",
+      });
+    }
     const raw = yield* management(hub, "api-call", {
       auth_index: account.auth_index,
       method: data === undefined ? "GET" : "POST",
@@ -478,7 +500,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     for (const account of accounts) {
       if (account.disabled) continue;
       const provider = HUB_PROVIDERS.get(account.provider);
-      if (provider) readable.push({ account, provider });
+      if (provider && canReadCpaQuota(hub, provider.driver)) readable.push({ account, provider });
       else unread.push(account);
     }
     const unreadProviders = [
@@ -486,26 +508,30 @@ export const makeCliproxyApi = Effect.gen(function* () {
     ].toSorted();
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
     // short deadline; a slow lookup must not push a refresh past its budget.
-    const [readings, models, unreadRoutes] = yield* Effect.all(
+    const models = new Map<AuthFile, readonly string[] | null>();
+    const [readings] = yield* Effect.all(
       [
         Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
           concurrency: 4,
         }),
-        Effect.forEach(readable, ({ account }) => routedModels(hub, account), {
-          concurrency: "unbounded",
-        }),
-        Effect.forEach(unread, (account) => routedModels(hub, account), {
-          concurrency: "unbounded",
-        }),
+        Effect.forEach(
+          [...unread, ...readable.map(({ account }) => account)],
+          (account) =>
+            routedModels(hub, account).pipe(
+              Effect.tap((list) => Effect.sync(() => models.set(account, list))),
+            ),
+          { concurrency: 8, discard: true },
+        ).pipe(Effect.timeoutOption("2 seconds")),
       ],
-      { concurrency: 3 },
+      { concurrency: 2 },
     );
+    const unreadRoutes = unread.map((account) => models.get(account) ?? null);
     const unreadModels = unreadRoutes.includes(null)
       ? null
       : [...new Set(unreadRoutes.flatMap((models) => models ?? []))].toSorted();
     return {
       accounts: readings.map((reading, index) => {
-        const listed = models[index];
+        const listed = models.get(readable[index]!.account);
         return listed == null ? reading : { ...reading, models: listed };
       }),
       unreadProviders,
@@ -519,6 +545,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
     creditId: string,
   ): Effect.fn.Return<ProviderConsumeResetCreditResult, UsageLimitSourceError> {
     const operation = Effect.gen(function* () {
+      if (!canReadCpaQuota(hub, CODEX_HUB.driver)) {
+        return yield* new UsageLimitSourceError({
+          detail: "Codex quota reads are disabled for this hub.",
+        });
+      }
       const account = (yield* authFiles(hub)).find((account) => account.id === accountId);
       if (!account || account.disabled || account.provider !== "codex") {
         return yield* new UsageLimitSourceError({

@@ -30,6 +30,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { resolveQuotaPolicy } from "../usage/quotaPolicy.ts";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -73,6 +74,7 @@ const entryEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boole
 const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
+  usageAccess: _usageAccess,
   ...runtime
 }: ProviderInstanceConfig) => runtime;
 
@@ -97,6 +99,13 @@ const withLivePresentation = (
       if (stamped) next[key] = stamped;
       else delete next[key];
     }
+    const policy = resolveQuotaPolicy(current, next.enabled, next.auth.endpoint);
+    next.quotaMode = policy.mode;
+    if (current.usageAccess !== undefined) next.usageAccess = current.usageAccess;
+    if (!policy.readNative) {
+      delete next.usageLimits;
+      delete next.quotaDiagnostics;
+    }
     return next;
   };
   const { snapshot, snapshotForCwd } = instance;
@@ -113,6 +122,16 @@ const withLivePresentation = (
       getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
       refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.map(restamp)),
       streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.map(restamp)),
+      ...(snapshot.refreshUsage === undefined
+        ? {}
+        : {
+            refreshUsage: Effect.gen(function* () {
+              const { enabled, auth } = yield* snapshot.getSnapshot;
+              if (resolveQuotaPolicy(current, enabled, auth.endpoint).readNative) {
+                yield* snapshot.refreshUsage ?? Effect.void;
+              }
+            }),
+          }),
     },
     ...(snapshotForCwd
       ? { snapshotForCwd: (cwd: string) => snapshotForCwd(cwd).pipe(Effect.map(restamp)) }
@@ -265,6 +284,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   readonly entry: ProviderInstanceConfig;
   readonly deferSecrets: boolean;
   readonly carriedSecrets?: InstanceSecrets | undefined;
+  readonly configMapRef: Ref.Ref<ProviderInstanceConfigMap>;
+  readonly latestConfigMap: Effect.Effect<ProviderInstanceConfigMap>;
 }): Effect.fn.Return<
   | { readonly kind: "live"; readonly live: LiveEntry }
   | {
@@ -283,6 +304,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     entry,
     deferSecrets,
     carriedSecrets,
+    configMapRef,
+    latestConfigMap,
   } = input;
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
@@ -372,6 +395,20 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
+  let active = true;
+  yield* Scope.addFinalizer(
+    childScope,
+    Effect.sync(() => {
+      active = false;
+    }),
+  );
+  const quotaAllowed = Effect.gen(function* () {
+    if (!active || !resolveQuotaPolicy(entry, enabled).readNative) return false;
+    const installed = (yield* Ref.get(configMapRef))[instanceId];
+    if (installed === undefined || !runtimeEqual(installed, entry)) return false;
+    const latest = (yield* latestConfigMap)[instanceId];
+    return latest !== undefined && runtimeEqual(latest, entry);
+  });
 
   const createResult = yield* driver
     .create({
@@ -380,6 +417,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       environment: secrets.environment,
       enabled,
+      quotaAllowed,
       config:
         secrets.config.length === 0
           ? typedConfig
@@ -421,6 +459,8 @@ const makeReconcile = <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
   readonly parentScope: Scope.Scope;
+  readonly configMapRef: Ref.Ref<ProviderInstanceConfigMap>;
+  readonly latestConfigMap: Effect.Effect<ProviderInstanceConfigMap>;
 }): ((
   configMap: ProviderInstanceConfigMap,
   rebuild?: ReadonlySet<ProviderInstanceId>,
@@ -530,6 +570,8 @@ const makeReconcile = <R>(input: {
           entry,
           deferSecrets,
           carriedSecrets: carried.get(instanceId),
+          configMapRef: input.configMapRef,
+          latestConfigMap: input.latestConfigMap,
         });
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
@@ -581,6 +623,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
   readonly configMap: ProviderInstanceConfigMap;
   /** A reason to show instead of running a driver, such as an administrator's policy. */
   readonly blockedReason?: BlockedReason | undefined;
+  readonly latestConfigMap?: Effect.Effect<ProviderInstanceConfigMap>;
 }): Effect.fn.Return<
   {
     readonly registry: ProviderInstanceRegistry["Service"];
@@ -610,13 +653,15 @@ export const makeProviderInstanceRegistry = Effect.fn(
   yield* Effect.addFinalizer(() => PubSub.shutdown(changes));
 
   const state: RegistryState = { entries, unavailable, secretsUnreadable, changes };
+  const configMapRef = yield* Ref.make(input.configMap);
   const reconcileWithR = makeReconcile({
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
     parentScope,
+    configMapRef,
+    latestConfigMap: input.latestConfigMap ?? Ref.get(configMapRef),
   });
-  const configMapRef = yield* Ref.make(input.configMap);
   const semaphore = yield* Semaphore.make(1);
   const reconcile: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["reconcile"] =
     (configMap) =>
@@ -779,6 +824,7 @@ export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
   readonly configMap: ProviderInstanceConfigMap;
   readonly blockedReason?: BlockedReason | undefined;
+  readonly latestConfigMap?: Effect.Effect<ProviderInstanceConfigMap>;
 }): Layer.Layer<
   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
   never,

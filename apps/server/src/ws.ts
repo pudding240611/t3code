@@ -191,6 +191,7 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as UsageQuotaRefresh from "./usage/UsageQuotaRefresh.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -1530,6 +1531,7 @@ export const layerWsRpc = (
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
+  sharedQuotaRefresh?: Effect.Success<typeof UsageQuotaRefresh.make>,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -1666,6 +1668,17 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const refreshQuota: Effect.Success<typeof UsageQuotaRefresh.make> =
+        sharedQuotaRefresh ??
+        ((input) =>
+          Effect.scoped(
+            UsageQuotaRefresh.make.pipe(
+              Effect.flatMap((refresh) => refresh(input)),
+              Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+              Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
+              Effect.provideService(UsageLimitSources.UsageLimitSources, usageLimitSources),
+            ),
+          ));
       const hostEnvironment = yield* HostProcess.Environment;
       const secretResolver = yield* SecretResolver.SecretResolver;
       const peerLinks = yield* PeerLinks.PeerLinks;
@@ -2798,6 +2811,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverRefreshProviders]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            if (input.limitsOnly === true) {
+              yield* refreshQuota({
+                sourceId: input.sourceId,
+                providerInstanceId: input.providerInstanceId ?? input.instanceId,
+              });
+              return { providers: [] };
+            }
             if (input.modelCatalogOnly === true) {
               yield* providerRegistry.refreshModelCatalog;
               return { providers: [] };
@@ -4029,6 +4049,7 @@ export const layer = Layer.unwrap(
       yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
     );
     const launcher = yield* Effect.serviceOption(ServiceLauncherClient.ServiceLauncherClient);
+    const refreshQuota = yield* UsageQuotaRefresh.make;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4185,6 +4206,7 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
+              refreshQuota,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

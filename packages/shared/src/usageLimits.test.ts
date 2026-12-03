@@ -1095,6 +1095,7 @@ describe("pools", () => {
       remainingPercent: 40,
       usedPercent: 60,
       pace: "under",
+      paceRemainingPercent: 30,
     });
     expect(
       session?.resets.map((reset) => [reset.member.account.key, reset.restoresPercent]),
@@ -1954,7 +1955,7 @@ describe("external usage settings", () => {
         ],
       ]);
     expect(collectLimitNotices(hub(["antigravity", "kimi-ai"]))).toEqual([
-      "Kimi hub: No Codex, Claude, or Grok accounts. Skipped antigravity, kimi-ai.",
+      "Kimi hub: Quotas are unread for antigravity, kimi-ai accounts.",
     ]);
     expect(collectLimitNotices(hub())).toEqual(["Kimi hub: No accounts reported."]);
   });

@@ -47,8 +47,10 @@ export class CursorUsageAccounts extends Context.Service<
       readonly windowStartMs: number;
       readonly retentionCutoffMs: number;
       readonly awaitRefresh: boolean;
+      readonly isCurrent?: Effect.Effect<boolean>;
     }) => Effect.Effect<ReadonlyArray<ProviderUsageScan>>;
     readonly awaitPersisted: Effect.Effect<void>;
+    readonly invalidateHistory: Effect.Effect<void>;
   }
 >()("@t3tools/provider-cursor/server/CursorUsageAccounts") {}
 
@@ -67,6 +69,7 @@ const make = Effect.gen(function* () {
   const refreshes = new Map<string, Deferred.Deferred<void>>();
   /** Widest range the next read asks for, narrowed after failures until the cache is complete. */
   const fetchSpans = new Map<string, number>();
+  let generation = 0;
 
   const ensureLoaded = yield* Effect.cached(
     fileSystem.readFileString(cachePath).pipe(
@@ -112,6 +115,7 @@ const make = Effect.gen(function* () {
     credential: CursorCredentialSource,
     credentialKey: string,
     retentionStartMs: number,
+    isCurrent: Effect.Effect<boolean>,
   ) {
     const nowMs = yield* Clock.currentTimeMillis;
     let checkedAccount = false;
@@ -120,9 +124,11 @@ const make = Effect.gen(function* () {
     let widening = true;
     let widened = false;
     for (;;) {
+      if (!(yield* isCurrent)) return;
       const base = caches.get(credentialKey);
       const range = cursorFetchRange(base, retentionStartMs, nowMs, span);
       const result = yield* accountReader.read(credential, range.sinceMs, range.untilMs);
+      if (!(yield* isCurrent)) return;
       if (
         !checkedAccount &&
         base !== undefined &&
@@ -178,6 +184,7 @@ const make = Effect.gen(function* () {
     credential: CursorCredentialSource,
     credentialKey: string,
     retentionStartMs: number,
+    isCurrent: Effect.Effect<boolean>,
   ) =>
     // Enroll and fork atomically so interruption cannot strand a registered refresh.
     Effect.uninterruptible(
@@ -187,17 +194,19 @@ const make = Effect.gen(function* () {
         const done = Deferred.makeUnsafe<void>();
         refreshes.set(credentialKey, done);
         // Detached: a departing client must not cancel a fetch later reads reuse.
-        yield* refreshAccount(credential, credentialKey, retentionStartMs).pipe(
+        yield* refreshAccount(credential, credentialKey, retentionStartMs, isCurrent).pipe(
           Effect.catchCause(() =>
-            Clock.currentTimeMillis.pipe(
-              Effect.map((atMs) =>
-                failures.set(credentialKey, { atMs, error: CURSOR_ACCOUNT_READ_ERROR }),
-              ),
-            ),
+            Effect.gen(function* () {
+              if (!(yield* isCurrent)) return;
+              failures.set(credentialKey, {
+                atMs: yield* Clock.currentTimeMillis,
+                error: CURSOR_ACCOUNT_READ_ERROR,
+              });
+            }),
           ),
           Effect.ensuring(
             Effect.suspend(() => {
-              refreshes.delete(credentialKey);
+              if (refreshes.get(credentialKey) === done) refreshes.delete(credentialKey);
               return Deferred.succeed(done, undefined);
             }),
           ),
@@ -212,6 +221,7 @@ const make = Effect.gen(function* () {
     windowStartMs: number,
     retentionStartMs: number,
     awaitRefresh: boolean,
+    isCurrent: Effect.Effect<boolean>,
   ) {
     yield* ensureLoaded;
     const credentialKey = `api-key:${Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(credential.apiKey)))}`;
@@ -222,14 +232,14 @@ const make = Effect.gen(function* () {
       (recentFailure === undefined || nowMs - recentFailure.atMs >= CURSOR_ACCOUNT_TTL_MS) &&
       !isCursorCacheFresh(caches.get(credentialKey), nowMs, retentionStartMs)
     ) {
-      const refresh = yield* startRefresh(credential, credentialKey, retentionStartMs);
+      const refresh = yield* startRefresh(credential, credentialKey, retentionStartMs, isCurrent);
       if (awaitRefresh) {
         yield* Deferred.await(refresh);
         if (
           !failures.has(credentialKey) &&
           !isCursorCacheFresh(caches.get(credentialKey), nowMs, retentionStartMs)
         ) {
-          const retry = yield* startRefresh(credential, credentialKey, retentionStartMs);
+          const retry = yield* startRefresh(credential, credentialKey, retentionStartMs, isCurrent);
           yield* Deferred.await(retry);
         }
       } else refreshing = true;
@@ -267,7 +277,12 @@ const make = Effect.gen(function* () {
   });
 
   const scan: CursorUsageAccounts["Service"]["scan"] = Effect.fn("CursorUsageAccounts.scan")(
-    function* ({ instances, windowStartMs, retentionCutoffMs, awaitRefresh }) {
+    function* ({ instances, windowStartMs, retentionCutoffMs, awaitRefresh, isCurrent }) {
+      const started = generation;
+      const allowed = Effect.gen(function* () {
+        return started === generation && (yield* isCurrent ?? Effect.succeed(true));
+      });
+      if (!(yield* allowed)) return [];
       const apiKeys = yield* Effect.forEach(instances, ({ instanceId, environment }) =>
         environment.CURSOR_API_KEY?.trim()
           ? Effect.succeed(environment.CURSOR_API_KEY.trim())
@@ -278,6 +293,7 @@ const make = Effect.gen(function* () {
       );
       const uniqueApiKeys = [...new Set(apiKeys.filter((apiKey) => apiKey !== undefined))];
       if (uniqueApiKeys.length > 0) {
+        if (!(yield* allowed)) return [];
         const sources: ReadonlyArray<ProviderUsageScan | null> = yield* Effect.forEach(
           uniqueApiKeys,
           (apiKey) =>
@@ -286,6 +302,7 @@ const make = Effect.gen(function* () {
               windowStartMs,
               retentionCutoffMs,
               awaitRefresh,
+              allowed,
             ),
           { concurrency: 2 },
         );
@@ -308,7 +325,17 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return CursorUsageAccounts.of({ scan, awaitPersisted });
+  const invalidateHistory = Effect.gen(function* () {
+    generation += 1;
+    yield* ensureLoaded;
+    caches.clear();
+    failures.clear();
+    refreshes.clear();
+    fetchSpans.clear();
+    cacheDirty = true;
+    yield* schedulePersist;
+  });
+  return CursorUsageAccounts.of({ scan, awaitPersisted, invalidateHistory });
 });
 
 export const layer = Layer.effect(CursorUsageAccounts, make);

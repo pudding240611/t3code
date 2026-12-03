@@ -10,6 +10,7 @@ import {
   collectLimitPools,
   collectProviderUsageLimits,
   displayLimitWindows,
+  hubHasUnreadRoutes,
   hubRoutes,
   instanceHubs,
   type LimitPoolWindow,
@@ -18,7 +19,11 @@ import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 
 export type ThreadDetailsLimits =
   | { readonly kind: "instance"; readonly limits: ServerProviderUsageLimits }
-  | { readonly kind: "pool"; readonly windows: readonly LimitPoolWindow[] };
+  | {
+      readonly kind: "pool";
+      readonly windows: readonly LimitPoolWindow[];
+      readonly incomplete?: true;
+    };
 
 // collectLimitAccounts keys its input by environment; the card reads one, so any id serves.
 const CARD_ENVIRONMENT = EnvironmentId.make("thread-details");
@@ -31,18 +36,26 @@ export function resolveThreadDetailsLimits(
   now: number,
 ): ThreadDetailsLimits | null {
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
-  if (!provider) return null;
+  if (
+    !provider ||
+    provider.quotaMode === "off" ||
+    provider.quotaMode === "local_estimate" ||
+    provider.driver === "antigravity"
+  )
+    return null;
   const report = collectProviderUsageLimits(provider.instanceId, providers, sources, now, model);
   // Only this instance's data: the report keeps one instance per login, and any other entry may be
   // a different login or workspace, so fall back to the instance's own snapshot.
   const own =
     report?.accounts.find((entry) => entry.instanceId === provider.instanceId)?.limits ??
     provider.usageLimits;
-  if (!own) return null;
   const hubs = instanceHubs(provider, sources);
-  if (limitsNotice(own) === null || hubs.length === 0) return { kind: "instance", limits: own };
+  if (hubs.length > 0 && (!own || limitsNotice(own) !== null)) {
+    const pool = hubPool(provider.driver, model, providers, hubs, now);
+    if (pool) return pool;
+  }
   // An instance sent to a hub reads no limits of its own; its hub pools the accounts it spends.
-  return hubPool(provider.driver, model, providers, hubs, now) ?? { kind: "instance", limits: own };
+  return own ? { kind: "instance", limits: own } : null;
 }
 
 export function resolveThreadHttpQuotas(
@@ -108,7 +121,14 @@ function hubPool(
     ],
   ]);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  return pools.length > 0 ? { kind: "pool", windows: pools.flatMap(displayLimitWindows) } : null;
+  const incomplete = sources.some((source) => hubHasUnreadRoutes(source, model));
+  return pools.length > 0
+    ? {
+        kind: "pool",
+        windows: pools.flatMap(displayLimitWindows),
+        ...(incomplete ? { incomplete: true } : {}),
+      }
+    : null;
 }
 
 export function poolSources(window: LimitPoolWindow) {

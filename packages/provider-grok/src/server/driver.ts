@@ -154,6 +154,7 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     accentColor,
     environment,
     enabled,
+    quotaAllowed = Effect.succeed(true),
     config,
   }) {
     const random = yield* SecureRandom.SecureRandom;
@@ -217,13 +218,15 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
             snapshot.auth.status === "authenticated"
           ),
         (snapshot) =>
-          readGrokAccount(processEnv).pipe(
-            Effect.map(({ email, usageLimits }) => ({
+          Effect.gen(function* () {
+            if (!(yield* quotaAllowed)) return snapshot;
+            const { email, usageLimits } = yield* readGrokAccount(processEnv);
+            return {
               ...snapshot,
               auth: email ? { ...snapshot.auth, email } : snapshot.auth,
               usageLimits,
-            })),
-          ),
+            };
+          }),
       ),
       Effect.map(stampIdentity),
       Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -231,6 +234,16 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       Effect.provideService(Path.Path, path),
       Effect.provideService(SecureRandom.SecureRandom, random),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+
+    const checkUsageLimits = readGrokAccount(processEnv).pipe(
+      Effect.map(({ email, usageLimits }) => ({
+        usageLimits,
+        ...(email ? { auth: { email } } : {}),
+      })),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
@@ -245,6 +258,8 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       initialSnapshot: (settings) =>
         buildInitialGrokProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
+      checkUsageLimits,
+      quotaAllowed,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>

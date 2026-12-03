@@ -1,4 +1,9 @@
-import type { EnvironmentId, SecretReference, UnifiedSettings } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  type EnvironmentId,
+  type SecretReference,
+  type UnifiedSettings,
+} from "@t3tools/contracts";
 import { T, useGT, Var } from "gt-react";
 import { useId, useState } from "react";
 
@@ -73,6 +78,7 @@ export function AddUsageLimitSourceDialog({
           url: trimmedUrl,
           managementKey,
           enabled: true,
+          ...(kind === "cliproxy" ? { allowedProviders: [ProviderDriverKind.make("codex")] } : {}),
         },
       },
     });

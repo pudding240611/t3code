@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - the suite seeds and grows real
 // transcript trees on disk, outside the service's Effect FileSystem.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -154,10 +153,12 @@ const setup = Effect.gen(function* () {
       providerInstances: {
         [ProviderInstanceId.make("claudeAgent")]: {
           driver: ProviderDriverKind.make("claudeAgent"),
+          usageAccess: "allow" as const,
           config: { homePath: NodePath.join(home, "claude") },
         },
         [ProviderInstanceId.make("codex")]: {
           driver: ProviderDriverKind.make("codex"),
+          usageAccess: "allow" as const,
           config: { homePath: NodePath.join(home, "codex") },
         },
       },
@@ -216,7 +217,24 @@ const layerService = (input: {
     Layer.provideMerge(Layer.succeed(HostProcess.Platform, input.platform ?? "linux")),
     Layer.provideMerge(Layer.succeed(HostProcess.Hostname, input.hostname ?? "usage-test-host")),
     Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, input.home)),
-    Layer.provideMerge(ServerSettings.layerTest(input.settings)),
+    Layer.provideMerge(
+      ServerSettings.layerTest({
+        ...input.settings,
+        providerInstances: {
+          ...Object.fromEntries(
+            ["antigravity", "cursor", "grok", "muse", "opencode", "pi"].map((driver) => [
+              driver,
+              {
+                driver: ProviderDriverKind.make(driver),
+                usageAccess: "allow" as const,
+                enabled: true,
+              },
+            ]),
+          ),
+          ...input.settings?.providerInstances,
+        },
+      }),
+    ),
     Layer.provideMerge(
       Layer.succeed(
         HttpClient.HttpClient,
@@ -258,18 +276,6 @@ const NARROW_WINDOW: UsageSummaryInput = {
   sinceDay: UsageDay.make("2026-09-01"),
   untilDay: UsageDay.make("2026-09-02"),
 };
-
-// Each waiting gate holds a libuv thread; allow at most three.
-const makeGate = (path: string, lastWriteSeconds?: number) =>
-  Effect.promise(async () => {
-    NodeChildProcess.execFileSync("mkfifo", [path]);
-    if (lastWriteSeconds !== undefined) {
-      await NodeFSP.utimes(path, lastWriteSeconds, lastWriteSeconds);
-    }
-  });
-
-const openGate = (path: string) =>
-  Effect.promise(async () => (await NodeFSP.open(path, "w")).close());
 
 const replaceFile = (path: string, content: string) =>
   Effect.promise(async () => {
@@ -1213,7 +1219,8 @@ describe("UsageService", () => {
                   ...settings.providerInstances,
                   [ProviderInstanceId.make("pi-extra")]: {
                     driver: ProviderDriverKind.make("pi"),
-                    enabled: false,
+                    usageAccess: "allow" as const,
+                    enabled: true,
                     environment: [
                       {
                         name: "PI_CODING_AGENT_DIR",
@@ -1500,11 +1507,13 @@ describe("UsageService", () => {
                   ...settings.providerInstances,
                   [ProviderInstanceId.make("muse")]: {
                     driver: ProviderDriverKind.make("muse"),
-                    enabled: false,
+                    usageAccess: "allow" as const,
+                    enabled: true,
                   },
                   [ProviderInstanceId.make("muse-alias")]: {
                     driver: ProviderDriverKind.make("muse"),
-                    enabled: false,
+                    usageAccess: "allow" as const,
+                    enabled: true,
                   },
                 },
               },
@@ -1567,7 +1576,8 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("muse")]: {
                   driver: ProviderDriverKind.make("muse"),
-                  enabled: false,
+                  usageAccess: "allow" as const,
+                  enabled: true,
                 },
               },
             },
@@ -1760,6 +1770,8 @@ describe("UsageService", () => {
                         ...settings.providerInstances,
                         [ProviderInstanceId.make("pi")]: {
                           driver: ProviderDriverKind.make("pi"),
+                          usageAccess: "allow" as const,
+                          enabled: true,
                           config: launchArgs === undefined ? {} : { launchArgs },
                           environment:
                             instanceHome === undefined
@@ -1831,6 +1843,7 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("codex")]: {
                   driver: ProviderDriverKind.make("codex"),
+                  usageAccess: "allow" as const,
                   config: {
                     setupMode: "managed",
                     homePath: NodePath.join(home, "shared-codex"),
@@ -1838,6 +1851,7 @@ describe("UsageService", () => {
                 },
                 [ProviderInstanceId.make("codex-personal")]: {
                   driver: ProviderDriverKind.make("codex"),
+                  usageAccess: "allow" as const,
                   enabled: false,
                   config: {
                     setupMode: "managed",
@@ -2280,10 +2294,14 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("cursor")]: {
                   driver: ProviderDriverKind.make("cursor"),
+                  usageAccess: "allow" as const,
+                  enabled: true,
                   environment: [{ name: "CURSOR_API_KEY", value: "first-key", sensitive: true }],
                 },
                 [ProviderInstanceId.make("cursor-work")]: {
                   driver: ProviderDriverKind.make("cursor"),
+                  usageAccess: "allow" as const,
+                  enabled: true,
                   environment: [{ name: "CURSOR_API_KEY", value: "second-key", sensitive: true }],
                 },
               },
@@ -2431,6 +2449,8 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("opencode-work")]: {
                   driver: ProviderDriverKind.make("opencode"),
+                  usageAccess: "allow" as const,
+                  enabled: true,
                   environment: [
                     {
                       name: "OPENCODE_DATA_DIR",
@@ -2441,6 +2461,8 @@ describe("UsageService", () => {
                 },
                 [ProviderInstanceId.make("opencode-xdg")]: {
                   driver: ProviderDriverKind.make("opencode"),
+                  usageAccess: "allow" as const,
+                  enabled: true,
                   environment: [{ name: "OPENCODE_DATA_DIR", value: "", sensitive: false }],
                 },
               },
@@ -2561,6 +2583,8 @@ describe("UsageService", () => {
       });
       const instance = (dataDir: string) => ({
         driver: ProviderDriverKind.make("antigravity"),
+        usageAccess: "allow" as const,
+        enabled: true,
         environment: [{ name: "ANTIGRAVITY_DATA_DIR", value: dataDir, sensitive: false }],
       });
       const service = yield* UsageService.make.pipe(
@@ -2653,7 +2677,7 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect("keeps Antigravity history from a removed instance's T3-managed profile", () =>
+  it.effect("excludes Antigravity history from a removed managed profile", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
       const prefix = "usage-service-antigravity-removed-profile-test";
@@ -2679,7 +2703,7 @@ describe("UsageService", () => {
             0x10,
             100,
             0x18,
-            7,
+            0,
             ...Buffer.from("420608a087b7d306", "hex"),
           ]);
           db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, metadata);
@@ -2696,13 +2720,13 @@ describe("UsageService", () => {
           summary.buckets
             .filter((bucket) => bucket.provider === "antigravity" && bucket.sourcePath === root)
             .reduce((sum, bucket) => sum + bucket.totals.outputTokens, 0),
-          7,
+          0,
         );
       }).pipe(Effect.provide(layerService({ prefix, home, settings })));
     }),
   );
 
-  it.effect("reads configured and disabled accounts once across shared and aliased homes", () =>
+  it.effect("reads only enabled accounts across shared and aliased homes", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
       const codexHome = NodePath.join(home, "codex-account");
@@ -2763,20 +2787,24 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("claude-work")]: {
                   driver: ProviderDriverKind.make("claudeAgent"),
+                  usageAccess: "allow" as const,
                   enabled: false,
                   environment: [{ name: "CLAUDE_CONFIG_DIR", value: claudeHome, sensitive: false }],
                 },
                 [ProviderInstanceId.make("codex-work")]: {
                   driver: ProviderDriverKind.make("codex"),
+                  usageAccess: "allow" as const,
                   config: { shadowHomePath: NodePath.join(home, "work-shadow") },
                   environment: [{ name: "CODEX_HOME", value: codexHome, sensitive: false }],
                 },
                 [ProviderInstanceId.make("codex-alias")]: {
                   driver: ProviderDriverKind.make("codex"),
+                  usageAccess: "allow" as const,
                   config: { homePath: alias },
                 },
                 [ProviderInstanceId.make("codex-shadow")]: {
                   driver: ProviderDriverKind.make("codex"),
+                  usageAccess: "allow" as const,
                   config: { homePath: codexHome, shadowHomePath: NodePath.join(home, "shadow") },
                   environment: [
                     { name: "CODEX_HOME", value: NodePath.join(home, "ignored"), sensitive: false },
@@ -2784,6 +2812,8 @@ describe("UsageService", () => {
                 },
                 [ProviderInstanceId.make("grok-work")]: {
                   driver: ProviderDriverKind.make("grok"),
+                  usageAccess: "allow" as const,
+                  enabled: true,
                   config: { customModels: "not-a-list" },
                   environment: [{ name: "GROK_HOME", value: grokHome, sensitive: false }],
                 },
@@ -2793,7 +2823,7 @@ describe("UsageService", () => {
         ),
       );
       const summary = yield* service.readSummary(WINDOW);
-      assert.strictEqual(totalOutputTokens(summary), 59);
+      assert.strictEqual(totalOutputTokens(summary), 52);
       yield* Effect.promise(() =>
         NodeFSP.rename(
           NodePath.join(codexHome, "sessions", "rollout.jsonl"),
@@ -2809,10 +2839,10 @@ describe("UsageService", () => {
       assert.deepStrictEqual(removed.buckets, summary.buckets);
 
       const sources = summary.sources.filter((source) => source.status === "ok");
-      assert.strictEqual(sources.length, 4);
+      assert.strictEqual(sources.length, 3);
       assert.strictEqual(
         sources.reduce((sum, source) => sum + source.scannedFiles, 0),
-        4,
+        3,
       );
       assert.strictEqual(
         sources.filter((source) => source.fingerprint.provider === "codex").length,
@@ -2821,7 +2851,7 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect("keeps default-home history after the default account moves to a custom home", () =>
+  it.effect("does not implicitly scan an additional home for a configured account", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
       const defaultHome = NodePath.join(home, "default-claude");
@@ -2845,7 +2875,35 @@ describe("UsageService", () => {
           }),
         ),
       );
-      assert.strictEqual(totalOutputTokens(summary), 12);
+      assert.strictEqual(totalOutputTokens(summary), 5);
+    }),
+  );
+
+  it.effect("revokes history from warm and persisted caches while quota stays enabled", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* service.awaitPersisted;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const { providerInstances } = yield* serverSettings.updateProviderInstance({
+          operation: "usagePolicy",
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          quotaMode: "provider_reported",
+          usageAccess: "deny",
+        });
+        assert.strictEqual(providerInstances[instanceId]?.quotaMode, "provider_reported");
+        const revoked = yield* service.readSummary({ ...WINDOW, provisional: true });
+        assert.strictEqual(totalOutputTokens(revoked), 0);
+        assert.isFalse(revoked.sources.some((source) => source.fingerprint.provider === "claude"));
+        yield* service.awaitPersisted;
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 0);
+      }).pipe(Effect.provide(layerService({ prefix: "history-revocation", home, settings })));
     }),
   );
 
@@ -2890,6 +2948,7 @@ describe("UsageService", () => {
               ...settings.providerInstances,
               [ProviderInstanceId.make("claudeAgent")]: {
                 driver: ProviderDriverKind.make("claudeAgent"),
+                usageAccess: "allow" as const,
                 config: { homePath: "" },
                 environment: [
                   { name: "CLAUDE_CONFIG_DIR", value: environmentHome, sensitive: false },
@@ -2919,6 +2978,7 @@ describe("UsageService", () => {
                   ...settings.providerInstances,
                   [ProviderInstanceId.make("claudeAgent")]: {
                     driver: ProviderDriverKind.make("claudeAgent"),
+                    usageAccess: "allow" as const,
                     config: { homePath: configured },
                     environment: [
                       { name: "CLAUDE_CONFIG_DIR", value: environmentHome, sensitive: false },
@@ -2952,10 +3012,12 @@ describe("UsageService", () => {
                 providerInstances: {
                   [ProviderInstanceId.make("codex")]: {
                     driver: ProviderDriverKind.make("codex"),
+                    usageAccess: "allow" as const,
                     config: {},
                   },
                   [ProviderInstanceId.make("claudeAgent")]: {
                     driver: ProviderDriverKind.make("claudeAgent"),
+                    usageAccess: "allow" as const,
                     config: {},
                   },
                 },
@@ -3846,6 +3908,7 @@ describe("UsageService", () => {
                 ...settings.providerInstances,
                 [ProviderInstanceId.make("claudeAgent")]: {
                   driver: ProviderDriverKind.make("claudeAgent"),
+                  usageAccess: "allow" as const,
                   config: { homePath: alias },
                 },
               },
@@ -3951,6 +4014,7 @@ describe("UsageService", () => {
                 return [];
               }),
             awaitPersisted: Effect.void,
+            invalidateHistory: Effect.void,
           }),
         );
         const window = { ...WINDOW, sinceDay: UsageDay.make("2024-01-01") };
@@ -4091,34 +4155,42 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "keeps a newer cached read when a slower scan of another window finishes later",
-    () =>
-      Effect.gen(function* () {
-        const { transcript, settings, home } = yield* setup;
-        const dir = NodePath.dirname(transcript);
-        const probe = NodePath.join(dir, "probe.jsonl");
-        const hold = NodePath.join(dir, "hold.jsonl");
-        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
-        yield* makeGate(probe, BEFORE_NARROW_WINDOW);
-        yield* makeGate(hold, BEFORE_NARROW_WINDOW);
-        yield* Effect.gen(function* () {
-          const service = yield* UsageService.make;
-          const wide = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
-          yield* openGate(probe);
-          yield* replaceFile(transcript, claudeLine(1, 5) + claudeLine(2, 7));
-          yield* service.readSummary(NARROW_WINDOW);
-          yield* openGate(hold);
-          yield* Fiber.join(wide);
+  it.effect("keeps a newer cached read when a slower scan of another window finishes later", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      // The wide scan opens the old file, then waits until the narrow scan has cached the new one.
+      const opened = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { open: realOpen } = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      let held = false;
+      const open = vi.spyOn(NodeFSP, "open").mockImplementation(async (path, flags, mode) => {
+        const handle = await realOpen(path, flags, mode);
+        if (path === transcript && !held) {
+          held = true;
+          opened.resolve();
+          await release.promise;
+        }
+        return handle;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => open.mockRestore()));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const wide = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+        yield* Effect.promise(() => opened.promise);
+        yield* replaceFile(transcript, claudeLine(1, 5) + claudeLine(2, 7));
+        yield* service.readSummary(NARROW_WINDOW);
+        release.resolve();
+        yield* Fiber.join(wide);
 
-          yield* Effect.promise(() =>
-            Promise.all([transcript, probe, hold].map((path) => NodeFSP.rm(path))),
-          );
-          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
-        }).pipe(
-          Effect.provide(layerService({ prefix: "usage-service-stale-read-test", home, settings })),
-        );
-      }),
+        yield* Effect.promise(() => NodeFSP.rm(transcript));
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-service-stale-read-test", home, settings })),
+      );
+    }),
   );
 
   it.effect(
