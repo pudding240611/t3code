@@ -1261,7 +1261,7 @@ describe("thread outbox", () => {
     ).toBe("remove");
   });
 
-  it("round-trips queued PR checkout sources and gates incomplete creations from sending", () => {
+  it("round-trips queued PR checkout and recall consent, and gates incomplete creations", () => {
     const base = queuedMessage({
       messageId: "message-1",
       createdAt: "2026-06-08T10:00:01.000Z",
@@ -1273,6 +1273,8 @@ describe("thread outbox", () => {
         model: "gpt-5.4",
       },
       creation: {
+        memoryRecall: "enabled",
+        memoryRecallScope: "project-only",
         projectId: ProjectId.make("project-1"),
         workspaceMode: "worktree",
         branch: "fork/feature",

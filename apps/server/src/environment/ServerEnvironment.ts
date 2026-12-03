@@ -223,6 +223,7 @@ export const make = Effect.gen(function* () {
       repositoryIdentity: true,
       crossProjectMemory: true,
       privateMemoryThreads: true,
+      privateMemoryRecallScope: true,
       connectionProbe: true,
       attachmentUploads: true,
       accessTokenRenewal: true,

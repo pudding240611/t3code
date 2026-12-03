@@ -217,7 +217,7 @@ type NewTaskFlowContextValue = {
     metadata: TurnCommandMetadata,
     options?: {
       readonly currentCheckoutBranch?: string | null;
-      readonly memoryRecall?: "enabled";
+      readonly memoryRecallScope?: import("@t3tools/contracts").MemoryRecallScope;
     },
   ) => QueuedThreadMessage | null;
   readonly setPrompt: (value: string) => void;
@@ -790,7 +790,10 @@ export function NewTaskFlowProvider(
 
   const buildPendingTaskMessage = (
     metadata: TurnCommandMetadata,
-    options?: { readonly currentCheckoutBranch?: string | null; readonly memoryRecall?: "enabled" },
+    options?: {
+      readonly currentCheckoutBranch?: string | null;
+      readonly memoryRecallScope?: import("@t3tools/contracts").MemoryRecallScope;
+    },
   ): QueuedThreadMessage | null => {
     if (!selectedProject || !selectedProjectDraftKey) {
       return null;
@@ -834,7 +837,9 @@ export function NewTaskFlowProvider(
       ),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       creation: {
-        ...(options?.memoryRecall === "enabled" ? { memoryRecall: options.memoryRecall } : {}),
+        ...(options?.memoryRecallScope === undefined
+          ? {}
+          : { memoryRecall: "enabled", memoryRecallScope: options.memoryRecallScope }),
         projectId: selectedProject.id,
         projectTitle: selectedProject.title,
         projectCwd: selectedProject.workspaceRoot,

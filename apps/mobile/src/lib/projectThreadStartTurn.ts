@@ -3,6 +3,7 @@ import {
   MessageId,
   ThreadId,
   type ChatAttachment,
+  type MemoryRecallScope,
   type ModelSelection,
   type OrchestrationMessageContext,
   type ProjectId,
@@ -21,6 +22,7 @@ import type { UploadedMobileAttachment } from "./attachmentUpload";
 
 export interface ProjectThreadStartTurnSpec {
   readonly memoryRecall?: "enabled";
+  readonly memoryRecallScope?: MemoryRecallScope;
   readonly projectId: ProjectId;
   readonly projectCwd: string;
   readonly threadId: string;
@@ -53,6 +55,7 @@ export function buildProjectThreadStartTurnInput(spec: ProjectThreadStartTurnSpe
     commandId: CommandId.make(spec.commandId),
     creationSource: "mobile" as const,
     ...(spec.memoryRecall === "enabled" ? { memoryRecall: spec.memoryRecall } : {}),
+    ...(spec.memoryRecallScope === undefined ? {} : { memoryRecallScope: spec.memoryRecallScope }),
     threadId: ThreadId.make(spec.threadId),
     message: {
       messageId: MessageId.make(spec.messageId),

@@ -98,11 +98,16 @@ const common = {
   json: jsonFlag,
 };
 const proposalId = Argument.String("proposal-id");
+const priorityFlag = Flag.Int("priority").pipe(
+  Flag.withDescription("Proposal priority from 0 (normal) to 3 (highest)."),
+  Flag.optional,
+);
 const disposition = (name: string) => Flag.Literals(name, OptimizationProposalDisposition.literals);
 
 const submit = Command.make("submit", {
   ...common,
   title: Flag.String("title"),
+  priority: priorityFlag,
   body: Flag.String("body"),
   externalId: Flag.String("external-id").pipe(Flag.optional),
   sourceUrl: Flag.String("source-url").pipe(Flag.optional),
@@ -110,11 +115,12 @@ const submit = Command.make("submit", {
   Command.withDescription("Submit an optimization proposal."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
-      const { projectId, title, body, externalId, sourceUrl } = flags;
+      const { projectId, title, body, externalId, sourceUrl, priority } = flags;
       const input = yield* decode(OptimizationProposalSubmitInput, {
         projectId,
         title,
         body,
+        ...(Option.isSome(priority) ? { priority: priority.value } : {}),
         ...Option.match(externalId, {
           onNone: () => ({}),
           onSome: (externalId) => ({ externalId }),
@@ -153,6 +159,7 @@ const list = Command.make("list", {
           row.id,
           row.disposition,
           row.revision,
+          `priority ${row.priority ?? 0}`,
           NodeUtil.stripVTControlCharacters(row.title),
         );
     }).pipe(reportThreadErrors),
@@ -188,7 +195,7 @@ const get = Command.make("get", {
       if (flags.json) return yield* printJson(result);
       yield* Console.log(
         NodeUtil.stripVTControlCharacters(result.title),
-        `(${result.disposition}, revision ${result.revision})`,
+        `(${result.disposition}, revision ${result.revision}, priority ${result.priority ?? 0})`,
       );
       yield* Console.log(NodeUtil.stripVTControlCharacters(result.body));
       yield* printJson({
@@ -204,14 +211,19 @@ const triage = Command.make("triage", {
   ...common,
   proposalId,
   expectedRevision: Flag.Int("revision").pipe(Flag.withDescription("Current proposal revision.")),
+  priority: priorityFlag,
   disposition: disposition("disposition").pipe(
     Flag.withDescription("Use new to reopen a proposal."),
   ),
 }).pipe(
-  Command.withDescription("Accept, dismiss, or reopen a proposal."),
+  Command.withDescription("Accept, dismiss, reopen, or set the priority of a proposal."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
-      const input = yield* decode(OptimizationProposalTriageInput, flags);
+      const { priority, ...fields } = flags;
+      const input = yield* decode(OptimizationProposalTriageInput, {
+        ...fields,
+        ...(Option.isSome(priority) ? { priority: priority.value } : {}),
+      });
       const result = yield* withProposals(flags, [AuthOrchestrationOperateScope], (client) =>
         client[WS_METHODS.optimizationProposalsTriage](input),
       );

@@ -89,6 +89,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   crossProjectMemory: Schema.optionalKey(Schema.Literal(true)),
   privateMemoryThreads: Schema.optionalKey(Schema.Literal(true)),
+  privateMemoryRecallScope: Schema.optionalKey(Schema.Literal(true)),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
   accessTokenRenewal: Schema.optionalKey(Schema.Boolean),

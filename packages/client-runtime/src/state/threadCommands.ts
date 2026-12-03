@@ -126,6 +126,9 @@ export function createThreadEnvironmentAtoms<R, E>(
   snapshotAtom: (environmentId: EnvironmentId) => Atom.Atom<OrchestrationV2ShellSnapshot | null>,
   /** Offline settle and snooze are sent once this reports a synchronized shell. */
   shellStatusAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellStatus>,
+  refreshMemoryPolicy?: ReturnType<
+    typeof import("./memory.ts").createMemoryEnvironmentAtoms
+  >["refreshPolicyAfterLaunchFailure"],
 ) {
   const scheduler = createAtomCommandScheduler();
   const concurrency = {
@@ -400,8 +403,9 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
-      execute: (input: Parameters<typeof startThreadTurn>[0], registry, id) =>
-        input.memoryRecall === "enabled" && input.bootstrap?.createThread !== undefined
+      execute: (input: Parameters<typeof startThreadTurn>[0], registry, id) => {
+        const projectId = input.bootstrap?.createThread?.projectId;
+        return input.memoryRecall === "enabled" && projectId !== undefined
           ? startThreadTurn(
               input,
               createCommandPermissions(runtime, WS_METHODS.memoryList).authorize(
@@ -410,8 +414,13 @@ export function createThreadEnvironmentAtoms<R, E>(
                 undefined,
                 true,
               ),
+            ).pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => refreshMemoryPolicy?.(registry, id, projectId, error)),
+              ),
             )
-          : startThreadTurn(input),
+          : startThreadTurn(input);
+      },
       scheduler,
       concurrency,
     }),

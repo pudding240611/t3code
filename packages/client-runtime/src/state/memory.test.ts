@@ -3,11 +3,13 @@ import {
   AuthMemoryReadScope,
   AuthMemoryWriteScope,
   AuthSettingsWriteScope,
+  CommandId,
   EnvironmentAuthorizationError,
   authScopeRequiredResponse,
   EnvironmentId,
   MemoryId,
   MemoryRpcError,
+  OrchestrationV2ThreadLaunchError,
   ProjectId,
   RpcScopeAuthorization,
   WS_METHODS,
@@ -15,6 +17,7 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
   type MemoryListInput,
+  type MemoryRecallMode,
   type MemoryUpdateInput,
   type ServerConfig,
 } from "@t3tools/contracts";
@@ -74,8 +77,16 @@ it.effect(
       const started = yield* Deferred.make<void>();
       const unblock = yield* Deferred.make<void>();
       let revision = 1;
+      let recallMode: MemoryRecallMode = "project-only";
       let revokedOnHost = false;
       const client = {
+        [WS_METHODS.memoryGetPolicy]: vi.fn(() =>
+          Effect.succeed({
+            effectiveRecallMode: recallMode,
+            project: { projectId, recallMode, allowAgentWrites: false, revision: 1 },
+            environment: { agentsEnabled: true, strictProjectIsolation: false, revision: 1 },
+          }),
+        ),
         [WS_METHODS.memoryList]: vi.fn((input: MemoryListInput) =>
           Effect.gen(function* () {
             if (revokedOnHost) {
@@ -205,6 +216,35 @@ it.effect(
       expect(registry.get(other)._tag).toBe("Initial");
       expect(client[WS_METHODS.memoryList]).toHaveBeenCalledTimes(1);
 
+      const policy = memory.policy(environmentId, target);
+      yield* AtomRegistry.mount(registry, policy);
+      expect((yield* AtomRegistry.getResult(registry, policy, settled)).effectiveRecallMode).toBe(
+        "project-only",
+      );
+      const launchError = {
+        commandId: CommandId.make("launch"),
+        projectId,
+        message: "Launch failed",
+      };
+      recallMode = "project-and-global";
+      memory.refreshPolicyAfterLaunchFailure(
+        registry,
+        environmentId,
+        projectId,
+        new OrchestrationV2ThreadLaunchError(launchError),
+      );
+      expect(client[WS_METHODS.memoryGetPolicy]).toHaveBeenCalledTimes(1);
+      memory.refreshPolicyAfterLaunchFailure(
+        registry,
+        environmentId,
+        projectId,
+        new OrchestrationV2ThreadLaunchError({ ...launchError, reason: "memory-policy-changed" }),
+      );
+      expect((yield* AtomRegistry.getResult(registry, policy, settled)).effectiveRecallMode).toBe(
+        "project-and-global",
+      );
+      expect(client[WS_METHODS.memoryGetPolicy]).toHaveBeenCalledTimes(2);
+
       expect(yield* Effect.flip(memory.update.run(registry, edit))).toMatchObject({
         requiredPermission: AuthMemoryWriteScope,
       });
@@ -254,13 +294,16 @@ it.effect(
 
 it("enables private memory only for explicit fresh top-level consent on an eligible project", () => {
   const eligible = {
-    capabilities: { privateMemoryThreads: true as const },
+    capabilities: { privateMemoryRecallScope: true as const },
     canRead: true,
     freshTopLevel: true,
     recallMode: "project-only" as const,
     optedIn: true,
   };
-  expect(privateMemoryLaunchPreference(eligible)).toBe("enabled");
+  expect(privateMemoryLaunchPreference(eligible)).toBe("project-only");
+  expect(privateMemoryLaunchPreference({ ...eligible, recallMode: "project-and-global" })).toBe(
+    "project-and-global",
+  );
   for (const override of [
     { capabilities: {} },
     { canRead: false },

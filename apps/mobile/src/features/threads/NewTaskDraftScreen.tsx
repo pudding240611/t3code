@@ -1,5 +1,9 @@
 import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
-import { memoryCopy, privateMemoryLaunchPreference } from "@t3tools/client-runtime/state/memory";
+import {
+  memoryCopy,
+  memoryRecallModes,
+  privateMemoryLaunchPreference,
+} from "@t3tools/client-runtime/state/memory";
 import { memoryEnvironment } from "../../state/memory";
 import { useEnvironmentQuery } from "../../state/query";
 import { ListToggleRow } from "../../components/ui/ListToggleRow";
@@ -229,7 +233,7 @@ export function NewTaskDraftScreen(props: {
     selectedProject &&
       canReadPrivateThread &&
       canReadMemory &&
-      memoryCapabilities?.privateMemoryThreads === true
+      memoryCapabilities?.privateMemoryRecallScope === true
       ? remoteWorkspaceEnvironment.projectTarget({
           environmentId: selectedProject.environmentId,
           projectId: selectedProject.id,
@@ -240,7 +244,7 @@ export function NewTaskDraftScreen(props: {
     selectedProject &&
       !flow.isScratchDraft &&
       canReadMemory &&
-      memoryCapabilities?.privateMemoryThreads === true
+      memoryCapabilities?.privateMemoryRecallScope === true
       ? memoryEnvironment.policy(selectedProject.environmentId, {
           scope: "project",
           projectId: selectedProject.id,
@@ -249,26 +253,25 @@ export function NewTaskDraftScreen(props: {
   );
   const effectiveMemoryRecall =
     memoryPolicy.failure === null ? memoryPolicy.data?.effectiveRecallMode : undefined;
-  const canOptInToMemory =
-    privateMemoryLaunchPreference({
-      capabilities: memoryCapabilities,
-      canRead: canReadMemory,
-      freshTopLevel:
-        selectedProject !== null &&
-        !flow.isScratchDraft &&
-        canOperate &&
-        canReadPrivateThread &&
-        remoteMemoryTarget?.kind === "local",
-      recallMode: effectiveMemoryRecall,
-      optedIn: true,
-    }) === "enabled";
+  const memoryRecallScope = privateMemoryLaunchPreference({
+    capabilities: memoryCapabilities,
+    canRead: canReadMemory,
+    freshTopLevel:
+      selectedProject !== null &&
+      !flow.isScratchDraft &&
+      canOperate &&
+      canReadPrivateThread &&
+      remoteMemoryTarget?.kind === "local",
+    recallMode: effectiveMemoryRecall,
+    optedIn: true,
+  });
   const privateMemoryKey =
-    canOptInToMemory && selectedProject
+    memoryRecallScope !== undefined && selectedProject
       ? JSON.stringify([
           flow.draftKey,
           selectedProject.environmentId,
           selectedProject.id,
-          effectiveMemoryRecall,
+          memoryRecallScope,
         ])
       : null;
   const [privateMemoryOptIn, setPrivateMemoryOptIn] = useState<string | null>(null);
@@ -774,7 +777,7 @@ export function NewTaskDraftScreen(props: {
 
     const message = flow.buildPendingTaskMessage(creationMetadata, {
       currentCheckoutBranch: queuesInsteadOfStarting ? null : flow.currentCheckoutBranchName,
-      ...(privateMemoryEnabled ? { memoryRecall: "enabled" as const } : {}),
+      ...(privateMemoryEnabled && memoryRecallScope !== undefined ? { memoryRecallScope } : {}),
     });
     if (!message) {
       return null;
@@ -1102,7 +1105,7 @@ export function NewTaskDraftScreen(props: {
       ) : null}
       {viewportHeight < SHORT_DRAFT_VIEWPORT_HEIGHT ? contextControls : null}
       {flow.canChooseWorkspace ? workspaceControls : null}
-      {privateMemoryKey !== null ? (
+      {privateMemoryKey !== null && memoryRecallScope !== undefined ? (
         <ListToggleRow
           label={m(memoryCopy.privateMemory)}
           value={privateMemoryEnabled}
@@ -1111,12 +1114,14 @@ export function NewTaskDraftScreen(props: {
             privateMemoryEnabled
               ? m(memoryCopy.privateScope, {
                   scope: m(
-                    effectiveMemoryRecall === "project-and-global"
+                    memoryRecallScope === "project-and-global"
                       ? memoryCopy.projectAndGlobal
                       : memoryCopy.projectOnly,
                   ),
                 })
-              : undefined
+              : m(memoryCopy.effective, {
+                  mode: m(memoryRecallModes[memoryRecallScope]),
+                })
           }
         />
       ) : null}

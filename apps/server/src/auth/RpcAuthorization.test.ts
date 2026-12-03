@@ -1192,14 +1192,19 @@ it.effect("permits ingest-only proposal receipts and guards shell-backed destina
       yield* Effect.flip(ingest[WS_METHODS.optimizationProposalsList]({ projectId })),
     ).toMatchObject({ requiredPermission: AuthOrchestrationReadScope });
 
-    const operator = yield* clientWith(AuthOrchestrationOperateScope);
+    const prioritized = {
+      projectId,
+      title: "Share build artifacts",
+      body: "Reuse between checks",
+      priority: 3,
+    };
     expect(
-      yield* operator[WS_METHODS.optimizationProposalsSubmit]({
-        projectId,
-        title: "Share build artifacts",
-        body: "Reuse between checks",
-      }),
-    ).toMatchObject({ outcome: "created" });
+      yield* Effect.flip(ingest[WS_METHODS.optimizationProposalsSubmit](prioritized)),
+    ).toMatchObject({ requiredPermission: AuthOrchestrationOperateScope });
+    const operator = yield* clientWith(AuthOrchestrationOperateScope);
+    expect(yield* operator[WS_METHODS.optimizationProposalsSubmit](prioritized)).toMatchObject({
+      outcome: "created",
+    });
     expect(
       yield* Effect.flip(
         operator[WS_METHODS.optimizationProposalsPullMuse]({

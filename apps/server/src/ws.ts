@@ -2394,6 +2394,9 @@ export const layerWsRpc = (
                           ...(input.memoryRecall === undefined
                             ? {}
                             : { memoryRecall: input.memoryRecall }),
+                          ...(input.memoryRecallScope === undefined
+                            ? {}
+                            : { memoryRecallScope: input.memoryRecallScope }),
                           projectId: input.projectId,
                           title: input.title,
                           ...(input.generateTitle === undefined
@@ -2462,7 +2465,13 @@ export const layerWsRpc = (
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
-                        message: "Failed to launch thread",
+                        ...(cause.reason === "memory-policy-changed"
+                          ? {
+                              reason: cause.reason,
+                              message:
+                                "Memory policy changed. Review the current recall scope before sending.",
+                            }
+                          : { message: "Failed to launch thread" }),
                         cause,
                       }),
                     ServerRuntimeStartupError: (cause) =>

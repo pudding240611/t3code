@@ -109,6 +109,7 @@ export interface ThreadLaunchInput {
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
   readonly memoryRecall?: boolean;
+  readonly memoryRecallScope?: import("@t3tools/contracts").MemoryRecallScope;
   readonly projectId: ProjectId;
   readonly title: string;
   readonly generateTitle?: boolean;
@@ -179,6 +180,7 @@ export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
     commandId: CommandId,
     projectId: ProjectId,
     threadId: Schema.optional(ThreadId),
+    reason: Schema.optionalKey(Schema.Literal("memory-policy-changed")),
     cause: Schema.Defect(),
   },
 ) {
@@ -279,6 +281,17 @@ export class ThreadLaunchService extends Context.Service<
 >()("t3/orchestration-v2/ThreadLaunchService") {}
 
 const isThreadLaunchError = Schema.is(ThreadLaunchError);
+const isPrivateMemoryThreadError = Schema.is(PrivateMemoryThreads.PrivateMemoryThreadError);
+
+function memoryPolicyChanged(cause: unknown): boolean {
+  while (cause instanceof Error) {
+    if (isPrivateMemoryThreadError(cause)) {
+      return cause.reason === "policy-changed";
+    }
+    cause = cause.cause;
+  }
+  return false;
+}
 
 function failureDetail(error: unknown): string {
   if (isThreadLaunchError(error)) {
@@ -327,6 +340,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: input.projectId,
         ...(threadId === undefined ? {} : { threadId }),
+        ...(memoryPolicyChanged(cause) ? { reason: "memory-policy-changed" as const } : {}),
         cause,
       });
 
@@ -1482,6 +1496,12 @@ const make = Effect.gen(function* () {
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
       const memoryIntake = yield* PrivateMemoryThreads.PrivateThreadIntake;
+      if (input.memoryRecallScope !== undefined && input.memoryRecall !== true) {
+        return yield* mapError(
+          input,
+          "create-thread",
+        )(new PrivateMemoryThreads.PrivateMemoryThreadError({ reason: "denied" }));
+      }
       if (
         input.memoryRecall === true &&
         Option.isNone(launchReceipt) &&
@@ -1649,7 +1669,13 @@ const make = Effect.gen(function* () {
           Effect.provideService(
             PrivateMemoryThreads.PrivateThreadIntake,
             memoryIntake !== undefined && input.memoryRecall === true
-              ? { ...memoryIntake, optIn: true }
+              ? {
+                  ...memoryIntake,
+                  optIn: true,
+                  ...(input.memoryRecallScope === undefined
+                    ? {}
+                    : { recallScope: input.memoryRecallScope }),
+                }
               : memoryIntake,
           ),
           Effect.mapError(

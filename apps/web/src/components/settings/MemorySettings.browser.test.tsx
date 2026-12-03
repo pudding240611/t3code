@@ -1,5 +1,13 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, MemoryId, ProjectId, type MemoryDetail } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MemoryId,
+  MemoryRpcError,
+  ProjectId,
+  type MemoryDetail,
+  type MemorySearchResult,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -106,4 +114,61 @@ it("keeps the memory editor open when a newer revision arrives and can load the 
   await expect.element(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
   await page.getByRole("button", { name: "Use latest version" }).click();
   await expect.element(text).toHaveValue("Edited on mobile");
+});
+
+it("returns to the first search page on Refresh and when a cursor is invalidated", async () => {
+  const environmentId = EnvironmentId.make("one");
+  const projectId = ProjectId.make("project");
+  const timestamp = "2026-11-01T00:00:00Z";
+  const member = {
+    environmentId,
+    id: projectId,
+    physicalProjectKey: "one:project",
+    workspaceRoot: "/workspace/project",
+    environmentLabel: "One",
+    title: "Project",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  } satisfies SidebarProjectGroupMember;
+  const registry = AtomRegistry.make();
+  const firstPage = Atom.make(
+    AsyncResult.success<MemorySearchResult>({
+      memories: [],
+      nextCursor: "cursor",
+      approximate: false,
+    }),
+  );
+  const nextPage = Atom.make<AsyncResult.AsyncResult<MemorySearchResult, MemoryRpcError>>(
+    AsyncResult.success({ memories: [], nextCursor: null, approximate: false }),
+  );
+  using search = vi
+    .spyOn(memoryEnvironment, "search")
+    .mockImplementation((_id, input) => (input.cursor === undefined ? firstPage : nextPage));
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ProjectMemorySettings members={[member]} />
+    </RegistryContext.Provider>,
+  );
+  await screen.getByRole("searchbox", { name: "Search memory" }).fill("build");
+  await screen.getByRole("button", { name: "Search", exact: true }).click();
+  const next = screen.getByRole("button", { name: "Next page" });
+  const previous = screen.getByRole("button", { name: "Previous page" });
+  await next.click();
+  await expect.element(previous).toBeEnabled();
+  await screen.getByRole("button", { name: "Refresh", exact: true }).last().click();
+  await expect.element(previous).not.toBeEnabled();
+  expect(search.mock.lastCall?.[1]).not.toHaveProperty("cursor");
+
+  await next.click();
+  await expect.element(previous).toBeEnabled();
+  await act(() =>
+    registry.set(
+      nextPage,
+      AsyncResult.failure(Cause.fail(new MemoryRpcError({ reason: "invalid_input" }))),
+    ),
+  );
+  await expect.element(previous).not.toBeEnabled();
+  expect(search.mock.lastCall?.[1]).not.toHaveProperty("cursor");
 });

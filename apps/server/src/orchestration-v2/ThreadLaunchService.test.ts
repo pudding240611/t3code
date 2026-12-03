@@ -389,6 +389,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerMemory,
       ThreadSearch.layer.pipe(Layer.provide(layerDatabase)),
       layerOutbox,
+      layerReceipts,
       layerDatabase,
       layerExternalServices,
     ),
@@ -4634,3 +4635,90 @@ it.effect("fences an opted-in launch with its first run before it can be shared 
     assert.isNotNull(yield* threads.getThreadShell(threadId));
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.effect(
+  "rejects stale recall consent and caps a prepared first run if policy broadens later",
+  () => {
+    const sessionId = AuthSessionId.make("scoped-memory-operator");
+    const harness = makeHarness({
+      memoryScopes: () => Effect.succeed([AuthMemoryReadScope, AuthOrchestrationReadScope]),
+      runSetup: () => Effect.never,
+    });
+    return Effect.gen(function* () {
+      const bank = yield* CrossProjectMemory.CrossProjectMemory;
+      const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+      const launch = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES (${projectId}, 'Scoped memory project', '/repo', '[]', '', '')
+    `;
+      const request = {
+        ...launchInput({
+          command: "launch:scoped-memory",
+          thread: "thread:scoped-memory",
+          message: "Prepare scoped memory",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+        memoryRecall: true,
+        memoryRecallScope: "project-only",
+      } as const;
+      const launchScoped = launch
+        .launch(request)
+        .pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadIntake, { sessionId }));
+      const setRecall = (
+        expectedRevision: number,
+        recallMode: "project-only" | "project-and-global",
+      ) => bank.setPolicy({ scope: "project", projectId, expectedRevision, patch: { recallMode } });
+
+      yield* bank.setPolicy({
+        scope: "environment",
+        expectedRevision: 0,
+        patch: { agentsEnabled: true, strictProjectIsolation: false },
+      });
+      yield* setRecall(0, "project-only");
+      yield* setRecall(1, "project-and-global");
+
+      const assertRejected = Effect.gen(function* () {
+        const error = yield* Effect.flip(launchScoped);
+        assert.propertyVal(error, "reason", "memory-policy-changed");
+        assert.isNull(yield* threads.getThreadShell(request.threadId));
+        assert.isTrue(Option.isNone(yield* receipts.getByCommandId(request.commandId)));
+        assert.isFalse(yield* privateThreads.isPrivate(request.threadId));
+      });
+      yield* assertRejected;
+      yield* bank.setPolicy({
+        scope: "environment",
+        expectedRevision: 1,
+        patch: { agentsEnabled: false },
+      });
+      yield* assertRejected;
+
+      yield* bank.setPolicy({
+        scope: "environment",
+        expectedRevision: 2,
+        patch: { agentsEnabled: true },
+      });
+      yield* setRecall(2, "project-only");
+      const result = yield* launchScoped;
+      const run = result.projection.runs[0]!;
+      assert.equal(run.status, "preparing");
+      yield* setRecall(3, "project-and-global");
+
+      // Advance only the projections the authorization reads. This harness holds worktree setup.
+      const attemptId = run.activeAttemptId!;
+      assert.isNotNull(attemptId);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ${run.id}`;
+      yield* sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'running' WHERE attempt_id = ${attemptId}`;
+      const running = { threadId: request.threadId, projectId, runId: run.id, attemptId };
+      assert.equal(yield* privateThreads.authorizeRun(running), "project-only");
+      assert.equal(
+        (yield* Effect.flip(privateThreads.admitRecall(running, "project-and-global"))).reason,
+        "denied",
+      );
+      yield* privateThreads.admitRecall(running, "project-only");
+    }).pipe(Effect.provide(harness.layer));
+  },
+);

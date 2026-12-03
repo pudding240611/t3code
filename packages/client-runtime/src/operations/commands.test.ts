@@ -80,6 +80,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
   readonly advertisePrivateMemory?: boolean;
+  readonly advertiseScopedPrivateMemory?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -129,6 +130,9 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
           ...(input.advertisePrivateMemory === true ? { privateMemoryThreads: true } : {}),
+          ...(input.advertiseScopedPrivateMemory === true
+            ? { privateMemoryRecallScope: true }
+            : {}),
         },
       },
     } as never),
@@ -649,8 +653,14 @@ describe("V2 environment commands", () => {
         launches,
         projects: [],
         advertisePrivateMemory: true,
+        advertiseScopedPrivateMemory: true,
       });
-      const unsupported = yield* makeSupervisor({ commands, launches, projects: [] });
+      const legacy = yield* makeSupervisor({
+        commands,
+        launches,
+        projects: [],
+        advertisePrivateMemory: true,
+      });
       const input = {
         commandId: CommandId.make("private-launch-command"),
         threadId: v2ThreadId,
@@ -678,7 +688,11 @@ describe("V2 environment commands", () => {
           },
         },
       };
-      const privateLaunch = { ...withCreation, memoryRecall: "enabled" as const };
+      const privateLaunch = {
+        ...withCreation,
+        memoryRecall: "enabled",
+        memoryRecallScope: "project-only",
+      } as const;
 
       expect(
         yield* startThreadTurn(privateLaunch).pipe(
@@ -688,7 +702,7 @@ describe("V2 environment commands", () => {
       ).toMatchObject({ requiredPermission: "memory:read" });
       expect(
         yield* startThreadTurn(privateLaunch, Effect.void).pipe(
-          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, unsupported),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, legacy),
           Effect.flip,
         ),
       ).toMatchObject({ reason: "unavailable" });
@@ -697,15 +711,24 @@ describe("V2 environment commands", () => {
       yield* startThreadTurn(privateLaunch, Effect.void).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       );
+      yield* startThreadTurn({ ...withCreation, memoryRecall: "enabled" }, Effect.void).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, legacy),
+      );
       yield* startThreadTurn(withCreation).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       );
-      expect(launches.map((launch) => launch.memoryRecall)).toEqual([true, undefined]);
+      expect(
+        launches.map(({ memoryRecall, memoryRecallScope }) => [memoryRecall, memoryRecallScope]),
+      ).toEqual([
+        [true, "project-only"],
+        [true, undefined],
+        [undefined, undefined],
+      ]);
 
       yield* startThreadTurn({ ...input, memoryRecall: "enabled" }).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       );
-      expect(launches).toHaveLength(2);
+      expect(launches).toHaveLength(3);
       expect(commands).toHaveLength(1);
     }).pipe(Effect.provide(layerTestRandom)),
   );

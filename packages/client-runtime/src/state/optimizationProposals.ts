@@ -13,6 +13,7 @@ import {
   type OptimizationProposalPullMuseResult,
   type OptimizationProposalSourceKind,
   type OptimizationProposalSubmitInput,
+  type OptimizationProposalTriageInput,
   type ProjectId,
   type ScopedProjectRef,
   type ServerProvider,
@@ -40,6 +41,7 @@ type ProjectTarget = {
 
 export const proposalListLimit = 50;
 export const proposalHistoryPageSize = 100;
+export const proposalPriorities = [0, 1, 2, 3] as const;
 
 export function createOptimizationProposalEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -174,7 +176,7 @@ export function proposalFailureMessage(failure: unknown): string {
 
 export function proposalSubmission(
   projectId: ProjectId,
-  draft: { title: string; body: string; evidence: string },
+  draft: { title: string; body: string; evidence: string; priority?: number },
 ): OptimizationProposalSubmitInput | null {
   const title = draft.title.trim();
   const body = draft.body.trim();
@@ -186,11 +188,26 @@ export function proposalSubmission(
     projectId,
     title,
     body,
+    ...(draft.priority === undefined ? {} : { priority: draft.priority }),
     ...(reference === ""
       ? {}
       : {
           evidence: [{ kind: proposalHttpUrl(reference) ? "url" : "note", reference }],
         }),
+  };
+}
+
+export function proposalTriageInput(
+  detail: Pick<OptimizationProposalDetail, "id" | "projectId" | "revision">,
+  disposition: OptimizationProposalDisposition,
+  priority?: number,
+): OptimizationProposalTriageInput {
+  return {
+    projectId: detail.projectId,
+    proposalId: detail.id,
+    expectedRevision: detail.revision,
+    disposition,
+    ...(priority === undefined ? {} : { priority }),
   };
 }
 
@@ -274,6 +291,8 @@ export const proposalCopy = {
   submit: msg("Submit proposal"),
   title: msg("Proposal title"),
   body: msg("Proposal description"),
+  priorityLabel: msg("Priority"),
+  priority: msg("Priority {priority}"),
   evidenceInput: msg("Evidence reference (optional)"),
   evidence: msg("Evidence"),
   provenance: msg("Provenance"),

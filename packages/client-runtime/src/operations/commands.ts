@@ -212,6 +212,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly bootstrap?: StartThreadBootstrap;
   readonly memoryRecall?: "enabled";
+  readonly memoryRecallScope?: import("@t3tools/contracts").MemoryRecallScope;
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
   /** Start a new provider session; needs the server's `freshContext` capability. */
@@ -792,7 +793,11 @@ const launchPrivateThread = Effect.fn("EnvironmentCommands.launchPrivateThread")
 ) {
   const session = yield* currentSession();
   const config = yield* session.initialConfig;
-  if (config.environment.capabilities.privateMemoryThreads !== true) {
+  if (
+    config.environment.capabilities.privateMemoryThreads !== true ||
+    (input.memoryRecallScope !== undefined &&
+      config.environment.capabilities.privateMemoryRecallScope !== true)
+  ) {
     return yield* new MemoryRpcError({ reason: "unavailable" });
   }
   yield* authorize;
@@ -875,7 +880,15 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     };
     const launch =
       bootstrap !== undefined && input.memoryRecall === "enabled"
-        ? launchPrivateThread(launchInput, authorizePrivateMemory)
+        ? launchPrivateThread(
+            {
+              ...launchInput,
+              ...(input.memoryRecallScope === undefined
+                ? {}
+                : { memoryRecallScope: input.memoryRecallScope }),
+            },
+            authorizePrivateMemory,
+          )
         : request(ORCHESTRATION_V2_WS_METHODS.launchThread, launchInput);
     return yield* resend ? resendAfterSocketLoss(launch) : launch;
   }

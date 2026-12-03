@@ -4164,11 +4164,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const intake = yield* PrivateMemoryThreads.PrivateThreadIntake;
+    const initialMemoryRecallScope = intake?.optIn === true ? intake.recallScope : undefined;
     const thread: OrchestrationV2AppThread = {
       createdBy: command.createdBy,
       creationSource: command.creationSource,
       id: command.threadId,
       projectId: command.projectId,
+      ...(initialMemoryRecallScope === undefined ? {} : { initialMemoryRecallScope }),
       title: command.title,
       ...(command.titleRenamed === true ? { titleRenamed: true } : {}),
       providerInstanceId: command.modelSelection.instanceId,
@@ -17025,7 +17028,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const privateMemoryIntake = {
       validate: checkMemory,
       ...(intake === undefined ? {} : { sessionId: intake.sessionId }),
-      ...(initialRecall ? { fenceProjectId: command.projectId } : {}),
+      ...(initialRecall
+        ? {
+            fenceProjectId: command.projectId,
+            ...(intake.recallScope === undefined ? {} : { recallScope: intake.recallScope }),
+          }
+        : {}),
       ...(newRun?.type !== "run.created" ? {} : { runId: newRun.payload.id }),
       ...(command.type === "queued-run.edit" || command.type === "queued-message.promote-to-steer"
         ? { clearRunId: command.type === "queued-run.edit" ? command.runId : command.queuedRunId }

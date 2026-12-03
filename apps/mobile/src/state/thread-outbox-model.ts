@@ -12,6 +12,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EnvironmentId,
   IsoDateTime,
+  MemoryRecallScope,
   MessageId,
   ModelSelection,
   OrchestrationMessageContext,
@@ -40,6 +41,7 @@ const THREAD_OUTBOX_MAX_RETRY_DELAY_MS = 16_000;
 
 const QueuedThreadCreationSchema = Schema.Struct({
   memoryRecall: Schema.optionalKey(Schema.Literal("enabled")),
+  memoryRecallScope: Schema.optionalKey(MemoryRecallScope),
   projectId: ProjectId,
   projectTitle: Schema.optional(Schema.String),
   projectCwd: Schema.optional(Schema.String),
@@ -77,6 +79,7 @@ const encodeStoredQueuedThreadMessage = Schema.encodeUnknownSync(QueuedThreadMes
 
 export interface QueuedThreadCreation {
   readonly memoryRecall?: "enabled";
+  readonly memoryRecallScope?: MemoryRecallScope;
   readonly projectId: ProjectIdType;
   readonly projectTitle?: string;
   readonly projectCwd?: string;

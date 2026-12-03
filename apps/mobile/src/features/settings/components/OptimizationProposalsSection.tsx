@@ -13,8 +13,10 @@ import {
   proposalListLimit,
   proposalMuseErrorLabels,
   proposalMuseSourceLabels,
+  proposalPriorities,
   proposalSourceLabels,
   proposalSubmission,
+  proposalTriageInput,
   proposalWorkflowDestination,
   proposalWorkflowPermissionInput,
   type ProposalFilter,
@@ -214,6 +216,7 @@ export function OptimizationProposalsSection({
                   proposal.provenanceCount === undefined
                     ? undefined
                     : m(proposalCopy.provenanceCount, { count: proposal.provenanceCount }),
+                  m(proposalCopy.priority, { priority: proposal.priority ?? 0 }),
                   m(proposalCopy.revision, { revision: proposal.revision }),
                   formatTime(proposal.updatedAt),
                 ]
@@ -244,21 +247,28 @@ function ProposalIntake({
 }) {
   const m = useMessages();
   const canSubmit = useAtomValue(optimizationProposals.submit.permissionAtom(environmentId));
+  const canSetPriority = useAtomValue(optimizationProposals.triage.permissionAtom(environmentId));
   const canPull = useAtomValue(optimizationProposals.pullMuse.permissionAtom(environmentId));
   const submit = useAtomCommand(optimizationProposals.submit, commandOptions);
   const pull = useAtomCommand(optimizationProposals.pullMuse, commandOptions);
   const write = useProposalWrite();
   const [panel, setPanel] = useState<"submit" | "muse" | null>(null);
   const [draft, setDraft] = useState(emptyDraft);
+  const [priority, setPriority] = useState(0);
   const [sources, setSources] = useState(sourceKeys);
   const [summary, setSummary] = useState<OptimizationProposalPullMuseResult | null>(null);
-  const input = proposalSubmission(projectId, draft);
+  const input = proposalSubmission(projectId, canSetPriority ? { ...draft, priority } : draft);
+  const priorityChoices = proposalPriorities.map((priority) => ({
+    value: String(priority),
+    label: m(proposalCopy.priority, { priority }),
+  }));
 
   async function submitProposal() {
     if (!canSubmit || input === null) return;
     const result = await write.run(() => submit({ environmentId, input }));
     if (result === null) return;
     setDraft(emptyDraft);
+    setPriority(0);
     setPanel(null);
     onSubmitted(result.proposal.id);
   }
@@ -318,6 +328,15 @@ function ProposalIntake({
             disabled={write.busy}
             onChange={(evidence) => setDraft({ ...draft, evidence })}
           />
+          {canSetPriority ? (
+            <ProposalMenu
+              label={m(proposalCopy.priorityLabel)}
+              value={String(priority)}
+              choices={priorityChoices}
+              disabled={write.busy}
+              onChange={(value) => setPriority(Number(value))}
+            />
+          ) : null}
           <Button
             label={m(proposalCopy.submit)}
             tone="primary"
@@ -457,6 +476,9 @@ function ProposalDetail({
             </Text>
             <View className="flex-row flex-wrap items-center gap-2">
               <Chip size="small" label={m(proposalFilters[detail.disposition])} />
+              <Text textRole="footnote" className="text-foreground-muted">
+                {m(proposalCopy.priority, { priority: detail.priority ?? 0 })}
+              </Text>
               <Text textRole="footnote" className="text-foreground-muted">
                 {m(proposalCopy.revision, { revision: detail.revision })}
               </Text>
@@ -653,10 +675,12 @@ function ProposalActions({
   };
   const busy = write.busy || refreshing;
 
-  async function setDisposition(disposition: OptimizationProposalDisposition) {
+  async function updateTriage(disposition: OptimizationProposalDisposition, priority?: number) {
     if (!canTriage || busy) return;
     setHandedOff(false);
-    await write.run(() => triage({ environmentId, input: { ...key, disposition } }));
+    await write.run(() =>
+      triage({ environmentId, input: proposalTriageInput(detail, disposition, priority) }),
+    );
   }
 
   async function dispatch(destination: OptimizationProposalHandoffInput["destination"]) {
@@ -678,20 +702,32 @@ function ProposalActions({
 
   return (
     <View className="gap-3 border-t border-border-subtle pt-3">
+      {canTriage ? (
+        <ProposalMenu
+          label={m(proposalCopy.priorityLabel)}
+          value={String(detail.priority ?? 0)}
+          choices={proposalPriorities.map((priority) => ({
+            value: String(priority),
+            label: m(proposalCopy.priority, { priority }),
+          }))}
+          disabled={busy}
+          onChange={(value) => void updateTriage(detail.disposition, Number(value))}
+        />
+      ) : null}
       <View className="flex-row flex-wrap gap-2">
         {canTriage && detail.disposition === "new" ? (
           <Button
             label={m(proposalCopy.accept)}
             tone="primary"
             disabled={busy}
-            onPress={() => void setDisposition("accepted")}
+            onPress={() => void updateTriage("accepted")}
           />
         ) : null}
         {canTriage && detail.disposition !== "dismissed" ? (
           <Button
             label={m(proposalCopy.dismiss)}
             disabled={busy}
-            onPress={() => void setDisposition("dismissed")}
+            onPress={() => void updateTriage("dismissed")}
           />
         ) : null}
         {canTriage && detail.disposition === "dismissed" ? (
@@ -699,7 +735,7 @@ function ProposalActions({
             label={m(proposalCopy.reopen)}
             tone="primary"
             disabled={busy}
-            onPress={() => void setDisposition("new")}
+            onPress={() => void updateTriage("new")}
           />
         ) : null}
         {canAgent && detail.disposition === "accepted" ? (

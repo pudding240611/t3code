@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type MemoryRecallScope,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -216,6 +217,7 @@ export interface EventSinkV2Shape {
       readonly validate: Effect.Effect<void, PrivateMemoryThreads.PrivateMemoryThreadError>;
       readonly sessionId?: import("@t3tools/contracts").AuthSessionId;
       readonly fenceProjectId?: ProjectId;
+      readonly recallScope?: MemoryRecallScope;
       readonly clearRunId?: RunId;
       readonly runId?: RunId;
     };
@@ -909,6 +911,7 @@ const layerBase: Layer.Layer<
               intake.fenceProjectId,
               intake.sessionId,
               input.acceptedAt,
+              intake.recallScope,
             );
           }
           if (

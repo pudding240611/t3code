@@ -1,5 +1,9 @@
 import { remoteWorkspaceEnvironment } from "../state/remoteWorkspace";
-import { memoryCopy, privateMemoryLaunchPreference } from "@t3tools/client-runtime/state/memory";
+import {
+  memoryCopy,
+  memoryRecallModes,
+  privateMemoryLaunchPreference,
+} from "@t3tools/client-runtime/state/memory";
 import { memoryEnvironment } from "../state/memory";
 import { Checkbox } from "./ui/checkbox";
 import { m } from "../i18n/messages";
@@ -3168,14 +3172,14 @@ export default function ChatView(props: ChatViewProps) {
     memoryProject &&
       canReadPrivateThread &&
       canReadMemory &&
-      memoryCapabilities?.privateMemoryThreads === true
+      memoryCapabilities?.privateMemoryRecallScope === true
       ? remoteWorkspaceEnvironment.projectTarget(
           scopeProjectRef(memoryProject.environmentId, memoryProject.id),
         )
       : noRemoteMemoryTarget,
   );
   const memoryPolicy = useEnvironmentQuery(
-    memoryProject && canReadMemory && memoryCapabilities?.privateMemoryThreads === true
+    memoryProject && canReadMemory && memoryCapabilities?.privateMemoryRecallScope === true
       ? memoryEnvironment.policy(memoryProject.environmentId, {
           scope: "project",
           projectId: memoryProject.id,
@@ -3184,33 +3188,27 @@ export default function ChatView(props: ChatViewProps) {
   );
   const effectiveMemoryRecall =
     memoryPolicy.failure === null ? memoryPolicy.data?.effectiveRecallMode : undefined;
-  const canOptInToMemory =
-    privateMemoryLaunchPreference({
-      capabilities: memoryCapabilities,
-      canRead: canReadMemory,
-      freshTopLevel:
-        memoryProject !== null &&
-        canOperateThread &&
-        canReadPrivateThread &&
-        remoteMemoryTarget?.kind === "local",
-      recallMode: effectiveMemoryRecall,
-      optedIn: true,
-    }) === "enabled";
+  const memoryRecallScope = privateMemoryLaunchPreference({
+    capabilities: memoryCapabilities,
+    canRead: canReadMemory,
+    freshTopLevel:
+      memoryProject !== null &&
+      canOperateThread &&
+      canReadPrivateThread &&
+      remoteMemoryTarget?.kind === "local",
+    recallMode: effectiveMemoryRecall,
+    optedIn: true,
+  });
   const privateMemoryKey =
-    canOptInToMemory && memoryProject
-      ? JSON.stringify([
-          draftId,
-          memoryProject.environmentId,
-          memoryProject.id,
-          effectiveMemoryRecall,
-        ])
+    memoryRecallScope !== undefined && memoryProject
+      ? JSON.stringify([draftId, memoryProject.environmentId, memoryProject.id, memoryRecallScope])
       : null;
   const [privateMemoryOptIn, setPrivateMemoryOptIn] = useState<string | null>(null);
   if (privateMemoryOptIn !== null && privateMemoryOptIn !== privateMemoryKey)
     setPrivateMemoryOptIn(null);
   const privateMemoryEnabled = privateMemoryKey !== null && privateMemoryOptIn === privateMemoryKey;
   const { onSend, captureDetachedSend } = useComposerSend({
-    memoryRecall: privateMemoryEnabled ? "enabled" : undefined,
+    memoryRecallScope: privateMemoryEnabled ? memoryRecallScope : undefined,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3939,7 +3937,8 @@ export default function ChatView(props: ChatViewProps) {
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 privateMemoryControl={
-                                  privateMemoryKey === null ? null : (
+                                  privateMemoryKey === null ||
+                                  memoryRecallScope === undefined ? null : (
                                     <div className="grid gap-1 text-sm">
                                       <label className="flex items-center gap-2">
                                         <Checkbox
@@ -3950,17 +3949,19 @@ export default function ChatView(props: ChatViewProps) {
                                         />
                                         {messages(memoryCopy.privateMemory)}
                                       </label>
-                                      {privateMemoryEnabled ? (
-                                        <p className="text-xs text-muted-foreground">
-                                          {messages(memoryCopy.privateScope, {
-                                            scope: messages(
-                                              effectiveMemoryRecall === "project-and-global"
-                                                ? memoryCopy.projectAndGlobal
-                                                : memoryCopy.projectOnly,
-                                            ),
-                                          })}
-                                        </p>
-                                      ) : null}
+                                      <p className="text-xs text-muted-foreground">
+                                        {privateMemoryEnabled
+                                          ? messages(memoryCopy.privateScope, {
+                                              scope: messages(
+                                                memoryRecallScope === "project-and-global"
+                                                  ? memoryCopy.projectAndGlobal
+                                                  : memoryCopy.projectOnly,
+                                              ),
+                                            })
+                                          : messages(memoryCopy.effective, {
+                                              mode: messages(memoryRecallModes[memoryRecallScope]),
+                                            })}
+                                      </p>
                                     </div>
                                   )
                                 }

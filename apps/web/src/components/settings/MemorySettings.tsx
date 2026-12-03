@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  isInvalidMemoryCursor,
   isMemoryRevisionConflict,
   memoryConfidence,
   memoryCopy,
@@ -476,7 +477,12 @@ function MemoryBank({
     m,
   );
   const query = filter.search === null ? list : search;
+  if (cursor !== undefined && isInvalidMemoryCursor(query.failure)) setCursors([]);
   const nextCursor = query.data?.nextCursor;
+  const refresh = () => {
+    if (cursor !== undefined) setCursors([]);
+    else query.refresh();
+  };
   return (
     <div className="grid gap-3 p-4">
       <form
@@ -543,7 +549,7 @@ function MemoryBank({
             setCursors([]);
           }}
         />
-        <Button variant="ghost" size="sm" disabled={query.isPending} onClick={query.refresh}>
+        <Button variant="ghost" size="sm" disabled={query.isPending} onClick={refresh}>
           <T>Refresh</T>
         </Button>
         {canWrite ? (

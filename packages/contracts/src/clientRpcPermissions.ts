@@ -197,6 +197,15 @@ export function clientRpcRequiredScopes(
       return [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope];
   }
   if (
+    method === WS_METHODS.optimizationProposalsSubmit &&
+    typeof input === "object" &&
+    input !== null &&
+    "priority" in input &&
+    input.priority !== undefined
+  ) {
+    return [AuthOrchestrationOperateScope];
+  }
+  if (
     method === WS_METHODS.optimizationProposalsHandoff &&
     typeof input === "object" &&
     input !== null &&

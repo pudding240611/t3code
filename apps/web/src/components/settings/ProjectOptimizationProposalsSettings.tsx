@@ -13,8 +13,10 @@ import {
   proposalListLimit,
   proposalMuseErrorLabels,
   proposalMuseSourceLabels,
+  proposalPriorities,
   proposalSourceLabels,
   proposalSubmission,
+  proposalTriageInput,
   proposalWorkflowDestination,
   proposalWorkflowPermissionInput,
   type ProposalFilter,
@@ -228,6 +230,7 @@ function CheckoutProposals({ project }: { project: ScopedProjectRef }) {
                           {m(proposalCopy.provenanceCount, { count: proposal.provenanceCount })}
                         </span>
                       )}
+                      <span>{m(proposalCopy.priority, { priority: proposal.priority ?? 0 })}</span>
                       <span>{m(proposalCopy.revision, { revision: proposal.revision })}</span>
                       <time dateTime={proposal.updatedAt}>
                         {formatDateTimeTimestamp(proposal.updatedAt, timestampFormat)}
@@ -267,24 +270,31 @@ function ProposalIntake({
 }) {
   const m = useMessages();
   const canSubmit = useAtomValue(optimizationProposals.submit.permissionAtom(environmentId));
+  const canSetPriority = useAtomValue(optimizationProposals.triage.permissionAtom(environmentId));
   const canPull = useAtomValue(optimizationProposals.pullMuse.permissionAtom(environmentId));
   const submit = useAtomCommand(optimizationProposals.submit, commandOptions);
   const pull = useAtomCommand(optimizationProposals.pullMuse, commandOptions);
   const write = useProposalWrite();
   const [panel, setPanel] = useState<"submit" | "muse" | null>(null);
   const [draft, setDraft] = useState(emptyDraft);
+  const [priority, setPriority] = useState(0);
   const [sources, setSources] = useState(sourceKeys);
   const [summary, setSummary] = useState<OptimizationProposalPullMuseResult | null>(null);
   const [submitResult, setSubmitResult] = useState<"created" | "duplicate" | "deduplicated" | null>(
     null,
   );
-  const input = proposalSubmission(projectId, draft);
+  const input = proposalSubmission(projectId, canSetPriority ? { ...draft, priority } : draft);
+  const priorityChoices = proposalPriorities.map((priority) => ({
+    value: String(priority),
+    label: m(proposalCopy.priority, { priority }),
+  }));
 
   async function submitProposal() {
     if (!canSubmit || input === null) return;
     const result = await write.run(() => submit({ environmentId, input }));
     if (result === null) return;
     setDraft(emptyDraft);
+    setPriority(0);
     setPanel(null);
     setSubmitResult(result.outcome);
     onSubmitted(result.proposal.id);
@@ -367,6 +377,15 @@ function ProposalIntake({
               onChange={(event) => setDraft({ ...draft, evidence: event.target.value })}
             />
           </label>
+          {canSetPriority ? (
+            <ProposalSelect
+              label={m(proposalCopy.priorityLabel)}
+              value={String(priority)}
+              choices={priorityChoices}
+              disabled={write.busy}
+              onChange={(value) => setPriority(Number(value))}
+            />
+          ) : null}
           <div>
             <Button type="submit" size="sm" disabled={write.busy || input === null}>
               {m(proposalCopy.submit)}
@@ -492,10 +511,13 @@ function ProposalDetailDialog({
               </p>
             ) : (
               <>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <Badge size="sm" variant={statusVariants[detail.disposition]}>
                     {m(proposalFilters[detail.disposition])}
                   </Badge>
+                  <span className="text-xs text-muted-foreground">
+                    {m(proposalCopy.priority, { priority: detail.priority ?? 0 })}
+                  </span>
                   <span className="text-xs text-muted-foreground">
                     {m(proposalCopy.revision, { revision: detail.revision })}
                   </span>
@@ -714,10 +736,12 @@ function ProposalActions({
   };
   const busy = write.busy || refreshing;
 
-  async function setDisposition(disposition: OptimizationProposalDisposition) {
+  async function updateTriage(disposition: OptimizationProposalDisposition, priority?: number) {
     if (!canTriage || busy) return;
     setHandedOff(false);
-    await write.run(() => triage({ environmentId, input: { ...key, disposition } }));
+    await write.run(() =>
+      triage({ environmentId, input: proposalTriageInput(detail, disposition, priority) }),
+    );
   }
 
   async function dispatch(destination: OptimizationProposalHandoffInput["destination"]) {
@@ -739,9 +763,21 @@ function ProposalActions({
 
   return (
     <div className="space-y-3 border-t pt-3">
+      {canTriage ? (
+        <ProposalSelect
+          label={m(proposalCopy.priorityLabel)}
+          value={String(detail.priority ?? 0)}
+          choices={proposalPriorities.map((priority) => ({
+            value: String(priority),
+            label: m(proposalCopy.priority, { priority }),
+          }))}
+          disabled={busy}
+          onChange={(value) => void updateTriage(detail.disposition, Number(value))}
+        />
+      ) : null}
       <div className="flex flex-wrap gap-2">
         {canTriage && detail.disposition === "new" ? (
-          <Button size="sm" disabled={busy} onClick={() => void setDisposition("accepted")}>
+          <Button size="sm" disabled={busy} onClick={() => void updateTriage("accepted")}>
             {m(proposalCopy.accept)}
           </Button>
         ) : null}
@@ -750,13 +786,13 @@ function ProposalActions({
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => void setDisposition("dismissed")}
+            onClick={() => void updateTriage("dismissed")}
           >
             {m(proposalCopy.dismiss)}
           </Button>
         ) : null}
         {canTriage && detail.disposition === "dismissed" ? (
-          <Button size="sm" disabled={busy} onClick={() => void setDisposition("new")}>
+          <Button size="sm" disabled={busy} onClick={() => void updateTriage("new")}>
             {m(proposalCopy.reopen)}
           </Button>
         ) : null}

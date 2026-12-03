@@ -25,6 +25,8 @@ export const MemorySourceKind = Schema.Literals(["user", "cli", "mcp", "workflow
 export type MemorySourceKind = typeof MemorySourceKind.Type;
 export const MemoryRecallMode = Schema.Literals(["off", "project-only", "project-and-global"]);
 export type MemoryRecallMode = typeof MemoryRecallMode.Type;
+export const MemoryRecallScope = MemoryRecallMode.pick(["project-only", "project-and-global"]);
+export type MemoryRecallScope = typeof MemoryRecallScope.Type;
 
 const projectId = ProjectId.check(Schema.isMaxLength(200));
 const globalTarget = Schema.Struct({

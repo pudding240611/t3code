@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  isInvalidMemoryCursor,
   isMemoryRevisionConflict,
   memoryConfidence,
   memoryCopy,
@@ -433,7 +434,12 @@ function MemoryBank({
     filter.search === null ? null : memoryEnvironment.search(environmentId, filter.search),
   );
   const query = filter.search === null ? list : search;
+  if (cursor !== undefined && isInvalidMemoryCursor(query.failure)) setCursors([]);
   const nextCursor = query.data?.nextCursor;
+  const refresh = () => {
+    if (cursor !== undefined) setCursors([]);
+    else query.refresh();
+  };
   if (selected !== null) {
     return (
       <MemoryEditor
@@ -495,12 +501,7 @@ function MemoryBank({
           }}
         />
         <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={gt("Refresh")}
-            tone="text"
-            disabled={query.isPending}
-            onPress={query.refresh}
-          />
+          <Button label={gt("Refresh")} tone="text" disabled={query.isPending} onPress={refresh} />
           {canWrite ? (
             <Button label={m(memoryCopy.add)} tone="primary" onPress={() => setSelected("new")} />
           ) : null}

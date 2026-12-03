@@ -5,6 +5,7 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionId,
   type MemoryRecallMode,
+  type MemoryRecallScope,
   type ProjectId,
   type ProviderDriverKind,
   type RunAttemptId,
@@ -33,6 +34,7 @@ export const PrivateThreadIntake = Context.Reference<
   | {
       readonly sessionId: AuthSessionId;
       readonly optIn?: true;
+      readonly recallScope?: MemoryRecallScope;
     }
   | undefined
 >("t3/memory/PrivateThreadIntake", { defaultValue: () => undefined });
@@ -60,13 +62,15 @@ export class PrivateMemoryThreadError extends Schema.TaggedError<
   PrivateMemoryThreadError,
   { readonly brand: unique symbol }
 >()("PrivateMemoryThreadError", {
-  reason: Schema.Literals(["denied", "policy-tightened", "unavailable"]),
+  reason: Schema.Literals(["denied", "policy-changed", "policy-tightened", "unavailable"]),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {
   override get message() {
     switch (this.reason) {
       case "denied":
         return "Private memory thread access was denied.";
+      case "policy-changed":
+        return "Memory policy changed. Review the current recall scope before sending.";
       case "policy-tightened":
         return "Memory policy changed. Start a fresh thread to continue.";
       case "unavailable":
@@ -107,6 +111,7 @@ export class PrivateMemoryThreads extends Context.Service<
       projectId: ProjectId,
       sessionId: AuthSessionId,
       at: DateTime.Utc,
+      recallScope?: MemoryRecallScope,
     ) => Effect.Effect<void, PrivateMemoryThreadError>;
     readonly inheritFence: (
       threadId: ThreadId,
@@ -233,9 +238,15 @@ const make = Effect.gen(function* () {
 
   const createFence: PrivateMemoryThreads["Service"]["createFence"] = Effect.fn(
     "PrivateMemoryThreads.createFence",
-  )(function* (threadId, projectId, sessionId, at) {
+  )(function* (threadId, projectId, sessionId, at, recallScope) {
     if (!canReadPrivateThreads(yield* scopes(sessionId))) return yield* denied();
-    if ((yield* policy(projectId)).effectiveRecallMode === "off") return yield* denied();
+    const effective = (yield* policy(projectId)).effectiveRecallMode;
+    if (
+      effective === "off" ||
+      (effective === "project-and-global" && recallScope === "project-only")
+    ) {
+      return yield* new PrivateMemoryThreadError({ reason: "policy-changed" });
+    }
     yield* sql`
       INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at, attachment_segment)
       VALUES (${threadId}, ${projectId}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
@@ -303,9 +314,11 @@ const make = Effect.gen(function* () {
       interaction: string | null;
       runtime: string | null;
       combined: number;
+      initialRecallScope: MemoryRecallScope | null;
     }>`
       SELECT g.session_id AS sessionId, f.admitted_combined AS combined,
-        t.interaction_mode AS interaction, t.runtime_mode AS runtime
+        t.interaction_mode AS interaction, t.runtime_mode AS runtime,
+        CASE WHEN r.ordinal = 1 THEN json_extract(t.payload_json, '$.initialMemoryRecallScope') END AS initialRecallScope
       FROM cross_project_memory_run_grants g
       JOIN cross_project_memory_private_threads f ON f.thread_id = g.thread_id AND f.project_id = g.project_id
       JOIN orchestration_v2_projection_threads t ON t.thread_id = g.thread_id AND t.project_id = g.project_id
@@ -335,7 +348,9 @@ const make = Effect.gen(function* () {
     if (!canReadPrivateThreads(live) || (write && !live.includes(AuthMemoryWriteScope))) {
       return yield* denied();
     }
-    return current.effectiveRecallMode;
+    return grant.initialRecallScope === "project-only"
+      ? "project-only"
+      : current.effectiveRecallMode;
   }, storage);
 
   const admitRecall = Effect.fn("PrivateMemoryThreads.admitRecall")(

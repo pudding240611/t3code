@@ -3,13 +3,16 @@ import {
   EnvironmentAuthorizationError,
   AuthMemoryReadScope,
   MemoryRpcError,
+  OrchestrationV2ThreadLaunchError,
   WS_METHODS,
   type ExecutionEnvironmentCapabilities,
   type MemoryGetInput,
   type MemoryGetPolicyInput,
   type MemoryListInput,
   type MemoryRecallMode,
+  type MemoryRecallScope,
   type MemorySearchInput,
+  type ProjectId,
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -41,6 +44,7 @@ import {
 } from "./runtime.ts";
 
 const isMemoryError = Schema.is(MemoryRpcError);
+const isThreadLaunchError = Schema.is(OrchestrationV2ThreadLaunchError);
 const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isReadDenial = (error: unknown) =>
   isAuthorizationError(error) &&
@@ -66,20 +70,26 @@ export function isMemoryRevisionConflict(failure: unknown): boolean {
   return isMemoryError(failure) && failure.reason === "revision_conflict";
 }
 
+export function isInvalidMemoryCursor(failure: unknown): boolean {
+  return isMemoryError(failure) && failure.reason === "invalid_input";
+}
+
 export function privateMemoryLaunchPreference(input: {
-  readonly capabilities: Pick<ExecutionEnvironmentCapabilities, "privateMemoryThreads"> | undefined;
+  readonly capabilities:
+    | Pick<ExecutionEnvironmentCapabilities, "privateMemoryRecallScope">
+    | undefined;
   readonly canRead: boolean;
   readonly freshTopLevel: boolean;
   readonly recallMode: MemoryRecallMode | undefined;
   readonly optedIn: boolean;
-}): "enabled" | undefined {
-  return input.capabilities?.privateMemoryThreads === true &&
+}): MemoryRecallScope | undefined {
+  return input.capabilities?.privateMemoryRecallScope === true &&
     input.canRead &&
     input.freshTopLevel &&
     input.recallMode !== undefined &&
     input.recallMode !== "off" &&
     input.optedIn
-    ? "enabled"
+    ? input.recallMode
     : undefined;
 }
 
@@ -251,6 +261,16 @@ export function createMemoryEnvironmentAtoms<R, E>(
     search: (id: EnvironmentId, input: MemorySearchInput) => search(id, input),
     detail: (id: EnvironmentId, input: MemoryGetInput) => detail(id, input),
     policy: (id: EnvironmentId, input: MemoryGetPolicyInput) => policy(id, input),
+    refreshPolicyAfterLaunchFailure: (
+      registry: AtomRegistry.AtomRegistry,
+      id: EnvironmentId,
+      projectId: ProjectId,
+      error: unknown,
+    ) => {
+      if (isThreadLaunchError(error) && error.reason === "memory-policy-changed") {
+        registry.refresh(policy(id, { scope: "project", projectId }));
+      }
+    },
     save: write(WS_METHODS.memorySave),
     update: write(WS_METHODS.memoryUpdate),
     archive: write(WS_METHODS.memoryArchive),
