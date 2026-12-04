@@ -338,6 +338,12 @@ describe("RedactingWebCodexMcpProxy", () => {
           return;
         }
 
+        if (rpcMethod === "notifications/roots/list_changed") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Forbidden notification" }));
+          return;
+        }
+
         res.writeHead(400, { "content-type": "application/json" });
         res.end(
           JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "unknown" } }),
@@ -974,5 +980,23 @@ describe("RedactingWebCodexMcpProxy", () => {
       });
       expect(outside.status).toBe(403);
     }),
+  );
+
+  it.live(
+    "returns HTTP 202 empty for JSON-RPC notifications even when upstream replies with HTTP 403/400",
+    () =>
+      Effect.gen(function* () {
+        const res403 = yield* runProxyRequest({
+          body: { jsonrpc: "2.0", method: "notifications/roots/list_changed" },
+        });
+        expect(res403.status).toBe(202);
+        expect(res403.text).toBe("");
+
+        const res400 = yield* runProxyRequest({
+          body: { jsonrpc: "2.0", method: "notifications/unknown_custom" },
+        });
+        expect(res400.status).toBe(202);
+        expect(res400.text).toBe("");
+      }),
   );
 });

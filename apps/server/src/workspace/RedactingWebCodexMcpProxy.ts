@@ -880,6 +880,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     let isToolsCall = false;
     let isCodeContentTool = false;
 
+    const expectsJsonRpcResponse = (msg: unknown): boolean =>
+      isRecord(msg) && typeof msg.method === "string" && msg.id !== undefined;
+
     for (const msg of messages) {
       const prepared = yield* prepareJsonRpcMessage({
         message: msg,
@@ -887,7 +890,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         authority,
       });
       if (!prepared.ok) {
-        immediateErrors.push(prepared.errorPayload);
+        if (!isRecord(msg) || expectsJsonRpcResponse(msg)) {
+          immediateErrors.push(prepared.errorPayload);
+        }
       } else {
         resolvedAccess = prepared.access;
         if (prepared.method === "tools/list") isToolsList = true;
@@ -903,11 +908,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     if (preparedMessages.length === 0) {
+      if (immediateErrors.length === 0) {
+        return HttpServerResponse.empty({
+          status: 202,
+          headers: { "cache-control": "no-store" },
+        });
+      }
       return HttpServerResponse.jsonUnsafe(isBatch ? immediateErrors : immediateErrors[0], {
         status: 200,
         headers: { "cache-control": "no-store" },
       });
     }
+
+    const hasRequestExpectingResponse = preparedMessages.some(expectsJsonRpcResponse);
 
     if (resolvedAccess === undefined) {
       return jsonRpcErrorResponse(null, -32001, "No active WebCodex full-mode binding.", 403);
@@ -951,6 +964,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     if (upstream._tag === "Failure") {
+      if (!hasRequestExpectingResponse) {
+        if (immediateErrors.length > 0) {
+          return HttpServerResponse.jsonUnsafe(isBatch ? immediateErrors : immediateErrors[0], {
+            status: 200,
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        return HttpServerResponse.empty({
+          status: 202,
+          headers: { "cache-control": "no-store" },
+        });
+      }
       const errMsg =
         upstream.failure === "upstream_timeout"
           ? "WebCodex upstream request timed out."
@@ -971,6 +996,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         ? {}
         : { "mcp-session-id": upstream.success.upstreamSessionId }),
     };
+
+    // JSON-RPC 2.0 notifications and client responses MUST NOT receive a JSON-RPC reply
+    // (returning `{ id: null, error }` causes strict MCP stdio clients to close the transport).
+    if (!hasRequestExpectingResponse) {
+      if (immediateErrors.length > 0) {
+        return HttpServerResponse.jsonUnsafe(isBatch ? immediateErrors : immediateErrors[0], {
+          status: 200,
+          headers: responseHeaders,
+        });
+      }
+      return HttpServerResponse.empty({
+        status: 202,
+        headers: responseHeaders,
+      });
+    }
 
     if (upstream.success.text.trim().length === 0) {
       if (immediateErrors.length > 0) {

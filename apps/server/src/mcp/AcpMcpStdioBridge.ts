@@ -224,9 +224,19 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
 
     const handleServerPayload = Effect.fn("AcpMcpStdioBridge.handleServerPayload")(function* (
       payload: unknown,
+      expectResponse: boolean,
     ): Effect.fn.Return<void> {
       for (const entry of Array.isArray(payload) ? payload : [payload]) {
         protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
+        const entryEnvelope = asEnvelope(entry);
+        if (
+          !expectResponse &&
+          entryEnvelope !== null &&
+          typeof entryEnvelope.method !== "string" &&
+          ("result" in entryEnvelope || "error" in entryEnvelope)
+        ) {
+          continue;
+        }
         yield* writeMessage(entry);
       }
     });
@@ -266,8 +276,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           catch: bridgeError,
         });
         sessionId = response.headers.get("mcp-session-id") ?? sessionId;
+        const expectResponse = envelope.id !== undefined && typeof envelope.method === "string";
         if (!response.ok) {
-          if (envelope.id !== undefined) {
+          if (expectResponse) {
             yield* respondWithError(
               envelope.id,
               `zxcz Code MCP endpoint responded with HTTP ${response.status}.`,
@@ -275,7 +286,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           }
           return yield* discardResponseBody(response);
         }
-        yield* Stream.runForEach(responsePayloads(response, bridgeError), handleServerPayload);
+        yield* Stream.runForEach(responsePayloads(response, bridgeError), (payload) =>
+          handleServerPayload(payload, expectResponse),
+        );
       },
       (effect, _line, envelope) =>
         effect.pipe(

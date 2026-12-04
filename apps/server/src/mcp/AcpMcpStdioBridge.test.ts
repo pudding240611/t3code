@@ -546,4 +546,48 @@ describe("AcpMcpStdioBridge", () => {
       expect(written).toHaveLength(1);
     }),
   );
+
+  it.effect(
+    "drops stray JSON-RPC error responses returned for client notifications so stdio stays open",
+    () =>
+      Effect.gen(function* () {
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        const bridge = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp/webcodex",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write: (chunk: string) => {
+              written.push(chunk);
+            },
+          },
+          fetchImplementation: async (_url, init) => {
+            const payload = JSON.parse(String(init?.body ?? "{}")) as {
+              method?: string;
+              id?: unknown;
+            };
+            if (payload.method === "notifications/roots/list_changed") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32602, message: "Forbidden notification" },
+              });
+            }
+            return Response.json({ jsonrpc: "2.0", id: payload.id, result: { ok: true } });
+          },
+        });
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" })}\n`,
+        );
+        input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+        yield* bridge;
+        expect(written).toHaveLength(1);
+        expect(JSON.parse(written[0] ?? "{}")).toEqual({
+          jsonrpc: "2.0",
+          id: 2,
+          result: { ok: true },
+        });
+      }),
+  );
 });
