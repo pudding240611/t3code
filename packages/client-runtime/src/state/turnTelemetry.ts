@@ -7,6 +7,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2RunStatus,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
   type UsageModelPriceOverride,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -55,6 +56,10 @@ export interface DeriveTurnTelemetryInput {
   >;
   readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly visibleTurnItems: ReadonlyArray<{ readonly item: ThreadStructureTurnItem }>;
+  /** Full streamed turn items (including live text/updatedAt) when sampled from threadAtom. */
+  readonly streamedTurnItems?:
+    | ReadonlyArray<OrchestrationV2ThreadProjection["turnItems"][number]>
+    | undefined;
   readonly subagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "id" | "status">>;
   readonly contextWindow: ContextWindowSnapshot | null;
   readonly activeProviderThreadId?: string | null | undefined;
@@ -83,6 +88,121 @@ const GENERATION_ITEM_TYPES = new Set<string>([
   "dynamic_tool",
   "subagent",
 ]);
+
+const TEXT_GENERATION_ITEM_TYPES = new Set<string>([
+  "assistant_message",
+  "reasoning",
+  "proposed_plan",
+]);
+
+type TelemetryTurnItem =
+  | ThreadStructureTurnItem
+  | OrchestrationV2ThreadProjection["turnItems"][number];
+
+function estimateTokensFromText(text: string): number {
+  if (text.length === 0) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (
+      (code >= 0x3400 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.max(1, Math.round(cjk * 0.7 + other / 4));
+}
+
+function streamedTextOf(item: TelemetryTurnItem): string {
+  if ("text" in item && typeof item.text === "string" && item.text.length > 0) {
+    return item.text;
+  }
+  if (item.type === "reasoning" && "summary" in item && typeof item.summary === "string") {
+    return item.summary;
+  }
+  return "";
+}
+
+function mergeIntervalsDurationMs(intervals: ReadonlyArray<readonly [number, number]>): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+  let total = 0;
+  let [currentStart, currentEnd] = sorted[0]!;
+  for (let index = 1; index < sorted.length; index += 1) {
+    const [start, end] = sorted[index]!;
+    if (start <= currentEnd) {
+      if (end > currentEnd) currentEnd = end;
+    } else {
+      total += currentEnd - currentStart;
+      currentStart = start;
+      currentEnd = end;
+    }
+  }
+  total += currentEnd - currentStart;
+  return total;
+}
+
+interface TextGenerationMetrics {
+  readonly streamedTokens: number;
+  readonly generationDurationMs: number;
+}
+
+function computeTextGenerationMetrics(
+  items: ReadonlyArray<TelemetryTurnItem>,
+  targetRun: DeriveTurnTelemetryInput["runs"][number] | null,
+  targetTurn: OrchestrationV2ProviderTurn | null,
+  activeNowMs: number | null,
+): TextGenerationMetrics {
+  let streamedTokens = 0;
+  const intervals: Array<readonly [number, number]> = [];
+  for (const item of items) {
+    if (!TEXT_GENERATION_ITEM_TYPES.has(item.type)) continue;
+    const matchesRun =
+      targetRun !== null &&
+      item.runId === targetRun.id &&
+      (targetTurn === null || item.providerTurnId == null || item.providerTurnId === targetTurn.id);
+    const matchesTurn =
+      targetRun === null && targetTurn !== null && item.providerTurnId === targetTurn.id;
+    if (!matchesRun && !matchesTurn) continue;
+
+    const text = streamedTextOf(item);
+    if (text.length > 0) {
+      streamedTokens += estimateTokensFromText(text);
+    }
+
+    const startMs = epochMs(item.startedAt);
+    if (startMs === null) continue;
+    const completedMs = epochMs(item.completedAt);
+    const updatedMs = "updatedAt" in item ? epochMs(item.updatedAt) : null;
+    const isOpen =
+      completedMs === null &&
+      (item.status === "running" ||
+        item.status === "pending" ||
+        ("streaming" in item && item.streaming === true));
+    let endMs = completedMs;
+    if (endMs === null) {
+      const candidates = [updatedMs, isOpen ? activeNowMs : null].filter(
+        (value): value is number => value !== null && value > startMs,
+      );
+      if (candidates.length > 0) {
+        endMs = Math.max(...candidates);
+      }
+    }
+    if (endMs !== null && endMs > startMs) {
+      intervals.push([startMs, endMs]);
+    }
+  }
+  return {
+    streamedTokens,
+    generationDurationMs: mergeIntervalsDurationMs(intervals),
+  };
+}
 
 interface FallbackModelRate {
   readonly match: (normalizedModel: string) => boolean;
@@ -588,7 +708,14 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const ttftSeconds =
     effectiveStartMs !== null && firstOutputMs !== null
       ? Math.max(0, (firstOutputMs - effectiveStartMs) / 1_000)
-      : null;
+      : effectiveStartMs !== null &&
+          ((targetTurn !== null &&
+            (targetTurn.status === "running" || targetTurn.status === "pending")) ||
+            (targetRun !== null && ACTIVE_RUN_STATUSES.has(targetRun.status))) &&
+          nowMs !== null &&
+          nowMs > effectiveStartMs
+        ? Math.max(0, (nowMs - effectiveStartMs) / 1_000)
+        : null;
 
   const rawUsage = extractTurnUsage(
     targetTurn,
@@ -599,6 +726,14 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const isTargetActive =
     (targetTurn !== null && (targetTurn.status === "running" || targetTurn.status === "pending")) ||
     (targetRun !== null && ACTIVE_RUN_STATUSES.has(targetRun.status));
+  const generationItems: ReadonlyArray<TelemetryTurnItem> =
+    input.streamedTurnItems ?? input.visibleTurnItems.map(({ item }) => item);
+  const activeGen = computeTextGenerationMetrics(
+    generationItems,
+    targetRun,
+    targetTurn,
+    isTargetActive ? nowMs : null,
+  );
   const fallbackUsageTurn =
     isTargetActive && rawUsage.inputTokens === null && rawUsage.outputTokens === null
       ? selectLatestTurnWithUsage(deliveredTurns, input.activeProviderThreadId, targetTurn?.id)
@@ -638,6 +773,10 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
     ((metricsTurn !== null &&
       (metricsTurn.status === "running" || metricsTurn.status === "pending")) ||
       (metricsRun !== null && ACTIVE_RUN_STATUSES.has(metricsRun.status)));
+  const metricsGen =
+    fallbackUsageTurn !== null
+      ? computeTextGenerationMetrics(generationItems, metricsRun, metricsTurn, null)
+      : activeGen;
   const liveUpdatedMs =
     metricsTurn?.tokenUsage?.updatedAt != null ? epochMs(metricsTurn.tokenUsage.updatedAt) : null;
   const latestItemMs = findLatestItemMs(input.visibleTurnItems, metricsRun, metricsTurn);
@@ -649,9 +788,20 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const endMs = turnCompletedMs ?? (isMetricsActive ? activeEndMs : null);
 
   let tps: number | null = null;
-  if (usage.outputTokens !== null && usage.outputTokens > 0) {
+  const liveStreamedActive =
+    isTargetActive &&
+    rawUsage.outputTokens === null &&
+    activeGen.streamedTokens > 0 &&
+    activeGen.generationDurationMs >= 200;
+  if (liveStreamedActive) {
+    // Provider has not emitted mid-turn output counters yet (e.g. ACP/Antigravity): estimate live decode speed from streamed text.
+    tps = activeGen.streamedTokens / (activeGen.generationDurationMs / 1_000);
+  } else if (usage.outputTokens !== null && usage.outputTokens > 0) {
     let genDurationMs: number | null = null;
-    if (endMs !== null && turnStartMs !== null) {
+    if (metricsGen.generationDurationMs >= 200) {
+      // Summing only text/reasoning intervals excludes tool execution waits from model decode tok/s.
+      genDurationMs = metricsGen.generationDurationMs;
+    } else if (endMs !== null && turnStartMs !== null) {
       const decodeStartMs =
         metricsFirstOutputMs !== null &&
         metricsFirstOutputMs >= turnStartMs &&
@@ -712,13 +862,43 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   } else if (providerCost !== null) {
     turnCostUsd = providerCost.amount;
     turnCostCurrency = providerCost.currency;
+  } else if (liveStreamedActive && rates !== null) {
+    turnCostUsd = (activeGen.streamedTokens * rates.outputCostPerMillionTokens) / 1_000_000;
+    turnCostCurrency = "USD";
   }
 
-  const contextUsedTokens = input.contextWindow?.usedTokens ?? null;
+  const baseContextUsedTokens = input.contextWindow?.usedTokens ?? null;
   const contextMaxTokens = input.contextWindow?.maxTokens ?? null;
-  const rawContextUsedPercent = input.contextWindow?.usedPercentage ?? null;
+  const contextSnapshotMs =
+    input.contextWindow?.updatedAt != null ? epochMs(input.contextWindow.updatedAt) : null;
+  const addStreamedContextDelta =
+    isTargetActive &&
+    rawUsage.outputTokens === null &&
+    activeGen.streamedTokens > 0 &&
+    baseContextUsedTokens !== null &&
+    (effectiveStartMs === null ||
+      contextSnapshotMs === null ||
+      contextSnapshotMs <= effectiveStartMs);
+  const contextUsedTokens =
+    baseContextUsedTokens !== null
+      ? addStreamedContextDelta
+        ? contextMaxTokens !== null && contextMaxTokens > 0
+          ? Math.min(contextMaxTokens, baseContextUsedTokens + activeGen.streamedTokens)
+          : baseContextUsedTokens + activeGen.streamedTokens
+        : baseContextUsedTokens
+      : null;
+  const rawContextUsedPercent =
+    contextUsedTokens !== null && contextMaxTokens !== null && contextMaxTokens > 0
+      ? (contextUsedTokens / contextMaxTokens) * 100
+      : (input.contextWindow?.usedPercentage ?? null);
   const contextUsedPercent =
     rawContextUsedPercent !== null ? Math.max(0, Math.min(100, rawContextUsedPercent)) : null;
+  const effectiveContextUsage: ExtractedTurnUsage = addStreamedContextDelta
+    ? {
+        ...usage,
+        outputTokens: (usage.outputTokens ?? 0) + activeGen.streamedTokens,
+      }
+    : usage;
   const contextSegments =
     input.contextWindow !== null &&
     contextUsedTokens !== null &&
@@ -728,7 +908,7 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
           contextUsedTokens,
           contextMaxTokens,
           contextUsedPercent,
-          usage,
+          effectiveContextUsage,
           input.contextWindow,
           isTargetLatestTurn,
         )

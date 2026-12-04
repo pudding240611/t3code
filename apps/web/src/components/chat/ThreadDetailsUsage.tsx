@@ -1,5 +1,6 @@
 import type {
   ProviderInstanceId,
+  ScopedThreadRef,
   ServerProvider,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -54,6 +55,7 @@ export interface ThreadDetailsUsageInput {
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
   readonly telemetry?: TurnTelemetrySnapshot | null;
+  readonly threadRef?: ScopedThreadRef | null;
 }
 
 type UsageTone = "error" | "warning" | null;

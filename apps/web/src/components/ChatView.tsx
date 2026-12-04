@@ -3876,6 +3876,7 @@ export default function ChatView(props: ChatViewProps) {
                   sources={serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES}
                   contextWindow={activeContextWindow}
                   telemetry={activeTurnTelemetry}
+                  threadRef={activeThreadRef}
                 />
               ) : null}
             </div>
@@ -4337,6 +4338,7 @@ export default function ChatView(props: ChatViewProps) {
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
                     telemetry: activeTurnTelemetry,
+                    threadRef: activeThreadRef,
                   }}
                 />
 

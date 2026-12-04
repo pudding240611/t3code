@@ -336,6 +336,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   sources={props.usage?.sources ?? []}
                   contextWindow={props.usage?.contextWindow ?? null}
                   telemetry={props.usage?.telemetry ?? null}
+                  threadRef={props.usage?.threadRef ?? null}
                   showContext={visible.context}
                   showQuotas={visible.usage}
                 />

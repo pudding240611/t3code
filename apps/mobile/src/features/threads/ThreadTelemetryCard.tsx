@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   deriveLatestContextWindowSnapshot,
   latestProviderTurnTokenUsage,
@@ -15,7 +15,7 @@ import {
 import type { ScopedThreadRef, UsageModelPriceOverride } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -111,6 +111,35 @@ const threadTelemetrySourceAtom = Atom.family((key: string) => {
   }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-thread-telemetry:${key}`));
 });
 
+function hasActiveTelemetryWork(
+  snapshot: {
+    readonly runs: ReadonlyArray<{ readonly status: string }>;
+    readonly providerTurns: ReadonlyArray<{ readonly status: string }>;
+    readonly subagents: ReadonlyArray<{ readonly status: string }>;
+  } | null,
+): boolean {
+  if (snapshot === null) return false;
+  return (
+    snapshot.runs.some(
+      (run) =>
+        run.status === "preparing" ||
+        run.status === "queued" ||
+        run.status === "starting" ||
+        run.status === "running" ||
+        run.status === "waiting",
+    ) ||
+    snapshot.providerTurns.some((turn) => turn.status === "running" || turn.status === "pending") ||
+    snapshot.subagents.some(
+      (subagent) =>
+        subagent.status === "preparing" ||
+        subagent.status === "queued" ||
+        subagent.status === "starting" ||
+        subagent.status === "running" ||
+        subagent.status === "waiting",
+    )
+  );
+}
+
 function useThreadTelemetryState(input: {
   readonly threadRef: ScopedThreadRef | null;
   readonly activeModel?: string | null | undefined;
@@ -119,25 +148,43 @@ function useThreadTelemetryState(input: {
   readonly telemetry: TurnTelemetrySnapshot | null;
   readonly contextWindow: ContextWindowSnapshot | null;
 } {
+  const registry = useContext(RegistryContext);
   const sourceAtom =
     input.threadRef === null
       ? EMPTY_THREAD_SNAPSHOT_ATOM
       : threadTelemetrySourceAtom(threadKey(input.threadRef));
   const snapshot = useAtomValue(sourceAtom);
-  const nowMs = useNowMinuteMs();
+  const nowMinuteMs = useNowMinuteMs();
+  const isActive = input.threadRef !== null && hasActiveTelemetryWork(snapshot);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to a 1s wall-clock timer while streaming so live TPS/TTFT/context tick on mobile without subscribing to every streamed token chunk
+  useEffect(() => {
+    if (!isActive) return;
+    const timer = setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [isActive]);
+
   if (snapshot === null) {
     return { telemetry: null, contextWindow: null };
   }
+  const streamedTurnItems =
+    input.threadRef !== null && typeof environmentThreadDetails.threadAtom === "function"
+      ? registry.get(environmentThreadDetails.threadAtom(input.threadRef))?.projection.turnItems
+      : undefined;
   const telemetry = deriveTurnTelemetry({
     runs: snapshot.runs,
     providerTurns: snapshot.providerTurns,
     visibleTurnItems: snapshot.visibleTurnItems,
+    streamedTurnItems,
     subagents: snapshot.subagents,
     contextWindow: snapshot.contextWindow,
     activeProviderThreadId: snapshot.activeProviderThreadId,
     activeModel: input.activeModel,
     priceOverrides: input.priceOverrides,
-    nowMs,
+    nowMs: isActive ? liveNowMs : nowMinuteMs,
   });
   return { telemetry, contextWindow: snapshot.contextWindow };
 }
@@ -197,14 +244,19 @@ export function ThreadTelemetryCard({
     telemetry?.turnCostCurrency ?? null,
   );
   const seg = telemetry?.contextSegments ?? null;
+  const usedTokens = telemetry?.contextUsedTokens ?? contextWindow?.usedTokens ?? null;
   const maxTokens =
-    contextWindow?.maxTokens != null && contextWindow.maxTokens > 0
-      ? contextWindow.maxTokens
-      : null;
+    telemetry?.contextMaxTokens != null && telemetry.contextMaxTokens > 0
+      ? telemetry.contextMaxTokens
+      : contextWindow?.maxTokens != null && contextWindow.maxTokens > 0
+        ? contextWindow.maxTokens
+        : null;
   const usedPct =
-    maxTokens !== null && contextWindow?.usedPercentage != null
-      ? Math.max(0, Math.min(100, contextWindow.usedPercentage))
-      : null;
+    telemetry?.contextUsedPercent != null
+      ? Math.max(0, Math.min(100, telemetry.contextUsedPercent))
+      : maxTokens !== null && contextWindow?.usedPercentage != null
+        ? Math.max(0, Math.min(100, contextWindow.usedPercentage))
+        : null;
 
   const segments: ReadonlyArray<{
     readonly key: string;
@@ -279,8 +331,8 @@ export function ThreadTelemetryCard({
             <Text className="text-xs font-t3-medium text-foreground">{gt("Context window")}</Text>
             <Text className="text-xs text-foreground-muted">
               {usedPct !== null && maxTokens !== null
-                ? `${usedPct.toFixed(1)}% (${formatTelemetryTokens(contextWindow.usedTokens)} / ${formatTelemetryTokens(maxTokens)})`
-                : formatTelemetryTokens(contextWindow.usedTokens)}
+                ? `${usedPct.toFixed(1)}% (${formatTelemetryTokens(usedTokens)} / ${formatTelemetryTokens(maxTokens)})`
+                : formatTelemetryTokens(usedTokens)}
             </Text>
           </View>
           <View className="h-1.5 flex-row overflow-hidden rounded-full bg-subtle">

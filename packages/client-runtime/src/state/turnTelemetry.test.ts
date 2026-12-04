@@ -628,4 +628,329 @@ describe("deriveTurnTelemetry", () => {
     expect(telemetry.turnCostUsd).not.toBeNull();
     expect(telemetry.measuredModel).toBe("gpt-6.2-sol");
   });
+
+  it("estimates live streaming TPS and advances context tokens from streamedTurnItems before turn completion", () => {
+    const providerThreadId = ProviderThreadId.make("pt-stream");
+    const completedRunId = RunId.make("run-prev");
+    const activeRunId = RunId.make("run-live");
+    const completedAttempt = RunAttemptId.make("attempt-prev");
+    const activeAttempt = RunAttemptId.make("attempt-live");
+    const completedTurnId = ProviderTurnId.make("turn-prev");
+    const activeTurnId = ProviderTurnId.make("turn-live");
+
+    const baseInput = {
+      runs: [
+        {
+          id: completedRunId,
+          ordinal: 1,
+          status: "completed" as const,
+          providerThreadId,
+          activeAttemptId: completedAttempt,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:00:00.000Z"),
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          workStartedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:02:00.000Z"),
+        },
+        {
+          id: activeRunId,
+          ordinal: 2,
+          status: "running" as const,
+          providerThreadId,
+          activeAttemptId: activeAttempt,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:05:00.000Z"),
+          startedAt: t("2026-12-04T05:05:00.000Z"),
+          workStartedAt: t("2026-12-04T05:05:00.000Z"),
+          completedAt: null,
+        },
+      ],
+      providerTurns: [
+        {
+          id: completedTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-prev"),
+          runAttemptId: completedAttempt,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed" as const,
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:02:00.000Z"),
+          model: "gemini-4-neon",
+          turnTokenUsage: {
+            usageScope: "main_agent" as const,
+            usageStatus: "complete" as const,
+            hasSubagents: false,
+            inputTokens: 200_000,
+            cachedInputTokens: 190_000,
+            outputTokens: 480,
+            models: ["gemini-4-neon"],
+          },
+        },
+        {
+          id: activeTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-live"),
+          runAttemptId: activeAttempt,
+          nativeTurnRef: null,
+          ordinal: 2,
+          status: "running" as const,
+          startedAt: t("2026-12-04T05:05:00.000Z"),
+          completedAt: null,
+          model: "gemini-4-neon",
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("item-live-msg"),
+            threadId: ThreadId.make("thread-live"),
+            runId: activeRunId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: activeTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "assistant_message" as const,
+            status: "running" as const,
+            title: null,
+            messageId: "msg-live" as never,
+            streaming: true,
+            startedAt: t("2026-12-04T05:05:02.000Z"),
+            completedAt: null,
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: {
+        usedTokens: 200_000,
+        totalProcessedTokens: null,
+        maxTokens: 1_000_000,
+        remainingTokens: 800_000,
+        usedPercentage: 20,
+        remainingPercentage: 80,
+        inputTokens: null,
+        cachedInputTokens: null,
+        outputTokens: null,
+        reasoningOutputTokens: null,
+        lastUsedTokens: null,
+        lastInputTokens: null,
+        lastCachedInputTokens: null,
+        lastOutputTokens: null,
+        lastReasoningOutputTokens: null,
+        toolUses: null,
+        durationMs: null,
+        compactsAutomatically: true,
+        autoCompactThreshold: null,
+        cost: null,
+        updatedAt: "2026-12-04T05:02:00.000Z",
+      },
+      activeProviderThreadId: providerThreadId,
+    };
+
+    // 400 ASCII chars (~100 tokens) streamed over 2s -> ~50 tok/s (NOT frozen at previous turn's 4 tok/s).
+    const firstSample = deriveTurnTelemetry({
+      ...baseInput,
+      streamedTurnItems: [
+        {
+          ...baseInput.visibleTurnItems[0]!.item,
+          text: "a".repeat(400),
+          updatedAt: t("2026-12-04T05:05:04.000Z"),
+        },
+      ],
+      nowMs: Date.parse("2026-12-04T05:05:04.000Z"),
+    });
+
+    // 1200 ASCII chars (~300 tokens) streamed over 4s -> ~75 tok/s; context window advances too.
+    const secondSample = deriveTurnTelemetry({
+      ...baseInput,
+      streamedTurnItems: [
+        {
+          ...baseInput.visibleTurnItems[0]!.item,
+          text: "a".repeat(1_200),
+          updatedAt: t("2026-12-04T05:05:06.000Z"),
+        },
+      ],
+      nowMs: Date.parse("2026-12-04T05:05:06.000Z"),
+    });
+
+    expect(firstSample.tps).toBeCloseTo(50, 0);
+    expect(secondSample.tps).toBeCloseTo(75, 0);
+    expect(secondSample.contextUsedTokens).toBe(200_300);
+    expect(secondSample.cacheHitPercent).toBeCloseTo(95, 1);
+  });
+
+  it("excludes tool execution wait durations when calculating completed multi-tool turn TPS", () => {
+    const providerThreadId = ProviderThreadId.make("pt-tools");
+    const runId = RunId.make("run-tools");
+    const attemptId = RunAttemptId.make("attempt-tools");
+    const turnId = ProviderTurnId.make("turn-tools");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "completed",
+          providerThreadId,
+          activeAttemptId: attemptId,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:00:00.000Z"),
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          workStartedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:02:20.000Z"),
+        },
+      ],
+      providerTurns: [
+        {
+          id: turnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-tools"),
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed",
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:02:20.000Z"),
+          model: "gemini-4-neon",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 300_000,
+            cachedInputTokens: 285_000,
+            outputTokens: 600,
+            models: ["gemini-4-neon"],
+          },
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("item-reason"),
+            threadId: ThreadId.make("thread-tools"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "reasoning",
+            status: "completed",
+            title: null,
+            streaming: false,
+            startedAt: t("2026-12-04T05:00:05.000Z"),
+            completedAt: t("2026-12-04T05:00:09.000Z"),
+          },
+        },
+        {
+          item: {
+            id: TurnItemId.make("item-cmd"),
+            threadId: ThreadId.make("thread-tools"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            type: "command_execution",
+            status: "completed",
+            title: "Run tests",
+            input: "vp test",
+            exitCode: 0,
+            startedAt: t("2026-12-04T05:00:10.000Z"),
+            completedAt: t("2026-12-04T05:02:10.000Z"),
+            updatedAt: t("2026-12-04T05:02:10.000Z"),
+          },
+        },
+        {
+          item: {
+            id: TurnItemId.make("item-reply"),
+            threadId: ThreadId.make("thread-tools"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 3,
+            type: "assistant_message",
+            status: "completed",
+            title: null,
+            messageId: "msg-tools" as never,
+            streaming: false,
+            startedAt: t("2026-12-04T05:02:14.000Z"),
+            completedAt: t("2026-12-04T05:02:20.000Z"),
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+    });
+
+    // 4s reasoning + 6s reply = 10s actual model generation (excluding 120s tool wait) -> 60 tok/s.
+    expect(telemetry.tps).toBeCloseTo(60, 1);
+  });
+
+  it("ticks live waiting TTFT while a thread's active turn has not emitted its first token yet", () => {
+    const providerThreadId = ProviderThreadId.make("pt-ttft");
+    const runId = RunId.make("run-ttft");
+    const attemptId = RunAttemptId.make("attempt-ttft");
+    const turnId = ProviderTurnId.make("turn-ttft");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "running",
+          providerThreadId,
+          activeAttemptId: attemptId,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:10:00.000Z"),
+          startedAt: t("2026-12-04T05:10:00.000Z"),
+          workStartedAt: t("2026-12-04T05:10:00.000Z"),
+          completedAt: null,
+        },
+      ],
+      providerTurns: [
+        {
+          id: turnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-ttft"),
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: t("2026-12-04T05:10:00.000Z"),
+          completedAt: null,
+          model: "gemini-4-neon",
+        },
+      ],
+      visibleTurnItems: [],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+      nowMs: Date.parse("2026-12-04T05:10:03.400Z"),
+    });
+
+    expect(telemetry.runningCount).toBe(1);
+    expect(telemetry.ttftSeconds).toBeCloseTo(3.4, 1);
+  });
 });

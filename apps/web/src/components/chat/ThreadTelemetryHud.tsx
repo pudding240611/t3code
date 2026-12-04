@@ -1,6 +1,12 @@
-import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import type {
+  ScopedThreadRef,
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import {
+  deriveTurnTelemetry,
   formatTelemetryUsdCost,
   hasTurnTelemetryData,
   type TurnTelemetrySnapshot,
@@ -21,12 +27,13 @@ import {
 import { Link } from "@tanstack/react-router";
 import { Clock3Icon, DollarSignIcon, LayersIcon } from "lucide-react";
 import { msg, T, useGT, useLocale, useMessages } from "gt-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useContext, useEffect, useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
+import { environmentThreadDetails } from "../../state/threads";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -122,6 +129,52 @@ function MetricTile({
   );
 }
 
+function useLiveTurnTelemetry({
+  threadRef,
+  telemetry,
+  contextWindow,
+  model,
+}: {
+  readonly threadRef?: ScopedThreadRef | null | undefined;
+  readonly telemetry: TurnTelemetrySnapshot | null;
+  readonly contextWindow: ContextWindowSnapshot | null;
+  readonly model: string | null;
+}): TurnTelemetrySnapshot | null {
+  const registry = useContext(RegistryContext);
+  const priceOverrides = usePrimarySettings((settings) => settings.usagePriceOverrides);
+  const isActive = threadRef != null && (telemetry?.runningCount ?? 0) > 0;
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to a 1s wall-clock timer while streaming so live TPS/TTFT/context tick without re-rendering ChatView
+  useEffect(() => {
+    if (!isActive) return;
+    const timer = window.setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [isActive]);
+
+  if (threadRef == null) return telemetry;
+  const projection = registry.get(environmentThreadDetails.threadAtom(threadRef))?.projection;
+  if (projection === undefined) return telemetry;
+  const activeProviderThread =
+    projection.providerThreads.find(
+      (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+    ) ?? null;
+  return deriveTurnTelemetry({
+    runs: projection.runs,
+    providerTurns: projection.providerTurns,
+    visibleTurnItems: projection.visibleTurnItems,
+    streamedTurnItems: projection.turnItems,
+    subagents: projection.subagents,
+    contextWindow,
+    activeProviderThreadId: activeProviderThread?.id ?? null,
+    activeModel: model,
+    priceOverrides,
+    nowMs: isActive ? liveNowMs : undefined,
+  });
+}
+
 function ContextSegmentsCard({
   usage,
   telemetry,
@@ -132,18 +185,26 @@ function ContextSegmentsCard({
   const gt = useGT();
   const m = useMessages();
   const locale = useLocale();
-  const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
+  const usedTokens = telemetry?.contextUsedTokens ?? usage.usedTokens;
+  const maxTokens =
+    telemetry?.contextMaxTokens != null && telemetry.contextMaxTokens > 0
+      ? telemetry.contextMaxTokens
+      : usage.maxTokens != null && usage.maxTokens > 0
+        ? usage.maxTokens
+        : null;
   const usedPct =
-    maxTokens !== null && usage.usedPercentage !== null
-      ? Math.max(0, Math.min(100, usage.usedPercentage))
-      : null;
+    telemetry?.contextUsedPercent != null
+      ? Math.max(0, Math.min(100, telemetry.contextUsedPercent))
+      : maxTokens !== null && usage.usedPercentage !== null
+        ? Math.max(0, Math.min(100, usage.usedPercentage))
+        : null;
   const threshold = usage.autoCompactThreshold ?? null;
   const tickPct =
     maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
       ? (threshold / maxTokens) * 100
       : null;
   const seg = telemetry?.contextSegments ?? null;
-  const usedLabel = formatContextWindowTokens(usage.usedTokens);
+  const usedLabel = formatContextWindowTokens(usedTokens);
   const maxLabel = maxTokens !== null ? formatContextWindowTokens(maxTokens) : null;
 
   const segments: ReadonlyArray<{
@@ -230,7 +291,7 @@ function ContextSegmentsCard({
           {maxTokens !== null ? (
             <span className="text-muted-foreground">
               {gt("{used} of {max} tokens", {
-                used: usage.usedTokens.toLocaleString(locale),
+                used: usedTokens.toLocaleString(locale),
                 max: maxTokens.toLocaleString(locale),
               })}
             </span>
@@ -464,6 +525,7 @@ export function ThreadTelemetryHud({
   sources = [],
   contextWindow = null,
   telemetry = null,
+  threadRef = null,
   layout = "panel",
   showContext = true,
   showQuotas = true,
@@ -476,6 +538,12 @@ export function ThreadTelemetryHud({
   const m = useMessages();
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
+  const liveTelemetry = useLiveTurnTelemetry({
+    threadRef,
+    telemetry,
+    contextWindow,
+    model,
+  });
   const resolved = showQuotas
     ? resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now)
     : null;
@@ -487,20 +555,20 @@ export function ThreadTelemetryHud({
     provider?.driver === "antigravity"
       ? []
       : resolveThreadHttpQuotas(providerInstanceId, sources);
-  const showTelemetry = hasTurnTelemetryData(telemetry);
+  const showTelemetry = hasTurnTelemetryData(liveTelemetry);
   const visibleContextWindow = showContext ? contextWindow : null;
 
   if (!showTelemetry && visibleContextWindow === null && !resolved && quotas.length === 0) {
     return null;
   }
 
-  const runningCount = telemetry?.runningCount ?? 0;
-  const tpsValue = telemetry?.tps ?? null;
-  const ttftValue = telemetry?.ttftSeconds ?? null;
-  const cacheValue = telemetry?.cacheHitPercent ?? null;
+  const runningCount = liveTelemetry?.runningCount ?? 0;
+  const tpsValue = liveTelemetry?.tps ?? null;
+  const ttftValue = liveTelemetry?.ttftSeconds ?? null;
+  const cacheValue = liveTelemetry?.cacheHitPercent ?? null;
   const costText = formatTelemetryUsdCost(
-    telemetry?.turnCostUsd ?? null,
-    telemetry?.turnCostCurrency ?? null,
+    liveTelemetry?.turnCostUsd ?? null,
+    liveTelemetry?.turnCostCurrency ?? null,
   );
 
   const body = (
@@ -518,9 +586,9 @@ export function ThreadTelemetryHud({
               />
               <span>{gt("{count} running", { count: runningCount })}</span>
             </span>
-            {telemetry.measuredModel ? (
+            {liveTelemetry.measuredModel ? (
               <span className="truncate text-2xs text-muted-foreground">
-                {telemetry.measuredModel}
+                {liveTelemetry.measuredModel}
               </span>
             ) : null}
           </div>
@@ -568,7 +636,7 @@ export function ThreadTelemetryHud({
       ) : null}
 
       {visibleContextWindow !== null ? (
-        <ContextSegmentsCard usage={visibleContextWindow} telemetry={telemetry} />
+        <ContextSegmentsCard usage={visibleContextWindow} telemetry={liveTelemetry} />
       ) : null}
 
       {resolved || quotas.length > 0 ? (
@@ -687,19 +755,26 @@ function ThreadTelemetryFloatingPillContent({
   sources = [],
   contextWindow = null,
   telemetry = null,
+  threadRef = null,
 }: Partial<ThreadDetailsUsageInput> & { readonly bottom: number }) {
   const gt = useGT();
+  const liveTelemetry = useLiveTurnTelemetry({
+    threadRef,
+    telemetry,
+    contextWindow,
+    model,
+  });
 
-  const runningCount = telemetry?.runningCount ?? 0;
+  const runningCount = liveTelemetry?.runningCount ?? 0;
   const tpsText =
-    telemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(telemetry.tps) }) : null;
+    liveTelemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(liveTelemetry.tps) }) : null;
   const ttftText =
-    telemetry?.ttftSeconds != null
-      ? gt("{seconds}s", { seconds: telemetry.ttftSeconds.toFixed(1) })
+    liveTelemetry?.ttftSeconds != null
+      ? gt("{seconds}s", { seconds: liveTelemetry.ttftSeconds.toFixed(1) })
       : null;
   const cacheText =
-    telemetry?.cacheHitPercent != null ? `${telemetry.cacheHitPercent.toFixed(1)}%` : null;
-  const ctxPct = telemetry?.contextUsedPercent ?? contextWindow?.usedPercentage ?? null;
+    liveTelemetry?.cacheHitPercent != null ? `${liveTelemetry.cacheHitPercent.toFixed(1)}%` : null;
+  const ctxPct = liveTelemetry?.contextUsedPercent ?? contextWindow?.usedPercentage ?? null;
   const summaryLabel =
     ctxPct !== null
       ? gt("Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}, context {ctx}%", {
@@ -786,7 +861,8 @@ function ThreadTelemetryFloatingPillContent({
                 providers={providers}
                 sources={sources}
                 contextWindow={contextWindow}
-                telemetry={telemetry}
+                telemetry={liveTelemetry}
+                threadRef={threadRef}
                 layout="wide"
               />
             </div>
