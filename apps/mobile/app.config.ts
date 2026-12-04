@@ -235,8 +235,11 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
+const iosBuildNumber = repoEnv.T3CODE_MOBILE_IOS_BUILD_NUMBER?.trim();
+const appDisplayName = repoEnv.T3CODE_MOBILE_APP_NAME?.trim() || variant.appName;
+
 const config: ExpoConfig = {
-  name: variant.appName,
+  name: appDisplayName,
   slug: "zxcz-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
@@ -259,6 +262,7 @@ const config: ExpoConfig = {
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
+    ...(iosBuildNumber ? { buildNumber: iosBuildNumber } : {}),
     ...(repoEnv.ZXCZ_CODE_APPLE_TEAM_ID ? { appleTeamId: repoEnv.ZXCZ_CODE_APPLE_TEAM_ID } : {}),
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],

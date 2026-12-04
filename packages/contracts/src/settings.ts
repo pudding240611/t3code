@@ -57,6 +57,8 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import {
   CloudSpeechModelId,
+  CustomCloudSpeechConfig,
+  CustomCloudSpeechEndpointUrl,
   SpeechAcceleration,
   SpeechCorrectionCue,
   SpeechCustomWords,
@@ -410,6 +412,12 @@ export const VoiceTranscriptionDestination = Schema.Union([
     environmentId: EnvironmentId,
     provider: Schema.Literal("openrouter"),
     model: CloudSpeechModelId,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("cloud"),
+    environmentId: EnvironmentId,
+    provider: Schema.Literal("custom"),
+    endpointUrl: CustomCloudSpeechEndpointUrl,
   }),
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
@@ -1411,6 +1419,7 @@ export const CloudSpeechCredentials = Schema.Struct({
   openai: CloudSpeechCredential,
   xai: CloudSpeechCredential,
   openrouter: CloudSpeechCredential,
+  custom: CloudSpeechCredential,
 });
 
 export const ModelOrchestrationRoleBinding = Schema.Struct({
@@ -1488,7 +1497,10 @@ export const ServerSettings = Schema.Struct({
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
-    Schema.withDecodingDefault(Effect.succeed({ openai: "", xai: "", openrouter: "" })),
+    Schema.withDecodingDefault(Effect.succeed({ openai: "", xai: "", openrouter: "", custom: "" })),
+  ),
+  customCloudSpeech: Schema.NullOr(CustomCloudSpeechConfig).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
@@ -1972,8 +1984,10 @@ export const ServerSettingsPatch = Schema.Struct({
       openai: Schema.optionalKey(SettingsSecretValue),
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
+      custom: Schema.optionalKey(SettingsSecretValue),
     }),
   ),
+  customCloudSpeech: Schema.optionalKey(Schema.NullOr(CustomCloudSpeechConfig)),
   speechModelId: Schema.optionalKey(Schema.String),
   speechAcceleration: Schema.optionalKey(SpeechAcceleration),
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
@@ -2149,6 +2163,7 @@ export function requiredScopesForServerSettingsPatch(
       key === "providerInstances" ||
       key === "usageLimitSources" ||
       key === "textGenerators" ||
+      key === "customCloudSpeech" ||
       key === "secretProviders"
     ) {
       changesProviders = true;

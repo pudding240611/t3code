@@ -320,6 +320,7 @@ export function withoutRedirectedSecrets(
 ): ServerSettings {
   const kept = (secret: unknown, saved: unknown) =>
     secret === SECRET_REDACTED ||
+    (typeof secret === "string" && secret.length > 0 && secret === saved) ||
     (isSecretReference(secret) &&
       isSecretReference(saved) &&
       secret.provider === saved.provider &&
@@ -338,9 +339,18 @@ export function withoutRedirectedSecrets(
       ? { ...entry, [secret]: "" }
       : entry;
   };
+  const customSpeechDestinationChanged =
+    destination(current.customCloudSpeech?.endpointUrl) !==
+    destination(next.customCloudSpeech?.endpointUrl);
+  const cloudSpeechCredentials =
+    customSpeechDestinationChanged &&
+    kept(next.cloudSpeechCredentials.custom, current.cloudSpeechCredentials.custom)
+      ? { ...next.cloudSpeechCredentials, custom: "" }
+      : next.cloudSpeechCredentials;
   const simlockHosts = new Map(current.simlockDeviceHosts.map((host) => [host.id, host]));
   return {
     ...next,
+    cloudSpeechCredentials,
     providerInstances: Object.fromEntries(
       Object.entries(next.providerInstances).map(([instanceId, instance]) => {
         const fields = providerSecretDestinations.get(instance.driver);

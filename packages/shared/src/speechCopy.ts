@@ -8,17 +8,26 @@ export function cloudSpeechDisclosure(
   environment: string,
   resolve: MFunctionType = mFallback,
 ) {
-  return provider === "openrouter"
-    ? resolve(
-        msg(
-          "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. T3 requests zero data retention; your OpenRouter account may allow safety retention.",
-          { environment },
-        ),
-      )
-    : resolve(
-        msg(
-          "After you stop, {environment} sends your recording and vocabulary hints, including project names, to {provider}.",
-          { environment, provider: CLOUD_SPEECH_PROVIDER_NAMES[provider] },
-        ),
-      );
+  if (provider === "openrouter") {
+    return resolve(
+      msg(
+        "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. T3 requests zero data retention; your OpenRouter account may allow safety retention.",
+        { environment },
+      ),
+    );
+  }
+  if (provider === "custom") {
+    return resolve(
+      msg(
+        "After you stop, {environment} sends your recording and vocabulary hints, including project names, to your custom transcription endpoint.",
+        { environment },
+      ),
+    );
+  }
+  return resolve(
+    msg(
+      "After you stop, {environment} sends your recording and vocabulary hints, including project names, to {provider}.",
+      { environment, provider: CLOUD_SPEECH_PROVIDER_NAMES[provider] },
+    ),
+  );
 }

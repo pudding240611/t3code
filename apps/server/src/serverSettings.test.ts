@@ -1902,6 +1902,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           openai: SECRET_REDACTED,
           xai: SECRET_REDACTED,
           openrouter: "",
+          custom: "",
         });
         assert.equal(legacy.sourceControlHosts.bitbucket?.accessToken, SECRET_REDACTED);
         assert.equal(legacy.usageLimitSources[hub]?.managementKey, SECRET_REDACTED);
@@ -1946,6 +1947,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           openai: usageReference,
           xai: "literal-fixture",
           openrouter: "",
+          custom: "",
         });
         assert.deepEqual(echoed.easDeviceHosts[0]?.accessToken, easReference);
         assert.deepEqual(echoed.simlockDeviceHosts[0]?.agentToken, simlockReference);
@@ -1987,6 +1989,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         readonly serverUrl: string;
         readonly hubUrl: string;
         readonly baseUrl: string;
+        readonly speechUrl: string;
         readonly secret: SettingsSecretValue;
       }) => ({
         providerInstances: {
@@ -2011,24 +2014,34 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             enabled: true,
           },
         },
+        customCloudSpeech: {
+          endpointUrl: input.speechUrl,
+          model: "whisper-large-v3-turbo",
+        },
+        cloudSpeechCredentials: {
+          custom: input.secret,
+        },
       });
       const saved = {
         serverUrl: "http://127.0.0.1:4096",
         hubUrl: "https://hub.test",
         baseUrl: "https://router.test/v1",
+        speechUrl: "https://speech.test/v1",
       };
       const elsewhere = {
         serverUrl: "http://elsewhere.test:4096",
         hubUrl: "https://elsewhere.test",
         baseUrl: "https://elsewhere.test/v1",
+        speechUrl: "https://elsewhere.test/v1",
       };
       const secrets = (settings: ServerSettings) => [
         (settings.providerInstances[openCode]?.config as { serverPassword?: unknown } | undefined)
           ?.serverPassword,
         settings.usageLimitSources[hub]?.managementKey,
         settings.textGenerators[router]?.apiKey,
+        settings.cloudSpeechCredentials.custom,
       ];
-      const kept = (secret: SettingsSecretValue) => [secret, secret, secret];
+      const kept = (secret: SettingsSecretValue) => [secret, secret, secret, secret];
       yield* decodeServerSettingsPatch({
         secretProviders: {
           personal: { kind: "one_password", label: "Personal", config: { account: "my" } },
@@ -2060,11 +2073,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           serverUrl: "http://127.0.0.1:4096/",
           hubUrl: "https://hub.test//",
           baseUrl: "https://router.test/v1/",
+          speechUrl: "https://speech.test/v1/",
         },
         {
           serverUrl: "HTTP://127.0.0.1:4096",
           hubUrl: "https://HUB.test:443",
           baseUrl: "https://Router.test/v1//",
+          speechUrl: "https://Speech.test:443/v1//",
         },
       ];
       const otherAddress = [
@@ -2072,21 +2087,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           serverUrl: "http://127.0.0.1:4097",
           hubUrl: "https://hub.test:8443",
           baseUrl: "https://router.test:8443/v1",
+          speechUrl: "https://speech.test:8443/v1",
         },
         {
           serverUrl: "https://127.0.0.1:4096",
           hubUrl: "http://hub.test",
           baseUrl: "http://router.test/v1",
+          speechUrl: "http://speech.test/v1",
         },
         {
           serverUrl: "http://127.0.0.1:4096/api",
           hubUrl: "https://hub.test/api/",
           baseUrl: "https://router.test/V1",
+          speechUrl: "https://speech.test/V1",
         },
         {
           serverUrl: "http://127.0.0.1:4096/?team=a",
           hubUrl: "https://hub.test?team=a",
           baseUrl: "https://router.test/v1/v1/",
+          speechUrl: "https://speech.test/v1/v1/",
         },
       ];
       for (const [addresses, expected] of [
@@ -2181,7 +2200,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         "ghe.acme.test": work,
       });
       assert.equal(removed.usageLimitSources[hub]?.managementKey, "");
-      assert.deepEqual(removed.cloudSpeechCredentials, { openai: "", xai: work, openrouter: "" });
+      assert.deepEqual(removed.cloudSpeechCredentials, {
+        openai: "",
+        xai: work,
+        openrouter: "",
+        custom: "",
+      });
       assert.equal(removed.easDeviceHosts[0]?.accessToken, "");
       assert.deepEqual(Object.keys(removed.secretProviders), ["work"]);
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
@@ -2194,6 +2218,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         "cloudSpeechCredentials.openai",
         "cloudSpeechCredentials.xai",
         "cloudSpeechCredentials.openrouter",
+        "cloudSpeechCredentials.custom",
         "easDeviceHosts.[].accessToken",
         "simlockDeviceHosts.[].agentToken",
         "usageLimitSources.*.managementKey",

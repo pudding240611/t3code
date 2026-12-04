@@ -8,23 +8,56 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
   Schema.isPattern(/^(?![a-z][a-z\d+.-]*:\/\/)[!-~]+$/i),
 );
 
-export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter"]);
+export const CustomCloudSpeechEndpointUrl = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(2048),
+  Schema.makeFilter((value) => {
+    try {
+      const parsed = new URL(value);
+      return (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        parsed.username === "" &&
+        parsed.password === "" &&
+        parsed.search === "" &&
+        parsed.hash === "" &&
+        parsed.hostname.length > 0
+        ? true
+        : "Endpoint URL must be an http:// or https:// URL without credentials, query strings, or fragments.";
+    } catch {
+      return "Endpoint URL must be a valid http:// or https:// URL.";
+    }
+  }),
+);
+export type CustomCloudSpeechEndpointUrl = typeof CustomCloudSpeechEndpointUrl.Type;
+
+export const CustomCloudSpeechModel = TrimmedNonEmptyString.check(Schema.isMaxLength(160));
+export type CustomCloudSpeechModel = typeof CustomCloudSpeechModel.Type;
+
+export const CustomCloudSpeechConfig = Schema.Struct({
+  endpointUrl: CustomCloudSpeechEndpointUrl,
+  model: CustomCloudSpeechModel,
+});
+export type CustomCloudSpeechConfig = typeof CustomCloudSpeechConfig.Type;
+
+export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter", "custom"]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
 export const CLOUD_SPEECH_LABELS = {
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",
   openrouter: "OpenRouter",
+  custom: "Custom (OpenAI-compatible)",
 } as const;
 export const CLOUD_SPEECH_PROVIDER_NAMES = {
   openai: "OpenAI",
   xai: "xAI",
   openrouter: "OpenRouter",
+  custom: "Custom STT",
 } as const;
-/** Servers that predate OpenRouter report only the first two providers. */
+/** Servers that predate OpenRouter or custom STT report only the earlier providers. */
 export const CloudSpeechKeys = Schema.Struct({
   openai: Schema.Boolean,
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
+  custom: Schema.optionalKey(Schema.Boolean),
+  customConfig: Schema.optionalKey(Schema.NullOr(CustomCloudSpeechConfig)),
 });
 export type CloudSpeechKeys = typeof CloudSpeechKeys.Type;
 

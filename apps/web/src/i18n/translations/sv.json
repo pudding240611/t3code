@@ -1372,6 +1372,7 @@
   "df1915cc1c939ef9": "Den här länken har ingen prompt.",
   "8003a27bc58d2daa": "Den här länken pekar på ett repo som zxcz Code inte kan läsa.",
   "207267a58d3542ba": "När du stoppar skickar {environment} inspelningen till OpenRouter. OpenRouter väljer vem som kör din modell. T3 begär att ingen data sparas; ditt OpenRouter-konto kan tillåta lagring av säkerhetsskäl.",
+  "0b84bfc6240a8b7f": "När du stoppar skickar {environment} din inspelning och ordlistehints, inklusive projektnamn, till din anpassade transkriberingsslutpunkt.",
   "81b64c298285297c": "När du stoppar skickar {environment} din inspelning och dina ordförrådstips, inklusive projektnamn, till {provider}.",
   "615ce9f2edf7208f": "Länka en pull request",
   "4ece383dad280e57": "Länka pull requests",
@@ -8284,17 +8285,48 @@
     " med dikteringsåtkomst för att fortsätta."
   ],
   "1d33877ef8ea3559": "Försök läsa in API-nyckeln igen",
-  "be805c1729dc0726": [
+  "2b5b356019c6857b": [
     "Uppdatera ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " för att använda diktering med OpenRouter."
+    " för att använda ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "-diktering."
   ],
   "d7acad5dde4c1d1b": "Söker efter en API-nyckel…",
+  "e498814a85a31c15": "OpenAI-kompatibel transkriberings-URL eller /v1-bas-URL.",
   "8257030da7a4ad4e": "Modell",
+  "e10e2168890d2dda": [
+    "Be en administratör på ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " att konfigurera en anpassad transkriberingsslutpunkt och API-nyckel."
+  ],
+  "3835912b9128e941": [
+    "Använder ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " på ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ". Välj Av för att sluta dela."
+  ],
   "418d9b293a8983a9": [
     "Be en administratör på ",
     {

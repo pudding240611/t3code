@@ -1372,6 +1372,7 @@
   "df1915cc1c939ef9": "Este enlace no tiene prompt.",
   "8003a27bc58d2daa": "Este enlace apunta a un repositorio que zxcz Code no puede leer.",
   "207267a58d3542ba": "Cuando te detengas, {environment} envía la grabación a OpenRouter. OpenRouter elige quién ejecuta tu modelo. T3 solicita retención de datos cero; tu cuenta de OpenRouter puede permitir la retención por seguridad.",
+  "0b84bfc6240a8b7f": "Al detenerte, {environment} envía tu grabación y pistas de vocabulario, incluidos los nombres de proyecto, a tu endpoint de transcripción personalizado.",
   "81b64c298285297c": "Cuando te detengas, {environment} envía tu grabación y las pistas de vocabulario, incluidos los nombres de proyecto, a {provider}.",
   "615ce9f2edf7208f": "Vincular una pull request",
   "4ece383dad280e57": "Vincular pull requests",
@@ -8278,17 +8279,48 @@
     " con acceso al dictado para continuar."
   ],
   "1d33877ef8ea3559": "Reintentar la carga de la clave de API",
-  "be805c1729dc0726": [
+  "2b5b356019c6857b": [
     "Actualiza ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " para usar el dictado con OpenRouter."
+    " para usar el dictado de ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "."
   ],
   "d7acad5dde4c1d1b": "Buscando una clave de API…",
+  "e498814a85a31c15": "URL de transcripción compatible con OpenAI o URL base /v1.",
   "8257030da7a4ad4e": "Modelo",
+  "e10e2168890d2dda": [
+    "Pide a un administrador en ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " que configure un endpoint de transcripción personalizado y una clave de API."
+  ],
+  "3835912b9128e941": [
+    "Usa ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " en ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ". Elige Desactivado para dejar de compartir."
+  ],
   "418d9b293a8983a9": [
     "Pide a un administrador de ",
     {

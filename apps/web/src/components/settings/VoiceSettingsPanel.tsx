@@ -15,6 +15,7 @@ import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { openRouterIcon } from "@t3tools/client-runtime/provider-clients";
 import {
   AuthFilesystemReadScope,
+  AuthProvidersManageScope,
   AuthSettingsWriteScope,
   CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
@@ -155,6 +156,8 @@ const DEVICE = "device";
 function CloudSpeechLogo({ provider }: { provider: CloudSpeechProvider }) {
   if (provider === "openrouter")
     return <ProviderPackageIcon icon={openRouterIcon} aria-hidden className="size-4 shrink-0" />;
+  if (provider === "custom")
+    return <AudioLinesIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />;
   return (
     <ProviderInstanceIcon
       driverKind={ProviderDriverKind.make(provider === "openai" ? "codex" : "grok")}
@@ -1357,6 +1360,12 @@ export function VoiceSettingsPanel() {
     ? APPLE_SPEECH_LABEL
     : gt("Apple Speech (unavailable)");
   const canManageKey = useEnvironmentScope(destination.environmentId, AuthSettingsWriteScope);
+  const canManageProviders = useEnvironmentScope(
+    destination.environmentId,
+    AuthProvidersManageScope,
+  );
+  const canManageSelectedCloud =
+    destination.cloudProvider === "custom" ? canManageKey && canManageProviders : canManageKey;
   const [pendingCloud, setPendingCloud] = useState<{
     provider: CloudSpeechProvider;
     environmentId: EnvironmentId;
@@ -1661,7 +1670,7 @@ export function VoiceSettingsPanel() {
               </Select>
               {destination.cloudProvider &&
                 chosenEnvironment &&
-                (canManageKey || destination.cloudProvider === "openrouter") && (
+                (canManageSelectedCloud || destination.cloudProvider === "openrouter") && (
                   <SharedTooltipTrigger
                     render={
                       <Button

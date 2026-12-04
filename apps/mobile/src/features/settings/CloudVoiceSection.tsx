@@ -15,6 +15,8 @@ import {
   CloudSpeechProvider,
   CloudSpeechApiKey,
   CloudSpeechModelId,
+  CustomCloudSpeechEndpointUrl,
+  CustomCloudSpeechModel,
   isSecretReference,
   type CloudSpeechModel,
   type SecretProviderId,
@@ -28,6 +30,7 @@ import { ScrollView, TextInput, View } from "react-native";
 import { Sheet } from "../../components/ui/Sheet";
 import * as Dialog from "../../components/ui/Dialog";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
@@ -48,7 +51,26 @@ type CloudDestination = Extract<VoiceTranscriptionDestination, { kind: "cloud" }
 type Props = { environment: EnvironmentPresentation; active: CloudDestination | null };
 const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
+const isCustomEndpointUrl = Schema.is(CustomCloudSpeechEndpointUrl);
+const isCustomModel = Schema.is(CustomCloudSpeechModel);
 const MODEL_ROWS = 6;
+
+const CUSTOM_STT_PRESETS = [
+  {
+    id: "groq",
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper-noun provider preset name.
+    label: "Groq Whisper Turbo",
+    endpointUrl: "https://api.groq.com/openai/v1/audio/transcriptions",
+    model: "whisper-large-v3-turbo",
+  },
+  {
+    id: "siliconflow",
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper-noun provider preset name.
+    label: "SiliconFlow SenseVoice",
+    endpointUrl: "https://api.siliconflow.cn/v1/audio/transcriptions",
+    model: "FunAudioLLM/SenseVoiceSmall",
+  },
+] as const;
 
 /** The cloud method row for one environment; opens the provider sheet. */
 export function CloudVoiceChoice({
@@ -59,13 +81,20 @@ export function CloudVoiceChoice({
 }: Props & { open: boolean; onOpenChange: (open: boolean) => void }) {
   const gt = useGT();
   const usable = useAtomValue(cloudVoiceConnectionAtom(environment.environmentId)) !== null;
+  const customModelLabel = environment.serverConfig?.settings.customCloudSpeech?.model;
   return (
     <>
       <ListChoiceRow
         label={gt("Cloud provider")}
         description={
           active
-            ? `${CLOUD_SPEECH_LABELS[active.provider]}${active.provider === "openrouter" ? ` · ${active.model}` : ""}`
+            ? `${CLOUD_SPEECH_LABELS[active.provider]}${
+                active.provider === "openrouter"
+                  ? ` · ${active.model}`
+                  : active.provider === "custom" && customModelLabel
+                    ? ` · ${customModelLabel}`
+                    : ""
+              }`
             : usable
               ? gt("Use your own API key")
               : gt("Not connected")
@@ -190,6 +219,7 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
   const reload = useAtomRefresh(cloudVoiceKeysAtom(id));
   const canManage = useEnvironmentScope(id, AuthSettingsWriteScope);
   const canUseReferences = useEnvironmentScope(id, AuthProvidersManageScope);
+  const canManageCustom = canManage && canUseReferences;
   const [editing, setEditing] = useState<{
     provider: CloudSpeechProvider;
     enable: boolean;
@@ -199,6 +229,8 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
   const reloadModels = useAtomRefresh(catalogAtom);
   const [draft, setDraft] = useState("");
   const [model, setModel] = useState("");
+  const [customEndpointUrl, setCustomEndpointUrl] = useState("");
+  const [customModel, setCustomModel] = useState("");
   const [sourceId, setSourceId] = useState<SecretProviderId | null>(null);
   const sources =
     canUseReferences &&
@@ -231,29 +263,42 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
       isSecretReference(stored) && sources.some((candidate) => candidate.id === stored.provider)
         ? stored
         : null;
+    const savedCustom =
+      (AsyncResult.isSuccess(keys) ? keys.value?.customConfig : undefined) ??
+      environment.serverConfig?.settings.customCloudSpeech ??
+      null;
     setSourceId(ref?.provider ?? null);
     setDraft(ref?.reference ?? "");
     setModel(provider === "openrouter" ? (activeModel ?? "") : "");
+    setCustomEndpointUrl(provider === "custom" ? (savedCustom?.endpointUrl ?? "") : "");
+    setCustomModel(provider === "custom" ? (savedCustom?.model ?? "") : "");
     setEditing({ provider, enable });
   };
   const reset = () => {
     setDraft("");
     setModel("");
+    setCustomEndpointUrl("");
+    setCustomModel("");
     setEditing(null);
   };
   const changeKey = async (
     provider: CloudSpeechProvider,
-    value: SettingsSecretValue | null,
+    value: SettingsSecretValue | null | undefined,
     chosen?: CloudSpeechModelId,
+    customPayload?: { readonly endpointUrl: string; readonly model: string },
   ) => {
-    if (!connection || !canManage || saving) return;
+    if (!connection || !(provider === "custom" ? canManageCustom : canManage) || saving) return;
+    const customEndpoint = customPayload?.endpointUrl;
     const commit =
-      value !== null && (editing?.enable || (chosen !== undefined && chosen !== activeModel))
-        ? pendingCloudVoiceChoice(id, provider, chosen)
+      value !== null &&
+      (editing?.enable ||
+        (chosen !== undefined && chosen !== activeModel) ||
+        (provider === "custom" && customEndpoint !== undefined))
+        ? pendingCloudVoiceChoice(id, provider, chosen, customEndpoint)
         : null;
     setSaving(true);
     try {
-      await runSpeech(setCloudSpeechKey(connection, provider, value));
+      await runSpeech(setCloudSpeechKey(connection, provider, value, customPayload));
     } catch {
       setSaving(false);
       Dialog.alert(
@@ -296,23 +341,41 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
           {CloudSpeechProvider.literals.map((provider, index) => {
             const label = CLOUD_SPEECH_LABELS[provider];
             const routed = provider === "openrouter";
+            const custom = provider === "custom";
             const key = saved[provider];
+            const savedCustom =
+              saved.customConfig ?? environment.serverConfig?.settings.customCloudSpeech ?? null;
+            const customConfigured = Boolean(key && savedCustom);
             const isActive = active?.provider === provider;
             return (
               <ListChoiceRow
                 key={provider}
                 label={label}
                 leading={
-                  <ProviderIcon
-                    provider={
-                      provider === "openai" ? "codex" : provider === "xai" ? "grok" : provider
-                    }
-                    size={20}
-                  />
+                  custom ? (
+                    <SymbolView
+                      name="server.rack"
+                      size={20}
+                      tintColorClassName="accent-icon"
+                      type="monochrome"
+                      weight="regular"
+                    />
+                  ) : (
+                    <ProviderIcon
+                      provider={
+                        provider === "openai" ? "codex" : provider === "xai" ? "grok" : provider
+                      }
+                      size={20}
+                    />
+                  )
                 }
                 selected={isActive}
                 separated={index > 0}
-                disabled={key === undefined || (!key && !canManage) || saving}
+                disabled={
+                  key === undefined ||
+                  (!(custom ? customConfigured : key) && !(custom ? canManageCustom : canManage)) ||
+                  saving
+                }
                 description={
                   key === undefined
                     ? gt("Update the environment to use this provider")
@@ -320,18 +383,58 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
                       ? canManage
                         ? gt("{model} · Tap to change model or key", { model: activeModel })
                         : gt("{model} · Tap to change model", { model: activeModel })
-                      : isActive && key && canManage
-                        ? gt("Tap to manage key")
-                        : key
-                          ? routed
-                            ? gt("API key saved · choose a model to use it")
-                            : gt("API key saved")
-                          : canManage
-                            ? gt("Add an API key to use this provider")
-                            : gt("Ask an environment administrator to add an API key")
+                      : custom && savedCustom
+                        ? isActive && canManageCustom
+                          ? gt("{model} · Tap to change endpoint or key", {
+                              model: savedCustom.model,
+                            })
+                          : key
+                            ? gt("{model} · API key saved", { model: savedCustom.model })
+                            : canManageCustom
+                              ? gt("Add an API key to use this provider")
+                              : gt("Ask an environment administrator to add an API key")
+                        : isActive && key && canManage
+                          ? gt("Tap to manage key")
+                          : key
+                            ? routed
+                              ? gt("API key saved · choose a model to use it")
+                              : custom
+                                ? gt("Add an endpoint URL and model to use it")
+                                : gt("API key saved")
+                            : (custom ? canManageCustom : canManage)
+                              ? custom
+                                ? gt("Configure endpoint URL, model, and API key")
+                                : gt("Add an API key to use this provider")
+                              : gt("Ask an environment administrator to add an API key")
                 }
                 onPress={() => {
                   if (routed) return edit(provider, !isActive);
+                  if (custom) {
+                    if (!customConfigured) return edit(provider, true);
+                    const consentedEndpoint =
+                      active?.provider === "custom" ? active.endpointUrl : undefined;
+                    if (isActive && consentedEndpoint === savedCustom?.endpointUrl) {
+                      if (canManageCustom) edit(provider, false);
+                      return;
+                    }
+                    Dialog.confirm({
+                      title: gt("Use {provider} for dictation?", { provider: label }),
+                      message: gt("{disclosure} Select This device to stop sharing.", {
+                        disclosure: cloudSpeechDisclosure(provider, environment.label, messages),
+                      }),
+                      confirmText: gt("Use {provider}", { provider: label }),
+                      onConfirm: () =>
+                        enable(
+                          pendingCloudVoiceChoice(
+                            id,
+                            provider,
+                            undefined,
+                            savedCustom!.endpointUrl,
+                          ),
+                        ),
+                    });
+                    return;
+                  }
                   if (!key) return edit(provider, true);
                   if (isActive) {
                     if (canManage) edit(provider, false);
@@ -356,8 +459,11 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
     const label = CLOUD_SPEECH_LABELS[provider];
     const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];
     const routed = provider === "openrouter";
+    const custom = provider === "custom";
     const disclosure = cloudSpeechDisclosure(provider, environment.label, messages);
     const key = saved[provider];
+    const savedCustom =
+      saved.customConfig ?? environment.serverConfig?.settings.customCloudSpeech ?? null;
     const isActive = active?.provider === provider;
     const modelChosen = isModelId(model) && (catalog?.some((entry) => entry.id === model) ?? false);
     const modelChanged = model !== (activeModel ?? "");
@@ -370,6 +476,24 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
         original.provider === credential.provider &&
         original.reference === credential.reference
       );
+    const trimmedCustomEndpoint = customEndpointUrl.trim();
+    const trimmedCustomModel = customModel.trim();
+    const customValid =
+      isCustomEndpointUrl(trimmedCustomEndpoint) && isCustomModel(trimmedCustomModel);
+    const endpointChanged = trimmedCustomEndpoint !== (savedCustom?.endpointUrl ?? "");
+    const customChanged = endpointChanged || trimmedCustomModel !== (savedCustom?.model ?? "");
+    const customGrantMatches =
+      active?.provider === "custom" && active.endpointUrl === trimmedCustomEndpoint;
+    const customKeyReady = endpointChanged
+      ? credential !== undefined
+      : draft.trim()
+        ? credential !== undefined
+        : Boolean(key);
+    const customReady =
+      canManageCustom &&
+      customValid &&
+      customKeyReady &&
+      (!isActive || !customGrantMatches || customChanged || keyChanged);
     const routedReady =
       modelChosen &&
       (draft.trim() ? credential !== undefined : Boolean(key)) &&
@@ -383,18 +507,30 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
       if (grantChanges) enable(() => chooseVoiceDestination(id, provider, model));
       onClose();
     };
+    const saveCustom = () => {
+      if (!customReady) return;
+      const nextConfig = {
+        endpointUrl: trimmedCustomEndpoint,
+        model: trimmedCustomModel,
+      };
+      if (customChanged || keyChanged) {
+        return void changeKey(provider, keyChanged ? credential : undefined, undefined, nextConfig);
+      }
+      if (!isActive || !customGrantMatches)
+        enable(() => chooseVoiceDestination(id, provider, undefined, trimmedCustomEndpoint));
+      onClose();
+    };
     const submit = () => {
       if (routed) saveRouted();
+      else if (custom) saveCustom();
       else if (credential) void changeKey(provider, credential);
     };
     const keyFooter =
       draft && !credential
         ? (source?.invalidReferenceMessage ?? gt("Enter a valid API key."))
-        : routed
+        : routed || custom
           ? key && !credential
-            ? gt(
-                "Uses the API key saved on this environment. The model choice applies only to this device.",
-              )
+            ? gt("Uses the API key saved on this environment.")
             : gt("Anyone with dictation access to {environment} can bill this key.", {
                 environment: environment.label,
               })
@@ -409,6 +545,56 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
     return (
       <>
         <Text className="px-2 text-sm text-foreground-muted">{disclosure}</Text>
+        {custom && canManageCustom ? (
+          <ListSection
+            title={gt("Endpoint & Model")}
+            footer={gt("OpenAI-compatible transcription URL or /v1 base URL.")}
+          >
+            <View className="gap-3 px-4 py-3">
+              <View className="flex-row flex-wrap gap-2">
+                {CUSTOM_STT_PRESETS.map((preset) => (
+                  <Chip
+                    key={preset.id}
+                    label={preset.label}
+                    size="small"
+                    selected={
+                      trimmedCustomEndpoint === preset.endpointUrl &&
+                      trimmedCustomModel === preset.model
+                    }
+                    disabled={saving}
+                    onPress={() => {
+                      setCustomEndpointUrl(preset.endpointUrl);
+                      setCustomModel(preset.model);
+                    }}
+                  />
+                ))}
+              </View>
+              <TextInput
+                accessibilityLabel={gt("Endpoint URL")}
+                placeholder="https://api.groq.com/openai/v1/audio/transcriptions"
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="off"
+                keyboardType="url"
+                editable={!saving}
+                value={customEndpointUrl}
+                onChangeText={setCustomEndpointUrl}
+                className="rounded-lg bg-background px-3 py-2 text-foreground"
+              />
+              <TextInput
+                accessibilityLabel={gt("Model")}
+                placeholder="whisper-large-v3-turbo"
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="off"
+                editable={!saving}
+                value={customModel}
+                onChangeText={setCustomModel}
+                className="rounded-lg bg-background px-3 py-2 text-foreground"
+              />
+            </View>
+          </ListSection>
+        ) : null}
         {routed ? (
           catalog ? (
             <ModelPicker
@@ -502,7 +688,7 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
             ) : (
               <ListActionRow
                 label={
-                  routed
+                  routed || custom
                     ? isActive
                       ? gt("Save")
                       : gt("Save and enable")
@@ -511,7 +697,7 @@ function CloudChoices({ environment, active, onClose }: Props & { onClose: () =>
                       : gt("Save key")
                 }
                 loading={saving}
-                disabled={routed ? !routedReady : !credential}
+                disabled={routed ? !routedReady : custom ? !customReady : !credential}
                 onPress={submit}
               />
             )}

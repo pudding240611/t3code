@@ -1372,6 +1372,7 @@
   "df1915cc1c939ef9": "Ce lien ne contient aucun prompt.",
   "8003a27bc58d2daa": "Ce lien désigne un dépôt que zxcz Code ne peut pas lire.",
   "207267a58d3542ba": "Une fois l’enregistrement arrêté, {environment} l’envoie à OpenRouter. OpenRouter choisit qui exécute votre modèle. T3 demande une conservation nulle des données ; votre compte OpenRouter peut autoriser une conservation à des fins de sécurité.",
+  "0b84bfc6240a8b7f": "Une fois arrêté, {environment} envoie votre enregistrement et vos indices de vocabulaire, y compris les noms de projet, à votre point de terminaison de transcription personnalisé.",
   "81b64c298285297c": "Une fois l’enregistrement arrêté, {environment} envoie votre enregistrement et des indications de vocabulaire, y compris les noms de projets, à {provider}.",
   "615ce9f2edf7208f": "Associer une pull request",
   "4ece383dad280e57": "Associer des pull requests",
@@ -8279,17 +8280,48 @@
     " avec l’accès à la dictée pour continuer."
   ],
   "1d33877ef8ea3559": "Réessayer de charger la clé API",
-  "be805c1729dc0726": [
+  "2b5b356019c6857b": [
     "Mettez à jour ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " pour utiliser la dictée OpenRouter."
+    " pour utiliser la dictée ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "."
   ],
   "d7acad5dde4c1d1b": "Recherche d’une clé API…",
+  "e498814a85a31c15": "URL de transcription compatible OpenAI ou URL de base /v1.",
   "8257030da7a4ad4e": "Modèle",
+  "e10e2168890d2dda": [
+    "Demandez à un administrateur sur ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " de configurer un point de terminaison de transcription personnalisé et une clé API."
+  ],
+  "3835912b9128e941": [
+    "Utilise ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " sur ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ". Choisissez Désactivé pour arrêter le partage."
+  ],
   "418d9b293a8983a9": [
     "Demandez à un administrateur de ",
     {

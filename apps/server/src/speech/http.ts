@@ -104,16 +104,30 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         "setCloudKey",
         Effect.fn("environment.voice.setCloudKey")(function* (args) {
           yield* guard(args.endpoint.name, AuthSettingsWriteScope);
-          // The key is a setting, so saving it needs what the same settings patch would.
-          const { key } = args.payload;
-          const value = key === null || Redacted.isRedacted(key) ? "" : key;
+          const { key, endpointUrl, model } = args.payload;
+          const customConfig =
+            args.params.provider === "custom" && endpointUrl !== undefined && model !== undefined
+              ? { endpointUrl, model }
+              : undefined;
+          if (key === undefined && customConfig === undefined) {
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          }
+          // The key and custom endpoint are settings, so saving them needs the same scopes
+          // as the equivalent settings patch (including providers:manage for customCloudSpeech).
           for (const scope of requiredScopesForServerSettingsPatch({
-            cloudSpeechCredentials: { [args.params.provider]: value },
+            ...(key === undefined
+              ? {}
+              : {
+                  cloudSpeechCredentials: {
+                    [args.params.provider]: key === null || Redacted.isRedacted(key) ? "" : key,
+                  },
+                }),
+            ...(customConfig === undefined ? {} : { customCloudSpeech: customConfig }),
           })) {
             yield* requireEnvironmentScope(scope);
           }
           yield* cloud
-            .setKey(args.params.provider, args.payload.key)
+            .setKey(args.params.provider, key, customConfig)
             .pipe(Effect.catch((error) => failEnvironmentInternal("internal_error", error)));
         }),
       )
@@ -136,6 +150,7 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
               decoded.value.pcm,
               decoded.value.options,
               args.query.model,
+              args.query.endpointUrl,
             )
             .pipe(
               Effect.catchTags({

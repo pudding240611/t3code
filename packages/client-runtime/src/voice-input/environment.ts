@@ -6,6 +6,7 @@ import { CloudSpeechError, SPEECH_STREAM_PATH } from "@t3tools/contracts";
 import type {
   CloudSpeechModelId,
   CloudSpeechProvider,
+  CustomCloudSpeechEndpointUrl,
   EnvironmentSpeechModelDownload,
   SettingsSecretValue,
   SpeechAcceleration,
@@ -90,27 +91,65 @@ export const getCloudSpeechModels = (prepared: PreparedConnection) =>
     run: ({ client, headers }) => client.cloudModels({ headers }),
   });
 
+const normalizeSpeechEndpointForComparison = (raw: string): string => {
+  try {
+    const parsed = new URL(raw.trim());
+    parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    return parsed.href;
+  } catch {
+    return raw.trim();
+  }
+};
+
 export const requireCloudSpeechKey = (
   prepared: PreparedConnection,
   provider: CloudSpeechProvider,
+  expectedEndpointUrl?: CustomCloudSpeechEndpointUrl,
 ) =>
   getCloudSpeechKeys(prepared).pipe(
-    Effect.flatMap((keys) =>
-      keys[provider]
-        ? Effect.void
-        : Effect.fail(
+    Effect.flatMap((keys) => {
+      if (!keys[provider]) {
+        return Effect.fail(
+          new VoiceTranscriptionError({
+            code: "unavailable",
+            message: new CloudSpeechError({ provider, reason: "missing-key" }).message,
+          }),
+        );
+      }
+      if (provider === "custom") {
+        if (!keys.customConfig) {
+          return Effect.fail(
             new VoiceTranscriptionError({
               code: "unavailable",
-              message: new CloudSpeechError({ provider, reason: "missing-key" }).message,
+              message: new CloudSpeechError({ provider, reason: "model-unavailable" }).message,
             }),
-          ),
-    ),
+          );
+        }
+        if (
+          expectedEndpointUrl !== undefined &&
+          normalizeSpeechEndpointForComparison(keys.customConfig.endpointUrl) !==
+            normalizeSpeechEndpointForComparison(expectedEndpointUrl)
+        ) {
+          return Effect.fail(
+            new VoiceTranscriptionError({
+              code: "unavailable",
+              message: new CloudSpeechError({ provider, reason: "key-changed" }).message,
+            }),
+          );
+        }
+      }
+      return Effect.void;
+    }),
   );
 
 export const setCloudSpeechKey = (
   prepared: PreparedConnection,
   provider: CloudSpeechProvider,
-  key: SettingsSecretValue | null,
+  key: SettingsSecretValue | null | undefined,
+  customConfig?: {
+    readonly endpointUrl: string;
+    readonly model: string;
+  },
 ) =>
   request({
     group: "voice",
@@ -121,7 +160,12 @@ export const setCloudSpeechKey = (
       client.setCloudKey({
         headers,
         params: { provider },
-        payload: { key: typeof key === "string" ? Redacted.make(key) : key },
+        payload: {
+          ...(key === undefined ? {} : { key: typeof key === "string" ? Redacted.make(key) : key }),
+          ...(customConfig === undefined
+            ? {}
+            : { endpointUrl: customConfig.endpointUrl, model: customConfig.model }),
+        },
       }),
   });
 
@@ -132,8 +176,12 @@ export const transcribeCloudPcm = (
   options: SpeechTranscriptionOptions,
   canSend: () => boolean,
   model?: CloudSpeechModelId,
+  endpointUrl?: CustomCloudSpeechEndpointUrl,
 ) => {
-  const query = model === undefined ? {} : { model };
+  const query = {
+    ...(model === undefined ? {} : { model }),
+    ...(endpointUrl === undefined ? {} : { endpointUrl }),
+  };
   return request({
     group: "voice",
     prepared,

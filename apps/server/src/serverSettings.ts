@@ -497,6 +497,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.flatMap((current) =>
           update(current).pipe(
             Effect.flatMap((next) => reconcileQuotaLinks(current, next, "test settings")),
+            Effect.map((next) => withoutRedirectedSecrets(current, next)),
           ),
         ),
         Effect.flatMap(normalizeServerSettings),

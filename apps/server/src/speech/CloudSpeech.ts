@@ -3,6 +3,7 @@ import {
   CloudSpeechError,
   CloudSpeechModel,
   CloudSpeechModelId,
+  type CustomCloudSpeechConfig,
   SettingsSecretValue,
   isSecretReference,
   type SecretReference,
@@ -104,6 +105,39 @@ function openRouterBody(model: string, audio: ArrayBuffer, language: string) {
   });
 }
 
+export function resolveCustomSpeechEndpointUrl(rawUrl: string): string {
+  const url = new URL(rawUrl.trim());
+  const normalizedPath = url.pathname.replace(/\/+$/, "");
+  if (normalizedPath === "" || normalizedPath === "/v1" || normalizedPath.endsWith("/v1")) {
+    url.pathname = `${normalizedPath || "/v1"}/audio/transcriptions`;
+  }
+  return url.toString();
+}
+
+function customAudioBody(
+  model: string,
+  audio: ArrayBuffer,
+  language: string,
+  options: SpeechTranscriptionOptions,
+) {
+  const form = new FormData();
+  form.set("model", model);
+  form.set("response_format", "json");
+  if (language !== "auto") {
+    const iso6391 = language.split("-")[0]?.trim().toLowerCase();
+    if (iso6391) form.set("language", iso6391);
+  }
+  const hints = speechRecognitionWords(
+    options.speechHints,
+    options.speechCustomWords.map(({ term }) => term),
+  );
+  if (hints.length > 0) {
+    form.set("prompt", hints.join(", ").slice(0, 800));
+  }
+  form.set("file", new Blob([audio], { type: "audio/wav" }), "dictation.wav");
+  return HttpClientRequest.bodyFormData(form);
+}
+
 export class CloudSpeech extends Context.Service<
   CloudSpeech,
   {
@@ -112,13 +146,15 @@ export class CloudSpeech extends Context.Service<
     readonly models: Effect.Effect<ReadonlyArray<CloudSpeechModel>, CloudSpeechError>;
     readonly setKey: (
       provider: CloudSpeechProvider,
-      key: Redacted.Redacted<string> | SecretReference | null,
+      key: Redacted.Redacted<string> | SecretReference | null | undefined,
+      customConfig?: CustomCloudSpeechConfig,
     ) => Effect.Effect<void, ServerSettingsError>;
     readonly transcribe: (
       provider: CloudSpeechProvider,
       pcm: Uint8Array,
       options: SpeechTranscriptionOptions,
       model?: string | undefined,
+      expectedEndpointUrl?: string | undefined,
     ) => Effect.Effect<string, CloudSpeechError | SpeechInvalidAudioError | ServerSettingsError>;
   }
 >()("t3/speech/CloudSpeech") {}
@@ -132,12 +168,19 @@ export const layer = Layer.effect(
     const credentials = settings.getSettings.pipe(
       Effect.map((value) => value.cloudSpeechCredentials),
     );
-    const configured = credentials.pipe(
-      Effect.map(({ openai, xai, openrouter }) => ({
-        openai: Boolean(openai),
-        xai: Boolean(xai),
-        openrouter: Boolean(openrouter),
-      })),
+    const customConfigSetting = settings.getSettings.pipe(
+      Effect.map((value) => value.customCloudSpeech),
+    );
+    const configured = settings.getSettings.pipe(
+      Effect.map(
+        ({ cloudSpeechCredentials: { openai, xai, openrouter, custom }, customCloudSpeech }) => ({
+          openai: Boolean(openai),
+          xai: Boolean(xai),
+          openrouter: Boolean(openrouter),
+          custom: Boolean(custom),
+          customConfig: customCloudSpeech,
+        }),
+      ),
     );
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
       http
@@ -173,13 +216,24 @@ export const layer = Layer.effect(
     );
     const setKey = Effect.fn("CloudSpeech.setKey")(function* (
       provider: CloudSpeechProvider,
-      key: Redacted.Redacted<string> | SecretReference | null,
+      key: Redacted.Redacted<string> | SecretReference | null | undefined,
+      customConfig?: CustomCloudSpeechConfig,
     ) {
-      yield* settings.updateSettings({
-        cloudSpeechCredentials: {
+      const patch: {
+        cloudSpeechCredentials?: Partial<Record<CloudSpeechProvider, SettingsSecretValue>>;
+        customCloudSpeech?: CustomCloudSpeechConfig | null;
+      } = {};
+      if (key !== undefined) {
+        patch.cloudSpeechCredentials = {
           [provider]: Redacted.isRedacted(key) ? Redacted.value(key) : (key ?? ""),
-        },
-      });
+        };
+      }
+      if (provider === "custom" && customConfig !== undefined) {
+        patch.customCloudSpeech = customConfig;
+      }
+      if (patch.cloudSpeechCredentials !== undefined || patch.customCloudSpeech !== undefined) {
+        yield* settings.updateSettings(patch);
+      }
     });
     const transcribe = Effect.fn("CloudSpeech.transcribe")(
       function* (
@@ -187,9 +241,22 @@ export const layer = Layer.effect(
         pcm: Uint8Array,
         options: SpeechTranscriptionOptions,
         model?: string,
+        expectedEndpointUrl?: string,
       ) {
         const source = (yield* credentials)[provider];
         if (!source) return yield* new CloudSpeechError({ provider, reason: "missing-key" });
+        const customConfig = provider === "custom" ? yield* customConfigSetting : null;
+        if (provider === "custom" && customConfig === null) {
+          return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
+        }
+        if (
+          provider === "custom" &&
+          expectedEndpointUrl !== undefined &&
+          resolveCustomSpeechEndpointUrl(expectedEndpointUrl) !==
+            resolveCustomSpeechEndpointUrl(customConfig!.endpointUrl)
+        ) {
+          return yield* new CloudSpeechError({ provider, reason: "key-changed" });
+        }
         if (provider === "openrouter" && (!model || !isModelId(model)))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
         const samples = yield* Effect.try({
@@ -200,7 +267,11 @@ export const layer = Layer.effect(
               message: "Invalid PCM audio.",
             }),
         });
-        const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
+        const rawLanguage = options.speechLanguage.trim();
+        const language =
+          provider === "custom" && rawLanguage !== "auto" && rawLanguage.length > 0
+            ? (rawLanguage.split(/[-_]/)[0]?.toLowerCase() ?? "auto")
+            : effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
         // A vault that locked since the last recording must not authorize a new upload.
@@ -211,20 +282,35 @@ export const layer = Layer.effect(
         );
         if (!isApiKey(key)) return yield* unreadable();
         const audio = wave(samples);
-        const request = HttpClientRequest.post(endpoints[provider].url).pipe(
+        const targetUrl =
+          provider === "custom"
+            ? resolveCustomSpeechEndpointUrl(customConfig!.endpointUrl)
+            : endpoints[provider].url;
+        const request = HttpClientRequest.post(targetUrl).pipe(
           HttpClientRequest.bearerToken(Redacted.make(key)),
           provider === "openrouter"
             ? openRouterBody(model!, audio, language)
-            : audioBody(provider, audio, language, options),
+            : provider === "custom"
+              ? customAudioBody(customConfig!.model, audio, language, options)
+              : audioBody(provider, audio, language, options),
         );
         const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
-        // A catalog fetch or vault lookup may have outlived the credential it started with.
+        // A catalog fetch or vault lookup may have outlived the credential or endpoint it started with.
         const current = (yield* credentials)[provider];
         if (!current || !sameCredential(source, current))
           return yield* new CloudSpeechError({
             provider,
             reason: current ? "key-changed" : "missing-key",
           });
+        if (provider === "custom") {
+          const currentCustomConfig = yield* customConfigSetting;
+          if (
+            currentCustomConfig === null ||
+            resolveCustomSpeechEndpointUrl(currentCustomConfig.endpointUrl) !== targetUrl
+          ) {
+            return yield* new CloudSpeechError({ provider, reason: "key-changed" });
+          }
+        }
         const response = yield* execute(request).pipe(Effect.mapError(unavailable));
         if (response.status < 200 || response.status >= 300)
           return yield* new CloudSpeechError({
@@ -234,13 +320,17 @@ export const layer = Layer.effect(
                 ? "rate-limit"
                 : [401, 402, 403].includes(response.status)
                   ? "rejected-key"
-                  : response.status === 404 && provider === "openrouter"
+                  : response.status === 404 && (provider === "openrouter" || provider === "custom")
                     ? "model-unavailable"
                     : "unavailable",
           });
-        const { text } = yield* HttpClientResponse.schemaBodyJson(
-          EnvironmentSpeechTranscriptionResult,
-        )(response).pipe(Effect.mapError(unavailable));
+        const contentType = response.headers["content-type"] ?? "";
+        const text =
+          provider === "custom" && contentType.toLowerCase().startsWith("text/plain")
+            ? yield* response.text.pipe(Effect.mapError(unavailable))
+            : (yield* HttpClientResponse.schemaBodyJson(EnvironmentSpeechTranscriptionResult)(
+                response,
+              ).pipe(Effect.mapError(unavailable))).text;
         const corrected = applySpeechAliases(text, options.speechCustomWords);
         return (
           options.speechRemoveFillerWords

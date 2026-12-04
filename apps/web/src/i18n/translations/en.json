@@ -1372,6 +1372,7 @@
   "df1915cc1c939ef9": "This link has no prompt.",
   "8003a27bc58d2daa": "This link names a repository zxcz Code cannot read.",
   "207267a58d3542ba": "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. T3 requests zero data retention; your OpenRouter account may allow safety retention.",
+  "0b84bfc6240a8b7f": "After you stop, {environment} sends your recording and vocabulary hints, including project names, to your custom transcription endpoint.",
   "81b64c298285297c": "After you stop, {environment} sends your recording and vocabulary hints, including project names, to {provider}.",
   "615ce9f2edf7208f": "Link a pull request",
   "4ece383dad280e57": "Link pull requests",
@@ -8285,17 +8286,48 @@
     " with dictation access to continue."
   ],
   "1d33877ef8ea3559": "Retry loading API key",
-  "be805c1729dc0726": [
+  "2b5b356019c6857b": [
     "Update ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to use OpenRouter dictation."
+    " to use ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " dictation."
   ],
   "d7acad5dde4c1d1b": "Checking for an API key…",
+  "e498814a85a31c15": "OpenAI-compatible transcription URL or /v1 base URL.",
   "8257030da7a4ad4e": "Model",
+  "e10e2168890d2dda": [
+    "Ask an administrator on ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " to configure a custom transcription endpoint and API key."
+  ],
+  "3835912b9128e941": [
+    "Uses ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " on ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ". Choose Off to stop sharing."
+  ],
   "418d9b293a8983a9": [
     "Ask an administrator on ",
     {

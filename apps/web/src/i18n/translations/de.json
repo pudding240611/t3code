@@ -1372,6 +1372,7 @@
   "df1915cc1c939ef9": "Dieser Link enthält keinen Prompt.",
   "8003a27bc58d2daa": "Dieser Link verweist auf ein Repository, das zxcz Code nicht lesen kann.",
   "207267a58d3542ba": "Wenn du stoppst, sendet {environment} die Aufnahme an OpenRouter. OpenRouter wählt aus, wer dein Modell ausführt. T3 fordert keine Datenspeicherung an; dein OpenRouter-Konto erlaubt möglicherweise eine Speicherung aus Sicherheitsgründen.",
+  "0b84bfc6240a8b7f": "Nach dem Stoppen sendet {environment} Ihre Aufnahme und Vokabelhinweise einschließlich Projektnamen an Ihren benutzerdefinierten Transkriptions-Endpunkt.",
   "81b64c298285297c": "Wenn du stoppst, sendet {environment} deine Aufnahme und Vokabelhinweise, einschließlich Projektnamen, an {provider}.",
   "615ce9f2edf7208f": "Pull Request verknüpfen",
   "4ece383dad280e57": "Pull Requests verknüpfen",
@@ -8279,17 +8280,48 @@
     ", um fortzufahren."
   ],
   "1d33877ef8ea3559": "Laden des API-Schlüssels wiederholen",
-  "be805c1729dc0726": [
+  "2b5b356019c6857b": [
     "Aktualisiere ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    ", um OpenRouter-Diktat zu nutzen."
+    ", um ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "-Diktat zu verwenden."
   ],
   "d7acad5dde4c1d1b": "Es wird nach einem API-Schlüssel gesucht…",
+  "e498814a85a31c15": "OpenAI-kompatible Transkriptions-URL oder /v1-Basis-URL.",
   "8257030da7a4ad4e": "Modell",
+  "e10e2168890d2dda": [
+    "Bitte einen Administrator auf ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ", einen benutzerdefinierten Transkriptions-Endpunkt und API-Schlüssel zu konfigurieren."
+  ],
+  "3835912b9128e941": [
+    "Verwendet ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " auf ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ". Wähle Aus, um das Teilen zu beenden."
+  ],
   "418d9b293a8983a9": [
     "Bitte einen Administrator auf ",
     {

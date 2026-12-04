@@ -19,6 +19,8 @@ import {
   CloudSpeechModelId,
   CLOUD_SPEECH_LABELS,
   CLOUD_SPEECH_PROVIDER_NAMES,
+  CustomCloudSpeechEndpointUrl,
+  CustomCloudSpeechModel,
   isSecretReference,
   type CloudSpeechModel,
   type CloudSpeechProvider,
@@ -85,7 +87,26 @@ function useCloudRead<A, E>(
 }
 const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
+const isCustomEndpointUrl = Schema.is(CustomCloudSpeechEndpointUrl);
+const isCustomModel = Schema.is(CustomCloudSpeechModel);
 type CloudDestination = Extract<VoiceTranscriptionDestination, { kind: "cloud" }>;
+
+const CUSTOM_STT_PRESETS = [
+  {
+    id: "groq",
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper-noun provider preset name.
+    label: "Groq Whisper Turbo",
+    endpointUrl: "https://api.groq.com/openai/v1/audio/transcriptions",
+    model: "whisper-large-v3-turbo",
+  },
+  {
+    id: "siliconflow",
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper-noun provider preset name.
+    label: "SiliconFlow SenseVoice",
+    endpointUrl: "https://api.siliconflow.cn/v1/audio/transcriptions",
+    model: "FunAudioLLM/SenseVoiceSmall",
+  },
+] as const;
 
 function ModelPicker({
   models,
@@ -173,11 +194,13 @@ export function CloudVoiceConfiguration({
   const name = CLOUD_SPEECH_LABELS[provider];
   const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];
   const routed = provider === "openrouter";
+  const custom = provider === "custom";
   const formId = useId();
   const prepared = Option.getOrNull(usePreparedConnection(id));
   const canUse = useEnvironmentScope(id, AuthOrchestrationOperateScope);
   const canManage = useEnvironmentScope(id, AuthSettingsWriteScope);
   const canUseReferences = useEnvironmentScope(id, AuthProvidersManageScope);
+  const canManageCustom = canManage && canUseReferences;
   const [presence, refresh] = useCloudRead(canUse ? prepared : null, getCloudSpeechKeys);
   const [models, refreshModels] = useCloudRead(
     routed && canUse ? prepared : null,
@@ -189,10 +212,23 @@ export function CloudVoiceConfiguration({
     active && grant?.destination.kind === "cloud" && grant.destination.provider === "openrouter"
       ? grant.destination.model
       : undefined;
+  const savedCustomConfig =
+    (AsyncResult.isSuccess(presence) ? presence.value?.customConfig : undefined) ??
+    environment.serverConfig?.settings?.customCloudSpeech ??
+    null;
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [model, setModel] = useState(currentModel ?? "");
+  const [endpointUrl, setEndpointUrl] = useState(savedCustomConfig?.endpointUrl ?? "");
+  const [customModel, setCustomModel] = useState(savedCustomConfig?.model ?? "");
+  const [customEdited, setCustomEdited] = useState(false);
+  const effectiveEndpointUrl = customEdited
+    ? endpointUrl
+    : (savedCustomConfig?.endpointUrl ?? endpointUrl);
+  const effectiveCustomModel = customEdited
+    ? customModel
+    : (savedCustomConfig?.model ?? customModel);
   const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
   const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
   const sources =
@@ -223,27 +259,57 @@ export function CloudVoiceConfiguration({
     );
   const connected = canUse && prepared !== null;
   // Fixed providers edit the key only when nothing is saved or the device already uses them.
-  const editingKey = canManage && saved !== undefined && (routed || active || !saved);
+  const editingKey =
+    (custom ? canManageCustom : canManage) &&
+    saved !== undefined &&
+    (routed || custom || active || !saved);
   const listedModels = AsyncResult.isSuccess(models) ? (models.value?.models ?? null) : null;
   const modelChosen = isModelId(model) && (listedModels?.some((m) => m.id === model) ?? false);
   const keyReady = draft.trim() ? credential !== undefined : Boolean(saved);
   const modelChanged = model !== (currentModel ?? "");
+  const trimmedEndpointUrl = effectiveEndpointUrl.trim();
+  const trimmedCustomModel = effectiveCustomModel.trim();
+  const customValid = isCustomEndpointUrl(trimmedEndpointUrl) && isCustomModel(trimmedCustomModel);
+  const endpointChanged = trimmedEndpointUrl !== (savedCustomConfig?.endpointUrl ?? "");
+  const customChanged = endpointChanged || trimmedCustomModel !== (savedCustomConfig?.model ?? "");
+  const customGrantEndpoint =
+    active && grant?.destination.kind === "cloud" && grant.destination.provider === "custom"
+      ? grant.destination.endpointUrl
+      : undefined;
+  const customGrantMatches = customGrantEndpoint === trimmedEndpointUrl;
+  const customKeyReady = endpointChanged ? credential !== undefined : keyReady;
   const destination = (): CloudDestination =>
     routed && isModelId(model)
       ? { kind: "cloud", provider: "openrouter", environmentId: id, model }
-      : { kind: "cloud", provider: provider as "openai" | "xai", environmentId: id };
+      : custom && isCustomEndpointUrl(trimmedEndpointUrl)
+        ? {
+            kind: "cloud",
+            provider: "custom",
+            environmentId: id,
+            endpointUrl: trimmedEndpointUrl,
+          }
+        : { kind: "cloud", provider: provider as "openai" | "xai", environmentId: id };
   const enable = () => chooseAudioDestination(destination());
   const canSubmit = routed
     ? modelChosen && keyReady && (!active || modelChanged || keyChanged)
-    : credential !== undefined;
+    : custom
+      ? canManageCustom &&
+        customValid &&
+        customKeyReady &&
+        (!active || !customGrantMatches || customChanged || keyChanged)
+      : credential !== undefined;
 
-  const saveKey = async (value: SettingsSecretValue | null, thenEnable: boolean) => {
-    if (!connected || !canManage || busy) return;
+  const saveKey = async (
+    value: SettingsSecretValue | null | undefined,
+    thenEnable: boolean,
+    customPayload?: { readonly endpointUrl: string; readonly model: string },
+  ) => {
+    if (!connected || !(custom ? canManageCustom : canManage) || busy) return;
     setError("");
     setBusy(true);
     try {
       const commit = thenEnable ? pendingCloudAudioChoice(destination()) : null;
-      await runEnvironmentSpeech(setCloudSpeechKey(prepared, provider, value));
+      await runEnvironmentSpeech(setCloudSpeechKey(prepared, provider, value, customPayload));
       refresh();
       commit?.();
       close();
@@ -254,6 +320,17 @@ export function CloudVoiceConfiguration({
   };
   const submit = () => {
     if (!canSubmit || busy) return;
+    if (custom) {
+      const nextConfig = { endpointUrl: trimmedEndpointUrl, model: trimmedCustomModel };
+      const shouldWriteServer = customChanged || keyChanged;
+      const grantChanges = !active || !customGrantMatches;
+      if (shouldWriteServer) {
+        return void saveKey(keyChanged ? credential : undefined, grantChanges, nextConfig);
+      }
+      if (grantChanges) enable();
+      close();
+      return;
+    }
     const grantChanges = !active || modelChanged;
     if (credential !== undefined && (!routed || keyChanged))
       return void saveKey(credential, grantChanges);
@@ -265,7 +342,7 @@ export function CloudVoiceConfiguration({
   const keyField = (
     <>
       <Label htmlFor="voice-cloud-key">
-        {routed && saved ? gt("Replace API key") : gt("API key")}
+        {(routed || custom) && saved ? gt("Replace API key") : gt("API key")}
       </Label>
       <div className="flex min-w-0 items-start gap-2">
         {sources.length > 0 && (
@@ -288,7 +365,7 @@ export function CloudVoiceConfiguration({
               id="voice-cloud-key"
               name="reference"
               aria-label={gt("{company} API key reference", { company })}
-              autoFocus={!routed}
+              autoFocus={!routed && !custom}
               placeholder={source?.referencePlaceholder}
               value={draft}
               disabled={busy}
@@ -301,7 +378,7 @@ export function CloudVoiceConfiguration({
               id="voice-cloud-key"
               name="key"
               aria-label={gt("{company} API key", { company })}
-              autoFocus={!routed}
+              autoFocus={!routed && !custom}
               placeholder={gt("Enter API key")}
               value={draft}
               configured={saved === true}
@@ -316,9 +393,9 @@ export function CloudVoiceConfiguration({
         {draft.trim() && !credential
           ? (source?.invalidReferenceMessage ??
             gt("Enter an API key, not a URL or secret reference."))
-          : active && !routed
+          : active && !routed && !custom
             ? gt("Updating the key keeps dictation enabled.")
-            : routed && saved
+            : (routed || custom) && saved
               ? gt("Leave blank to keep the saved key.")
               : gt("Anyone with dictation access to {environment} can bill this key.", {
                   environment: environment.label,
@@ -370,19 +447,104 @@ export function CloudVoiceConfiguration({
               <Button size="sm" variant="outline" onClick={refresh}>
                 <T>Retry loading API key</T>
               </Button>
-            ) : routed &&
+            ) : (routed || custom) &&
               AsyncResult.isSuccess(presence) &&
               presence.value &&
               saved === undefined ? (
               <p>
                 <T>
-                  Update <Var>{environment.label}</Var> to use OpenRouter dictation.
+                  Update <Var>{environment.label}</Var> to use <Var>{name}</Var> dictation.
                 </T>
               </p>
             ) : saved === undefined ? (
               <p role="status">
                 <T>Checking for an API key…</T>
               </p>
+            ) : custom ? (
+              canManageCustom ? (
+                <form
+                  id={formId}
+                  className="grid gap-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    submit();
+                  }}
+                >
+                  <div className="flex flex-wrap gap-1.5">
+                    {CUSTOM_STT_PRESETS.map((preset) => (
+                      <Button
+                        key={preset.id}
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => {
+                          setCustomEdited(true);
+                          setEndpointUrl(preset.endpointUrl);
+                          setCustomModel(preset.model);
+                          setError("");
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="voice-cloud-endpoint">
+                      <T>Endpoint URL</T>
+                    </Label>
+                    <Input
+                      id="voice-cloud-endpoint"
+                      name="endpointUrl"
+                      placeholder="https://api.groq.com/openai/v1/audio/transcriptions"
+                      value={effectiveEndpointUrl}
+                      disabled={busy}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(event) => {
+                        setCustomEdited(true);
+                        setEndpointUrl(event.target.value);
+                      }}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      <T>OpenAI-compatible transcription URL or /v1 base URL.</T>
+                    </p>
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="voice-cloud-custom-model">
+                      <T>Model</T>
+                    </Label>
+                    <Input
+                      id="voice-cloud-custom-model"
+                      name="model"
+                      placeholder="whisper-large-v3-turbo"
+                      value={effectiveCustomModel}
+                      disabled={busy}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(event) => {
+                        setCustomEdited(true);
+                        setCustomModel(event.target.value);
+                      }}
+                    />
+                  </div>
+                  <div className="grid gap-2">{keyField}</div>
+                </form>
+              ) : !saved || !savedCustomConfig ? (
+                <p>
+                  <T>
+                    Ask an administrator on <Var>{environment.label}</Var> to configure a custom
+                    transcription endpoint and API key.
+                  </T>
+                </p>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  <T>
+                    Uses <Var>{savedCustomConfig.model}</Var> on <Var>{environment.label}</Var>.
+                    Choose Off to stop sharing.
+                  </T>
+                </p>
+              )
             ) : routed ? (
               <form
                 id={formId}
@@ -461,7 +623,7 @@ export function CloudVoiceConfiguration({
           </p>
         )}
         <DialogFooter>
-          {connected && canManage && saved && (active || routed) && !remove && (
+          {connected && canManage && saved && (active || routed || custom) && !remove && (
             <div className="sm:mr-auto">
               <Button
                 type="button"
@@ -492,6 +654,25 @@ export function CloudVoiceConfiguration({
               saved !== undefined && (saved || canManage) ? (
                 <Button type="submit" form={formId} size="sm" disabled={busy || !canSubmit}>
                   {active ? gt("Save", { $context: "verb" }) : gt("Save and enable")}
+                </Button>
+              ) : null
+            ) : custom ? (
+              canManageCustom ? (
+                <Button type="submit" form={formId} size="sm" disabled={busy || !canSubmit}>
+                  {active ? gt("Save", { $context: "verb" }) : gt("Save and enable")}
+                </Button>
+              ) : saved && savedCustomConfig && (!active || !customGrantMatches) ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    enable();
+                    close();
+                  }}
+                >
+                  <T>
+                    Use <Var>{name}</Var>
+                  </T>
                 </Button>
               ) : null
             ) : editingKey ? (

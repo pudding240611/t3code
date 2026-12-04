@@ -17,7 +17,11 @@ import type {
   SpeechStreamText,
   EnvironmentSpeechStatus,
 } from "@t3tools/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
+import type {
+  CloudSpeechModelId,
+  CloudSpeechProvider,
+  CustomCloudSpeechEndpointUrl,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
@@ -33,6 +37,8 @@ export function createBrowserVoiceInputPlatform(input: {
   readonly cloudProvider?: CloudSpeechProvider | undefined;
   /** The exact OpenRouter model the grant names; required with that provider. */
   readonly cloudModel?: CloudSpeechModelId | undefined;
+  /** The exact custom STT endpoint the grant consented to; required with that provider. */
+  readonly cloudEndpointUrl?: CustomCloudSpeechEndpointUrl | undefined;
   readonly hasAudioConsent: () => boolean;
   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;
   readonly getStatusListener?: () => ((status: EnvironmentSpeechStatus) => void) | undefined;
@@ -63,6 +69,7 @@ export function createBrowserVoiceInputPlatform(input: {
                 recordingOptions,
                 input.hasAudioConsent,
                 input.cloudModel,
+                input.cloudEndpointUrl,
               )
             : transcribeEnvironmentPcm(
                 input.prepared,
@@ -91,7 +98,7 @@ export function createBrowserVoiceInputPlatform(input: {
           message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
         });
       await runEnvironmentSpeech(
-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
+        requireCloudSpeechKey(input.prepared, input.cloudProvider, input.cloudEndpointUrl),
         options,
       );
       throwIfVoiceTranscriptionAborted(options.signal);
