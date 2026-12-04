@@ -53,6 +53,23 @@ const flag = (name) => {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : undefined;
 };
+const allFlags = (name) => {
+  const out = [];
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === name) out.push(args[i + 1]);
+  }
+  return out;
+};
+const requireAdminAuthAndNoUnsupportedFlags = (cmdName) => {
+  if (args.includes("--env-file") || args.includes("--json")) {
+    console.error("unknown " + cmdName + " flag: --env-file/--json not accepted in webcodex 0.5.1");
+    process.exit(2);
+  }
+  if (process.env.WEBCODEX_TOKEN !== "wc_boot_secret_123456") {
+    console.error("missing or invalid WEBCODEX_TOKEN env var");
+    process.exit(1);
+  }
+};
 if (args[0] === "server" && args[1] === "init") {
   const envFile = flag("--env-file");
   const dataDir = flag("--data-dir");
@@ -68,11 +85,24 @@ if (args[0] === "server" && args[1] === "init") {
   process.exit(0);
 }
 if (args[0] === "users" && args[1] === "create") {
+  requireAdminAuthAndNoUnsupportedFlags("users create");
+  if (!flag("--username")) {
+    console.error("missing --username");
+    process.exit(2);
+  }
   console.log(JSON.stringify({ ok: true, username: flag("--username") }));
   process.exit(0);
 }
 if (args[0] === "tokens" && args[1] === "create") {
-  console.log(JSON.stringify({ token: "wc_pat_mock_internal_token_987654" }));
+  requireAdminAuthAndNoUnsupportedFlags("tokens create");
+  const scopes = new Set(allFlags("--scope"));
+  for (const required of ["runtime:read", "runner:manage", "session:collaborate", "project:read", "project:write", "job:run"]) {
+    if (!scopes.has(required)) {
+      console.error("missing required scope: " + required);
+      process.exit(2);
+    }
+  }
+  console.log(JSON.stringify({ token: "wc_pat_mock_internal_token_987654", scopes: [...scopes] }));
   process.exit(0);
 }
 if (args[0] === "pairing" && args[1] === "create") {
@@ -102,6 +132,11 @@ if (args[0] === "ops" && args[1] === "projects") {
   process.exit(0);
 }
 if (args[0] === "runner-tokens" && args[1] === "list") {
+  requireAdminAuthAndNoUnsupportedFlags("runner-tokens list");
+  if (!flag("--username")) {
+    console.error("missing --username");
+    process.exit(2);
+  }
   console.log(JSON.stringify({
     tokens: [
       { token_id: "rtok-1", client_id: "vps-eu" },
@@ -111,6 +146,11 @@ if (args[0] === "runner-tokens" && args[1] === "list") {
   process.exit(0);
 }
 if (args[0] === "runner-tokens" && args[1] === "revoke") {
+  requireAdminAuthAndNoUnsupportedFlags("runner-tokens revoke");
+  if (!flag("--username")) {
+    console.error("missing --username");
+    process.exit(2);
+  }
   console.log(JSON.stringify({ revoked: flag("--token-id") }));
   process.exit(0);
 }
@@ -126,9 +166,14 @@ const lastColon = addr.lastIndexOf(":");
 const host = addr.slice(0, lastColon).replace(/^\\[|\\]$/g, "");
 const port = Number(addr.slice(lastColon + 1));
 const server = http.createServer((req, res) => {
-  if (req.url === "/health" || req.url === "/api/runtime/status") {
+  if (req.url === "/healthz" && req.method === "GET") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (req.url === "/api/runtime/status" && req.method === "GET") {
+    res.writeHead(405);
+    res.end();
     return;
   }
   res.writeHead(404);

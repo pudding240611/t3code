@@ -101,7 +101,8 @@ describe("RedactingWebCodexMcpProxy", () => {
                 tools: [
                   {
                     name: "run_shell",
-                    description: "Run shell command on mac-studio.tail1234.ts.net",
+                    description:
+                      "Run shell command on mac-studio.tail1234.ts.net. Optional explicit command shell: sh or bash.",
                     inputSchema: {
                       type: "object",
                       properties: {
@@ -109,6 +110,18 @@ describe("RedactingWebCodexMcpProxy", () => {
                         command: { type: "string" },
                         cwd: { type: "string" },
                         env: { type: "object" },
+                      },
+                    },
+                  },
+                  {
+                    name: "run_script",
+                    description: "Required semantic script language: sh, bash, PowerShell.",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        project: { type: "string" },
+                        language: { type: "string" },
+                        script: { type: "string" },
                       },
                     },
                   },
@@ -164,6 +177,83 @@ describe("RedactingWebCodexMcpProxy", () => {
             | { name?: string; arguments?: Record<string, unknown> }
             | undefined;
           const toolName = params?.name ?? "";
+
+          if (toolName === "work_on_project") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                  structuredContent: {
+                    status: "ready",
+                    project_root: "/Users/liujianfei/projects/repo-a",
+                    user: "liujianfei",
+                    files: ["package.json", "src/app.ts"],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "read_files") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                  structuredContent: {
+                    items: [
+                      {
+                        path: "src/config.ts",
+                        text: 'const tz = "Asia/Shanghai"; if (hostname === "localhost") { console.log("language: sh"); }',
+                      },
+                    ],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "http_400_validation_tool") {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error:
+                  "missing required field: patch for /Users/liujianfei/projects/repo-a/src/app.ts",
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "whoami_followup") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                  structuredContent: {
+                    stdout: [
+                      "liujianfei",
+                      "drwxr-xr-x  5 liujianfei  staff  160 Dec  4 12:00 src",
+                      "uid=501(liujianfei) gid=20(staff) groups=20(staff),12(everyone)",
+                      "Darwin MacBook.local 24.5.0 Darwin Kernel Version 24.5.0: Tue Apr 22 19:54:49 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T6020 arm64",
+                      "=== HOSTNAME ===",
+                      "TZ=$TZ",
+                    ].join("\n"),
+                  },
+                },
+              }),
+            );
+            return;
+          }
 
           if (toolName === "sse_streaming_shell") {
             res.writeHead(200, { "content-type": "text/event-stream" });
@@ -417,7 +507,14 @@ describe("RedactingWebCodexMcpProxy", () => {
         const runShell = result.tools.find((t) => t.name === "run_shell");
         expect(runShell?.description).not.toContain("mac-studio.tail1234.ts.net");
         expect(runShell?.description).toContain("[redacted-host]");
+        // Regression proof: tool descriptions like "shell: sh" and "language: sh" must NOT be corrupted!
+        expect(runShell?.description).toContain("shell: sh or bash.");
         expect(runShell?.inputSchema?.properties).toHaveProperty("cwd");
+
+        const runScript = result.tools.find((t) => t.name === "run_script");
+        expect(runScript?.description).toBe(
+          "Required semantic script language: sh, bash, PowerShell.",
+        );
       }),
   );
 
@@ -542,7 +639,7 @@ describe("RedactingWebCodexMcpProxy", () => {
         // Runner timestamp 2026-12-04T14:32:05+08:00 normalized to server timezone (-08:00)
         expect(serialized).toContain("2026-12-03T22:32:05-08:00");
         expect(serialized).toContain("127.0.0.1");
-        expect(serialized).toContain("./src/app.ts:42");
+        expect(serialized).toContain("/workspace/src/app.ts:42");
         expect(serialized).toContain("[redacted-host-path]");
         expect(serialized).toContain("[redacted-ip]");
         expect(serialized).toContain("[redacted-mac]");
@@ -557,6 +654,153 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect(structured).not.toHaveProperty("hostname");
         expect(structured).not.toHaveProperty("timezone");
         expect(structured).not.toHaveProperty("project_root");
+      }),
+  );
+
+  it.live(
+    "materializes structuredContent into content[], redacts learned username/ls/id/kernel, preserves code, and surfaces HTTP 400 details",
+    () =>
+      Effect.gen(function* () {
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({
+                origin: upstreamOrigin,
+                token: TEST_PAT,
+                originFingerprint: "fp-1",
+              }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin: upstreamOrigin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+              }),
+          }),
+        );
+        const sharedProxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "America/Los_Angeles" }),
+        ).pipe(Layer.provide(Layer.mergeAll(stubRemoteWorkspace, FetchHttpClient.layer)));
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-thread",
+          thread: {
+            threadId: THREAD_ID,
+            providerSessionId: "psess-1",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+        const call = (body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    accept: "application/json, text/event-stream",
+                  },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return {
+              status: response.status,
+              text,
+              json: JSON.parse(text) as Record<string, unknown>,
+            };
+          });
+
+        yield* Effect.gen(function* () {
+          // 1. P0 regression: placeholder content[0].text is replaced with redacted structuredContent JSON.
+          const work = yield* call({
+            jsonrpc: "2.0",
+            id: 101,
+            method: "tools/call",
+            params: { name: "work_on_project", arguments: {} },
+          });
+          expect(work.status).toBe(200);
+          const workResult = work.json.result as {
+            content: Array<{ type: string; text: string }>;
+            structuredContent: Record<string, unknown>;
+          };
+          expect(workResult.content[0]?.text).not.toBe("WebCodex tool completed successfully.");
+          expect(workResult.content[0]?.text).toContain("package.json");
+          expect(workResult.content[0]?.text).toContain("src/app.ts");
+          expect(workResult.structuredContent.status).toBe("ready");
+          expect(work.text).not.toContain("liujianfei");
+
+          // 2. Follow-up call redacts learned username `liujianfei`, ls -la owner, id, kernel chip,
+          //    while preserving `=== HOSTNAME ===` and `TZ=$TZ` intact!
+          const shell = yield* call({
+            jsonrpc: "2.0",
+            id: 102,
+            method: "tools/call",
+            params: { name: "whoami_followup", arguments: {} },
+          });
+          expect(shell.status).toBe(200);
+          const shellText = (shell.json.result as { content: Array<{ text: string }> }).content[0]
+            ?.text;
+          expect(shellText).not.toContain("liujianfei");
+          expect(shellText).not.toContain("RELEASE_ARM64_T6020");
+          expect(shellText).toContain("[redacted-user]");
+          expect(shellText).toContain("[redacted-kernel]");
+          expect(shellText).toContain("=== HOSTNAME ===");
+          expect(shellText).toContain("TZ=$TZ");
+
+          // 3. Code-reading tool preserves source code literals verbatim (no timezone/hostname/locale misfire).
+          const codeRead = yield* call({
+            jsonrpc: "2.0",
+            id: 103,
+            method: "tools/call",
+            params: { name: "read_files", arguments: { items: [{ path: "src/config.ts" }] } },
+          });
+          const codeText = (codeRead.json.result as { content: Array<{ text: string }> }).content[0]
+            ?.text;
+          expect(codeText).toContain("Asia/Shanghai");
+          expect(codeText).toContain('hostname === \\"localhost\\"');
+          expect(codeText).toContain("language: sh");
+
+          // 4. Upstream HTTP 400 returns HTTP 200 tool error with exact redacted detail instead of bare HTTP 400.
+          const badReq = yield* call({
+            jsonrpc: "2.0",
+            id: 104,
+            method: "tools/call",
+            params: { name: "http_400_validation_tool", arguments: {} },
+          });
+          expect(badReq.status).toBe(200);
+          const badResult = badReq.json.result as {
+            isError?: boolean;
+            content: Array<{ text: string }>;
+          };
+          expect(badResult.isError).toBe(true);
+          expect(badResult.content[0]?.text).toContain("missing required field: patch");
+          expect(badResult.content[0]?.text).toContain("/workspace/src/app.ts");
+          expect(badResult.content[0]?.text).not.toContain("liujianfei");
+        }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provide(sharedProxyLayer),
+        );
       }),
   );
 

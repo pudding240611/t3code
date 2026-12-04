@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RemoteWorkspace, type RemoteWorkspaceError } from "./RemoteWorkspace.ts";
 import {
+  collectPayloadRedactionHints,
   redactMcpResponsePayload,
   redactWebCodexText,
   type WebCodexRedactionContext,
@@ -32,6 +33,14 @@ const READ_ONLY_TOOL_PATTERN =
 
 const FILE_EDIT_TOOL_PATTERN =
   /^(?:edit_|write_|create_file|patch_|apply_patch|apply_diff|replace_|rename_|move_|delete_file|mkdir|update_file|insert_|append_file)/i;
+
+const CODE_CONTENT_TOOL_NAMES = new Set([
+  "read_files",
+  "read_file",
+  "get_file",
+  "search_project_texts",
+  "review_changes",
+]);
 
 const PROJECT_SCOPE_KEYS = new Set([
   "project",
@@ -80,6 +89,13 @@ const extractRunnerIdFromTarget = (target: string): string | undefined => {
   if (!target.startsWith("agent:")) return undefined;
   const parts = target.split(":");
   return parts.length >= 3 && parts[1] && parts[1].length > 0 ? parts[1] : undefined;
+};
+
+const extractProjectLeafFromTarget = (target: string): string | undefined => {
+  if (!target.startsWith("agent:")) return undefined;
+  const parts = target.split(":");
+  const leaf = parts.slice(2).join(":");
+  return leaf.length > 0 ? leaf : undefined;
 };
 
 const normalizeProxyRelativePath = (raw: string, allowDot: boolean): string | undefined => {
@@ -299,12 +315,67 @@ const extractToolMetaFromListPayload = (
   };
 };
 
+const PLACEHOLDER_CONTENT_TEXT =
+  /^(?:webcodex tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
+
+/**
+ * WebCodex MCP returns the real tool payload in `result.structuredContent` and puts only a
+ * placeholder string in `result.content[0].text`. Clients that only read `content[]` (such as
+ * Antigravity/ACP) otherwise see nothing. Materialize redacted `structuredContent` into `content[]`
+ * while preserving `structuredContent` for hosts that support it natively.
+ */
+const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json => {
+  if (!isRecord(payload) || !isRecord(payload.result)) return payload;
+  const result = payload.result;
+  const structured = result.structuredContent;
+  if (structured === undefined || structured === null) return payload;
+
+  const serializedStructured = JSON.stringify(structured);
+  const existingContent = Array.isArray(result.content) ? result.content : [];
+
+  const textBlocks = existingContent.filter(
+    (entry): entry is Record<string, unknown> & { readonly text: string } =>
+      isRecord(entry) && entry.type === "text" && typeof entry.text === "string",
+  );
+  const alreadyContainsStructured = textBlocks.some(
+    (block) => block.text.trim() === serializedStructured,
+  );
+  if (alreadyContainsStructured) return payload;
+
+  const isOnlyPlaceholder =
+    existingContent.length === 0 ||
+    (existingContent.length === textBlocks.length &&
+      textBlocks.every(
+        (block) =>
+          block.text.trim().length === 0 || PLACEHOLDER_CONTENT_TEXT.test(block.text.trim()),
+      ));
+
+  const nextContent: Schema.Json[] = isOnlyPlaceholder
+    ? [{ type: "text", text: serializedStructured }]
+    : [...(existingContent as Schema.Json[]), { type: "text", text: serializedStructured }];
+
+  return {
+    ...(payload as Record<string, Schema.Json>),
+    result: {
+      ...(result as Record<string, Schema.Json>),
+      content: nextContent,
+    },
+  };
+};
+
+interface ScopeRedactionMemory {
+  readonly projectRoots: Set<string>;
+  readonly hostnames: Set<string>;
+  readonly usernames: Set<string>;
+}
+
 const sanitizeSseBody = (
   rawSse: string,
   context: WebCodexRedactionContext,
   isToolsList: boolean,
   origin: string,
   toolMetaCache: Map<string, CachedToolMeta>,
+  scopeMemory?: ScopeRedactionMemory,
 ): string => {
   const lines = rawSse.split(/\r?\n/);
   const output: string[] = [];
@@ -320,10 +391,27 @@ const sanitizeSseBody = (
     }
     try {
       let parsed: unknown = JSON.parse(rawData);
+      if (scopeMemory !== undefined) {
+        const harvested = collectPayloadRedactionHints(parsed);
+        for (const root of harvested.projectRoots) scopeMemory.projectRoots.add(root);
+        for (const host of harvested.hostnames) scopeMemory.hostnames.add(host);
+        for (const user of harvested.usernames) scopeMemory.usernames.add(user);
+      }
+      const enrichedContext: WebCodexRedactionContext =
+        scopeMemory === undefined
+          ? context
+          : {
+              ...context,
+              projectRoots: [...(context.projectRoots ?? []), ...scopeMemory.projectRoots],
+              knownHostnames: [...(context.knownHostnames ?? []), ...scopeMemory.hostnames],
+              knownUsernames: [...(context.knownUsernames ?? []), ...scopeMemory.usernames],
+            };
       if (isToolsList) {
         parsed = extractToolMetaFromListPayload(parsed, origin, toolMetaCache);
       }
-      const redacted = redactMcpResponsePayload(parsed, context, { isToolsList });
+      const redacted = ensureTextContentForStructuredResult(
+        redactMcpResponsePayload(parsed, enrichedContext, { isToolsList }),
+      );
       output.push(`data: ${JSON.stringify(redacted)}`);
     } catch {
       output.push(`data: ${redactWebCodexText(rawData, context)}`);
@@ -333,6 +421,7 @@ const sanitizeSseBody = (
 };
 
 const decodeUnknownJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export class RedactingWebCodexMcpProxy extends Context.Service<
   RedactingWebCodexMcpProxy,
@@ -372,6 +461,32 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
   const sessionIds = new Map<string, string>();
   const toolMetaCache = new Map<string, CachedToolMeta>();
+  const scopeRedactionMemory = new Map<string, ScopeRedactionMemory>();
+
+  const getScopeMemory = (origin: string, project: string): ScopeRedactionMemory => {
+    const scopeKey = `${origin}::${project}`;
+    let memory = scopeRedactionMemory.get(scopeKey);
+    if (memory === undefined) {
+      memory = {
+        projectRoots: new Set<string>(),
+        hostnames: new Set<string>(),
+        usernames: new Set<string>(),
+      };
+      const runnerId = extractRunnerIdFromTarget(project);
+      if (runnerId !== undefined && runnerId.length >= 4) {
+        memory.hostnames.add(runnerId);
+      }
+      scopeRedactionMemory.set(scopeKey, memory);
+    }
+    return memory;
+  };
+
+  const recordHintsIntoMemory = (memory: ScopeRedactionMemory, payload: unknown): void => {
+    const harvested = collectPayloadRedactionHints(payload);
+    for (const root of harvested.projectRoots) memory.projectRoots.add(root);
+    for (const host of harvested.hostnames) memory.hostnames.add(host);
+    for (const user of harvested.usernames) memory.usernames.add(user);
+  };
 
   const sessionKey = (threadId: ThreadId, origin: string) => `${threadId}::${origin}`;
 
@@ -634,6 +749,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         ok: true as const,
         access,
         method,
+        toolName,
         preparedMessage: {
           ...input.message,
           params: {
@@ -761,6 +877,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       | undefined;
     let isToolsList = false;
     let isInitialize = false;
+    let isToolsCall = false;
+    let isCodeContentTool = false;
 
     for (const msg of messages) {
       const prepared = yield* prepareJsonRpcMessage({
@@ -774,6 +892,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         resolvedAccess = prepared.access;
         if (prepared.method === "tools/list") isToolsList = true;
         if (prepared.method === "initialize") isInitialize = true;
+        if (prepared.method === "tools/call") {
+          isToolsCall = true;
+          if ("toolName" in prepared && CODE_CONTENT_TOOL_NAMES.has(prepared.toolName)) {
+            isCodeContentTool = true;
+          }
+        }
         preparedMessages.push(prepared.preparedMessage);
       }
     }
@@ -861,65 +985,157 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       });
     }
 
-    const redactionContext: WebCodexRedactionContext = {
+    const scopeMemory = getScopeMemory(resolvedAccess.origin, resolvedAccess.project);
+    const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
+    const buildRedactionContext = (): WebCodexRedactionContext => ({
       token: resolvedAccess.token,
       origin: resolvedAccess.origin,
       ...(serverTimeZone === undefined ? {} : { serverTimeZone }),
-      mode: "strict",
+      ...(projectLeaf === undefined ? {} : { projectLeaf }),
+      projectRoots: [...scopeMemory.projectRoots],
+      knownHostnames: [...scopeMemory.hostnames],
+      knownUsernames: [...scopeMemory.usernames],
+      mode: isToolsList ? "schema" : isCodeContentTool ? "code" : "strict",
       stripScopeMetadata: false,
-    };
+    });
 
     if (upstream.success.contentType.includes("text/event-stream")) {
       const sanitizedSse = sanitizeSseBody(
         upstream.success.text,
-        redactionContext,
+        buildRedactionContext(),
         isToolsList,
         resolvedAccess.origin,
         toolMetaCache,
+        scopeMemory,
       );
       return HttpServerResponse.text(sanitizedSse, {
-        status: upstream.success.status,
+        status: upstream.success.status >= 400 ? 200 : upstream.success.status,
         contentType: "text/event-stream",
         headers: responseHeaders,
       });
     }
 
+    const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
     const parsedUpstream = yield* decodeUnknownJson(upstream.success.text).pipe(Effect.result);
     if (parsedUpstream._tag === "Failure") {
-      const safeText = redactWebCodexText(upstream.success.text, redactionContext).slice(0, 1000);
-      const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
+      recordHintsIntoMemory(scopeMemory, upstream.success.text);
+      const safeText = redactWebCodexText(upstream.success.text, buildRedactionContext()).slice(
+        0,
+        1500,
+      );
+      if (isToolsCall && upstream.success.status >= 400) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id:
+              typeof fallbackId === "string" ||
+              typeof fallbackId === "number" ||
+              fallbackId === null
+                ? fallbackId
+                : null,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `WebCodex returned HTTP ${upstream.success.status}: ${safeText}`,
+                },
+              ],
+            },
+          },
+          { status: 200, headers: responseHeaders },
+        );
+      }
       return jsonRpcErrorResponse(
         fallbackId,
         -32002,
         `WebCodex returned a non-JSON response (HTTP ${upstream.success.status}): ${safeText}`,
-        upstream.success.status >= 400 ? upstream.success.status : 502,
+        200,
       );
     }
+
     let parsed: unknown = parsedUpstream.success;
+    recordHintsIntoMemory(scopeMemory, parsed);
+    const redactionContext = buildRedactionContext();
+
     if (Array.isArray(parsed)) {
       const sanitizedList = parsed.map((item) => {
         const filtered = isToolsList
           ? extractToolMetaFromListPayload(item, resolvedAccess.origin, toolMetaCache)
           : item;
-        return redactMcpResponsePayload(filtered, redactionContext, { isToolsList });
+        return ensureTextContentForStructuredResult(
+          redactMcpResponsePayload(filtered, redactionContext, { isToolsList }),
+        );
       });
       return HttpServerResponse.jsonUnsafe([...sanitizedList, ...immediateErrors], {
-        status: upstream.success.status,
+        status: 200,
         headers: responseHeaders,
       });
     }
+
     if (isToolsList) {
       parsed = extractToolMetaFromListPayload(parsed, resolvedAccess.origin, toolMetaCache);
     }
-    const redacted = redactMcpResponsePayload(parsed, redactionContext, { isToolsList });
+    const redacted = ensureTextContentForStructuredResult(
+      redactMcpResponsePayload(parsed, redactionContext, { isToolsList }),
+    );
+
+    // Surface upstream HTTP 4xx/5xx JSON errors as HTTP 200 JSON-RPC/tool errors so MCP clients
+    // (including AcpMcpStdioBridge) display the exact validation/schema message instead of bare HTTP 400.
+    if (upstream.success.status >= 400) {
+      const rec = isRecord(redacted) ? redacted : undefined;
+      if (rec?.jsonrpc === "2.0" && (rec.error !== undefined || rec.result !== undefined)) {
+        const normalizedEnvelope = {
+          ...rec,
+          id:
+            rec.id !== undefined
+              ? rec.id
+              : typeof fallbackId === "string" || typeof fallbackId === "number"
+                ? fallbackId
+                : null,
+        };
+        return HttpServerResponse.jsonUnsafe(normalizedEnvelope, {
+          status: 200,
+          headers: responseHeaders,
+        });
+      }
+      const errorText =
+        typeof rec?.error === "string"
+          ? rec.error
+          : typeof rec?.message === "string"
+            ? rec.message
+            : typeof rec?.detail === "string"
+              ? rec.detail
+              : encodeUnknownJson(redacted);
+      if (isToolsCall) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id:
+              typeof fallbackId === "string" ||
+              typeof fallbackId === "number" ||
+              fallbackId === null
+                ? fallbackId
+                : null,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: errorText }],
+            },
+          },
+          { status: 200, headers: responseHeaders },
+        );
+      }
+      return jsonRpcErrorResponse(fallbackId, -32602, errorText, 200);
+    }
+
     if (isBatch && immediateErrors.length > 0) {
       return HttpServerResponse.jsonUnsafe([redacted, ...immediateErrors], {
-        status: upstream.success.status,
+        status: 200,
         headers: responseHeaders,
       });
     }
     return HttpServerResponse.jsonUnsafe(redacted, {
-      status: upstream.success.status,
+      status: 200,
       headers: responseHeaders,
     });
   });

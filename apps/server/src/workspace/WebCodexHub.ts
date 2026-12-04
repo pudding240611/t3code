@@ -54,6 +54,14 @@ const DEFAULT_HUB_PORT = 18420;
 const DEFAULT_LISTEN_HOST = "127.0.0.1";
 const DEFAULT_USERNAME = "t3code";
 const DEFAULT_PAIRING_TTL_SECS = 600;
+const MANAGED_PAT_SCOPES = [
+  "runtime:read",
+  "runner:manage",
+  "session:collaborate",
+  "project:read",
+  "project:write",
+  "job:run",
+] as const;
 const MAX_RECENT_LOGS = 100;
 const READY_TIMEOUT_MS = 15_000;
 const READY_POLL_MS = 200;
@@ -737,7 +745,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   const probeHealthy = Effect.fn("WebCodexHub.probeHealthy")(function* (endpoint: string) {
     const envRaw = yield* fs.readFileString(envFilePath).pipe(Effect.orElseSucceed(() => ""));
     const adminToken = parseEnvValue(envRaw, "WEBCODEX_TOKEN");
-    for (const route of ["/health", "/api/runtime/status"]) {
+    for (const route of ["/healthz", "/health"]) {
       const req = HttpClientRequest.get(`${endpoint}${route}`);
       const authedReq = adminToken ? HttpClientRequest.bearerToken(req, adminToken) : req;
       const ok = yield* Effect.scoped(
@@ -752,6 +760,16 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       if (ok) return true;
     }
     return false;
+  });
+
+  const adminCommandEnv = Effect.fn("WebCodexHub.adminCommandEnv")(function* () {
+    const envRaw = yield* fs.readFileString(envFilePath).pipe(Effect.orElseSucceed(() => ""));
+    const adminToken = parseEnvValue(envRaw, "WEBCODEX_TOKEN");
+    const env = cleanLoopbackEnv(hostEnv);
+    if (adminToken) {
+      env.WEBCODEX_TOKEN = adminToken;
+    }
+    return env;
   });
 
   const ensureEnvInitialized = Effect.fn("WebCodexHub.ensureEnvInitialized")(function* (
@@ -775,11 +793,22 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       }
       return;
     }
-    const res = yield* runSubprocess(
-      cliBin,
-      ["server", "init", "--listen", listenAddr, "--data-dir", dataDir, "--env-file", envFilePath],
-      { env: cleanLoopbackEnv(hostEnv), cwd: hubRootDir, timeoutMs: 30_000 },
-    ).pipe(
+    const initArgs = [
+      "server",
+      "init",
+      "--listen",
+      listenAddr,
+      "--data-dir",
+      dataDir,
+      "--env-file",
+      envFilePath,
+      ...(envExists ? ["--overwrite"] : []),
+    ];
+    const res = yield* runSubprocess(cliBin, initArgs, {
+      env: cleanLoopbackEnv(hostEnv),
+      cwd: hubRootDir,
+      timeoutMs: 30_000,
+    }).pipe(
       Effect.mapError(
         (cause) =>
           new WebCodexHubRpcError({
@@ -813,20 +842,11 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       patProvisioned = true;
       return;
     }
-    const env = cleanLoopbackEnv(hostEnv);
+    const env = yield* adminCommandEnv();
     // Best-effort ensure user exists (idempotent when already created).
     yield* runSubprocess(
       cliBin,
-      [
-        "users",
-        "create",
-        "--server-url",
-        endpoint,
-        "--env-file",
-        envFilePath,
-        "--username",
-        hubConfig.username,
-      ],
+      ["users", "create", "--server-url", endpoint, "--username", hubConfig.username],
       { env, cwd: hubRootDir, timeoutMs: 15_000 },
     ).pipe(Effect.ignore);
 
@@ -837,11 +857,11 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
         "create",
         "--server-url",
         endpoint,
-        "--env-file",
-        envFilePath,
         "--username",
         hubConfig.username,
-        "--json",
+        "--name",
+        "t3code-managed-hub",
+        ...MANAGED_PAT_SCOPES.flatMap((scope) => ["--scope", scope]),
       ],
       { env, cwd: hubRootDir, timeoutMs: 15_000 },
     ).pipe(
@@ -1016,14 +1036,20 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     }
 
     if (!ready) {
+      // Snapshot failure reason before terminateChild() triggers SIGTERM -> exit code 0.
+      const earlySpawnFailure = spawnFailure;
+      const earlyExitCode = spawnExitCode;
+      const earlySignal = spawnSignal;
       desiredRunning = false;
       yield* terminateChild();
       hubState = "error";
       const detail =
-        spawnFailure ??
-        (spawnExitCode !== null
-          ? `exited with code ${spawnExitCode}`
-          : `health probe timed out at ${endpoint}`);
+        earlySpawnFailure ??
+        (earlyExitCode !== null
+          ? `exited with code ${earlyExitCode}`
+          : earlySignal !== null
+            ? `terminated by signal ${earlySignal}`
+            : `health probe timed out at ${endpoint}/healthz`);
       lastError = detail;
       appendLog("hub", `start failed: ${detail}`);
       return yield* new WebCodexHubRpcError({ reason: "start_failed", detail });
@@ -1556,8 +1582,9 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
               Effect.scoped(
                 httpClient
                   .execute(
-                    HttpClientRequest.get(`${active.origin}/api/runtime/status`).pipe(
+                    HttpClientRequest.post(`${active.origin}/api/runtime/status`).pipe(
                       HttpClientRequest.bearerToken(active.token),
+                      HttpClientRequest.bodyJsonUnsafe({}),
                     ),
                   )
                   .pipe(
@@ -1617,10 +1644,10 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
         return yield* new WebCodexHubRpcError({ reason: "not_running" });
       }
       const endpoint = loopbackEndpointOf();
-      const env = cleanLoopbackEnv(hostEnv);
+      const env = yield* adminCommandEnv();
       const listRes = yield* runSubprocess(
         bins.cliBin,
-        ["runner-tokens", "list", "--server-url", endpoint, "--env-file", envFilePath, "--json"],
+        ["runner-tokens", "list", "--server-url", endpoint, "--username", hubConfig.username],
         { env, cwd: hubRootDir, timeoutMs: 15_000 },
       ).pipe(
         Effect.mapError(
@@ -1663,8 +1690,8 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
             "revoke",
             "--server-url",
             endpoint,
-            "--env-file",
-            envFilePath,
+            "--username",
+            hubConfig.username,
             "--token-id",
             tokenId,
           ],

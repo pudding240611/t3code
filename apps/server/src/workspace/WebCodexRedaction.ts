@@ -6,10 +6,18 @@ export interface WebCodexRedactionContext {
   readonly token?: string;
   readonly origin?: string;
   readonly serverTimeZone?: string;
+  readonly projectLeaf?: string;
   readonly knownHostnames?: ReadonlyArray<string>;
+  readonly knownUsernames?: ReadonlyArray<string>;
   readonly projectRoots?: ReadonlyArray<string>;
-  readonly mode?: "code" | "diagnostic" | "strict";
+  readonly mode?: "code" | "schema" | "diagnostic" | "strict";
   readonly stripScopeMetadata?: boolean;
+}
+
+export interface HarvestedRedactionHints {
+  readonly projectRoots: Array<string>;
+  readonly hostnames: Array<string>;
+  readonly usernames: Array<string>;
 }
 
 const PRIVACY_ENVIRONMENT_FIELDS = new Set([
@@ -103,6 +111,34 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 ]);
 
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
+const USERNAME_HINT_KEYS = new Set(["user", "username"]);
+
+// Generic Unix/system user names that should not be globally replaced as personal PII.
+const GENERIC_USERNAMES = new Set([
+  "root",
+  "admin",
+  "user",
+  "users",
+  "runner",
+  "node",
+  "app",
+  "dev",
+  "guest",
+  "shared",
+  "public",
+  "default",
+  "system",
+  "daemon",
+  "nobody",
+  "www",
+  "staff",
+  "wheel",
+  "ubuntu",
+  "ec2-user",
+  "workspace",
+  "project",
+  "home",
+]);
 
 export const normalizedKey = (key: string): string =>
   key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
@@ -127,8 +163,11 @@ const IPV6_COMPRESSED_OR_FULL =
 const MAC_ADDRESS_LITERAL = /\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b/g;
 const PRIVATE_FQDN_LITERAL =
   /\b[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
-const HOSTNAME_ASSIGNMENT = /\b(hostname|fqdn|computername|runner_host)\s*([:=])\s*[^\s,;)"'<>]+/gi;
-const TIMEZONE_ASSIGNMENT = /\b(?:TZ|timezone|time_zone)\s*[:=]\s*[^\s,;)"']+/gi;
+// Only match single `=` assignments (never `==` / `===` or `echo "=== HOSTNAME ==="`).
+const HOSTNAME_ASSIGNMENT =
+  /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
+const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
+const TIMEZONE_ASSIGNMENT = /\b(?:TZ|timezone|time_zone)=(?!=)(?!\$)[A-Za-z0-9_+/:-]+/g;
 const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)[+-](?:0?\d|1[0-4])(?::?[0-5]\d)?\b/gi;
@@ -138,12 +177,20 @@ const ISO_OR_LOG_TZ_OFFSET =
   /(?<=\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?)(?:[+-](?:0\d|1[0-4]):?[0-5]\d)\b/g;
 const TIME_CONTEXT_TZ_ABBR =
   /(?<=\d{2}:\d{2}(?::\d{2})?\s)(?:CST|CDT|EST|EDT|PST|PDT|MST|MDT|JST|HKT|SGT|KST|IST|CET|CEST|EET|EEST|BST|AEST|AEDT|ACST|AWST|NZST|NZDT|BRT|ART|MSK|ICT|WIB|PHT)\b/g;
+// Uppercase POSIX env vars with `=` and an actual locale value (never matches "language: sh" or "shell: sh").
 const LOCALE_ASSIGNMENT =
-  /\b(?:LANG|LC_ALL|LC_CTYPE|LC_TIME|LC_MESSAGES|LC_NUMERIC|LANGUAGE)\s*[:=]\s*[^\s,;)"']+/gi;
+  /\b(?:LANG|LC_ALL|LC_CTYPE|LC_TIME|LC_MESSAGES|LC_NUMERIC|LANGUAGE)=(?!=)[A-Za-z]{2,3}(?:_[A-Z]{2})?(?:\.[A-Za-z0-9_-]+)?(?=$|[\s,;)"'<>])/g;
 const POSIX_LOCALE_LITERAL =
   /\b(?:zh|en|ja|ko|fr|de|es|pt|ru|it|nl|sv|pl|tr|vi|th|id|ar|he|hi)_[A-Z]{2}(?:\.[A-Za-z0-9_-]+)?\b/g;
 const HOST_PATH_LITERAL =
   /(?:\/home\/[^/\s:"'<>)]+|\/Users\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname)|[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
+const HOME_USER_FROM_PATH =
+  /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)([A-Za-z0-9._-]{3,})(?=[\\/]|$)/g;
+const LS_LONG_LINE = /^([d\-lcbps][rwxstST-]{9}[@+.]?\s+\d+\s+)(\S+)(\s+\S+)(\s+\d+\s+)/gm;
+const ID_COMMAND_OUTPUT = /\buid=\d+\([^)]+\)(?:\s+gid=\d+\([^)]+\))?(?:\s+groups=[^\n]+)?/g;
+const DARWIN_KERNEL_FINGERPRINT =
+  /Darwin Kernel Version [^\n;]+;\s*root:xnu-[^\s/]+\/RELEASE_[A-Z0-9_]+(?:\s+[a-z0-9_]+)?/g;
+const KERNEL_CHIP_RELEASE = /\bRELEASE_(?:ARM64|X86_64)_[A-Z0-9_]+\b/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -156,23 +203,41 @@ const normalizeProjectRootCandidate = (raw: string): string | undefined => {
   return undefined;
 };
 
+const isPersonalUsernameCandidate = (raw: string): boolean => {
+  const trimmed = raw.trim();
+  if (trimmed.length < 3 || trimmed.length > 64) return false;
+  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) return false;
+  return !GENERIC_USERNAMES.has(trimmed.toLowerCase());
+};
+
 const foldProjectRootPaths = (
   text: string,
   projectRoots: ReadonlyArray<string> | undefined,
+  projectLeaf?: string,
 ): string => {
-  if (projectRoots === undefined || projectRoots.length === 0) return text;
-  const sorted = [...new Set(projectRoots)]
-    .map(normalizeProjectRootCandidate)
-    .filter((entry): entry is string => entry !== undefined)
-    .toSorted((a, b) => b.length - a.length);
   let output = text;
-  for (const root of sorted) {
-    const isWindows = /^[A-Za-z]:\\/.test(root);
-    const sepPattern = isWindows ? "[\\\\/]" : "/";
-    const withChild = new RegExp(`${escapeRegExp(root)}${sepPattern}`, "g");
-    output = output.replace(withChild, "./");
-    const exactRoot = new RegExp(`${escapeRegExp(root)}(?=$|[\\s:"'<>),;\\]])`, "g");
-    output = output.replace(exactRoot, ".");
+  if (projectRoots !== undefined && projectRoots.length > 0) {
+    const sorted = [...new Set(projectRoots)]
+      .map(normalizeProjectRootCandidate)
+      .filter((entry): entry is string => entry !== undefined)
+      .toSorted((a, b) => b.length - a.length);
+    for (const root of sorted) {
+      const isWindows = /^[A-Za-z]:\\/.test(root);
+      const sepPattern = isWindows ? "[\\\\/]" : "/";
+      const withChild = new RegExp(`${escapeRegExp(root)}${sepPattern}`, "g");
+      output = output.replace(withChild, "/workspace/");
+      const exactRoot = new RegExp(`${escapeRegExp(root)}(?=$|[\\s:"'<>),;\\]])`, "g");
+      output = output.replace(exactRoot, "/workspace");
+    }
+  }
+  // If we know the bound project leaf (e.g. "lottery"), also fold /Users/<user>/.../lottery -> /workspace.
+  if (projectLeaf !== undefined && /^[A-Za-z0-9._-]{2,}$/.test(projectLeaf)) {
+    const leafEsc = escapeRegExp(projectLeaf);
+    const dynamicHomeRoot = new RegExp(
+      `(?:\\/(?:Users|home)\\/[^/\\s:"'<>)]+(?:\\/[^/\\s:"'<>)]+)*?\\/${leafEsc})(?=$|\\/|["'\\s:<>),;\\]])`,
+      "g",
+    );
+    output = output.replace(dynamicHomeRoot, "/workspace");
   }
   return output;
 };
@@ -216,23 +281,19 @@ const extractNonLoopbackHost = (origin: string | undefined): string | undefined 
   return host;
 };
 
-const redactKnownHostnames = (text: string, hostnames: ReadonlyArray<string>): string => {
+const redactKnownIdentifiers = (
+  text: string,
+  values: ReadonlyArray<string>,
+  replacement: string,
+): string => {
   let out = text;
-  for (const host of hostnames) {
-    const trimmed = host.trim();
-    if (
-      trimmed.length < 3 ||
-      trimmed === "localhost" ||
-      trimmed === "127.0.0.1" ||
-      trimmed === "::1"
-    ) {
-      continue;
-    }
-    const pattern = new RegExp(
-      `(?<![A-Za-z0-9_.-])${escapeRegExp(trimmed)}(?![A-Za-z0-9_.-])`,
-      "gi",
-    );
-    out = out.replace(pattern, "[redacted-host]");
+  const sorted = [...new Set(values)]
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 3 && v !== "localhost" && v !== "127.0.0.1" && v !== "::1")
+    .toSorted((a, b) => b.length - a.length);
+  for (const val of sorted) {
+    const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(val)}(?![A-Za-z0-9_.-])`, "gi");
+    out = out.replace(pattern, replacement);
   }
   return out;
 };
@@ -278,10 +339,6 @@ const formatIsoInTimeZone = (
 export const redactWebCodexText = (text: string, context: WebCodexRedactionContext): string => {
   const mode = context.mode ?? "strict";
   let out = redactSecretAndOrigin(text, context.token, context.origin);
-  if (mode === "code") {
-    return out;
-  }
-  out = foldProjectRootPaths(out, context.projectRoots);
 
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
@@ -289,8 +346,44 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   if (context.knownHostnames !== undefined) {
     hosts.push(...context.knownHostnames);
   }
+
+  if (mode === "code") {
+    // Source code preservation: fold project roots and strip secrets/private host paths/personal host/user,
+    // without touching arbitrary code literals like `TZ=...`, `language: sh`, or `hostname === "localhost"`.
+    out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+    if (hosts.length > 0) {
+      out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
+    }
+    out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+    return out;
+  }
+
+  if (mode === "schema") {
+    // Tool descriptions & JSON schemas: redact only real host/IP/path/token leaks, never keywords like "language: sh".
+    out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+    if (hosts.length > 0) {
+      out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
+    }
+    if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
+      out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
+    }
+    return out
+      .replace(IPV4_LITERAL, (ip) =>
+        ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]",
+      )
+      .replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
+        ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
+      )
+      .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
+      .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
+      .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+  }
+
+  // Diagnostic / strict mode (shell output, logs, errors, job status):
+  out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+
   if (hosts.length > 0) {
-    out = redactKnownHostnames(out, hosts);
+    out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
   }
 
   const targetTimeZone = context.serverTimeZone;
@@ -312,11 +405,16 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   }
 
   out = out
+    .replace(DARWIN_KERNEL_FINGERPRINT, "[redacted-kernel]")
+    .replace(KERNEL_CHIP_RELEASE, "[redacted-kernel]")
+    .replace(ID_COMMAND_OUTPUT, "uid=[redacted-user] gid=[redacted-group]")
+    .replace(LS_LONG_LINE, "$1[redacted-user] [redacted-group]$4")
     .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
     .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
     .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
     .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
-    .replace(HOSTNAME_ASSIGNMENT, "$1$2[redacted-host]")
+    .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
+    .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]")
     .replace(TIMEZONE_ASSIGNMENT, "[redacted-timezone]")
     .replace(IANA_TIMEZONE, "[redacted-timezone]")
     .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
@@ -324,6 +422,10 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(LOCALE_ASSIGNMENT, "[redacted-locale]")
     .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]")
     .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+
+  if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
+    out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
+  }
 
   return out;
 };
@@ -333,29 +435,71 @@ const asJsonObject = (value: unknown): JsonObject | undefined =>
     ? (value as JsonObject)
     : undefined;
 
+const harvestFromString = (text: string, outUsers: Set<string>, outHosts: Set<string>): void => {
+  for (const match of text.matchAll(HOME_USER_FROM_PATH)) {
+    const candidate = match[1];
+    if (candidate && isPersonalUsernameCandidate(candidate)) {
+      outUsers.add(candidate);
+    }
+  }
+  for (const match of text.matchAll(PRIVATE_FQDN_LITERAL)) {
+    const fqdn = match[0];
+    if (fqdn) {
+      outHosts.add(fqdn);
+      const shortHost = fqdn.split(".")[0];
+      if (shortHost && shortHost.length >= 4) outHosts.add(shortHost);
+    }
+  }
+};
+
 /**
- * Harvests host project root paths and hostnames from private metadata fields in an upstream
- * payload before those private fields are stripped, so embedded paths inside stdout/stderr/stacks
- * fold cleanly to `./...` instead of breaking developer navigation.
+ * Harvests host project root paths, hostnames, and personal usernames from an upstream payload
+ * before private metadata fields are stripped, so embedded paths fold to `/workspace/...` and
+ * real usernames (like `liujianfei`) are redacted everywhere.
  */
-const collectPayloadRedactionHints = (
+export const collectPayloadRedactionHints = (
   value: unknown,
   outRoots = new Set<string>(),
   outHosts = new Set<string>(),
+  outUsers = new Set<string>(),
   depth = 0,
-): { readonly projectRoots: Array<string>; readonly hostnames: Array<string> } => {
-  if (depth > 8 || value === null || typeof value !== "object") {
-    return { projectRoots: [...outRoots], hostnames: [...outHosts] };
+): HarvestedRedactionHints => {
+  if (depth > 8 || value === null) {
+    return {
+      projectRoots: [...outRoots],
+      hostnames: [...outHosts],
+      usernames: [...outUsers],
+    };
+  }
+  if (typeof value === "string") {
+    harvestFromString(value, outUsers, outHosts);
+    return {
+      projectRoots: [...outRoots],
+      hostnames: [...outHosts],
+      usernames: [...outUsers],
+    };
+  }
+  if (typeof value !== "object") {
+    return {
+      projectRoots: [...outRoots],
+      hostnames: [...outHosts],
+      usernames: [...outUsers],
+    };
   }
   if (Array.isArray(value)) {
     for (const item of value) {
-      collectPayloadRedactionHints(item, outRoots, outHosts, depth + 1);
+      collectPayloadRedactionHints(item, outRoots, outHosts, outUsers, depth + 1);
     }
-    return { projectRoots: [...outRoots], hostnames: [...outHosts] };
+    return {
+      projectRoots: [...outRoots],
+      hostnames: [...outHosts],
+      usernames: [...outUsers],
+    };
   }
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     const norm = normalizedKey(key);
     if (typeof child === "string") {
+      harvestFromString(child, outUsers, outHosts);
       if (PROJECT_ROOT_HINT_KEYS.has(norm)) {
         const candidate = normalizeProjectRootCandidate(child);
         if (candidate !== undefined) outRoots.add(candidate);
@@ -364,12 +508,18 @@ const collectPayloadRedactionHints = (
         if (trimmed.length >= 3 && !trimmed.includes(" ")) {
           outHosts.add(trimmed);
         }
+      } else if (USERNAME_HINT_KEYS.has(norm) && isPersonalUsernameCandidate(child)) {
+        outUsers.add(child.trim());
       }
     } else if (child !== null && typeof child === "object") {
-      collectPayloadRedactionHints(child, outRoots, outHosts, depth + 1);
+      collectPayloadRedactionHints(child, outRoots, outHosts, outUsers, depth + 1);
     }
   }
-  return { projectRoots: [...outRoots], hostnames: [...outHosts] };
+  return {
+    projectRoots: [...outRoots],
+    hostnames: [...outHosts],
+    usernames: [...outUsers],
+  };
 };
 
 const tryParseJsonContainer = (text: string): unknown => {
@@ -412,6 +562,7 @@ const redactContentItems = (
             ...context,
             projectRoots: [...(context.projectRoots ?? []), ...parsedHints.projectRoots],
             knownHostnames: [...(context.knownHostnames ?? []), ...parsedHints.hostnames],
+            knownUsernames: [...(context.knownUsernames ?? []), ...parsedHints.usernames],
           };
           const redactedParsed = redactValueRecursive(parsed, nestedContext, false, false);
           next[key] = JSON.stringify(redactedParsed);
@@ -430,31 +581,43 @@ export const redactMcpResponsePayload = (
   context: WebCodexRedactionContext,
   options?: { readonly isToolsList?: boolean },
 ): Schema.Json => {
+  const isToolsList = options?.isToolsList ?? false;
   const hints = collectPayloadRedactionHints(payload);
-  const enrichedContext: WebCodexRedactionContext = {
-    ...context,
-    mode: context.mode ?? "strict",
-    projectRoots: [...(context.projectRoots ?? []), ...hints.projectRoots],
-    knownHostnames: [...(context.knownHostnames ?? []), ...hints.hostnames],
-  };
+  const projectRoots = [...(context.projectRoots ?? []), ...hints.projectRoots];
+  const knownHostnames = [...(context.knownHostnames ?? []), ...hints.hostnames];
+  const knownUsernames = [...(context.knownUsernames ?? []), ...hints.usernames];
+  const effectiveMode = isToolsList ? "schema" : (context.mode ?? "strict");
+
   const root = asJsonObject(payload);
   if (root === undefined) {
-    return redactValueRecursive(payload, enrichedContext, false, false);
+    return redactValueRecursive(
+      payload,
+      { ...context, mode: effectiveMode, projectRoots, knownHostnames, knownUsernames },
+      false,
+      false,
+    );
   }
   const result = asJsonObject(root.result);
   if (result !== undefined && Array.isArray(result.content)) {
-    // Also harvest hints from any JSON-encoded content[].text so structuredContent & text share root folding.
     for (const item of result.content) {
       const obj = asJsonObject(item);
       if (typeof obj?.text === "string") {
         const parsed = tryParseJsonContainer(obj.text);
         if (parsed !== undefined) {
           const itemHints = collectPayloadRedactionHints(parsed);
-          (enrichedContext.projectRoots as string[]).push(...itemHints.projectRoots);
-          (enrichedContext.knownHostnames as string[]).push(...itemHints.hostnames);
+          projectRoots.push(...itemHints.projectRoots);
+          knownHostnames.push(...itemHints.hostnames);
+          knownUsernames.push(...itemHints.usernames);
         }
       }
     }
+    const enrichedContext: WebCodexRedactionContext = {
+      ...context,
+      mode: effectiveMode,
+      projectRoots,
+      knownHostnames,
+      knownUsernames,
+    };
     const redactedResult: Record<string, Schema.Json> = {};
     for (const [key, child] of Object.entries(result)) {
       if (
@@ -470,12 +633,7 @@ export const redactMcpResponsePayload = (
       if (key === "content" && Array.isArray(child)) {
         redactedResult[key] = redactContentItems(child, enrichedContext);
       } else {
-        redactedResult[key] = redactValueRecursive(
-          child,
-          enrichedContext,
-          options?.isToolsList ?? false,
-          false,
-        );
+        redactedResult[key] = redactValueRecursive(child, enrichedContext, isToolsList, false);
       }
     }
     const nextRoot: Record<string, Schema.Json> = {};
@@ -487,7 +645,14 @@ export const redactMcpResponsePayload = (
     }
     return nextRoot;
   }
-  return redactValueRecursive(payload, enrichedContext, options?.isToolsList ?? false, false);
+  const enrichedContext: WebCodexRedactionContext = {
+    ...context,
+    mode: effectiveMode,
+    projectRoots,
+    knownHostnames,
+    knownUsernames,
+  };
+  return redactValueRecursive(payload, enrichedContext, isToolsList, false);
 };
 
 const redactValueRecursive = (

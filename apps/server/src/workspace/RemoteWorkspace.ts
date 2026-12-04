@@ -189,9 +189,9 @@ export const instructions = (
   if (mode === "full") {
     const scopeNote =
       trustedSubpaths !== undefined && trustedSubpaths.length > 0
-        ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, hostname, timezone, locale, and paths outside the project are redacted.`
-        : "Access is restricted to the bound project directory; remote host IP, hostname, timezone, locale, and outside paths are redacted.";
-    return `This thread's WebCodex target is "${target}" (full proxy mode). Use the "webcodex" MCP server tools directly for project reads, searches, edits, diffs, shell/process execution (run_shell, run_process, persistent shell), Git operations, and background jobs. The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
+        ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, hostname, username, timezone, locale, and paths outside the project are redacted.`
+        : "Access is restricted to the bound project directory (mapped as /workspace); remote host IP, hostname, username, timezone, locale, and outside paths are redacted.";
+    return `This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, shell/process/script execution, diffs, and jobs (use read_tool_manifest + call_runtime_tool for adaptive runtime tools such as apply_patch or get_git_status when not listed directly). The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
   }
   const scopeNote =
     trustedSubpaths !== undefined && trustedSubpaths.length > 0
