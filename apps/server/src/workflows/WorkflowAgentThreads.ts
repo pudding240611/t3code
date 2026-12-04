@@ -8,13 +8,17 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderInstanceId,
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
-import { subagentResultForRun } from "@t3tools/provider-core/server/subagentProjection";
+import {
+  SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  subagentResultForRun,
+} from "@t3tools/provider-core/server/subagentProjection";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -93,6 +97,33 @@ export const readFailedTurn = Effect.fn("WorkflowAgentThreads.readFailedTurn")(f
     };
   }
   return { ending: "failed" as const, detail: run.status, reply: "" };
+});
+
+export const readCompletedTurn = Effect.fn("WorkflowAgentThreads.readCompletedTurn")(function* <E>(
+  getThreadRecords: (
+    threadId: ThreadId,
+    fields: readonly ["messages", "turnItems", "providerTurns"],
+    filter: ProjectionRecordFilter,
+  ) => Effect.Effect<
+    Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
+    E
+  >,
+  threadId: ThreadId,
+  run: OrchestrationV2Run,
+) {
+  const records = yield* getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {
+    messageRoles: ["assistant"],
+    messageRunIds: [run.id],
+    turnItemRunId: run.id,
+    turnItemTypes: [...SUBAGENT_RESULT_TURN_ITEM_TYPES],
+    providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
+  }).pipe(Effect.mapError(failed("Could not read the turn's reply")));
+  return {
+    ending: "completed" as const,
+    detail: "",
+    reply: subagentResultForRun(records, run).text,
+    ...(run.output === undefined ? {} : { output: run.output.value }),
+  };
 });
 
 export const isLocalWriterSettled = Effect.fn("WorkflowAgentThreads.isLocalWriterSettled")(
@@ -334,6 +365,7 @@ const make = Effect.gen(function* () {
             mode: "queue",
             ...outputSchema,
             ...localWorkspace,
+            ...(input.role === undefined ? {} : { taskRole: input.role }),
             workflowOwner: { environmentId: here, ...input.origin },
             createdBy: "system",
             creationSource: "server",
@@ -410,6 +442,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             ...outputSchema,
             ...localWorkspace,
+            ...(input.role === undefined ? {} : { taskRole: input.role }),
           },
           createdBy: "system",
           creationSource: "server",
@@ -491,15 +524,7 @@ const make = Effect.gen(function* () {
         if (run.status !== "completed") {
           return { ending: "stopped" as const, detail: run.status, reply: "" };
         }
-        const records = yield* threads
-          .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"])
-          .pipe(Effect.mapError(failed("Could not read the turn's reply")));
-        return {
-          ending: "completed" as const,
-          detail: "",
-          reply: subagentResultForRun(records, run).text,
-          ...(run.output === undefined ? {} : { output: run.output.value }),
-        };
+        return yield* readCompletedTurn(threads.getThreadRecords, threadId, run);
       }
     }),
     interrupt: Effect.fn("WorkflowAgentThreads.interrupt")(function* (target) {

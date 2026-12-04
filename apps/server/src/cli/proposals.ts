@@ -160,6 +160,7 @@ const list = Command.make("list", {
           row.disposition,
           row.revision,
           `priority ${row.priority ?? 0}`,
+          ...(row.latestIteration ? [`iteration:${row.latestIteration.outcome}`] : []),
           NodeUtil.stripVTControlCharacters(row.title),
         );
     }).pipe(reportThreadErrors),
@@ -202,6 +203,7 @@ const get = Command.make("get", {
         evidence: result.evidence,
         provenance: result.provenance,
         handoffs: result.handoffs,
+        ...(result.latestIteration ? { latestIteration: result.latestIteration } : {}),
       });
     }).pipe(reportThreadErrors),
   ),
@@ -212,6 +214,10 @@ const triage = Command.make("triage", {
   proposalId,
   expectedRevision: Flag.Int("revision").pipe(Flag.withDescription("Current proposal revision.")),
   priority: priorityFlag,
+  retry: Flag.Boolean("retry").pipe(
+    Flag.withDescription("Bump revision on an accepted proposal to allow another iteration."),
+    Flag.withDefault(false),
+  ),
   disposition: disposition("disposition").pipe(
     Flag.withDescription("Use new to reopen a proposal."),
   ),
@@ -219,10 +225,11 @@ const triage = Command.make("triage", {
   Command.withDescription("Accept, dismiss, reopen, or set the priority of a proposal."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
-      const { priority, ...fields } = flags;
+      const { priority, retry, ...fields } = flags;
       const input = yield* decode(OptimizationProposalTriageInput, {
         ...fields,
         ...(Option.isSome(priority) ? { priority: priority.value } : {}),
+        ...(retry ? { retryIteration: true } : {}),
       });
       const result = yield* withProposals(flags, [AuthOrchestrationOperateScope], (client) =>
         client[WS_METHODS.optimizationProposalsTriage](input),

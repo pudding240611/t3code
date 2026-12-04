@@ -7,7 +7,9 @@ import {
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -30,6 +32,7 @@ import {
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
   type AntigravityAcpRuntimeInput,
+  waitForAntigravityProfileMcpServers,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
 import {
   ANTIGRAVITY_SUBAGENT_BATCH_TITLE,
@@ -162,6 +165,10 @@ export function makeAntigravityAcpAdapterFlavor(
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      const spawnedAt = yield* Clock.currentTimeMillis;
+      let profileMcpChecked = profileDirectory === undefined;
+      let cancelEpoch = 0;
+      const pendingMcpWaits = new Set<Deferred.Deferred<void>>();
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -201,8 +208,50 @@ export function makeAntigravityAcpAdapterFlavor(
               }),
             ),
           ),
-        prompt: (payload, promptOptions) =>
-          Effect.sync(reads.reset).pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
+        prompt: Effect.fn("AntigravityAdapterV2.prompt")(function* (
+          payload: Parameters<typeof runtime.prompt>[0],
+          promptOptions?: Parameters<typeof runtime.prompt>[1],
+        ) {
+          const epochAtStart = cancelEpoch;
+          if (!profileMcpChecked && profileDirectory !== undefined) {
+            const stopped = yield* Deferred.make<void>();
+            pendingMcpWaits.add(stopped);
+            const ready = yield* waitForAntigravityProfileMcpServers(
+              profileDirectory,
+              spawnedAt,
+            ).pipe(
+              Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+              Effect.provideService(Path.Path, options.path),
+              Effect.as(true),
+              Effect.raceFirst(Deferred.await(stopped).pipe(Effect.as(false))),
+              Effect.ensuring(Effect.sync(() => pendingMcpWaits.delete(stopped))),
+            );
+            if (!ready || cancelEpoch !== epochAtStart) {
+              // Stop came before the prompt reached agy, so its cancel had nothing to target.
+              if (promptOptions?.dispatched) {
+                yield* Deferred.succeed(promptOptions.dispatched, undefined);
+              }
+              return { stopReason: "cancelled" as const };
+            }
+            profileMcpChecked = true;
+          }
+          if (cancelEpoch !== epochAtStart) {
+            if (promptOptions?.dispatched) {
+              yield* Deferred.succeed(promptOptions.dispatched, undefined);
+            }
+            return { stopReason: "cancelled" as const };
+          }
+          reads.reset();
+          return yield* runtime.prompt(payload, promptOptions);
+        }),
+        cancel: Effect.suspend(() => {
+          cancelEpoch += 1;
+          const waits = [...pendingMcpWaits];
+          pendingMcpWaits.clear();
+          return Effect.forEach(waits, (wait) => Deferred.succeed(wait, undefined), {
+            discard: true,
+          });
+        }).pipe(Effect.andThen(runtime.cancel)),
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) => {

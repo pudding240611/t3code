@@ -20,6 +20,7 @@ import {
   MemoryRecallMode,
   MemoryStatus,
   type EnvironmentId,
+  type MemoryConsolidateResult,
   type MemoryDetail,
   type MemoryGetPolicyInput,
   type MemoryId,
@@ -244,6 +245,7 @@ function MemoryEditor({
   id: MemoryId | null;
   onClose: () => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const query = useEnvironmentQuery(
     id === null ? null : memoryEnvironment.detail(environmentId, { id }),
@@ -401,6 +403,16 @@ function MemoryEditor({
                 <T>Loading…</T>
               </p>
             ) : null}
+            {detail?.consolidatedFromIds?.length ? (
+              <p className="break-all text-xs text-muted-foreground">
+                {gt("Consolidated from: {ids}", { ids: detail.consolidatedFromIds.join(", ") })}
+              </p>
+            ) : null}
+            {detail?.consolidatedIntoId ? (
+              <p className="break-all text-xs text-muted-foreground">
+                {gt("Consolidated into: {id}", { id: detail.consolidatedIntoId })}
+              </p>
+            ) : null}
             <div className="flex flex-wrap justify-end gap-2">
               {detail && canWrite ? (
                 <Button
@@ -454,8 +466,18 @@ function MemoryBank({
   const [filters, setFilters] = useState({ query: "", topic: "" });
   const [cursors, setCursors] = useState<readonly string[]>([]);
   const [selected, setSelected] = useState<MemoryId | "new" | null>(null);
+  const [preview, setPreview] = useState<{
+    readonly key: string;
+    readonly result: MemoryConsolidateResult;
+  } | null>(null);
+  const previewScopeKey = `${environmentId}:${target.scope}:${target.scope === "project" ? target.projectId : ""}:${kind}`;
+  const previewRequest = useRef(0);
+  const activePreview = preview?.key === previewScopeKey ? preview.result : null;
   const composing = useRef(false);
   const canWrite = useAtomValue(memoryEnvironment.save.permissionAtom(environmentId));
+  const canConsolidate = useAtomValue(memoryEnvironment.consolidate.permissionAtom(environmentId));
+  const consolidate = useAtomCommand(memoryEnvironment.consolidate, commandOptions);
+  const consolidateWrite = useMemoryWrite();
   const cursor = cursors.at(-1);
   const filter = memoryFilter(
     {
@@ -547,6 +569,8 @@ function MemoryBank({
           onChange={(value) => {
             setKind(value);
             setCursors([]);
+            previewRequest.current += 1;
+            setPreview(null);
           }}
         />
         <Button variant="ghost" size="sm" disabled={query.isPending} onClick={refresh}>
@@ -557,8 +581,90 @@ function MemoryBank({
             {m(memoryCopy.add)}
           </Button>
         ) : null}
+        {canConsolidate ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={consolidateWrite.busy}
+            onClick={async () => {
+              const requestId = ++previewRequest.current;
+              const requestKey = previewScopeKey;
+              const next = await consolidateWrite.run(() =>
+                consolidate({
+                  environmentId,
+                  input: {
+                    ...target,
+                    ...(kind === "all" ? {} : { kind }),
+                    dryRun: true,
+                  },
+                }),
+              );
+              if (next !== null && previewRequest.current === requestId) {
+                setPreview({ key: requestKey, result: next });
+              }
+            }}
+          >
+            {m(memoryCopy.consolidatePreview)}
+          </Button>
+        ) : null}
       </div>
-      <Failure error={query.failure} />
+      <Failure error={query.failure ?? consolidateWrite.failure} />
+      {activePreview ? (
+        <div className="grid gap-2 rounded-md border p-3 text-sm">
+          {activePreview.clusters.length === 0 ? (
+            <p className="text-muted-foreground">{m(memoryCopy.consolidateEmpty)}</p>
+          ) : (
+            <>
+              <p className="font-medium">
+                {m(memoryCopy.consolidateSummary, {
+                  clusters: activePreview.clusters.length,
+                  archived: activePreview.archivedCount,
+                  created: activePreview.createdCount,
+                })}
+              </p>
+              <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                {activePreview.clusters.map((cluster) => (
+                  <li key={cluster.sourceIds.join(",")}>
+                    {m(memoryKinds[cluster.kind])}: {cluster.mergedTitle} (
+                    {cluster.sourceIds.length})
+                  </li>
+                ))}
+              </ul>
+              {canConsolidate ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={consolidateWrite.busy}
+                    onClick={async () => {
+                      const expectedSources = activePreview.clusters.flatMap(
+                        (cluster) => cluster.sourceRevisions,
+                      );
+                      const applied = await consolidateWrite.run(() =>
+                        consolidate({
+                          environmentId,
+                          input: {
+                            ...target,
+                            ...(kind === "all" ? {} : { kind }),
+                            dryRun: false,
+                            expectedSources,
+                          },
+                        }),
+                      );
+                      if (applied !== null) {
+                        previewRequest.current += 1;
+                        setPreview(null);
+                        refresh();
+                      }
+                    }}
+                  >
+                    {m(memoryCopy.consolidateApply)}
+                  </Button>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
       {query.isPending && query.data === null ? (
         <p role="status" className="text-sm text-muted-foreground">
           <T>Loading…</T>

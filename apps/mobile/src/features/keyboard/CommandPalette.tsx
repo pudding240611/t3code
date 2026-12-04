@@ -1,3 +1,4 @@
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -95,6 +96,7 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   newThread: "square.and.pencil",
   addProject: "folder.badge.plus",
   settings: "gearshape",
+  dispatch: "arrow.triangle.branch",
   appearance: "paintbrush",
   environments: "desktopcomputer",
   usage: "chart.bar.xaxis",
@@ -297,6 +299,8 @@ export function CommandPalette(props: {
       .filter((match) => match.source === "user" || match.source === "assistant")
       .map((match) => [scopedThreadKey(match.environmentId, match.threadId), match]),
   );
+  const m = useMessages();
+  const dispatchTitle = m(dispatchCopy.openCommand);
   const items = useMemo(() => {
     const actions: CommandPaletteItem[] = [
       {
@@ -319,6 +323,13 @@ export function CommandPalette(props: {
         title: gt("Open settings"),
         searchTerms: ["preferences", "configuration"],
         run: () => selectTab("settings"),
+      },
+      {
+        key: "dispatch",
+        kind: "action",
+        title: dispatchTitle,
+        searchTerms: ["proposals", "upstream radar", "memory hygiene", "iterations"],
+        run: () => openSettings(navigation, "SettingsDispatch"),
       },
       {
         key: "appearance",
@@ -494,6 +505,7 @@ export function CommandPalette(props: {
     );
     return [...actions, ...projectItems, ...threadItems];
   }, [
+    dispatchTitle,
     selectTab,
     activeThread,
     activeThreadRef,

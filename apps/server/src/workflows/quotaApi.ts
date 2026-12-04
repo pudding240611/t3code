@@ -45,7 +45,7 @@ const Decision = Schema.Union([
 
 const read = (options?: QuotaReadOptions) =>
   Effect.flatMap(WorkflowQuota, (service) => {
-    checkOptions("quota.read", options, ["instanceIds", "refresh"]);
+    checkOptions("quota.read", options, ["instanceIds", "refresh", "refreshStaleSources"]);
     return service.read(options);
   });
 
@@ -53,7 +53,7 @@ const choose = (
   name: string,
   candidates: readonly QuotaCandidate[],
   options?: QuotaSelectionOptions &
-    Pick<QuotaReadOptions, "refresh"> & { readonly project?: string },
+    Pick<QuotaReadOptions, "refresh" | "refreshStaleSources"> & { readonly project?: string },
 ) =>
   step(
     name,
@@ -62,6 +62,7 @@ const choose = (
       checkOptions("quota.choose", options, [
         "project",
         "refresh",
+        "refreshStaleSources",
         "sessionThresholdPercent",
         "aheadMarginPercent",
         "maxAgeMs",
@@ -94,6 +95,10 @@ const choose = (
       const snapshot = yield* service.read({
         instanceIds: eligible.map(({ instanceId }) => instanceId),
         ...(options?.refresh === undefined ? {} : { refresh: options.refresh }),
+        ...(options?.refreshStaleSources === undefined
+          ? {}
+          : { refreshStaleSources: options.refreshStaleSources }),
+        ...(options?.maxAgeMs === undefined ? {} : { maxAgeMs: options.maxAgeMs }),
       });
       return selectQuotaCandidate(eligible, snapshot, yield* Clock.currentTimeMillis, options);
     }),

@@ -27,7 +27,9 @@ import {
   defaultWorkflowListTab,
   defaultWorkflowRunId,
   groupWorkflowRuns,
+  isWorkflowRunNotFoundFailure,
   listedWorkflowRuns,
+  resolveWorkflowRunNode,
   workflowQuestionKinds,
   workflowReferenceThreadId,
   workflowRunAskingKind,
@@ -112,6 +114,13 @@ export function WorkflowRunsView({
   const m = useMessages();
   const [showSkipped, setShowSkipped] = useState(false);
   const snapshot = live.data;
+  const inLiveSnapshot =
+    selectedRunId !== null && snapshot?.runs.some((run) => run.runId === selectedRunId) === true;
+  const historicalRunAtom =
+    snapshot !== null && selectedRunId !== null && !inLiveSnapshot
+      ? serverEnvironment.workflowRun({ environmentId, input: { runId: selectedRunId } })
+      : null;
+  const historical = useEnvironmentQuery(historicalRunAtom);
   if (live.error) {
     return <WorkflowsEmpty title={gt("Could not load workflow runs")} description={live.error} />;
   }
@@ -168,11 +177,39 @@ export function WorkflowRunsView({
       }
     />
   );
+  const historicalNode: WorkflowRunNode | null =
+    historicalRunAtom !== null && historical.data?.run != null
+      ? (resolveWorkflowRunNode(
+          snapshot.workflows,
+          snapshot.runs,
+          snapshot.questions,
+          historical.data.run.runId,
+          historical.data,
+        ) ?? null)
+      : null;
+  const historicalDetailFallback =
+    historicalRunAtom === null || historicalNode !== null ? (
+      notHere
+    ) : historical.error !== null &&
+      !isWorkflowRunNotFoundFailure(historical.failure, historical.error) ? (
+      <WorkflowsEmpty title={gt("Could not load the run")} description={historical.error} />
+    ) : historical.isPending ? (
+      <p className="p-6 text-sm text-muted-foreground" role="status">
+        <T>Loading the run…</T>
+      </p>
+    ) : (
+      notHere
+    );
   // A link to a run says it is not here, even where nothing has run at all.
-  if (snapshot.runs.length === 0 && snapshot.workflows.length === 0 && selectedRunId !== null) {
-    return withProblem(notHere);
+  if (
+    snapshot.runs.length === 0 &&
+    snapshot.workflows.length === 0 &&
+    selectedRunId !== null &&
+    historicalNode === null
+  ) {
+    return withProblem(historicalDetailFallback);
   }
-  if (snapshot.runs.length === 0 && snapshot.workflows.length === 0) {
+  if (snapshot.runs.length === 0 && snapshot.workflows.length === 0 && historicalNode === null) {
     return withProblem(
       <WorkflowsEmpty
         title={gt("No workflow runs yet")}
@@ -262,7 +299,7 @@ export function WorkflowRunsView({
   const fallback = all.find((node) => node.run.runId === defaultWorkflowRunId(groups)) ?? null;
   const shown =
     selectedRunId !== null
-      ? selected
+      ? (selected ?? historicalNode)
       : kind === EVERY_KIND
         ? fallback !== null && listed.some((node) => node.run.runId === listedFor(fallback))
           ? fallback
@@ -436,7 +473,7 @@ export function WorkflowRunsView({
         >
           {shown === null ? (
             selectedRunId === null ? null : (
-              notHere
+              historicalDetailFallback
             )
           ) : (
             <WorkflowRunFeed

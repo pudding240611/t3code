@@ -2,7 +2,9 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   allWorkflowRunNodes,
   groupWorkflowRuns,
+  isWorkflowRunNotFoundFailure,
   readWorkflowQuestion,
+  resolveWorkflowRunNode,
   workflowAnswer,
   workflowPausedBeat,
   workflowResultLines,
@@ -436,10 +438,34 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
     snapshot === null
       ? null
       : groupWorkflowRuns(snapshot.workflows, snapshot.runs, snapshot.questions);
-  const node =
+  const liveNode =
     groups === null
       ? undefined
       : allWorkflowRunNodes(groups).find((candidate) => candidate.run.runId === route.params.runId);
+  const historicalRunAtom =
+    snapshot !== null && liveNode === undefined
+      ? serverEnvironment.workflowRun({ environmentId, input: { runId: route.params.runId } })
+      : null;
+  const historical = useEnvironmentQuery(historicalRunAtom);
+  const node: WorkflowRunNode | undefined =
+    liveNode ??
+    (snapshot !== null && historical.data?.run != null
+      ? resolveWorkflowRunNode(
+          snapshot.workflows,
+          snapshot.runs,
+          snapshot.questions,
+          route.params.runId,
+          historical.data,
+        )
+      : undefined);
+  const historicalLoadError =
+    historicalRunAtom !== null &&
+    historical.error !== null &&
+    !isWorkflowRunNotFoundFailure(historical.failure, historical.error)
+      ? historical.error
+      : null;
+  const loadingHistorical =
+    historicalRunAtom !== null && historical.isPending && node === undefined;
   return (
     <View className="flex-1 bg-screen">
       <AppBar
@@ -456,14 +482,22 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
           title={live.error === null ? gt("Loading the run…") : gt("Could not load the run")}
           detail={live.error ?? gt("One moment.")}
         />
-      ) : node === undefined ? (
+      ) : node !== undefined ? (
+        <RunBody key={node.run.runId} environmentId={environmentId} node={node} />
+      ) : historicalLoadError !== null ? (
+        <EmptyState
+          variant="plain"
+          title={gt("Could not load the run")}
+          detail={historicalLoadError}
+        />
+      ) : loadingHistorical ? (
+        <EmptyState variant="plain" title={gt("Loading the run…")} detail={gt("One moment.")} />
+      ) : (
         <EmptyState
           variant="plain"
           title={gt("This run is not in the list")}
           detail={gt("It may be older than the runs this server still lists.")}
         />
-      ) : (
-        <RunBody key={node.run.runId} environmentId={environmentId} node={node} />
       )}
     </View>
   );

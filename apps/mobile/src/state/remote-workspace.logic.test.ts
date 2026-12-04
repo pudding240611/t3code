@@ -2,7 +2,11 @@ import { ProjectId, type RemoteWorkspaceStatus } from "@t3tools/contracts";
 import * as Redacted from "effect/Redacted";
 import { expect, it } from "vite-plus/test";
 
-import { remoteWorkspaceBinding, remoteWorkspaceUpdate } from "./remote-workspace.logic";
+import {
+  formatRemoteWorkspaceJobTimestamp,
+  remoteWorkspaceBinding,
+  remoteWorkspaceUpdate,
+} from "./remote-workspace.logic";
 
 it("omits a blank token when updating the endpoint", () => {
   const endpoint = "https://webcodex.example.test";
@@ -49,4 +53,24 @@ it("distinguishes active, saved but unavailable, and removed project bindings", 
   ).toEqual({ target, active: false });
   expect(remoteWorkspaceBinding({ ...status, bindings: {} }, projectId)).toBeNull();
   expect(remoteWorkspaceBinding(status, ProjectId.make("constructor"))).toBeNull();
+  expect(
+    remoteWorkspaceBinding(
+      { ...status, trustedSubpaths: { [projectId]: ["packages/app"] } },
+      projectId,
+    ),
+  ).toEqual({
+    target,
+    active: true,
+    trustedSubpaths: ["packages/app"],
+  });
+});
+
+it("formats validation job timestamps in the cloud server time zone", () => {
+  const seconds = 1767225600; // 2026-01-01T00:00:00Z
+  expect(formatRemoteWorkspaceJobTimestamp(seconds, "Asia/Shanghai", "en-US")).toBe("1/1, 8:00 AM");
+  expect(formatRemoteWorkspaceJobTimestamp(seconds, "America/New_York", "en-US")).toBe(
+    "12/31, 7:00 PM",
+  );
+  expect(formatRemoteWorkspaceJobTimestamp(seconds, "Invalid/Zone", "en-US")).toBe("1/1, 12:00 AM");
+  expect(formatRemoteWorkspaceJobTimestamp(null, "Asia/Shanghai", "en-US")).toBeNull();
 });

@@ -32,7 +32,6 @@ const browserResourceAttributes = (): Record<string, unknown> => {
     .userAgentData;
   return {
     "user_agent.original": navigator.userAgent,
-    "browser.language": navigator.language,
     ...(userAgentData && {
       "browser.platform": userAgentData.platform,
       "browser.mobile": userAgentData.mobile,

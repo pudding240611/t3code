@@ -1,3 +1,4 @@
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import { memoryCopy } from "@t3tools/client-runtime/state/memory";
 import { AuthMemoryReadScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
@@ -301,6 +302,7 @@ function useSettingsIndexSections(): SettingsListSection[] {
         ),
         serverPage("SettingsWorktrees", "square.on.square", gt("Worktrees")),
         serverPage("SettingsRemoteWorkspace", "globe", gt("WebCodex remote workspaces")),
+        serverPage("SettingsDispatch", "arrow.triangle.branch", messages(dispatchCopy.navLabel)),
         ...(hasMemory
           ? [serverPage("SettingsMemory", "text.bubble", messages(memoryCopy.title))]
           : []),

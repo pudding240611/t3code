@@ -186,6 +186,7 @@ import { ManagedRuntimeModeNotice } from "./ManagedRuntimeModeNotice";
 import { FreshSessionNotice } from "./FreshSessionNotice";
 import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
+import { MobileThreadTelemetryRow } from "./ThreadTelemetryCard";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ProviderSubagentBar } from "./ProviderSubagentBar";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
@@ -1798,6 +1799,27 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
+                    {!props.draftMode && props.selectedThreadDetailRef !== null ? (
+                      <MobileThreadTelemetryRow
+                        threadRef={props.selectedThreadDetailRef}
+                        activeModel={props.selectedThread.modelSelection.model}
+                        priceOverrides={props.serverConfig?.settings.usagePriceOverrides}
+                        onOpenQuotas={
+                          usageLimitsReport === null
+                            ? () =>
+                                showUsageLimits(
+                                  collectProviderUsageLimits(
+                                    props.selectedThread.modelSelection.instanceId,
+                                    props.serverConfig?.providers ?? [],
+                                    props.serverConfig?.usageLimitSources ?? [],
+                                    Date.now(),
+                                    props.selectedThread.modelSelection.model,
+                                  ),
+                                )
+                            : undefined
+                        }
+                      />
+                    ) : null}
                     {usageLimitsReport && activeUserInputRequestId === null ? (
                       <Animated.View
                         className="shrink-0 px-4"
@@ -1809,6 +1831,9 @@ function ThreadDetailBody(
                         <ComposerUsageLimits
                           report={usageLimitsReport}
                           environmentId={props.environmentId}
+                          threadRef={props.selectedThreadDetailRef}
+                          activeModel={props.selectedThread.modelSelection.model}
+                          priceOverrides={props.serverConfig?.settings.usagePriceOverrides}
                           maxHeight={usageLimitsMaxHeight}
                           onClose={dismissUsageLimits}
                         />

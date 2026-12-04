@@ -41,6 +41,7 @@ export const VerificationRecord = Schema.Struct({
   endedAt: UtcTimestamp,
   exitCode: Schema.NullOr(Schema.Int),
   signal: Schema.NullOr(Schema.String.check(Schema.isPattern(/^SIG[A-Z0-9]+$/u))),
+  failureExcerpt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1600))),
   outcome: Schema.Literals(["passed", "failed", "stale"]),
 });
 export type VerificationRecord = typeof VerificationRecord.Type;

@@ -2661,12 +2661,13 @@ it.effect("recovers from a single exit and stabilizes only after a healthy soak"
         let probe = await fixture.prepared(candidate);
         for (let elapsed = 5; elapsed < 100; elapsed += 10) {
           fixture.answer(candidate, probe, true);
-          await fixture.step(Math.min(10, 100 - elapsed));
-          const reply = await candidate.messages.take();
-          if (reply.type === "stabilized") {
-            expect(elapsed).toBe(95);
+          if (elapsed >= 25) {
+            expect(await candidate.messages.take()).toMatchObject({ type: "stabilized" });
+            expect(elapsed).toBe(25);
             break;
           }
+          await fixture.step(10);
+          const reply = await candidate.messages.take();
           if (reply.type !== "health-probe") throw new Error(JSON.stringify(reply));
           probe = reply;
         }

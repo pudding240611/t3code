@@ -103,8 +103,30 @@ function canonicalSelectionsToLegacyObject(
   return out;
 }
 
+export const ModelOrchestrationRole = Schema.Literals([
+  "orchestrator",
+  "planner",
+  "coder",
+  "reviewer",
+  "researcher",
+]);
+export const ModelReasoningTier = Schema.Literals(["fast", "standard", "deep", "frontier"]);
+export const ModelCostTier = Schema.Literals(["low", "medium", "high", "premium"]);
+export const ModelOrchestrationTaskRole = Schema.Literals([
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+]);
+export type ModelOrchestrationTaskRole = typeof ModelOrchestrationTaskRole.Type;
+
 export const ModelCapabilities = Schema.Struct({
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
+  orchestrationRoles: Schema.optional(Schema.Array(ModelOrchestrationRole)),
+  reasoningTier: Schema.optional(ModelReasoningTier),
+  costTier: Schema.optional(ModelCostTier),
 });
 export type ModelCapabilities = typeof ModelCapabilities.Type;
 

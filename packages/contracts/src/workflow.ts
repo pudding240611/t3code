@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+import { ForwardCompatibleArray } from "./baseSchemas.ts";
 import { IssueRef } from "./issue.ts";
 import { PullRequestRef } from "./pullRequest.ts";
 
@@ -323,6 +324,7 @@ export const WorkflowRunDetail = Schema.Struct({
   run: WorkflowRun,
   steps: Schema.Array(WorkflowStep),
   references: Schema.Array(WorkflowRunReference),
+  children: Schema.optional(ForwardCompatibleArray(WorkflowRun)),
 });
 export type WorkflowRunDetail = typeof WorkflowRunDetail.Type;
 

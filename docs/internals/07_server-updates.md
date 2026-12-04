@@ -26,12 +26,7 @@ scheduling parked. It exercises a loopback WebSocket upgrade through normal auth
 calls `server.probe` with a short-lived credential scoped to that method. The result must identify
 the expected environment and runtime. Provider and relay availability are outside the local health probe.
 
-After `prepared`, the launcher durably selects the candidate and starts a ten-minute soak. Health
-results belong to a single child generation. Two consecutive failed probes retire that child.
-Three failed generations, a hard readiness failure, or too little continuous health at the deadline
-trigger rollback. During probation, app commands and external-effect workers stay parked.
-`GET /api/server/update-status` reports the pending update ID and, after selection, its deadline.
-Normal readiness and launcher shims move only after the launcher durably acknowledges stabilization.
+After `prepared`, the launcher durably selects the candidate and stabilizes immediately once probes stay continuously healthy across the brief soak (`continuousHealthyMs`, 10 seconds), bounded by a 3-minute retry deadline (`windowMs`) across candidate restarts. Health results belong to a single child generation. Two consecutive failed probes retire that child. Three failed generations, a hard readiness failure, or failing to reach continuous health before the deadline trigger rollback. During the brief probation window, external HTTP reads, auth session endpoints, and `/ws` clients connect and read state without a 503 blackout, while state-changing commands and external-effect workers stay parked behind `awaitCommandReady` until stabilization. `GET /api/server/update-status` reports the pending update ID and, after selection, its deadline. Normal readiness and launcher shims move only after the launcher durably acknowledges stabilization.
 
 Rollback records its intent and quarantines the exact candidate version before restoring SQLite.
 The launcher joins the candidate and verifies the snapshot under the ownership lock before

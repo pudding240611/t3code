@@ -43,7 +43,11 @@ function canReadLinkedQuota(
 export function canReadCpaQuota(
   source: { readonly allowedProviders?: UsageLimitSourceConfig["allowedProviders"] },
   driver: ProviderDriverKind,
+  hasHubQuota = false,
 ): boolean {
+  if (driver === "antigravity") {
+    return hasHubQuota && source.allowedProviders?.includes(driver) === true;
+  }
   return (
     ["codex", "claudeAgent", "grok"].includes(driver) &&
     (source.allowedProviders === undefined || source.allowedProviders.includes(driver))

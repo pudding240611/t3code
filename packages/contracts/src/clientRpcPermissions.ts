@@ -3,6 +3,7 @@ import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./gi
 import {
   AuthAccessWriteScope,
   AuthDiagnosticsReadScope,
+  AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
@@ -119,12 +120,14 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.memoryUpdate]: AuthMemoryWriteScope,
   [WS_METHODS.memoryArchive]: AuthMemoryWriteScope,
   [WS_METHODS.memoryRestore]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryConsolidate]: AuthMemoryWriteScope,
   [WS_METHODS.memoryGetPolicy]: AuthMemoryReadScope,
   [WS_METHODS.memorySetPolicy]: AuthSettingsWriteScope,
   [WS_METHODS.optimizationProposalsSubmit]: AuthProposalsSubmitScope,
   [WS_METHODS.optimizationProposalsTriage]: AuthOrchestrationOperateScope,
   [WS_METHODS.optimizationProposalsHandoff]: AuthOrchestrationOperateScope,
   [WS_METHODS.optimizationProposalsPullMuse]: AuthTerminalOperateScope,
+  [WS_METHODS.upstreamRadarScan]: AuthOrchestrationOperateScope,
   [WS_METHODS.remoteWorkspaceConfigure]: AuthSettingsWriteScope,
   [WS_METHODS.remoteWorkspaceSetProjectBinding]: AuthSettingsWriteScope,
   // Writing a guide runs a model on this environment's providers, which reading one does not.
@@ -212,9 +215,14 @@ export function clientRpcRequiredScopes(
     case WS_METHODS.memoryUpdate:
     case WS_METHODS.memoryArchive:
     case WS_METHODS.memoryRestore:
+    case WS_METHODS.memoryConsolidate:
       return [AuthMemoryReadScope, AuthMemoryWriteScope];
     case WS_METHODS.memorySetPolicy:
       return [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope];
+    case WS_METHODS.upstreamRadarListSources:
+      return [AuthFilesystemReadScope, AuthOrchestrationReadScope];
+    case WS_METHODS.upstreamRadarScan:
+      return [AuthFilesystemReadScope, AuthOrchestrationOperateScope];
   }
   if (
     method === WS_METHODS.optimizationProposalsSubmit &&

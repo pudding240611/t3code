@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import {
   proposalCopy,
   proposalEvidenceLabels,
@@ -10,6 +11,7 @@ import {
   proposalHandoffStatusLabels,
   proposalHistoryPageSize,
   proposalHttpUrl,
+  proposalIterationOutcomeLabels,
   proposalListLimit,
   proposalMuseErrorLabels,
   proposalMuseSourceLabels,
@@ -65,6 +67,12 @@ const sourceKeys = Object.keys(proposalMuseSourceLabels) as Array<
 >;
 const emptyDraft = { title: "", body: "", evidence: "" };
 const statusVariants = { new: "info", accepted: "success", dismissed: "secondary" } as const;
+const iterationVariants = {
+  claimed: "info",
+  kept: "success",
+  reverted: "warning",
+  needs_attention: "error",
+} as const;
 
 function useProposalWrite() {
   const [busy, setBusy] = useState(false);
@@ -181,6 +189,15 @@ function CheckoutProposals({ project }: { project: ScopedProjectRef }) {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              render={
+                <Link to="/dispatch" search={{ env: environmentId, project: project.projectId }} />
+              }
+            >
+              {m(dispatchCopy.openCommand)}
+            </Button>
             <ProposalSelect
               label={m(proposalCopy.filter)}
               value={filter}
@@ -220,6 +237,14 @@ function CheckoutProposals({ project }: { project: ScopedProjectRef }) {
                       <Badge size="sm" variant={statusVariants[proposal.disposition]}>
                         {m(proposalFilters[proposal.disposition])}
                       </Badge>
+                      {proposal.latestIteration ? (
+                        <Badge
+                          size="sm"
+                          variant={iterationVariants[proposal.latestIteration.outcome]}
+                        >
+                          {m(proposalIterationOutcomeLabels[proposal.latestIteration.outcome])}
+                        </Badge>
+                      ) : null}
                     </span>
                     <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                       {proposal.latestSourceKind ? (
@@ -515,6 +540,20 @@ function ProposalDetailDialog({
                   <Badge size="sm" variant={statusVariants[detail.disposition]}>
                     {m(proposalFilters[detail.disposition])}
                   </Badge>
+                  {detail.latestIteration ? (
+                    <>
+                      <Badge size="sm" variant={iterationVariants[detail.latestIteration.outcome]}>
+                        {m(proposalIterationOutcomeLabels[detail.latestIteration.outcome])}
+                      </Badge>
+                      <Link
+                        to="/workflows"
+                        search={{ env: environmentId, run: detail.latestIteration.runId }}
+                        className="text-xs underline"
+                      >
+                        {m(proposalCopy.workflowLink)}
+                      </Link>
+                    </>
+                  ) : null}
                   <span className="text-xs text-muted-foreground">
                     {m(proposalCopy.priority, { priority: detail.priority ?? 0 })}
                   </span>
@@ -736,11 +775,18 @@ function ProposalActions({
   };
   const busy = write.busy || refreshing;
 
-  async function updateTriage(disposition: OptimizationProposalDisposition, priority?: number) {
+  async function updateTriage(
+    disposition: OptimizationProposalDisposition,
+    priority?: number,
+    retryIteration?: boolean,
+  ) {
     if (!canTriage || busy) return;
     setHandedOff(false);
     await write.run(() =>
-      triage({ environmentId, input: proposalTriageInput(detail, disposition, priority) }),
+      triage({
+        environmentId,
+        input: proposalTriageInput(detail, disposition, priority, retryIteration),
+      }),
     );
   }
 
@@ -794,6 +840,20 @@ function ProposalActions({
         {canTriage && detail.disposition === "dismissed" ? (
           <Button size="sm" disabled={busy} onClick={() => void updateTriage("new")}>
             {m(proposalCopy.reopen)}
+          </Button>
+        ) : null}
+        {canTriage &&
+        detail.disposition === "accepted" &&
+        detail.latestIteration?.proposalRevision === detail.revision &&
+        (detail.latestIteration.outcome === "reverted" ||
+          detail.latestIteration.outcome === "needs_attention") ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void updateTriage("accepted", undefined, true)}
+          >
+            {m(proposalCopy.retryIteration)}
           </Button>
         ) : null}
         {canAgent && detail.disposition === "accepted" ? (

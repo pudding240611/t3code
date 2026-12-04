@@ -70,6 +70,7 @@ import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeConte
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
+import { ModelOrchestrationSettingsSection } from "./ModelOrchestrationSettingsSection";
 import { SnoozePresetsRow } from "./SnoozePresetsSettings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
 import { managedTelemetryOffMessage, usePrimaryManagedPolicy } from "../../state/managedPolicy";
@@ -80,6 +81,7 @@ import {
 } from "../../modelSelection";
 import { useTextGenerationTargets } from "../../textGenerators";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { updateClientSettings } from "../../hooks/useSettings";
 import { isMacPlatform } from "../../lib/utils";
 import {
   useEnvironmentProviders,
@@ -1140,7 +1142,7 @@ export function GeneralSettingsPanel() {
       <SettingsSection id="display" title={gt("Display")}>
         <SettingsRow
           {...setting("language")}
-          description={<T>System default follows your browser or OS language.</T>}
+          description={<T>Default follows the development environment’s language setting.</T>}
           resetAction={
             settings.language !== DEFAULT_UNIFIED_SETTINGS.language ? (
               <SettingResetButton
@@ -1157,7 +1159,9 @@ export function GeneralSettingsPanel() {
             <Select
               value={languageValue}
               onValueChange={(value) => {
-                if (value) {
+                if (value === SYSTEM_LANGUAGE) {
+                  void updateClientSettings({ language: SYSTEM_LANGUAGE });
+                } else if (value) {
                   updateSettings({ language: value });
                 }
               }}
@@ -2103,6 +2107,8 @@ export function ThreadsSettingsPanel() {
           }
         />
       </SettingsSection>
+
+      {!isProjectScope ? <ModelOrchestrationSettingsSection /> : null}
 
       {hasServerTargets ? (
         <SettingsSection id="auto-settle" title={gt("Auto-settle")}>

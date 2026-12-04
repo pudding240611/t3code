@@ -411,6 +411,14 @@
       "types": "./src/state/optimizationProposals.ts",
       "default": "./src/state/optimizationProposals.ts"
     },
+    "./state/upstream-radar": {
+      "types": "./src/state/upstreamRadar.ts",
+      "default": "./src/state/upstreamRadar.ts"
+    },
+    "./state/dispatch-console": {
+      "types": "./src/state/dispatchConsole.ts",
+      "default": "./src/state/dispatchConsole.ts"
+    },
     "./state/source-control": {
       "types": "./src/state/sourceControl.ts",
       "default": "./src/state/sourceControl.ts"
@@ -678,6 +686,10 @@
     "./provider-instance-ids": {
       "types": "./src/providerInstanceIds.ts",
       "default": "./src/providerInstanceIds.ts"
+    },
+    "./turn-telemetry": {
+      "types": "./src/state/turnTelemetry.ts",
+      "default": "./src/state/turnTelemetry.ts"
     },
     "./pull-request-references": {
       "types": "./src/pullRequestReferences.ts",

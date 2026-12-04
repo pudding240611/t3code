@@ -12431,4 +12431,209 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "getInheritedBackgroundTurnItems selects only active background items from prior non-completed runs",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:inherited-background");
+        const providerThreadId = ProviderThreadId.make("provider-thread:inherited");
+        const otherProviderThreadId = ProviderThreadId.make("provider-thread:other");
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-6" };
+        const now = yield* DateTime.now;
+        yield* store.apply({
+          id: EventId.make("event:inherited:thread"),
+          type: "thread.created",
+          threadId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:inherited-background"),
+            title: "Inherited background",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        const interruptedRun = RunId.make("run:inherited:1");
+        const completedRun = RunId.make("run:inherited:2");
+        const failedRun = RunId.make("run:inherited:3");
+        const cancelledRun = RunId.make("run:inherited:4");
+        for (const [id, ordinal, status] of [
+          [interruptedRun, 1, "interrupted"],
+          [completedRun, 2, "completed"],
+          [failedRun, 3, "failed"],
+          [cancelledRun, 4, "cancelled"],
+        ] as const) {
+          yield* store.apply({
+            id: EventId.make(`event:inherited:run:${ordinal}`),
+            type: "run.created",
+            threadId,
+            runId: id,
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id,
+              threadId,
+              ordinal,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId,
+              rootNodeId: NodeId.make(`node:inherited:${ordinal}`),
+              userMessageId: MessageId.make(`message:inherited:${ordinal}`),
+              activeAttemptId: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: status === "interrupted" ? null : now,
+              status,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        }
+        const items = [
+          {
+            id: TurnItemId.make("item:match-cmd"),
+            runId: interruptedRun,
+            pThread: providerThreadId,
+            ordinal: 1,
+            type: "command_execution" as const,
+            status: "running" as const,
+          },
+          {
+            id: TurnItemId.make("item:completed-run"),
+            runId: completedRun,
+            pThread: providerThreadId,
+            ordinal: 2,
+            type: "command_execution" as const,
+            status: "running" as const,
+          },
+          {
+            id: TurnItemId.make("item:settled"),
+            runId: failedRun,
+            pThread: providerThreadId,
+            ordinal: 3,
+            type: "dynamic_tool" as const,
+            status: "completed" as const,
+          },
+          {
+            id: TurnItemId.make("item:wrong-pthread"),
+            runId: failedRun,
+            pThread: otherProviderThreadId,
+            ordinal: 4,
+            type: "dynamic_tool" as const,
+            status: "waiting" as const,
+          },
+          {
+            id: TurnItemId.make("item:match-subagent"),
+            runId: failedRun,
+            pThread: providerThreadId,
+            ordinal: 5,
+            type: "subagent" as const,
+            status: "pending" as const,
+          },
+          {
+            id: TurnItemId.make("item:later-run"),
+            runId: cancelledRun,
+            pThread: providerThreadId,
+            ordinal: 6,
+            type: "dynamic_tool" as const,
+            status: "waiting" as const,
+          },
+        ] as const;
+        for (const item of items) {
+          yield* store.apply({
+            id: EventId.make(`event:${item.id}`),
+            type: "turn-item.updated",
+            threadId,
+            runId: item.runId,
+            occurredAt: now,
+            payload: {
+              id: item.id,
+              threadId,
+              runId: item.runId,
+              nodeId: NodeId.make("node:inherited:1"),
+              providerThreadId: item.pThread,
+              providerTurnId: ProviderTurnId.make("pturn:inherited"),
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: item.ordinal,
+              startedAt: now,
+              completedAt: item.status === "completed" ? now : null,
+              updatedAt: now,
+              ...(item.type === "command_execution"
+                ? {
+                    type: "command_execution",
+                    status: item.status,
+                    title: null,
+                    input: "echo hi",
+                  }
+                : item.type === "dynamic_tool"
+                  ? {
+                      type: "dynamic_tool",
+                      status: item.status,
+                      title: null,
+                      toolName: "custom",
+                      input: {},
+                    }
+                  : {
+                      type: "subagent",
+                      status: item.status,
+                      title: null,
+                      subagentId: NodeId.make("node:subagent:1"),
+                      origin: "app_owned" as const,
+                      driver,
+                      providerInstanceId,
+                      childThreadId: null,
+                      prompt: "go",
+                      result: null,
+                    }),
+            },
+          });
+        }
+        assert.deepEqual(
+          yield* store.getInheritedBackgroundTurnItems(threadId, providerThreadId, 4),
+          [
+            { id: TurnItemId.make("item:match-cmd"), runId: interruptedRun },
+            { id: TurnItemId.make("item:match-subagent"), runId: failedRun },
+          ],
+        );
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN
+            SELECT item.turn_item_id AS id, item.run_id AS runId
+            FROM orchestration_v2_projection_turn_items AS item
+              INDEXED BY orchestration_v2_projection_turn_items_active_ordinal_idx
+            INNER JOIN orchestration_v2_projection_runs AS run
+              ON run.thread_id = item.thread_id AND run.run_id = item.run_id
+            WHERE item.thread_id = 't' AND item.status IN ('pending', 'running', 'waiting')`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          plan.some((line) =>
+            line.includes("orchestration_v2_projection_turn_items_active_ordinal_idx"),
+          ),
+        );
+      }),
+  );
 });

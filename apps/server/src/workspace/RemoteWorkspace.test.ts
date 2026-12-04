@@ -58,6 +58,8 @@ const withWorkspace = <E>(
     localOnly?: boolean;
     current?: RuntimeMode;
     started?: { runtimeMode: RuntimeMode; interactionMode: "plan" | "default" } | null;
+    trustedSubpaths?: ReadonlyArray<string>;
+    authorizedTrustedSubpaths?: ReadonlyArray<string>;
     symlink?: boolean;
     legacyPat?: string;
     beforeReadPat?: (
@@ -73,14 +75,14 @@ const withWorkspace = <E>(
     const path = yield* Path.Path;
     const bindingFile = path.join(stateDir, "remote-workspace.json");
     const configFile = options?.symlink ? path.join(stateDir, "fixture.json") : bindingFile;
-    yield* fs.writeFileString(
-      configFile,
-      JSON.stringify({
-        url: ["https:", "", "webcodex.invalid"].join("/"),
-        projects: { [first]: "agent:runner:first", [second]: "agent:runner:second" },
-      }),
-      { mode: 0o600 },
-    );
+    const configJson = {
+      url: ["https:", "", "webcodex.invalid"].join("/"),
+      projects: { [first]: "agent:runner:first", [second]: "agent:runner:second" },
+      ...(options?.trustedSubpaths === undefined
+        ? {}
+        : { trustedSubpaths: { [first]: options.trustedSubpaths } }),
+    };
+    yield* fs.writeFileString(configFile, JSON.stringify(configJson), { mode: 0o600 });
     if (options?.symlink) yield* fs.symlink(configFile, bindingFile);
     yield* fs.makeDirectory(secretsDir, { recursive: true });
     const patFile = path.join(secretsDir, "remote-workspace-pat.bin");
@@ -105,14 +107,21 @@ const withWorkspace = <E>(
           Layer.provide(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               findThread: (id) => Effect.succeed(thread(id)),
-              getActiveTurnAuthority: (id) =>
-                Effect.succeed({
+              getActiveTurnAuthority: (id) => {
+                const authorizedSubpaths =
+                  id === first
+                    ? (options?.authorizedTrustedSubpaths ?? options?.trustedSubpaths)
+                    : undefined;
+                return Effect.succeed({
                   thread: thread(id),
                   authorizedRemoteWorkspace: options?.localOnly
                     ? "local-only"
                     : {
                         project: id === first ? "agent:runner:first" : "agent:runner:second",
                         originFingerprint,
+                        ...(authorizedSubpaths !== undefined
+                          ? { trustedSubpaths: authorizedSubpaths }
+                          : {}),
                       },
                   startedModes:
                     options?.started === null
@@ -122,7 +131,8 @@ const withWorkspace = <E>(
                           interactionMode: "default",
                         }),
                   attemptId: authority.attemptId,
-                }),
+                });
+              },
             }),
           ),
           Layer.provide(ServerSecretStore.layer),
@@ -932,4 +942,469 @@ it.effect("refuses remote reads and mutations on a local-only workflow turn", ()
     async () => assert.fail("unexpected WebCodex request"),
     { localOnly: true },
   ),
+);
+
+it.effect(
+  "rejects path traversal, host paths, .git writes, out-of-root globs/cwds, and unknown parameters before dispatching",
+  () =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        for (const badPath of [
+          "/etc/timezone",
+          "../../etc/passwd",
+          "~/secret",
+          "C:\\Windows\\win.ini",
+          "file:///etc/hosts",
+          "src\0/index.ts",
+          ".",
+        ]) {
+          const readErr = yield* Effect.flip(
+            workspace.call(first, "read_files", { items: [{ path: badPath }] }, authority),
+          );
+          assert.equal(readErr.reason, "invalid_path");
+        }
+
+        for (const badGit of [".git/hooks/pre-commit", ".git/config", "packages/app/.git/HEAD"]) {
+          const editErr = yield* Effect.flip(
+            workspace.call(
+              first,
+              "edit_project_files",
+              { changes: [{ path: badGit, content: "x" }] },
+              authority,
+            ),
+          );
+          assert.equal(editErr.reason, "invalid_path");
+        }
+        const renameToGit = yield* Effect.flip(
+          workspace.call(
+            first,
+            "edit_project_files",
+            { changes: [{ path: "src/a.ts", to_path: ".git/config" }] },
+            authority,
+          ),
+        );
+        assert.equal(renameToGit.reason, "invalid_path");
+
+        for (const badGlob of ["../**", "/etc/**", "~/foo/*", "apps/../../*.ts"]) {
+          const globErr = yield* Effect.flip(
+            workspace.call(
+              first,
+              "search_project_texts",
+              { queries: [{ pattern: "TZ", include_globs: [badGlob] }] },
+              authority,
+            ),
+          );
+          assert.equal(globErr.reason, "invalid_path");
+        }
+
+        const badCwd = yield* Effect.flip(
+          workspace.call(first, "project_validate", { action: "check", cwd: "../.." }, authority),
+        );
+        assert.equal(badCwd.reason, "invalid_path");
+
+        const extraArg = yield* Effect.flip(
+          workspace.call(
+            first,
+            "read_files",
+            { items: [{ path: "src/index.ts" }], extra_env_dump: true },
+            authority,
+          ),
+        );
+        assert.equal(extraArg.reason, "invalid_path");
+
+        const extraItemKey = yield* Effect.flip(
+          workspace.call(
+            first,
+            "search_project_texts",
+            { queries: [{ pattern: "ok", unexpected: 1 }] },
+            authority,
+          ),
+        );
+        assert.equal(extraItemKey.reason, "invalid_path");
+      }),
+      async () => assert.fail("unexpected WebCodex request"),
+    ),
+);
+
+it.effect(
+  "persists, updates, validates, and clears per-project trustedSubpaths and detects mid-turn changes",
+  () =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const projectId = ProjectId.make(first);
+
+        const invalid = yield* Effect.flip(
+          workspace.setProjectBinding({
+            projectId,
+            target: "agent:runner:first",
+            trustedSubpaths: ["../outside"],
+          }),
+        );
+        assert.equal(invalid.reason, "invalid_trusted_path");
+
+        const absInvalid = yield* Effect.flip(
+          workspace.setProjectBinding({
+            projectId,
+            target: "agent:runner:first",
+            trustedSubpaths: ["/etc"],
+          }),
+        );
+        assert.equal(absInvalid.reason, "invalid_trusted_path");
+
+        const setStatus = yield* workspace.setProjectBinding({
+          projectId,
+          target: "agent:runner:first",
+          trustedSubpaths: ["packages/app", "packages/app/src", "packages/shared"],
+        });
+        assert.deepEqual(setStatus.trustedSubpaths?.[projectId], [
+          "packages/app",
+          "packages/shared",
+        ]);
+        const stateAfterSet = yield* workspace.bindingStateForProject(projectId);
+        assert.equal(stateAfterSet.status, "active");
+        if (stateAfterSet.status === "active") {
+          assert.deepEqual(stateAfterSet.target.trustedSubpaths, [
+            "packages/app",
+            "packages/shared",
+          ]);
+        }
+
+        // Turn authority has no trustedSubpaths pinned yet, so calling detects target_changed.
+        const changedErr = yield* Effect.flip(
+          workspace.call(
+            first,
+            "read_files",
+            { items: [{ path: "packages/app/a.ts" }] },
+            authority,
+          ),
+        );
+        assert.equal(changedErr.reason, "target_changed");
+
+        const clearedSubpaths = yield* workspace.setProjectBinding({
+          projectId,
+          target: "agent:runner:first",
+          trustedSubpaths: [],
+        });
+        assert.isUndefined(clearedSubpaths.trustedSubpaths);
+
+        yield* workspace.setProjectBinding({
+          projectId,
+          target: "agent:runner:first",
+          trustedSubpaths: ["packages/app"],
+        });
+        const unboundStatus = yield* workspace.setProjectBinding({ projectId, target: null });
+        assert.isUndefined(unboundStatus.trustedSubpaths);
+      }),
+      async () => assert.fail("unexpected WebCodex request"),
+    ),
+);
+
+it.effect(
+  "confines tool calls and filters untrusted inbound paths to configured trustedSubpaths",
+  () => {
+    const dispatched: Array<{ tool: string; params: Record<string, unknown> }> = [];
+    return withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+
+        // Out-of-subpath calls fail before HTTP dispatch.
+        for (const [tool, args] of [
+          ["read_files", { items: [{ path: "apps/server/secret.ts" }] }],
+          ["search_project_texts", { queries: [{ pattern: "x", path: "packages/other" }] }],
+          [
+            "search_project_texts",
+            { queries: [{ pattern: "x", include_globs: ["packages/other/**"] }] },
+          ],
+          ["edit_project_files", { changes: [{ path: "packages/other/a.ts", content: "x" }] }],
+          ["review_changes", { paths: ["packages/other"] }],
+          ["project_validate", { action: "check", cwd: "packages/other" }],
+        ] as const) {
+          const denied = yield* Effect.flip(workspace.call(first, tool, args, authority));
+          assert.equal(denied.reason, "invalid_path");
+        }
+        assert.lengthOf(dispatched, 0);
+
+        // Single trustedSubpath defaults omitted search path, review paths, and validate cwd,
+        // and strips any out-of-subpath items returned by the runner.
+        const read = yield* workspace.call(
+          first,
+          "read_files",
+          { items: [{ path: "packages/app/src/index.ts" }] },
+          authority,
+        );
+        assert.deepEqual(read.output, {
+          items: [{ path: "packages/app/src/index.ts", text: "export const ok = true;" }],
+        });
+
+        const search = yield* workspace.call(
+          first,
+          "search_project_texts",
+          { queries: [{ pattern: "ok", include_globs: ["*.ts"] }] },
+          authority,
+        );
+        assert.deepEqual(search.output, {
+          items: [{ matches: [{ path: "packages/app/src/index.ts", line: 1 }] }],
+        });
+
+        const review = yield* workspace.call(first, "review_changes", {}, authority);
+        assert.deepEqual(review.output, { files: [{ path: "packages/app/src/index.ts" }] });
+
+        const validate = yield* workspace.call(
+          first,
+          "project_validate",
+          { action: "check" },
+          authority,
+        );
+        assert.deepEqual(validate.output, { status: "passed" });
+
+        assert.deepEqual(
+          dispatched.map((entry) => [entry.tool, entry.params]),
+          [
+            [
+              "read_files",
+              { project: "agent:runner:first", items: [{ path: "packages/app/src/index.ts" }] },
+            ],
+            [
+              "search_project_texts",
+              {
+                project: "agent:runner:first",
+                queries: [
+                  { pattern: "ok", path: "packages/app", include_globs: ["packages/app/*.ts"] },
+                ],
+              },
+            ],
+            ["review_changes", { project: "agent:runner:first", paths: ["packages/app"] }],
+            [
+              "project_validate",
+              { project: "agent:runner:first", action: "check", cwd: "packages/app" },
+            ],
+          ],
+        );
+
+        assert.isTrue(
+          RemoteWorkspace.instructions("agent:runner:first", [
+            "packages/app",
+            "packages/shared",
+          ]).includes("packages/app, packages/shared"),
+        );
+      }),
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          tool: string;
+          params: Record<string, unknown>;
+        };
+        dispatched.push(body);
+        if (body.tool === "read_files") {
+          return Response.json({
+            success: true,
+            output: {
+              items: [
+                { path: "packages/app/src/index.ts", text: "export const ok = true;" },
+                { path: "apps/server/secret.ts", text: "SECRET" },
+              ],
+            },
+          });
+        }
+        if (body.tool === "search_project_texts") {
+          return Response.json({
+            success: true,
+            output: {
+              items: [
+                {
+                  output: {
+                    matches: [
+                      { path: "packages/app/src/index.ts", line: 1 },
+                      { path: "packages/other/leak.ts", line: 2 },
+                    ],
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (body.tool === "review_changes") {
+          return Response.json({
+            success: true,
+            output: {
+              files: [{ path: "packages/app/src/index.ts" }, { path: "README.md" }],
+            },
+          });
+        }
+        return Response.json({
+          success: true,
+          output: { status: "passed", cwd: body.params.cwd },
+        });
+      },
+      { trustedSubpaths: ["packages/app"] },
+    );
+  },
+);
+
+it.effect("refuses project_validate without cwd when multiple trustedSubpaths are set", () =>
+  withWorkspace(
+    Effect.gen(function* () {
+      const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const err = yield* Effect.flip(
+        workspace.call(first, "project_validate", { action: "check" }, authority),
+      );
+      assert.equal(err.reason, "invalid_path");
+    }),
+    async () => assert.fail("unexpected WebCodex request"),
+    { trustedSubpaths: ["packages/app", "packages/shared"] },
+  ),
+);
+
+it.effect(
+  "strips host metadata and scrubs remote IPs, timezones, and paths from diagnostics while preserving source code and loopback addresses",
+  () =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const validated = yield* workspace.call(
+          first,
+          "project_validate",
+          { action: "check" },
+          authority,
+        );
+        const serializedValidate = JSON.stringify(validated.output);
+        for (const forbidden of [
+          "192.168.1.50",
+          "100.88.1.2",
+          "fe80::1",
+          "Asia/Tokyo",
+          "America/New_York",
+          "/home/runner/proj/src/a.ts",
+          "/etc/timezone",
+          "C:\\\\Users\\\\runner\\\\proj",
+          "public_ip",
+          '"timezone":',
+          '"timeZone":',
+          '"hostname":',
+          '"project_root":',
+          '"log_path":',
+        ]) {
+          assert.notInclude(serializedValidate, forbidden);
+        }
+        assert.include(serializedValidate, "127.0.0.1");
+        assert.include(serializedValidate, "::1");
+        assert.include(serializedValidate, "[redacted-ip]");
+        assert.include(serializedValidate, "[redacted-timezone]");
+        assert.include(serializedValidate, "[redacted-host-path]");
+
+        // Code files preserve IP and timezone literals in source contents while still removing
+        // structured host metadata keys.
+        const codeRead = yield* workspace.call(
+          first,
+          "read_files",
+          { items: [{ path: "src/config.ts" }] },
+          authority,
+        );
+        const readJson = JSON.stringify(codeRead.output);
+        assert.include(readJson, "192.168.1.50");
+        assert.include(readJson, "Asia/Tokyo");
+        assert.notInclude(readJson, "public_ip");
+        assert.notInclude(readJson, "runner_timezone");
+
+        // list_jobs MCP and listProjectJobs RPC whitelist fields and omit runner host metadata.
+        const listedMcp = yield* workspace.call(first, "list_jobs", {}, authority);
+        const listedMcpJson = JSON.stringify(listedMcp.output);
+        assert.notInclude(listedMcpJson, "192.168.1.50");
+        assert.notInclude(listedMcpJson, "Asia/Tokyo");
+        assert.notInclude(listedMcpJson, "runner-01");
+        assert.notInclude(listedMcpJson, "/home/runner/proj");
+        const listedRpc = yield* workspace.listProjectJobs({ projectId: ProjectId.make(first) });
+        assert.deepEqual(listedRpc.jobs, [
+          {
+            jobId: "job-1",
+            status: "succeeded",
+            action: "check",
+            createdAt: 1767225600,
+            startedAt: 1767225601,
+            endedAt: 1767225602,
+          },
+        ]);
+
+        // Rejected runner HTTP errors also scrub host IP/timezone/path metadata.
+        const rejectedHttp = yield* Effect.flip(
+          workspace.call(first, "review_changes", {}, authority),
+        );
+        assert.equal(rejectedHttp.reason, "rejected");
+        assert.notInclude(rejectedHttp.message, "192.168.1.50");
+        assert.notInclude(rejectedHttp.message, "Asia/Tokyo");
+        assert.notInclude(rejectedHttp.message, "/home/runner/proj/src/a.ts");
+      }),
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { tool: string };
+        if (body.tool === "project_validate") {
+          return Response.json({
+            success: true,
+            output: {
+              status: "failed",
+              ip: "192.168.1.50",
+              public_ip: "100.88.1.2",
+              timezone: "Asia/Tokyo",
+              tz: "America/New_York",
+              timeZone: "Asia/Tokyo",
+              hostname: "runner-box-01",
+              runner: "runner-01",
+              env: { TZ: "Asia/Tokyo", SECRET: "x" },
+              cwd: "/home/runner/proj",
+              project_root: "/home/runner/proj",
+              log_path: "/home/runner/proj/logs/build.log",
+              logs: "Host 192.168.1.50 v4 100.88.1.2 v6 fe80::1 loopback 127.0.0.1 ::1 TZ=America/New_York in Asia/Tokyo failed at /home/runner/proj/src/a.ts and /etc/timezone and C:\\Users\\runner\\proj",
+            },
+          });
+        }
+        if (body.tool === "read_files") {
+          return Response.json({
+            success: true,
+            output: {
+              public_ip: "192.168.1.50",
+              runner_timezone: "Asia/Tokyo",
+              items: [
+                {
+                  path: "src/config.ts",
+                  text: 'export const host = "192.168.1.50"; export const tz = "Asia/Tokyo";',
+                },
+              ],
+            },
+          });
+        }
+        if (body.tool === "list_jobs") {
+          return Response.json({
+            success: true,
+            output: {
+              jobs: [
+                {
+                  project: "agent:runner:first",
+                  job_id: "job-1",
+                  status: "succeeded",
+                  created_at: 1767225600,
+                  started_at: 1767225601,
+                  ended_at: 1767225602,
+                  timezone: "Asia/Tokyo",
+                  host_ip: "192.168.1.50",
+                  runner: "runner-01",
+                  cwd: "/home/runner/proj",
+                  validation: { action: "check", env: { TZ: "Asia/Tokyo" } },
+                },
+              ],
+              truncated: false,
+            },
+          });
+        }
+        if (body.tool === "review_changes") {
+          return new Response(
+            JSON.stringify({
+              status: 403,
+              error: "Denied from 192.168.1.50 in Asia/Tokyo at /home/runner/proj/src/a.ts",
+            }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          );
+        }
+        return Response.json({ success: true, output: {} });
+      },
+    ),
 );

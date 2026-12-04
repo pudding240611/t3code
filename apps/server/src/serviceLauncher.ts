@@ -75,10 +75,10 @@ type TerminalStatus = "committed" | "rolled-back" | "failed";
 type ChildRole = "active" | "trial" | "probation";
 
 const DEFAULT_PROBATION_TIMING = {
-  windowMs: 10 * 60_000,
-  probeIntervalMs: 15_000,
+  windowMs: 3 * 60_000,
+  probeIntervalMs: 5_000,
   probeTimeoutMs: 5_000,
-  continuousHealthyMs: 60_000,
+  continuousHealthyMs: 10_000,
   retryDelayMs: [5_000, 15_000] as readonly [number, number],
 };
 
@@ -2109,6 +2109,10 @@ export class Launcher {
       health.healthySince ??= now;
       health.lastHealthyAt = now;
       health.consecutiveFailures = 0;
+      if (now - health.healthySince >= this.#probationTiming.continuousHealthyMs) {
+        await this.#stabilize(child, probation);
+        return;
+      }
     } else {
       health.healthySince = undefined;
       health.consecutiveFailures += 1;

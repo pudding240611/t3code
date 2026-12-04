@@ -59,7 +59,7 @@ import {
 } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import type { MessageResolver } from "~/i18n/messages";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatUpcomingTimestamp, getActiveEnvironmentTimeZone } from "../../timestampFormat";
 import { FetchedToolOutput, V2ItemInspector } from "./V2ItemInspector";
 import { SubagentNotificationLink } from "./V2LifecycleRow";
 import {
@@ -350,9 +350,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       failureItem.failure.class === "usage_limit" && failureItem.failure.code !== "oom_kill";
     const resetAt = failureItem.failure.resetAt;
     const verificationUrl = failureItem.failure.verificationUrl;
-    // The reset time is the viewer's local time; naming the zone keeps it
-    // unambiguous. Both read the zone now, since the device's can change.
-    const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    // Reset times always use the isolated cloud development environment's timezone.
+    const timeZone = getActiveEnvironmentTimeZone();
     const resetTime = resetAt
       ? `${formatUpcomingTimestamp(resetAt, timestampFormat, undefined, timeZone, m)} (${timeZone})`
       : null;

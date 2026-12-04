@@ -123,8 +123,26 @@ export default workflow(
           ...(saved?.finalHead === undefined ? {} : { finalHead: saved.finalHead }),
         });
       }
-      if (saved !== undefined && saved.category !== "operational" && run.outcome !== "cancelled")
-        yield* memory.recordLesson({ ...key, category: saved.category });
+      if (saved !== undefined && saved.category !== "operational" && run.outcome !== "cancelled") {
+        const failedRecord =
+          saved.record?.final?.outcome === "failed"
+            ? saved.record.final
+            : saved.record?.candidate?.outcome === "failed"
+              ? saved.record.candidate
+              : undefined;
+        yield* memory.recordLesson({
+          ...key,
+          category: saved.category,
+          ...(saved.category === "verification-failed" && failedRecord !== undefined
+            ? {
+                failedCheckKey: failedRecord.recipe,
+                ...(failedRecord.failureExcerpt === undefined
+                  ? {}
+                  : { detail: failedRecord.failureExcerpt }),
+              }
+            : {}),
+        });
+      }
     }),
   },
   Effect.fn("autonomous-iteration.run")(function* (input, run) {
@@ -244,6 +262,7 @@ export default workflow(
     } as const;
     const planned = yield* agent.try("plan", {
       ...review,
+      role: "design",
       model: planner,
       returns: Plan,
       timeout: "20 minutes",
@@ -263,6 +282,7 @@ export default workflow(
         return yield* stop("The proposal or local workspace changed.");
       const written = yield* agent.try(`write-${attempt}`, {
         ...target,
+        role: "implementation",
         model: writer,
         runtimeMode: "auto-accept-edits",
         returns: Implemented,
@@ -294,6 +314,12 @@ export default workflow(
       );
       if (checked === null) return yield* stop("Verification could not run.");
       if (checked.outcome !== "passed") {
+        if (attempt === 1 && checked.outcome === "failed" && checked.exitCode !== null) {
+          findings =
+            checked.failureExcerpt ??
+            `Verification (${recipe}) failed on attempt 1 with exit code ${checked.exitCode}. Inspect the candidate changes and fix the failure.`;
+          continue;
+        }
         yield* step(
           `save-verification-failure-${attempt}`,
           { returns: Schema.Void },
@@ -329,6 +355,7 @@ export default workflow(
       if (beforeAudit === "same") {
         const result = yield* agent.try(`audit-${attempt}`, {
           ...review,
+          role: "review",
           model: auditor,
           returns: Audit,
           timeout: "30 minutes",

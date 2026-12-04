@@ -90,6 +90,7 @@ export function withUltracodeToggle(
     return [isDefault && !ultracodeByDefault ? { ...option, isDefault } : option];
   });
   return {
+    ...capabilities,
     optionDescriptors: descriptors.toSpliced(
       effortIndex,
       1,

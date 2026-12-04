@@ -31,7 +31,9 @@ import { RefreshControl } from "../../components/ui/RefreshControl";
 import Animated, { FadeIn, ReduceMotion } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useAtomValue } from "@effect/atom-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { activeEnvironmentTimeZoneAtom } from "../../state/server";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
@@ -121,10 +123,24 @@ function UsageScreen(props: {
   // A workspace pane knows its width in the render that resizes it; measuring lags a frame.
   const width = useWorkspaceSettledContentWidth() ?? measuredWidth;
   const wide = width >= WIDE_WIDTH;
+  const environmentTimeZone = useAtomValue(activeEnvironmentTimeZoneAtom);
   const [windowSelection, setWindowSelection] = useState(() => ({
     days: 30,
-    window: makeWindow(30),
+    timeZone: environmentTimeZone,
+    window: makeWindow(30, undefined, "day", environmentTimeZone),
   }));
+  if (windowSelection.timeZone !== environmentTimeZone) {
+    setWindowSelection({
+      days: windowSelection.days,
+      timeZone: environmentTimeZone,
+      window: makeWindow(
+        windowSelection.days,
+        undefined,
+        windowSelection.days === 1 ? "hour" : "day",
+        environmentTimeZone,
+      ),
+    });
+  }
   const { days: windowDays, window } = windowSelection;
   const isPast24Hours = windowDays === 1;
   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
@@ -176,19 +192,26 @@ function UsageScreen(props: {
   const selectWindow = (days: number) => {
     setWindowSelection({
       days,
-      window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
+      timeZone: environmentTimeZone,
+      window: makeWindow(days, undefined, days === 1 ? "hour" : "day", environmentTimeZone),
     });
   };
   const refreshWindow = () => {
     if (refreshingRef.current) return;
-    const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+    const nextWindow = makeWindow(
+      windowDays,
+      undefined,
+      isPast24Hours ? "hour" : "day",
+      environmentTimeZone,
+    );
     if (
       nextWindow.sinceDay !== window.sinceDay ||
       nextWindow.untilDay !== window.untilDay ||
+      nextWindow.timeZone !== window.timeZone ||
       nextWindow.sinceTime !== window.sinceTime ||
       nextWindow.untilTime !== window.untilTime
     ) {
-      setWindowSelection({ days: windowDays, window: nextWindow });
+      setWindowSelection({ days: windowDays, timeZone: environmentTimeZone, window: nextWindow });
     }
     refreshingRef.current = true;
     setRefreshingUsage(true);

@@ -32,6 +32,7 @@ import {
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
   type OrchestratorMcpTarget,
+  type OrchestratorMcpTaskRole,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
@@ -61,6 +62,7 @@ import {
   scheduledTaskThreadMode,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerSettings as ServerSettingsSnapshot,
   ThreadId,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
@@ -73,6 +75,7 @@ import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestr
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
+import { exhaustedUsageWindow, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -91,6 +94,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
@@ -123,6 +127,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
 import {
   clientModeCeiling,
   type McpInvocationScope,
@@ -1364,7 +1369,32 @@ const make = Effect.gen(function* () {
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const effortLearner = Option.getOrUndefined(
+    yield* Effect.serviceOption(QuotaEffortLearner.QuotaEffortLearner),
+  );
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const readSettings = serverSettings.getSettings.pipe(
+    Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+  );
+
+  const recommendEffort = Effect.fn("OrchestratorMcpService.recommendEffort")(function* (
+    provider: ServerProvider,
+    model: string,
+    role: OrchestratorMcpTaskRole,
+    descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  ) {
+    const descriptor = QuotaEffortLearner.effortDescriptor(descriptors);
+    if (!effortLearner || !descriptor) return undefined;
+    const effort = yield* effortLearner.recommendEffort({
+      provider,
+      model,
+      role,
+      supportedEfforts: descriptor.options
+        .filter(({ id }) => !descriptor.promptInjectedValues?.includes(id))
+        .map(({ id }) => id),
+    });
+    return effort === undefined ? undefined : { id: descriptor.id, value: effort };
+  });
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -1386,8 +1416,17 @@ const make = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
     );
-    const selection = resolveProjectSettings(settings, project.id, project).settings
+    const projectDefault = resolveProjectSettings(settings, project.id, project).settings
       .defaultModelSelection;
+    const providers = yield* loadProviders;
+    const { selection } = resolveNewThreadModelSelection({
+      defaultSelection: projectDefault,
+      fallbackSelection: null,
+      providers,
+      now: yield* Clock.currentTimeMillis,
+      settings,
+      projectId: project.id,
+    });
     if (selection === null)
       return yield* failure(
         "invalid_request",
@@ -1706,6 +1745,8 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly role?: OrchestratorMcpTaskRole | undefined;
+    readonly settings: ServerSettingsSnapshot;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
@@ -1713,8 +1754,72 @@ const make = Effect.gen(function* () {
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
+    const role = input.role ?? "general";
+    const routing = input.settings.modelOrchestration;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-    let instanceId = requestedInstanceId;
+    let specialist: ModelSelection | undefined;
+    const binding =
+      routing.enabled &&
+      input.skipProjectEnablementFilter !== true &&
+      requestedInstanceId === undefined &&
+      requestedDriver === undefined &&
+      input.target?.model === undefined
+        ? input.role !== undefined
+          ? ((Object.hasOwn(routing.roleBindings, role) ? routing.roleBindings[role] : undefined) ??
+            (Object.hasOwn(routing.roleBindings, "general")
+              ? routing.roleBindings.general
+              : undefined))
+          : routing.primaryOrchestrator !== null
+            ? { primary: routing.primaryOrchestrator }
+            : undefined
+        : undefined;
+    if (binding) {
+      const now = yield* Clock.currentTimeMillis;
+      for (const selection of [binding.primary, ...(binding.fallbacks ?? [])]) {
+        const provider = input.providers.find(
+          (candidate) => candidate.instanceId === selection.instanceId,
+        );
+        if (
+          !provider ||
+          providerConstraints(provider, orchestrationCapableInstanceIds.has(selection.instanceId))
+            .length > 0 ||
+          !resolveProjectProviderInstanceEnabled(
+            input.settings,
+            input.parent.thread.projectId,
+            selection.instanceId,
+          )
+        )
+          continue;
+        const model = antigravitySuffixedModel(provider, selection.model)?.model ?? selection.model;
+        const advertised = advertisedModel(provider, model);
+        if (
+          (provider.models.length > 0 && advertised === undefined) ||
+          exhaustedUsageWindow(provider, now, advertised?.slug ?? model)
+        )
+          continue;
+        const validOptions = yield* Effect.option(
+          validateModelOptions(provider, model, selection.options),
+        );
+        if (Option.isNone(validOptions)) continue;
+        if (input.skipAgentModeRefusal !== true) {
+          const modeAllowed = yield* Effect.option(
+            refuseAgentModePick({
+              callerRuntimeMode: input.parent.thread.runtimeMode,
+              picked: validOptions.value,
+              descriptors: advertised?.capabilities?.optionDescriptors ?? [],
+              held:
+                selection.instanceId === input.parent.thread.modelSelection.instanceId
+                  ? input.parent.thread.modelSelection.options
+                  : undefined,
+            }),
+          );
+          if (Option.isNone(modeAllowed)) continue;
+        }
+        specialist = selection;
+        break;
+      }
+    }
+    let instanceId = requestedInstanceId ?? specialist?.instanceId;
 
     if (instanceId === undefined && requestedDriver !== undefined) {
       const candidates = input.providers.filter(
@@ -1786,7 +1891,7 @@ const make = Effect.gen(function* () {
     }
 
     const inheritedSelection = input.parent.thread.modelSelection;
-    const requestedModel = input.target?.model;
+    const requestedModel = input.target?.model ?? specialist?.model;
     const antigravityTarget =
       requestedModel === undefined ? undefined : antigravitySuffixedModel(provider, requestedModel);
     const model =
@@ -1804,7 +1909,18 @@ const make = Effect.gen(function* () {
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, model);
     const advertised = advertisedModel(provider, model);
     const descriptors = advertised?.capabilities?.optionDescriptors;
-    const requestedOptions = yield* validateModelOptions(provider, model, input.target?.options);
+    const callerOptions = input.target?.options;
+    const configuredOptions = specialist?.options;
+    const pickedOptions =
+      callerOptions && callerOptions.length > 0 && configuredOptions
+        ? [
+            ...configuredOptions.filter(
+              ({ id }) => !callerOptions.some((option) => option.id === id),
+            ),
+            ...callerOptions,
+          ]
+        : (callerOptions ?? configuredOptions);
+    const requestedOptions = yield* validateModelOptions(provider, model, pickedOptions);
     if (input.skipAgentModeRefusal !== true) {
       yield* refuseAgentModePick({
         callerRuntimeMode: input.parent.thread.runtimeMode,
@@ -1841,6 +1957,28 @@ const make = Effect.gen(function* () {
         selections.set(selection.id, selection);
       }
       options = [...selections.values()];
+    }
+    if (
+      routing.autoAdaptEffort &&
+      input.skipProjectEnablementFilter !== true &&
+      requestedOptions?.length !== 0 &&
+      !(options ?? []).some(({ id }) => QuotaEffortLearner.isEffortOption(id, descriptors)) &&
+      antigravityTarget === undefined
+    ) {
+      const recommended = yield* recommendEffort(
+        provider,
+        advertised?.slug ?? model,
+        role,
+        descriptors,
+      );
+      if (recommended) {
+        options = [
+          ...(options ?? []).filter(
+            ({ id }) => !QuotaEffortLearner.isEffortOption(id, descriptors),
+          ),
+          recommended,
+        ];
+      }
     }
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -2843,9 +2981,8 @@ const make = Effect.gen(function* () {
         cwd,
       );
       const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
-      );
+      const settings = yield* readSettings;
+      const routing = settings.modelOrchestration;
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
@@ -2862,55 +2999,73 @@ const make = Effect.gen(function* () {
           ) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
-        providers: providers.map((provider) => {
-          // Snapshots list instances any project enables; delegate_task checks the caller's project.
-          const enabledForCaller =
-            parent === undefined ||
-            resolveProjectProviderInstanceEnabled(
-              settings,
-              parent.thread.projectId,
-              provider.instanceId,
+        modelOrchestration: routing,
+        providers: yield* Effect.forEach(
+          providers,
+          Effect.fnUntraced(function* (provider) {
+            // Snapshots list instances any project enables; delegate_task checks the caller's project.
+            const enabledForCaller =
+              parent === undefined ||
+              resolveProjectProviderInstanceEnabled(
+                settings,
+                parent.thread.projectId,
+                provider.instanceId,
+              );
+            const constraints = providerConstraints(
+              enabledForCaller ? provider : { ...provider, enabled: false },
+              orchestrationCapableInstanceIds.has(provider.instanceId),
             );
-          const constraints = providerConstraints(
-            enabledForCaller ? provider : { ...provider, enabled: false },
-            orchestrationCapableInstanceIds.has(provider.instanceId),
-          );
-          const { listed, omitted } = listCapabilityModels({
-            provider,
-            preferences: settings.providerModelPreferences?.[provider.instanceId],
-            searchTerms,
-            isPinned: (model) =>
-              model.isCustom ||
-              (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
-              (settings.favorites ?? []).some(
-                (favorite) =>
-                  favorite.provider === provider.instanceId && favorite.model === model.slug,
+            const { listed, omitted } = listCapabilityModels({
+              provider,
+              preferences: settings.providerModelPreferences?.[provider.instanceId],
+              searchTerms,
+              isPinned: (model) =>
+                model.isCustom ||
+                (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
+                (settings.favorites ?? []).some(
+                  (favorite) =>
+                    favorite.provider === provider.instanceId && favorite.model === model.slug,
+                ),
+            });
+            return {
+              providerInstanceId: provider.instanceId,
+              driverKind: provider.driver,
+              displayName: provider.displayName ?? null,
+              models: yield* Effect.forEach(
+                listed,
+                Effect.fnUntraced(function* (model) {
+                  const options = model.capabilities?.optionDescriptors ?? [];
+                  const recommended =
+                    routing.autoAdaptEffort && constraints.length === 0
+                      ? yield* recommendEffort(provider, model.slug, "general", options)
+                      : undefined;
+                  const { orchestrationRoles, reasoningTier, costTier } = model.capabilities ?? {};
+                  return {
+                    id: model.slug,
+                    ...(model.name.toLowerCase() === model.slug.toLowerCase()
+                      ? {}
+                      : { label: model.name }),
+                    ...(options.length === 0
+                      ? {}
+                      : { options: options.map(capabilityModelOption) }),
+                    ...(orchestrationRoles === undefined ? {} : { roles: orchestrationRoles }),
+                    ...(reasoningTier === undefined ? {} : { reasoningTier }),
+                    ...(costTier === undefined ? {} : { costTier }),
+                    ...(recommended === undefined ? {} : { recommendedEffort: recommended.value }),
+                  };
+                }),
               ),
-          });
-          return {
-            providerInstanceId: provider.instanceId,
-            driverKind: provider.driver,
-            displayName: provider.displayName ?? null,
-            models: listed.map((model) => {
-              const options = model.capabilities?.optionDescriptors ?? [];
-              return {
-                id: model.slug,
-                ...(model.name.toLowerCase() === model.slug.toLowerCase()
-                  ? {}
-                  : { label: model.name }),
-                ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
-              };
-            }),
-            ...(omitted === 0 ? {} : { omittedModels: omitted }),
-            ...(provider.supportedRuntimeModes === undefined ||
-            provider.supportedRuntimeModes.length === 0
-              ? {}
-              : { runtimeModes: [...provider.supportedRuntimeModes] }),
-            canRunChildTask: constraints.length === 0,
-            canRunCrossProviderChildTask: constraints.length === 0,
-            constraints: [...constraints],
-          };
-        }),
+              ...(omitted === 0 ? {} : { omittedModels: omitted }),
+              ...(provider.supportedRuntimeModes === undefined ||
+              provider.supportedRuntimeModes.length === 0
+                ? {}
+                : { runtimeModes: [...provider.supportedRuntimeModes] }),
+              canRunChildTask: constraints.length === 0,
+              canRunCrossProviderChildTask: constraints.length === 0,
+              constraints: [...constraints],
+            };
+          }),
+        ),
         features: {
           appOwnedSubagents: true,
           asyncPolling: true,
@@ -2971,14 +3126,22 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const target = yield* resolveTargetRechecking({
-        parent,
-        target: input.target,
-        providers,
-        cwd: yield* parentWorkspaceCwd(parent),
-        skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-        skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-      });
+      const committedSelection = isRetryOfAcceptedDelegation
+        ? (yield* loadTasks(parent.thread.id, [derive.delegatedTaskNode({ commandId })]))[0]
+            ?.modelSelection
+        : undefined;
+      const target = committedSelection
+        ? { modelSelection: committedSelection, supportedRuntimeModes: undefined }
+        : yield* resolveTargetRechecking({
+            parent,
+            target: input.target,
+            role: input.role ?? "general",
+            settings: yield* readSettings,
+            providers,
+            cwd: yield* parentWorkspaceCwd(parent),
+            skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+            skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+          });
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -3058,6 +3221,7 @@ const make = Effect.gen(function* () {
               parentRunId: parentRun.id,
               parentNodeId,
               task: taskPrompt(input),
+              ...(input.role === undefined ? {} : { taskRole: input.role }),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
               runtimeMode,
@@ -3345,6 +3509,7 @@ const make = Effect.gen(function* () {
         }
         const parentNodeId = parentRun.rootNodeId;
         const providers = yield* loadProviders;
+        const settings = yield* readSettings;
         const cwd = yield* parentWorkspaceCwd(parent);
         const key = yield* requestKey(input.clientRequestId);
         const created = yield* Effect.forEach(
@@ -3370,6 +3535,7 @@ const make = Effect.gen(function* () {
                 : null;
               const target = yield* resolveTargetRechecking({
                 parent,
+                settings,
                 target:
                   committedThread === null
                     ? request.target

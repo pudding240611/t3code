@@ -322,3 +322,91 @@ it.effect("updates priority by revision and hands off only the accepted proposal
     assert.equal(result.targetReference, "iteration-workflow-run");
   }).pipe(Effect.provide(layerCollector)),
 );
+
+it.effect("exposes latestIteration summaries and supports retrying reverted or failed claims", () =>
+  Effect.gen(function* () {
+    const collector = yield* OptimizationProposals.OptimizationProposals;
+    const {
+      proposal: { id },
+    } = yield* collector.submit(proposal, rpc);
+    const key = { projectId, proposalId: id };
+    const accepted = yield* collector.triage({
+      ...key,
+      expectedRevision: 1,
+      disposition: "accepted",
+    });
+    assert.isNull(accepted.latestIteration);
+
+    const owner1 = { runId: "iter-run-1", workflow: "autonomous-iteration", version: 1 } as const;
+    const owner2 = { runId: "iter-run-2", workflow: "autonomous-iteration", version: 1 } as const;
+    const baseRevision = "0".repeat(40);
+    const claim1 = yield* collector.claimNextAccepted({ projectId, baseRevision }, owner1);
+    assert.equal(claim1?.proposalId, id);
+
+    // Retrying while actively claimed conflicts with the live claim.
+    assert.equal(
+      (yield* Effect.flip(
+        collector.triage({
+          ...key,
+          expectedRevision: 2,
+          disposition: "accepted",
+          retryIteration: true,
+        }),
+      )).reason,
+      "revision_conflict",
+    );
+
+    const listedClaimed = yield* collector.list({ projectId });
+    assert.equal(listedClaimed.proposals[0]?.latestIteration?.outcome, "claimed");
+
+    yield* collector.finishClaim(
+      { projectId, proposal: { id, revision: 2 }, outcome: "reverted" },
+      owner1,
+    );
+    const detailReverted = yield* collector.get(key);
+    assert.equal(detailReverted.latestIteration?.outcome, "reverted");
+    assert.equal(detailReverted.latestIteration?.runId, "iter-run-1");
+
+    // Retrying with a non-accepted disposition is rejected.
+    assert.equal(
+      (yield* Effect.flip(
+        collector.triage({
+          ...key,
+          expectedRevision: 2,
+          disposition: "dismissed",
+          retryIteration: true,
+        }),
+      )).reason,
+      "invalid_disposition",
+    );
+
+    // Retrying bumps the proposal revision so claimNextAccepted can claim it again.
+    const retried = yield* collector.triage({
+      ...key,
+      expectedRevision: 2,
+      disposition: "accepted",
+      retryIteration: true,
+    });
+    assert.equal(retried.disposition, "accepted");
+    assert.equal(retried.revision, 3);
+    assert.equal(retried.latestIteration?.outcome, "reverted");
+
+    // A second retry without a current-revision failure receipt conflicts.
+    assert.equal(
+      (yield* Effect.flip(
+        collector.triage({
+          ...key,
+          expectedRevision: 3,
+          disposition: "accepted",
+          retryIteration: true,
+        }),
+      )).reason,
+      "revision_conflict",
+    );
+
+    const claim2 = yield* collector.claimNextAccepted({ projectId, baseRevision }, owner2);
+    assert.equal(claim2?.proposalId, id);
+    assert.equal(claim2?.revision, 3);
+    assert.equal(claim2?.attemptCount, 2);
+  }).pipe(Effect.provide(layerCollector)),
+);

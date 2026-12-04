@@ -2,9 +2,14 @@ import {
   MemoryId,
   MemoryRpcError,
   type MemoryArchiveInput,
+  type MemoryConfidence,
+  type MemoryConsolidateCluster,
+  type MemoryConsolidateInput,
+  type MemoryConsolidateResult,
   type MemoryDetail,
   type MemoryGetInput,
   type MemoryGetPolicyInput,
+  type MemoryKind,
   type MemoryListInput,
   type MemoryListResult,
   type MemoryPolicy,
@@ -38,6 +43,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
   hasSensitiveMemoryContent,
@@ -125,6 +131,10 @@ export class CrossProjectMemory extends Context.Service<
     readonly update: (input: MemoryUpdateInput) => Effect.Effect<MemoryDetail, MemoryError>;
     readonly archive: (input: MemoryArchiveInput) => Effect.Effect<MemoryDetail, MemoryError>;
     readonly restore: (input: MemoryRestoreInput) => Effect.Effect<MemoryDetail, MemoryError>;
+    readonly consolidate: (
+      input: MemoryConsolidateInput,
+      actor: Extract<MemorySourceKind, "user" | "cli">,
+    ) => Effect.Effect<MemoryConsolidateResult, MemoryError>;
     readonly getPolicy: (input: MemoryGetPolicyInput) => Effect.Effect<MemoryPolicy, MemoryError>;
     readonly setPolicy: (input: MemorySetPolicyInput) => Effect.Effect<MemoryPolicy, MemoryError>;
     readonly buildPromptDigest: (
@@ -190,6 +200,20 @@ const mapStorage = <A, R>(effect: Effect.Effect<A, MemoryError | SqlError.SqlErr
 const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 const candidateLimit = 256;
 const emptyDigest = { text: "", bytes: 0 };
+
+const takeCleanRows = <T extends { readonly title: string; readonly content: string }>(
+  rows: Iterable<T>,
+  limit: number,
+): T[] => {
+  const clean: T[] = [];
+  for (const row of rows) {
+    if (!hasSensitiveMemoryContent(row.title) && !hasSensitiveMemoryContent(row.content)) {
+      clean.push(row);
+      if (clean.length >= limit) break;
+    }
+  }
+  return clean;
+};
 
 const cursorFields = Schema.Struct({
   id: MemoryId,
@@ -265,14 +289,18 @@ const make = Effect.gen(function* () {
   const visible = sql`(m.scope = 'global' OR EXISTS (
     SELECT 1 FROM projection_projects p WHERE p.project_id = m.project_id AND p.deleted_at IS NULL
   ))`;
-  const columns = (content: "full" | "excerpt") => sql`
+  const columns = (content: "full" | "excerpt", includeTopics = true) => sql`
     m.memory_id AS id, m.project_id AS projectId, m.kind, m.title, m.status, m.pinned,
     ${content === "full" ? sql`m.content` : sql`substr(m.content, 1, 160)`} AS content,
     m.confidence, m.revision, m.lineage_id AS lineageId, m.supersedes_id AS supersedesId,
     m.fingerprint, m.created_at AS createdAt, m.updated_at AS updatedAt, m.source_kind AS sourceKind,
     m.source_project_id AS sourceProjectId,
-    (SELECT json_group_array(topic ORDER BY topic) FROM cross_project_memory_topics
-      WHERE memory_id = m.memory_id) AS topicsJson
+    ${
+      includeTopics
+        ? sql`(SELECT json_group_array(topic ORDER BY topic) FROM cross_project_memory_topics
+      WHERE memory_id = m.memory_id)`
+        : sql`'[]'`
+    } AS topicsJson
   `;
 
   const checkProject = Effect.fn("CrossProjectMemory.checkProject")(function* (
@@ -455,9 +483,36 @@ const make = Effect.gen(function* () {
     mapStorage,
   );
 
-  const get = Effect.fn("CrossProjectMemory.get")(function* ({ id }: MemoryGetInput) {
-    return rowDetail(yield* readRow(id));
-  }, mapStorage);
+  const get = Effect.fn("CrossProjectMemory.get")(
+    function* ({ id }: MemoryGetInput) {
+      const detail = rowDetail(yield* readRow(id));
+      const [fromRows, intoRows] = yield* Effect.all([
+        sql<{ id: MemoryId }>`
+          SELECT source_memory_id AS id
+          FROM cross_project_memory_consolidations
+          WHERE consolidated_memory_id = ${id}
+          ORDER BY rowid ASC
+          LIMIT 24
+        `,
+        sql<{ id: MemoryId }>`
+          SELECT consolidated_memory_id AS id
+          FROM cross_project_memory_consolidations
+          WHERE source_memory_id = ${id}
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT 1
+        `,
+      ]);
+      const consolidatedFromIds = fromRows.map((row) => row.id);
+      const consolidatedIntoId = intoRows[0]?.id;
+      return {
+        ...detail,
+        ...(consolidatedFromIds.length > 0 ? { consolidatedFromIds } : {}),
+        ...(consolidatedIntoId !== undefined ? { consolidatedIntoId } : {}),
+      };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const update = Effect.fn("CrossProjectMemory.update")(
     function* ({ id, expectedRevision, patch }: MemoryUpdateInput) {
@@ -531,6 +586,282 @@ const make = Effect.gen(function* () {
     mapStorage,
   );
 
+  const confidenceRank: Readonly<Record<MemoryConfidence, number>> = {
+    low: 1,
+    medium: 2,
+    high: 3,
+  };
+
+  const mergeClusterLines = (members: ReadonlyArray<MemoryRow>) => {
+    const seen = new Set<string>();
+    const kept: string[] = [];
+    let current = "";
+    for (const member of members) {
+      for (const rawLine of member.content.split(/\n+/u)) {
+        const line = rawLine.trim();
+        if (line === "" || seen.has(line)) continue;
+        seen.add(line);
+        const next = current === "" ? line : `${current}\n${line}`;
+        if (Array.from(next).length > 1_200 || utf8(next).length > 3_600) {
+          return null;
+        }
+        current = next;
+        kept.push(line);
+      }
+    }
+    return kept.length > 0 ? kept.join("\n") : null;
+  };
+
+  const consolidate: CrossProjectMemory["Service"]["consolidate"] = Effect.fn(
+    "CrossProjectMemory.consolidate",
+  )(
+    function* (input, actor) {
+      const target: MemoryTarget =
+        input.scope === "global"
+          ? { scope: "global" }
+          : { scope: "project", projectId: input.projectId };
+      if (target.scope === "project") {
+        const project = yield* checkProject(target.projectId);
+        if (!input.dryRun && project.archivedAt !== null) {
+          return yield* new MemoryError({ reason: "invalid_input" });
+        }
+      }
+      const dryRun = input.dryRun === true;
+      const rows = yield* sql<MemoryRow>`
+        SELECT m.memory_id AS id, m.project_id AS projectId, m.kind, m.title, m.content,
+          m.status, m.pinned, m.confidence, m.revision, m.lineage_id AS lineageId,
+          m.supersedes_id AS supersedesId, m.fingerprint, m.created_at AS createdAt,
+          m.updated_at AS updatedAt, m.source_kind AS sourceKind,
+          m.source_project_id AS sourceProjectId,
+          (SELECT json_group_array(topic ORDER BY topic) FROM cross_project_memory_topics
+            WHERE memory_id = m.memory_id) AS topicsJson
+        FROM cross_project_memories m
+        WHERE ${targetClause(target)} AND m.status = 'active'
+          AND m.pinned = 0 AND m.owner_edited = 0
+          ${input.kind === undefined ? sql`` : sql`AND m.kind = ${input.kind}`}
+        ORDER BY m.updated_at DESC, m.memory_id ASC LIMIT 200
+      `;
+      const byKind = new Map<
+        MemoryKind,
+        Array<{
+          readonly row: MemoryRow;
+          readonly topics: ReadonlyArray<string>;
+          readonly topicSet: ReadonlySet<string>;
+          readonly tokens: ReadonlySet<string>;
+        }>
+      >();
+      for (const row of rows) {
+        if (hasSensitiveMemoryContent(row.title) || hasSensitiveMemoryContent(row.content))
+          continue;
+        const topics = parseTopics(row.topicsJson);
+        const list = byKind.get(row.kind) ?? [];
+        list.push({
+          row,
+          topics,
+          topicSet: new Set(topics),
+          tokens: new Set(indexMemoryTerms(row.title, row.content).keys()),
+        });
+        byKind.set(row.kind, list);
+      }
+
+      const rawClusters: Array<
+        ReadonlyArray<{ readonly row: MemoryRow; readonly topics: ReadonlyArray<string> }>
+      > = [];
+      for (const items of byKind.values()) {
+        const grouped: Array<{
+          readonly seed: (typeof items)[number];
+          readonly members: Array<(typeof items)[number]>;
+        }> = [];
+        for (const candidate of items) {
+          const match = grouped.find(({ seed, members }) => {
+            if (members.length >= 8) return false;
+            for (const topic of candidate.topicSet) {
+              if (topic !== "" && seed.topicSet.has(topic)) return true;
+            }
+            let overlap = 0;
+            for (const token of candidate.tokens) {
+              if (seed.tokens.has(token)) overlap++;
+            }
+            const union = candidate.tokens.size + seed.tokens.size - overlap;
+            return overlap >= 2 && union > 0 && overlap / union >= 0.45;
+          });
+          if (match !== undefined) {
+            match.members.push(candidate);
+          } else {
+            grouped.push({ seed: candidate, members: [candidate] });
+          }
+        }
+        for (const { members } of grouped) {
+          if (members.length >= 2) rawClusters.push(members);
+        }
+      }
+
+      const preparedClusters: Array<{
+        readonly kind: MemoryKind;
+        readonly members: ReadonlyArray<MemoryRow>;
+        readonly confidence: MemoryConfidence;
+        readonly prepared: {
+          readonly title: string;
+          readonly content: string;
+          readonly topics: ReadonlyArray<string>;
+        };
+        readonly fingerprint: string;
+      }> = [];
+      const seenFingerprints = new Set<string>();
+      for (const group of rawClusters.slice(0, 25)) {
+        const members = group.map((entry) => entry.row);
+        const sortedForPrimary = [...members].sort(
+          (a, b) => confidenceRank[b.confidence] - confidenceRank[a.confidence],
+        );
+        const primary = sortedForPrimary[0]!;
+        const topics: string[] = [];
+        const seenTopics = new Set<string>();
+        for (const entry of group) {
+          for (const topic of entry.topics) {
+            if (seenTopics.has(topic)) continue;
+            seenTopics.add(topic);
+            topics.push(topic);
+            if (topics.length >= 8) break;
+          }
+          if (topics.length >= 8) break;
+        }
+        const mergedContent = mergeClusterLines(members);
+        if (mergedContent === null) continue;
+        const prepared = prepareMemoryContent({
+          title: primary.title,
+          content: mergedContent,
+          topics,
+        });
+        if ("error" in prepared) continue;
+        const fingerprint = yield* hashContent(prepared.content);
+        if (seenFingerprints.has(fingerprint)) continue;
+        const duplicate = yield* findActiveDuplicate(target, fingerprint);
+        if (duplicate !== undefined && !members.some((member) => member.id === duplicate.id)) {
+          continue;
+        }
+        seenFingerprints.add(fingerprint);
+        preparedClusters.push({
+          kind: primary.kind,
+          members,
+          confidence: primary.confidence,
+          prepared,
+          fingerprint,
+        });
+      }
+
+      if (!dryRun && input.expectedSources !== undefined) {
+        const expectedKeys = input.expectedSources
+          .map((source) => `${source.id}:${source.revision}`)
+          .sort();
+        const actualKeys = preparedClusters
+          .flatMap((cluster) => cluster.members.map((member) => `${member.id}:${member.revision}`))
+          .sort();
+        if (
+          expectedKeys.length !== actualKeys.length ||
+          expectedKeys.some((entry, idx) => entry !== actualKeys[idx])
+        ) {
+          return yield* new MemoryError({ reason: "revision_conflict" });
+        }
+      }
+
+      if (dryRun) {
+        return {
+          dryRun: true,
+          archivedCount: preparedClusters.reduce((sum, cluster) => sum + cluster.members.length, 0),
+          createdCount: preparedClusters.length,
+          clusters: preparedClusters.map(({ kind, members, prepared }) => ({
+            kind,
+            sourceIds: members.map((member) => member.id),
+            sourceRevisions: members.map((member) => ({
+              id: member.id,
+              revision: member.revision,
+            })),
+            mergedTitle: prepared.title,
+            mergedContent: prepared.content,
+            topics: prepared.topics,
+            consolidatedId: null,
+          })),
+        };
+      }
+
+      const at = yield* now;
+      const scopeProjectId = target.scope === "project" ? target.projectId : null;
+      let archivedCount = 0;
+      let createdCount = 0;
+      const results: MemoryConsolidateCluster[] = [];
+
+      for (const cluster of preparedClusters) {
+        for (const member of cluster.members) {
+          yield* changeStatus(member, "archived", member.revision, at);
+          archivedCount++;
+        }
+        const existingActive = yield* findActiveDuplicate(target, cluster.fingerprint);
+        let consolidatedId: MemoryId;
+        if (existingActive !== undefined) {
+          consolidatedId = existingActive.id;
+        } else {
+          consolidatedId = MemoryId.make(yield* random.uuidV4());
+          yield* sql`
+            INSERT INTO cross_project_memories ${sql.insert({
+              memory_id: consolidatedId,
+              scope: target.scope,
+              project_id: scopeProjectId,
+              kind: cluster.kind,
+              title: cluster.prepared.title,
+              content: cluster.prepared.content,
+              status: "active",
+              pinned: 0,
+              confidence: cluster.confidence,
+              revision: 1,
+              lineage_id: consolidatedId,
+              supersedes_id: null,
+              fingerprint: cluster.fingerprint,
+              created_at: at,
+              updated_at: at,
+              source_kind: actor,
+              source_project_id: scopeProjectId,
+              source_thread_id: null,
+              author_thread_id: null,
+              source_workflow_run_id: null,
+              workflow_observation_id: null,
+              owner_edited: 0,
+            })}
+          `;
+          yield* writeIndex(consolidatedId, target, cluster.prepared);
+          createdCount++;
+        }
+        for (const member of cluster.members) {
+          yield* sql`
+            INSERT INTO cross_project_memory_consolidations
+              (consolidated_memory_id, source_memory_id, created_at)
+            VALUES (${consolidatedId}, ${member.id}, ${at})
+            ON CONFLICT DO NOTHING
+          `;
+        }
+        results.push({
+          kind: cluster.kind,
+          sourceIds: cluster.members.map((member) => member.id),
+          sourceRevisions: cluster.members.map((member) => ({
+            id: member.id,
+            revision: member.revision,
+          })),
+          mergedTitle: cluster.prepared.title,
+          mergedContent: cluster.prepared.content,
+          topics: cluster.prepared.topics,
+          consolidatedId,
+        });
+      }
+      return {
+        dryRun: false,
+        archivedCount,
+        createdCount,
+        clusters: results,
+      };
+    },
+    sql.withTransaction,
+    mapStorage,
+  );
+
   const filterClause = (filter: Filter) => sql`
     AND m.status = ${filter.status ?? "active"}
     ${filter.kind === undefined ? sql`` : sql`AND m.kind = ${filter.kind}`}
@@ -543,40 +874,45 @@ const make = Effect.gen(function* () {
     }
   `;
 
-  const list = Effect.fn("CrossProjectMemory.list")(function* (input: MemoryListInput) {
-    if (input.scope === "project") yield* checkProject(input.projectId);
-    const topic = yield* checkedTopic(input.topic);
-    const filters = { ...input, ...(topic === undefined ? {} : { topic }) };
-    const limit = input.limit ?? 20;
-    const binding = ["list", scopeKey(input), input.kind, input.status ?? "active", topic];
-    const cursor: CursorPosition | undefined = yield* readCursor(input.cursor, binding);
-    const rows = yield* sql<MemoryRow>`
-      SELECT ${columns("excerpt")} FROM cross_project_memories m
-      WHERE ${targetClause(input)} AND ${visible} ${filterClause(filters)}
-      ${
-        cursor === undefined
-          ? sql``
-          : sql`AND (
-        m.pinned < ${cursor.pinned}
-        OR (m.pinned = ${cursor.pinned} AND m.updated_at < ${cursor.updatedAt})
-        OR (m.pinned = ${cursor.pinned} AND m.updated_at = ${cursor.updatedAt} AND m.memory_id > ${cursor.id})
-      )`
-      }
-      ORDER BY m.pinned DESC, m.updated_at DESC, m.memory_id
-      LIMIT ${limit + 1}
-    `;
-    const end = rows.length > limit ? rows[limit - 1] : undefined;
-    return {
-      memories: rows.slice(0, limit).map((row) => rowSummary(rowDetail(row))),
-      nextCursor: end === undefined ? null : yield* makeCursor(end, binding),
-    };
-  }, mapStorage);
+  const list = Effect.fn("CrossProjectMemory.list")(
+    function* (input: MemoryListInput) {
+      if (input.scope === "project") yield* checkProject(input.projectId);
+      const topic = yield* checkedTopic(input.topic);
+      const filters = { ...input, ...(topic === undefined ? {} : { topic }) };
+      const limit = input.limit ?? 20;
+      const binding = ["list", scopeKey(input), input.kind, input.status ?? "active", topic];
+      const cursor: CursorPosition | undefined = yield* readCursor(input.cursor, binding);
+      const rows = yield* sql<MemoryRow>`
+        SELECT ${columns("excerpt")} FROM cross_project_memories m
+        WHERE ${targetClause(input)} AND ${visible} ${filterClause(filters)}
+        ${
+          cursor === undefined
+            ? sql``
+            : sql`AND (
+          m.pinned < ${cursor.pinned}
+          OR (m.pinned = ${cursor.pinned} AND m.updated_at < ${cursor.updatedAt})
+          OR (m.pinned = ${cursor.pinned} AND m.updated_at = ${cursor.updatedAt} AND m.memory_id > ${cursor.id})
+        )`
+        }
+        ORDER BY m.pinned DESC, m.updated_at DESC, m.memory_id
+        LIMIT ${limit + 1}
+      `;
+      const end = rows.length > limit ? rows[limit - 1] : undefined;
+      return {
+        memories: rows.slice(0, limit).map((row) => rowSummary(rowDetail(row))),
+        nextCursor: end === undefined ? null : yield* makeCursor(end, binding),
+      };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const matchRows = Effect.fn("CrossProjectMemory.matchRows")(function* (
     target: MemoryTarget,
     filter: Filter,
     terms: readonly string[],
     forRecall = false,
+    includeTopics = true,
   ) {
     if (terms.length === 0) return [];
     return yield* sql<MemoryRow & { approximate: number }>`
@@ -599,7 +935,7 @@ const make = Effect.gen(function* () {
         WHERE t.term IN ${sql.in(terms)}
         GROUP BY c.memory_id
       )
-      SELECT ${columns(forRecall ? "full" : "excerpt")},
+      SELECT ${columns(forRecall ? "full" : "excerpt", includeTopics)},
         (SELECT COUNT(*) > ${candidateLimit} FROM candidate_window) AS approximate
       FROM ranked r JOIN cross_project_memories m ON m.memory_id = r.memory_id
       ORDER BY
@@ -608,38 +944,42 @@ const make = Effect.gen(function* () {
     `;
   });
 
-  const search = Effect.fn("CrossProjectMemory.search")(function* (input: MemorySearchInput) {
-    const terms = memoryQueryTerms(input.query);
-    if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
-    if (input.scope === "project") yield* checkProject(input.projectId);
-    const topic = yield* checkedTopic(input.topic);
-    const rows = yield* matchRows(
-      input,
-      { ...input, ...(topic === undefined ? {} : { topic }) },
-      terms,
-    );
-    const binding = [
-      "search",
-      scopeKey(input),
-      input.kind,
-      input.status ?? "active",
-      topic,
-      input.query,
-      rows.map(({ id, revision }) => [id, revision]),
-      rows[0]?.approximate ?? 0,
-    ];
-    const cursor = yield* readCursor(input.cursor, binding);
-    const offset = cursor === undefined ? 0 : rows.findIndex((row) => row.id === cursor.id) + 1;
-    if (cursor !== undefined && offset === 0)
-      return yield* new MemoryError({ reason: "invalid_input" });
-    const limit = input.limit ?? 20;
-    const end = rows.length > offset + limit ? rows[offset + limit - 1] : undefined;
-    return {
-      memories: rows.slice(offset, offset + limit).map((row) => rowSummary(rowDetail(row))),
-      nextCursor: end === undefined ? null : yield* makeCursor(end, binding),
-      approximate: rows[0]?.approximate === 1,
-    };
-  }, mapStorage);
+  const search = Effect.fn("CrossProjectMemory.search")(
+    function* (input: MemorySearchInput) {
+      const terms = memoryQueryTerms(input.query);
+      if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
+      if (input.scope === "project") yield* checkProject(input.projectId);
+      const topic = yield* checkedTopic(input.topic);
+      const rows = yield* matchRows(
+        input,
+        { ...input, ...(topic === undefined ? {} : { topic }) },
+        terms,
+      );
+      const binding = [
+        "search",
+        scopeKey(input),
+        input.kind,
+        input.status ?? "active",
+        topic,
+        input.query,
+        rows.map(({ id, revision }) => [id, revision]),
+        rows[0]?.approximate ?? 0,
+      ];
+      const cursor = yield* readCursor(input.cursor, binding);
+      const offset = cursor === undefined ? 0 : rows.findIndex((row) => row.id === cursor.id) + 1;
+      if (cursor !== undefined && offset === 0)
+        return yield* new MemoryError({ reason: "invalid_input" });
+      const limit = input.limit ?? 20;
+      const end = rows.length > offset + limit ? rows[offset + limit - 1] : undefined;
+      return {
+        memories: rows.slice(offset, offset + limit).map((row) => rowSummary(rowDetail(row))),
+        nextCursor: end === undefined ? null : yield* makeCursor(end, binding),
+        approximate: rows[0]?.approximate === 1,
+      };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const readPolicy = Effect.fn("CrossProjectMemory.readPolicy")(function* (
     input: MemoryGetPolicyInput,
@@ -683,11 +1023,13 @@ const make = Effect.gen(function* () {
     return { environment, project, effectiveRecallMode } satisfies MemoryPolicy;
   });
 
-  const getPolicy = Effect.fn("CrossProjectMemory.getPolicy")(function* (
-    input: MemoryGetPolicyInput,
-  ) {
-    return yield* readPolicy(input);
-  }, mapStorage);
+  const getPolicy = Effect.fn("CrossProjectMemory.getPolicy")(
+    function* (input: MemoryGetPolicyInput) {
+      return yield* readPolicy(input);
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const setPolicy = Effect.fn("CrossProjectMemory.setPolicy")(
     function* (input: MemorySetPolicyInput) {
@@ -732,24 +1074,24 @@ const make = Effect.gen(function* () {
     function* ({ projectId, recallMode }, query) {
       const terms = memoryQueryTerms(query);
       if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
-      const project = yield* matchRows({ scope: "project", projectId }, {}, terms);
+      const project = yield* matchRows({ scope: "project", projectId }, {}, terms, false, false);
       const global =
-        recallMode === "project-and-global" ? yield* matchRows({ scope: "global" }, {}, terms) : [];
-      return [...project, ...global]
-        .filter(
-          (row) => !hasSensitiveMemoryContent(row.title) && !hasSensitiveMemoryContent(row.content),
-        )
-        .slice(0, 5)
-        .map(({ id, kind, title, content, revision, projectId }) => ({
+        recallMode === "project-and-global"
+          ? yield* matchRows({ scope: "global" }, {}, terms, false, false)
+          : [];
+      return takeCleanRows([...project, ...global], 5).map(
+        ({ id, kind, title, content, revision, projectId }) => ({
           id,
           kind,
           title,
           excerpt: memoryExcerpt(content),
           revision,
           scope: projectId === null ? ("global" as const) : ("project" as const),
-        }));
+        }),
+      );
     },
     sql.withTransaction,
+    NodeSqliteClient.readOnly,
     mapStorage,
   );
 
@@ -794,21 +1136,16 @@ const make = Effect.gen(function* () {
       const { effectiveRecallMode } = yield* readPolicy(target);
       if (effectiveRecallMode === "off") return { memoryIds: [], count: 0, effectiveRecallMode };
       const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
-      const matches = yield* matchRows(target, { kind: "lesson" }, terms, true);
+      const matches = yield* matchRows(target, { kind: "lesson" }, terms, true, false);
       const global =
         effectiveRecallMode === "project-and-global"
-          ? yield* matchRows({ scope: "global" }, { kind: "lesson" }, terms, true)
+          ? yield* matchRows({ scope: "global" }, { kind: "lesson" }, terms, true, false)
           : [];
-      const memoryIds = [...matches, ...global]
-        .filter(
-          (entry) =>
-            !hasSensitiveMemoryContent(entry.title) && !hasSensitiveMemoryContent(entry.content),
-        )
-        .slice(0, 5)
-        .map((entry) => entry.id);
+      const memoryIds = takeCleanRows([...matches, ...global], 5).map((entry) => entry.id);
       return { memoryIds, count: memoryIds.length, effectiveRecallMode };
     },
     sql.withTransaction,
+    NodeSqliteClient.readOnly,
     mapStorage,
   );
 
@@ -845,6 +1182,7 @@ const make = Effect.gen(function* () {
       );
     },
     sql.withTransaction,
+    NodeSqliteClient.readOnly,
     mapStorage,
   );
 
@@ -861,6 +1199,7 @@ const make = Effect.gen(function* () {
     update,
     archive,
     restore,
+    consolidate,
     getPolicy,
     setPolicy,
     buildPromptDigest,

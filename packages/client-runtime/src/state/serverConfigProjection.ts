@@ -84,8 +84,8 @@ function withHeldProviderCatalogs(
     if (held === undefined) return provider;
     return {
       ...provider,
-      slashCommands: held.slashCommands,
-      skills: held.skills,
+      ...(held.slashCommands === undefined ? {} : { slashCommands: held.slashCommands }),
+      ...(held.skills === undefined ? {} : { skills: held.skills }),
       ...(held.loadedCatalogDigest === undefined
         ? {}
         : { loadedCatalogDigest: held.loadedCatalogDigest }),
@@ -141,11 +141,18 @@ export function applyServerConfigProjection(
           event.type === "providerStatuses"
             ? event.payload.providers
             : applyServerProviderDeltas(previous, event.payload.providers);
+        const nextProviders = reuseUnchanged(
+          previous,
+          withHeldProviderCatalogs(previous, providers),
+        );
         return {
-          config: {
-            ...projection.config,
-            providers: reuseUnchanged(previous, withHeldProviderCatalogs(previous, providers)),
-          },
+          config:
+            nextProviders === previous
+              ? projection.config
+              : {
+                  ...projection.config,
+                  providers: nextProviders,
+                },
           latestEvent: event,
           source: "live",
         };
@@ -173,13 +180,22 @@ export function applyServerConfigProjection(
         source: "live",
       }));
     case "usageLimitSourcesUpdated":
-      return Option.map(current, (projection) => ({
-        config: {
-          ...projection.config,
-          usageLimitSources: event.payload.sources.length > 0 ? event.payload.sources : undefined,
-        },
-        latestEvent: event,
-        source: "live",
-      }));
+      return Option.map(current, (projection) => {
+        const nextSources =
+          event.payload.sources.length > 0
+            ? reuseUnchanged(projection.config.usageLimitSources, event.payload.sources)
+            : undefined;
+        return {
+          config:
+            nextSources === projection.config.usageLimitSources
+              ? projection.config
+              : {
+                  ...projection.config,
+                  usageLimitSources: nextSources,
+                },
+          latestEvent: event,
+          source: "live",
+        };
+      });
   }
 }

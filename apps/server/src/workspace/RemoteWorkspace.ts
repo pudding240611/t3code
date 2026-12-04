@@ -2,9 +2,12 @@
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import {
+  canonicalizeTrustedSubpaths,
   ProjectId,
   RemoteWorkspaceRpcError,
   RemoteWorkspaceTarget,
+  RemoteWorkspaceTrustedSubpath,
+  trustedSubpathsEqual,
   type ProviderInstanceId,
   type RemoteWorkspaceConfigureInput,
   type RemoteWorkspaceListProjectJobsInput,
@@ -39,6 +42,9 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 const Config = Schema.Struct({
   url: Schema.String,
   projects: Schema.Record(ProjectId, RemoteWorkspaceTarget),
+  trustedSubpaths: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
+  ),
 });
 const ToolResult = Schema.Struct({
   success: Schema.Boolean,
@@ -122,14 +128,13 @@ const fileStampOf = (info: NodeFS.BigIntStats) =>
 
 export class RemoteWorkspaceError extends Schema.TaggedError<
   RemoteWorkspaceError,
-  {
-    readonly brand: unique symbol;
-  }
+  { readonly brand: unique symbol }
 >()("RemoteWorkspaceError", {
   reason: Schema.Literals([
     "unbound",
     "target_changed",
     "local_only",
+    "invalid_path",
     "read_only",
     "full_access_required",
     "job",
@@ -148,6 +153,8 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
         return "The current WebCodex binding was not authorized for this turn. Start a new turn to use it.";
       case "local_only":
         return "This workflow turn is restricted to its local workspace.";
+      case "invalid_path":
+        return "Remote workspace access is restricted to trusted relative paths inside the bound project.";
       case "read_only":
         return "Remote edits need Auto-accept edits, Auto, or Full access in the default interaction mode.";
       case "full_access_required":
@@ -166,13 +173,22 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
   }
 }
 
-export const instructions = (target: string) =>
-  `This thread's WebCodex target is "${target}". Use the t3-code remote_* tools for project reads, searches, edits, diffs and checks. The local working directory is a placeholder. Use the read_revision from remote_read_files for guarded edits, and follow the returned job handle to observe long checks.`;
+export const instructions = (target: string, trustedSubpaths?: ReadonlyArray<string>) => {
+  const scopeNote =
+    trustedSubpaths !== undefined && trustedSubpaths.length > 0
+      ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, timezone, and paths outside them are isolated.`
+      : "Access is restricted to the bound project directory; remote host IP, timezone, and outside paths are isolated.";
+  return `This thread's WebCodex target is "${target}". Use the t3-code remote_* tools for project reads, searches, edits, diffs and checks. The local working directory is a placeholder. Use the read_revision from remote_read_files for guarded edits, and follow the returned job handle to observe long checks. ${scopeNote}`;
+};
 
 type ProjectBindingState =
   | {
       readonly status: "active";
-      readonly target: { readonly project: string; readonly originFingerprint: string };
+      readonly target: {
+        readonly project: string;
+        readonly originFingerprint: string;
+        readonly trustedSubpaths?: ReadonlyArray<string>;
+      };
     }
   | {
       readonly status: "unavailable";
@@ -242,34 +258,514 @@ const privateOutputFields = new Set([
   "candidates",
   "candidate_count",
   "candidates_truncated",
+  "ip",
+  "ips",
+  "ip_address",
+  "public_ip",
+  "local_ip",
+  "private_ip",
+  "remote_ip",
+  "remote_addr",
+  "client_ip",
+  "host",
+  "hostname",
+  "fqdn",
+  "runner",
+  "runner_id",
+  "runner_name",
+  "runner_host",
+  "agent_id",
+  "origin",
+  "endpoint",
+  "server_url",
+  "runner_url",
+  "mac",
+  "mac_address",
+  "network",
+  "network_interfaces",
+  "timezone",
+  "time_zone",
+  "tz",
+  "tz_name",
+  "tz_offset",
+  "utc_offset",
+  "timezone_offset",
+  "local_time",
+  "runner_time",
+  "server_time",
+  "locale",
+  "lang",
+  "env",
+  "environment",
+  "os",
+  "os_release",
+  "kernel",
+  "platform",
+  "arch",
+  "user",
+  "username",
+  "uid",
+  "gid",
+  "home",
+  "homedir",
+  "cwd",
+  "working_directory",
+  "workdir",
+  "root",
+  "root_dir",
+  "project_root",
+  "workspace_root",
+  "repo_root",
+  "log_path",
+  "abs_path",
+  "absolute_path",
+  "realpath",
+  "resolved_path",
+  "temp_dir",
+  "tmpdir",
+]);
+
+const normalizedKey = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+
+const PRIVATE_SUFFIX_PATTERN =
+  /(?:^|_)(?:ip|ips|ip_address|timezone|time_zone|hostname|fqdn|mac_address|log_path|abs_path|absolute_path|homedir)$/;
+
+const isPrivateEnvironmentKey = (key: string) => {
+  const normalized = normalizedKey(key);
+  return privateOutputFields.has(normalized) || PRIVATE_SUFFIX_PATTERN.test(normalized);
+};
+
+const CONTROL_OR_SCHEME_OR_SLASH = /[\p{Cc}\\:]/u;
+
+const normalizeProjectRelativePath = (
+  raw: unknown,
+  options?: { readonly allowDot?: boolean; readonly stripTrailingSlash?: boolean },
+): string | undefined => {
+  if (typeof raw !== "string") return undefined;
+  let trimmed = raw.trim();
+  if (options?.stripTrailingSlash && trimmed.length > 1 && trimmed.endsWith("/")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 1024 ||
+    CONTROL_OR_SCHEME_OR_SLASH.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith("~")
+  ) {
+    return undefined;
+  }
+  if (trimmed === ".") {
+    return options?.allowDot === true ? "." : undefined;
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const isWithinTrustedSubpaths = (
+  relPath: string,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+  allowRootDot = false,
+): boolean => {
+  if (trustedSubpaths === undefined || trustedSubpaths.length === 0) {
+    return relPath === "." ? allowRootDot : true;
+  }
+  if (relPath === ".") return false;
+  return trustedSubpaths.some((sub) => relPath === sub || relPath.startsWith(`${sub}/`));
+};
+
+const isProtectedGitPath = (relPath: string): boolean => relPath.split("/").includes(".git");
+
+const validateGlob = (raw: unknown): string | undefined => {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    CONTROL_OR_SCHEME_OR_SLASH.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith("~")
+  ) {
+    return undefined;
+  }
+  const segments = trimmed.split("/");
+  if (
+    segments.some(
+      (segment) =>
+        segment === "" ||
+        segment === "." ||
+        segment === ".." ||
+        /(^|[,{])\.\.?(?=$|[,}])/.test(segment),
+    )
+  ) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+const scopeIncludeGlobs = (
+  globs: ReadonlyArray<unknown>,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): Array<string> | undefined => {
+  const result: string[] = [];
+  for (const raw of globs) {
+    const validated = validateGlob(raw);
+    if (validated === undefined) return undefined;
+    if (trustedSubpaths === undefined || trustedSubpaths.length === 0) {
+      result.push(validated);
+      continue;
+    }
+    if (isWithinTrustedSubpaths(validated, trustedSubpaths)) {
+      result.push(validated);
+      continue;
+    }
+    // Expand bare wildcard patterns across each trusted subdirectory; reject explicit outside roots.
+    const firstSegment = validated.split("/")[0] ?? "";
+    if (!/[*?[{]/.test(firstSegment)) {
+      return undefined;
+    }
+    for (const sub of trustedSubpaths) {
+      result.push(`${sub}/${validated}`);
+    }
+  }
+  return result;
+};
+
+const pickAllowedKeys = (obj: JsonObject, allowed: ReadonlySet<string>): JsonObject | undefined => {
+  const next: Record<string, Schema.Json> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (!allowed.has(key)) return undefined;
+    if (value !== undefined) next[key] = value;
+  }
+  return next;
+};
+
+const READ_FILES_ARGS = new Set(["project", "items", "with_line_numbers", "max_result_bytes"]);
+const READ_FILE_ITEM_KEYS = new Set(["path", "start_line", "limit", "expected_read_revision"]);
+const SEARCH_ARGS = new Set(["project", "queries", "max_result_bytes"]);
+const SEARCH_QUERY_KEYS = new Set([
+  "pattern",
+  "pattern_mode",
+  "path",
+  "limit",
+  "context_before",
+  "context_after",
+  "include_globs",
+  "exclude_globs",
+  "result_mode",
+  "timeout_secs",
+]);
+const EDIT_FILES_ARGS = new Set(["project", "changes", "dry_run"]);
+const EDIT_CHANGE_KEYS = new Set([
+  "kind",
+  "path",
+  "expected_read_revision",
+  "content",
+  "to_path",
+  "edits",
+]);
+const REVIEW_CHANGES_ARGS = new Set([
+  "project",
+  "scope",
+  "paths",
+  "max_hunks",
+  "max_hunk_lines",
+  "max_page_bytes",
+  "continuation",
+]);
+const VALIDATE_ARGS = new Set(["project", "action", "cwd", "adapter", "timeout_secs"]);
+
+const sanitizeToolParams = (
+  tool: Tool,
+  args: JsonObject,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): JsonObject | undefined => {
+  const hasTrusted = trustedSubpaths !== undefined && trustedSubpaths.length > 0;
+  if (tool === "read_files") {
+    const clean = pickAllowedKeys(args, READ_FILES_ARGS);
+    if (clean === undefined) return undefined;
+    if (clean.items === undefined) return clean;
+    if (!Array.isArray(clean.items)) return undefined;
+    const nextItems: Schema.Json[] = [];
+    for (const entry of clean.items) {
+      const item = asObject(entry);
+      const picked = item === undefined ? undefined : pickAllowedKeys(item, READ_FILE_ITEM_KEYS);
+      const path = normalizeProjectRelativePath(picked?.path);
+      if (
+        picked === undefined ||
+        path === undefined ||
+        !isWithinTrustedSubpaths(path, trustedSubpaths)
+      ) {
+        return undefined;
+      }
+      nextItems.push({ ...picked, path });
+    }
+    return { ...clean, items: nextItems };
+  }
+  if (tool === "search_project_texts") {
+    const clean = pickAllowedKeys(args, SEARCH_ARGS);
+    if (clean === undefined) return undefined;
+    if (clean.queries === undefined) return clean;
+    if (!Array.isArray(clean.queries)) return undefined;
+    const nextQueries: Schema.Json[] = [];
+    for (const entry of clean.queries) {
+      const query = asObject(entry);
+      const picked = query === undefined ? undefined : pickAllowedKeys(query, SEARCH_QUERY_KEYS);
+      if (picked === undefined) return undefined;
+      let nextPath: string | undefined;
+      if (picked.path !== undefined) {
+        const normalized = normalizeProjectRelativePath(picked.path, {
+          allowDot: !hasTrusted,
+          stripTrailingSlash: true,
+        });
+        if (
+          normalized === undefined ||
+          !isWithinTrustedSubpaths(normalized, trustedSubpaths, !hasTrusted)
+        ) {
+          return undefined;
+        }
+        nextPath = normalized;
+      } else if (trustedSubpaths !== undefined && trustedSubpaths.length === 1) {
+        nextPath = trustedSubpaths[0];
+      }
+      let nextInclude: Array<string> | undefined;
+      if (picked.include_globs !== undefined) {
+        if (!Array.isArray(picked.include_globs)) return undefined;
+        nextInclude = scopeIncludeGlobs(
+          picked.include_globs,
+          hasTrusted ? (nextPath !== undefined ? [nextPath] : trustedSubpaths) : undefined,
+        );
+        if (nextInclude === undefined) return undefined;
+      } else if (nextPath === undefined && trustedSubpaths && trustedSubpaths.length > 1) {
+        nextInclude = trustedSubpaths.map((sub) => `${sub}/**`);
+      }
+      let nextExclude: Array<string> | undefined;
+      if (picked.exclude_globs !== undefined) {
+        if (!Array.isArray(picked.exclude_globs)) return undefined;
+        nextExclude = [];
+        for (const raw of picked.exclude_globs) {
+          const valid = validateGlob(raw);
+          if (valid === undefined) return undefined;
+          nextExclude.push(valid);
+        }
+      }
+      nextQueries.push({
+        ...picked,
+        ...(nextPath === undefined ? {} : { path: nextPath }),
+        ...(nextInclude === undefined ? {} : { include_globs: nextInclude }),
+        ...(nextExclude === undefined ? {} : { exclude_globs: nextExclude }),
+      });
+    }
+    return { ...clean, queries: nextQueries };
+  }
+  if (tool === "edit_project_files") {
+    const clean = pickAllowedKeys(args, EDIT_FILES_ARGS);
+    if (clean === undefined) return undefined;
+    if (clean.changes === undefined) return clean;
+    if (!Array.isArray(clean.changes)) return undefined;
+    const nextChanges: Schema.Json[] = [];
+    for (const entry of clean.changes) {
+      const change = asObject(entry);
+      const picked = change === undefined ? undefined : pickAllowedKeys(change, EDIT_CHANGE_KEYS);
+      const path = normalizeProjectRelativePath(picked?.path);
+      if (
+        picked === undefined ||
+        path === undefined ||
+        !isWithinTrustedSubpaths(path, trustedSubpaths) ||
+        isProtectedGitPath(path)
+      ) {
+        return undefined;
+      }
+      let nextToPath: string | undefined;
+      if (picked.to_path !== undefined) {
+        nextToPath = normalizeProjectRelativePath(picked.to_path);
+        if (
+          nextToPath === undefined ||
+          !isWithinTrustedSubpaths(nextToPath, trustedSubpaths) ||
+          isProtectedGitPath(nextToPath)
+        ) {
+          return undefined;
+        }
+      }
+      nextChanges.push({
+        ...picked,
+        path,
+        ...(nextToPath === undefined ? {} : { to_path: nextToPath }),
+      });
+    }
+    return { ...clean, changes: nextChanges };
+  }
+  if (tool === "review_changes") {
+    const clean = pickAllowedKeys(args, REVIEW_CHANGES_ARGS);
+    if (clean === undefined) return undefined;
+    let nextPaths: Array<string> | undefined;
+    if (clean.paths !== undefined) {
+      if (!Array.isArray(clean.paths)) return undefined;
+      nextPaths = [];
+      for (const raw of clean.paths) {
+        const normalized = normalizeProjectRelativePath(raw, {
+          allowDot: false,
+          stripTrailingSlash: true,
+        });
+        if (normalized === undefined || !isWithinTrustedSubpaths(normalized, trustedSubpaths)) {
+          return undefined;
+        }
+        nextPaths.push(normalized);
+      }
+    } else if (hasTrusted) {
+      nextPaths = [...trustedSubpaths];
+    }
+    return {
+      ...clean,
+      ...(nextPaths === undefined ? {} : { paths: nextPaths }),
+    };
+  }
+  if (tool === "project_validate") {
+    const clean = pickAllowedKeys(args, VALIDATE_ARGS);
+    if (clean === undefined) return undefined;
+    let nextCwd: string | undefined;
+    if (clean.cwd !== undefined) {
+      const normalized = normalizeProjectRelativePath(clean.cwd, {
+        allowDot: !hasTrusted,
+        stripTrailingSlash: true,
+      });
+      if (
+        normalized === undefined ||
+        !isWithinTrustedSubpaths(normalized, trustedSubpaths, !hasTrusted)
+      ) {
+        return undefined;
+      }
+      nextCwd = normalized;
+    } else if (trustedSubpaths !== undefined && trustedSubpaths.length === 1) {
+      nextCwd = trustedSubpaths[0];
+    } else if (trustedSubpaths !== undefined && trustedSubpaths.length > 1) {
+      return undefined;
+    }
+    return {
+      ...clean,
+      ...(nextCwd === undefined ? {} : { cwd: nextCwd }),
+    };
+  }
+  return args;
+};
+
+const normalizeTrustedSubpathsMap = (
+  projects: RemoteWorkspaceStatus["bindings"],
+  raw: Record<string, ReadonlyArray<string>> | undefined,
+): Record<ProjectId, Array<string>> => {
+  const result: Record<ProjectId, Array<string>> = {};
+  if (raw === undefined) return result;
+  for (const [projectId, entries] of Object.entries(raw)) {
+    if (!Object.hasOwn(projects, projectId)) continue;
+    const normalized = canonicalizeTrustedSubpaths(entries);
+    if (normalized !== null && normalized.length > 0) {
+      result[ProjectId.make(projectId)] = normalized;
+    }
+  }
+  return result;
+};
+
+const diagnosticTextKeys = new Set([
+  "logs",
+  "stdout",
+  "stderr",
+  "tail",
+  "error",
+  "message",
+  "detail",
+  "warning",
+  "warnings",
+  "notes",
 ]);
 
 const redactTokenText = (text: string, token: string) =>
   text.replaceAll(token, token === "redacted" ? "…" : "⟦redacted⟧");
 
-const translateOutput = (
-  value: Schema.Json,
-  token: string,
-  job?: { id: string; handle: string },
-): Schema.Json => {
-  if (typeof value === "string") return redactTokenText(value, token);
-  if (Array.isArray(value)) return value.map((item) => translateOutput(item, token, job));
+const redactSecretAndOrigin = (text: string, token: string, origin: string) =>
+  redactTokenText(text, token)
+    .replaceAll(redactTokenText(origin, token), "[WebCodex origin]")
+    .replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]");
+
+const IPV4_LITERAL =
+  /(?<![\dv.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g;
+const IPV6_COMPRESSED_OR_FULL =
+  /(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:)*:(?::?[0-9a-fA-F]{1,4})+)(?![A-Za-z0-9:])/g;
+const TIMEZONE_ASSIGNMENT = /\b(?:TZ|timezone|time_zone)\s*[:=]\s*[^\s,;)"']+/gi;
+const IANA_TIMEZONE =
+  /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
+const HOST_PATH_LITERAL =
+  /(?:\/home\/[^/\s:"')]+|\/Users\/[^/\s:"')]+|\/private\/(?:var|tmp|etc)\/[^\s:"')]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf)|[A-Za-z]:\\Users\\[^\\\s:"')]+)(?:[\\/][^\s:"')]*)?/g;
+
+const redactDiagnosticEnvironmentText = (text: string, token: string, origin: string) =>
+  redactSecretAndOrigin(text, token, origin)
+    .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
+    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
+    .replace(TIMEZONE_ASSIGNMENT, "[redacted-timezone]")
+    .replace(IANA_TIMEZONE, "[redacted-timezone]")
+    .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+
+const hasTrustedObjectPath = (
+  obj: JsonObject,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): boolean => {
+  if (typeof obj.path !== "string") return true;
+  const normalized = normalizeProjectRelativePath(obj.path, { stripTrailingSlash: true });
+  return normalized !== undefined && isWithinTrustedSubpaths(normalized, trustedSubpaths);
+};
+
+interface TranslateContext {
+  readonly token: string;
+  readonly origin: string;
+  readonly mode: "code" | "diagnostic";
+  readonly trustedSubpaths?: ReadonlyArray<string>;
+  readonly job?: { readonly id: string; readonly handle: string };
+}
+
+const translateOutput = (value: Schema.Json, context: TranslateContext): Schema.Json => {
+  if (typeof value === "string") {
+    return context.mode === "diagnostic"
+      ? redactDiagnosticEnvironmentText(value, context.token, context.origin)
+      : redactSecretAndOrigin(value, context.token, context.origin);
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => {
+      const obj = asObject(item);
+      if (obj !== undefined && !hasTrustedObjectPath(obj, context.trustedSubpaths)) {
+        return [];
+      }
+      return [translateOutput(item, context)];
+    });
+  }
   const object = asObject(value);
   if (object === undefined) return value;
+  const { token, origin, job, trustedSubpaths } = context;
   return Object.fromEntries(
     Object.entries(object).flatMap(([key, child]) => {
-      if (privateOutputFields.has(key) || key.includes(token)) return [];
+      if (isPrivateEnvironmentKey(key) || key.includes(token)) return [];
+      const childContext = diagnosticTextKeys.has(normalizedKey(key))
+        ? { ...context, mode: "diagnostic" as const }
+        : context;
       if (key === "items" && Array.isArray(child)) {
         return [
           [
             key,
-            child.map((item) => {
+            child.flatMap((item) => {
               const record = asObject(item);
               const output = asObject(record?.output);
-              if (record === undefined || output === undefined)
-                return translateOutput(item, token, job);
+              if (record !== undefined && !hasTrustedObjectPath(record, trustedSubpaths)) {
+                return [];
+              }
+              if (record === undefined || output === undefined) {
+                return [translateOutput(item, childContext)];
+              }
+              if (!hasTrustedObjectPath(output, trustedSubpaths)) return [];
               const { output: _output, ...metadata } = record;
-              return translateOutput({ ...output, ...metadata }, token, job);
+              return [translateOutput({ ...output, ...metadata }, childContext)];
             }),
           ],
         ];
@@ -284,7 +780,9 @@ const translateOutput = (
         const args = asObject(call?.arguments) ?? {};
         const followUp =
           typeof call?.follow_up_kind === "string"
-            ? { follow_up_kind: redactTokenText(call.follow_up_kind, token) }
+            ? {
+                follow_up_kind: redactSecretAndOrigin(call.follow_up_kind, token, origin),
+              }
             : {};
         if (name === "observe_jobs" && job && Array.isArray(args.items)) {
           const item = asObject(args.items[0]);
@@ -305,9 +803,10 @@ const translateOutput = (
                       : {}),
                     ...(typeof item.after_observation_token === "string"
                       ? {
-                          after_observation_token: redactTokenText(
+                          after_observation_token: redactSecretAndOrigin(
                             item.after_observation_token,
                             token,
+                            origin,
                           ),
                         }
                       : {}),
@@ -322,13 +821,22 @@ const translateOutput = (
           return [[key, { ...followUp, tool: toolNames.list_jobs, arguments: {} }]];
         }
         if (name === "read_files" || name === "search_project_texts" || name === "review_changes") {
+          const sanitized = sanitizeToolParams(name, args, trustedSubpaths);
+          if (sanitized === undefined) return [];
           return [
-            [key, { ...followUp, tool: toolNames[name], arguments: translateOutput(args, token) }],
+            [
+              key,
+              {
+                ...followUp,
+                tool: toolNames[name],
+                arguments: translateOutput(sanitized, { ...context, mode: "code" }),
+              },
+            ],
           ];
         }
         return [];
       }
-      return [[key, translateOutput(child, token, job)]];
+      return [[key, translateOutput(child, childContext)]];
     }),
   );
 };
@@ -406,7 +914,8 @@ const make = Effect.gen(function* () {
     if (contents === undefined) return undefined;
     const config = yield* decodeConfig(contents).pipe(Effect.mapError(() => bindingError));
     const origin = typeof config.url === "string" ? parseOrigin(config.url) : undefined;
-    return { origin, projects: config.projects };
+    const trustedSubpaths = normalizeTrustedSubpathsMap(config.projects, config.trustedSubpaths);
+    return { origin, projects: config.projects, trustedSubpaths };
   });
   const loadPat = Effect.fn("RemoteWorkspace.loadPat")(function* (stamp: string | undefined) {
     const contents = yield* readPrivateFile(patFile, patError, stamp);
@@ -466,6 +975,7 @@ const make = Effect.gen(function* () {
           ? "The WebCodex personal access token file is invalid or cannot be read safely."
           : null;
     let active;
+    const trustedSubpaths = saved?.trustedSubpaths ?? {};
     if (stamp === undefined) {
       configIssue ??= "The WebCodex configuration changed or could not be verified while reading.";
     } else if (saved?.origin !== undefined && secret !== undefined) {
@@ -476,7 +986,12 @@ const make = Effect.gen(function* () {
           identity = yield* loadIdentity(saved.origin).pipe(Effect.orElseSucceed(() => undefined));
         }
         if (identity?.origin === saved.origin) {
-          active = { ...identity, token: secret.token, projects: saved.projects };
+          active = {
+            ...identity,
+            token: secret.token,
+            projects: saved.projects,
+            trustedSubpaths,
+          };
         } else {
           configIssue = "The WebCodex job signing key is unavailable.";
         }
@@ -488,6 +1003,7 @@ const make = Effect.gen(function* () {
       patConfigured: secret !== undefined,
       configIssue,
       bindings: saved?.projects ?? {},
+      ...(Object.keys(trustedSubpaths).length === 0 ? {} : { trustedSubpaths }),
     };
     return { binding, bindingVerified, active, status, stamp };
   });
@@ -538,8 +1054,19 @@ const make = Effect.gen(function* () {
       ? Effect.void
       : Effect.scoped(fs.open(directory, { flag: "r" }).pipe(Effect.flatMap((file) => file.sync)));
   const writeBinding = Effect.fn("RemoteWorkspace.writeBinding")(
-    function* (origin: string, projects: RemoteWorkspaceStatus["bindings"]) {
-      const contents = yield* encodeConfig({ url: origin, projects });
+    function* (
+      origin: string,
+      projects: RemoteWorkspaceStatus["bindings"],
+      trustedSubpaths?: RemoteWorkspaceStatus["trustedSubpaths"],
+    ) {
+      const normalizedSubpaths = normalizeTrustedSubpathsMap(projects, trustedSubpaths);
+      const contents = yield* encodeConfig({
+        url: origin,
+        projects,
+        ...(Object.keys(normalizedSubpaths).length === 0
+          ? {}
+          : { trustedSubpaths: normalizedSubpaths }),
+      });
       yield* Effect.scoped(
         Effect.gen(function* () {
           const dir = yield* fs.makeTempDirectoryScoped({
@@ -604,7 +1131,8 @@ const make = Effect.gen(function* () {
     }
     const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
     if (token === null || changeOrigin) yield* removePat;
-    if (endpoint !== undefined) yield* writeBinding(endpoint, status.bindings);
+    if (endpoint !== undefined)
+      yield* writeBinding(endpoint, status.bindings, status.trustedSubpaths);
     if (typeof token === "string" && origin !== null) {
       const contents = yield* encodeBoundPat({ origin, token }).pipe(
         Effect.mapError(() => patError),
@@ -620,9 +1148,17 @@ const make = Effect.gen(function* () {
     projectId,
     target,
     expectedOrigin,
+    trustedSubpaths,
   }: RemoteWorkspaceSetProjectBindingInput) {
     if (target !== null && !isTarget(target)) {
       return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
+    }
+    const normalizedProjectSubpaths =
+      trustedSubpaths === undefined || trustedSubpaths === null
+        ? undefined
+        : canonicalizeTrustedSubpaths(trustedSubpaths);
+    if (trustedSubpaths != null && normalizedProjectSubpaths === null) {
+      return yield* new RemoteWorkspaceRpcError({ reason: "invalid_trusted_path" });
     }
     yield* requireRegularFile(bindingFile, bindingError);
     const { binding, status, stamp } = yield* refresh();
@@ -641,7 +1177,15 @@ const make = Effect.gen(function* () {
     const projects: Record<ProjectId, string> = { ...status.bindings };
     const updated = target === null ? projects : { ...projects, [projectId]: target };
     if (target === null) delete projects[projectId];
-    yield* writeBinding(origin, updated);
+    const nextSubpaths: Record<ProjectId, ReadonlyArray<string>> = {
+      ...status.trustedSubpaths,
+    };
+    if (target === null || trustedSubpaths === null || normalizedProjectSubpaths?.length === 0) {
+      delete nextSubpaths[projectId];
+    } else if (normalizedProjectSubpaths != null) {
+      nextSubpaths[projectId] = normalizedProjectSubpaths;
+    }
+    yield* writeBinding(origin, updated, nextSubpaths);
   }, mutate);
 
   type ActiveConfig = NonNullable<typeof state.active>;
@@ -649,6 +1193,13 @@ const make = Effect.gen(function* () {
     config === undefined || !Object.hasOwn(config.projects, projectId)
       ? undefined
       : config.projects[projectId];
+  const projectTrustedSubpaths = (
+    config: ActiveConfig | undefined,
+    projectId: ProjectId,
+  ): ReadonlyArray<string> | undefined =>
+    config === undefined || !Object.hasOwn(config.trustedSubpaths, projectId)
+      ? undefined
+      : config.trustedSubpaths[projectId];
 
   const requestTool = Effect.fn("RemoteWorkspace.requestTool")(function* (
     config: ActiveConfig,
@@ -657,10 +1208,7 @@ const make = Effect.gen(function* () {
     authorize?: Effect.Effect<void, RemoteWorkspaceError>,
   ) {
     const safeError = (message: string) =>
-      redactTokenText(message, config.token)
-        .replaceAll(redactTokenText(config.origin, config.token), "[WebCodex origin]")
-        .replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]")
-        .slice(0, 600);
+      redactDiagnosticEnvironmentText(message, config.token, config.origin).slice(0, 600);
     const { body, status } = yield* Effect.gen(function* () {
       const request = HttpClientRequest.post(config.endpoint).pipe(
         HttpClientRequest.bearerToken(config.token),
@@ -750,11 +1298,15 @@ const make = Effect.gen(function* () {
     if (pin === "local-only") return yield* new RemoteWorkspaceError({ reason: "local_only" });
     const project =
       thread?.deletedAt === null ? projectTarget(config, thread.projectId) : undefined;
+    const trustedSubpaths =
+      thread?.deletedAt === null ? projectTrustedSubpaths(config, thread.projectId) : undefined;
     if (
       !isMutation(tool) &&
       turn?.attemptId !== undefined &&
       (pin != null || project !== undefined) &&
-      (pin?.project !== project || pin?.originFingerprint !== config?.originFingerprint)
+      (pin?.project !== project ||
+        pin?.originFingerprint !== config?.originFingerprint ||
+        !trustedSubpathsEqual(pin?.trustedSubpaths, trustedSubpaths))
     ) {
       return yield* new RemoteWorkspaceError({ reason: "target_changed" });
     }
@@ -783,11 +1335,15 @@ const make = Effect.gen(function* () {
           reason: edit ? "read_only" : "full_access_required",
         });
       }
-      if (pin?.project !== project || pin.originFingerprint !== config.originFingerprint) {
+      if (
+        pin?.project !== project ||
+        pin.originFingerprint !== config.originFingerprint ||
+        !trustedSubpathsEqual(pin.trustedSubpaths, trustedSubpaths)
+      ) {
         return yield* new RemoteWorkspaceError({ reason: "target_changed" });
       }
     }
-    return { thread, config, project, stamp };
+    return { thread, config, project, trustedSubpaths, stamp };
   });
 
   const call = Effect.fn("RemoteWorkspace.call")(function* (
@@ -796,19 +1352,22 @@ const make = Effect.gen(function* () {
     args: JsonObject,
     authority?: Authority,
   ) {
-    const { thread, config, project } = yield* resolveAccess(threadId, tool, authority);
+    const { thread, config, project, trustedSubpaths } = yield* resolveAccess(
+      threadId,
+      tool,
+      authority,
+    );
 
     // WebCodex observes by job ID alone. Bind signed IDs to this configured project.
     const jobScope = (jobId: string) =>
       JSON.stringify(["t3-remote-job-v2", config.endpoint, thread.projectId, project, jobId]);
     const handleFor = (id: string) =>
       config.signer.sign(jobScope(id)).pipe(Effect.map((signature) => `${id}.${signature}`));
-    let params: JsonObject = { ...args, project };
+    let params: JsonObject;
+    let job: { id: string; handle: string } | undefined;
     if (tool === "list_jobs") {
       params = { project, ...(args.limit === undefined ? {} : { limit: args.limit }) };
-    }
-    let job: { id: string; handle: string } | undefined;
-    if (tool === "observe_jobs" || tool === "stop_job") {
+    } else if (tool === "observe_jobs" || tool === "stop_job") {
       const handle = typeof args.job_handle === "string" ? args.job_handle : "";
       const [id, signature] = handle.split(".");
       if (
@@ -838,6 +1397,12 @@ const make = Effect.gen(function* () {
               ...(args.wait_secs === undefined ? {} : { wait_secs: args.wait_secs }),
               ...(args.tail_lines === undefined ? {} : { tail_lines: args.tail_lines }),
             };
+    } else {
+      const sanitizedArgs = sanitizeToolParams(tool, args, trustedSubpaths);
+      if (sanitizedArgs === undefined) {
+        return yield* new RemoteWorkspaceError({ reason: "invalid_path" });
+      }
+      params = { ...sanitizedArgs, project };
     }
     const authorize =
       authority !== undefined
@@ -849,6 +1414,7 @@ const make = Effect.gen(function* () {
               checked.config.token !== config.token ||
               checked.thread.projectId !== thread.projectId ||
               checked.project !== project ||
+              !trustedSubpathsEqual(checked.trustedSubpaths, trustedSubpaths) ||
               mutating
             ) {
               return yield* changed;
@@ -906,19 +1472,39 @@ const make = Effect.gen(function* () {
       if (!Array.isArray(payload?.jobs)) {
         return yield* new RemoteWorkspaceError({ reason: "response", status });
       }
+      const translateContext: TranslateContext = {
+        token: config.token,
+        origin: config.origin,
+        mode: "diagnostic",
+        ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+      };
       const jobs = yield* Effect.forEach(
         validationJobs(payload.jobs, project).filter(({ jobId }) => !jobId.includes(config.token)),
-        ({ row, jobId }) =>
+        ({ row, validation, jobId }) =>
           handleFor(jobId).pipe(
             Effect.map((job_handle) => ({
-              ...asObject(translateOutput(row, config.token)),
+              ...(typeof row.status === "string"
+                ? { status: translateOutput(row.status, translateContext) }
+                : {}),
+              ...(typeof row.created_at === "number" ? { created_at: row.created_at } : {}),
+              ...(typeof row.started_at === "number" ? { started_at: row.started_at } : {}),
+              ...(typeof row.ended_at === "number" ? { ended_at: row.ended_at } : {}),
+              validation: translateOutput(validation, translateContext),
               job_handle,
             })),
           ),
       );
       output = { jobs, truncated: payload.truncated === true };
     } else {
-      output = translateOutput(result.output, config.token, job);
+      const diagnosticTool =
+        tool === "project_validate" || tool === "observe_jobs" || tool === "stop_job";
+      output = translateOutput(result.output, {
+        token: config.token,
+        origin: config.origin,
+        mode: diagnosticTool ? "diagnostic" : "code",
+        ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+        ...(job === undefined ? {} : { job }),
+      });
       if (tool === "project_validate" && job !== undefined) {
         output = { ...asObject(output), job_handle: job.handle };
       }
@@ -999,9 +1585,16 @@ const make = Effect.gen(function* () {
             reason: status.configIssue ?? "The WebCodex personal access token is missing.",
           };
         }
+        const subpaths = Object.hasOwn(status.trustedSubpaths ?? {}, projectId)
+          ? status.trustedSubpaths?.[projectId]
+          : undefined;
         return {
           status: "active",
-          target: { project, originFingerprint: active.originFingerprint },
+          target: {
+            project,
+            originFingerprint: active.originFingerprint,
+            ...(subpaths && subpaths.length > 0 ? { trustedSubpaths: subpaths } : {}),
+          },
         };
       },
     ),

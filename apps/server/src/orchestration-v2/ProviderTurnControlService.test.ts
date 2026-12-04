@@ -161,6 +161,7 @@ function layerProjectionStore(
       getTurnStartContext: () => Effect.die("unused"),
       getTurnStartHistory: () => Effect.die("unused"),
       getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
+      getInheritedBackgroundTurnItems: () => Effect.die("unused getInheritedBackgroundTurnItems"),
       getPlan: () => Effect.die("unused"),
       hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),
       hasRunInterruptRequest: () => Effect.die("unused stop read"),
@@ -174,6 +175,8 @@ function layerProjectionStore(
       getMessageCount: () => Effect.die("unused message count"),
       getTranscriptByteFloor: () => Effect.die("unused transcript byte floor"),
       hasPendingDelegatedCompletion: () => Effect.die("unused hasPendingDelegatedCompletion"),
+      hasUnstartedWorktreePreparationFailure: () =>
+        Effect.die("unused hasUnstartedWorktreePreparationFailure"),
       getSubagentCount: () => Effect.die("unused subagent count"),
       getRunCount: () => Effect.die("unused run count"),
       listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),

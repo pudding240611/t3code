@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-20T23:50:00Z",
+  "updatedAt": "2026-12-03T00:00:00Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -151,23 +151,54 @@
   },
   "providers": {
     "codex": {
-      "profiles": {},
+      "profiles": {
+        "frontier": {
+          "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium"
+          }
+        },
+        "deep": {
+          "capabilities": {
+            "orchestrationRoles": ["coder", "reviewer"],
+            "reasoningTier": "deep",
+            "costTier": "high"
+          }
+        },
+        "fast": {
+          "capabilities": {
+            "orchestrationRoles": ["researcher"],
+            "reasoningTier": "fast",
+            "costTier": "low"
+          }
+        }
+      },
       "models": [
         {
           "slug": "gpt-6.1-sol",
           "name": "GPT-6.1 Sol",
+          "profile": "frontier",
           "status": "current",
           "adapter": { "codex": { "minVersion": "0.153.0" } }
         },
         {
+          "slug": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "profile": "frontier",
+          "status": "current"
+        },
+        {
           "slug": "gpt-6-astra",
           "name": "GPT-6 Astra",
+          "profile": "deep",
           "status": "current",
           "adapter": { "codex": { "minVersion": "0.153.0" } }
         },
         {
           "slug": "gpt-6-luna",
           "name": "GPT-6 Luna",
+          "profile": "fast",
           "status": "current",
           "adapter": { "codex": { "minVersion": "0.155.0" } }
         },
@@ -187,6 +218,9 @@
       "profiles": {
         "fable-5-2": {
           "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -245,6 +279,9 @@
         },
         "fable-5": {
           "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -298,6 +335,9 @@
         },
         "opus-5-5": {
           "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -330,6 +370,9 @@
         },
         "opus-5": {
           "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -609,6 +652,9 @@
         },
         "sonnet-5": {
           "capabilities": {
+            "orchestrationRoles": ["coder", "reviewer"],
+            "reasoningTier": "deep",
+            "costTier": "high",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -656,6 +702,9 @@
         },
         "sonnet-5-5": {
           "capabilities": {
+            "orchestrationRoles": ["coder", "reviewer"],
+            "reasoningTier": "deep",
+            "costTier": "high",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -774,6 +823,9 @@
         },
         "haiku-5-5": {
           "capabilities": {
+            "orchestrationRoles": ["researcher"],
+            "reasoningTier": "fast",
+            "costTier": "low",
             "optionDescriptors": [
               {
                 "id": "effort",
@@ -805,6 +857,9 @@
         },
         "haiku-4-5": {
           "capabilities": {
+            "orchestrationRoles": ["researcher"],
+            "reasoningTier": "fast",
+            "costTier": "low",
             "optionDescriptors": [
               {
                 "id": "thinking",
@@ -952,29 +1007,65 @@
       "defaults": {
         "chat": "gemini-3.8-flash-high"
       },
-      "profiles": {},
+      "profiles": {
+        "frontier": {
+          "capabilities": {
+            "orchestrationRoles": ["orchestrator", "planner", "coder", "reviewer"],
+            "reasoningTier": "frontier",
+            "costTier": "premium"
+          }
+        },
+        "deep": {
+          "capabilities": {
+            "orchestrationRoles": ["coder", "reviewer"],
+            "reasoningTier": "deep",
+            "costTier": "high"
+          }
+        },
+        "fast": {
+          "capabilities": {
+            "orchestrationRoles": ["researcher"],
+            "reasoningTier": "fast",
+            "costTier": "low"
+          }
+        }
+      },
       "models": [
         {
           "slug": "gemini-4-carbon",
           "name": "Gemini 4 Carbon",
+          "profile": "frontier",
           "status": "current",
           "releasedAt": "2026-11-10"
         },
-        { "slug": "gemini-4-argon", "name": "Gemini 4 Argon", "status": "current" },
-        { "slug": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "status": "current" },
+        {
+          "slug": "gemini-4-argon",
+          "name": "Gemini 4 Argon",
+          "profile": "deep",
+          "status": "current"
+        },
+        {
+          "slug": "gemini-3.8-flash",
+          "name": "Gemini 3.8 Flash",
+          "profile": "fast",
+          "status": "current"
+        },
         {
           "slug": "gemini-3.8-flash-high",
           "name": "Gemini 3.8 Flash (High)",
+          "profile": "fast",
           "status": "current"
         },
         {
           "slug": "gemini-3.8-flash-medium",
           "name": "Gemini 3.8 Flash (Medium)",
+          "profile": "fast",
           "status": "current"
         },
         {
           "slug": "gemini-3.8-flash-low",
           "name": "Gemini 3.8 Flash (Low)",
+          "profile": "fast",
           "status": "current"
         },
         { "slug": "gemini-3.7-flash-high", "name": "Gemini 3.7 Flash (High)", "status": "legacy" },

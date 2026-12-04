@@ -3,9 +3,11 @@ import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { GTProvider, initializeGT, useLocale } from "gt-react-native";
 import { createContext, use, useDeferredValue, useEffect, useMemo, type ReactNode } from "react";
-import { Platform, TurboModuleRegistry, View, type TurboModule } from "react-native";
+import { View } from "react-native";
 
+import { setMobileEnvironmentLocale } from "../features/threads/messageTimestamp";
 import { mobilePreferencesAtom } from "../state/preferences";
+import { activeEnvironmentLanguageAtom } from "../state/server";
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 import { setActiveLocale } from "./messages";
 
@@ -38,34 +40,23 @@ initializeGT({
   cacheExpiryTime: null,
 });
 
-// Read the device languages from gt-react-native's own native module: GT's getLocale() prefers
-// the last locale passed to GTProvider, which it persists, so it can't express "system".
-function readSystemLocales(): ReadonlyArray<string> {
-  try {
-    const locales =
-      TurboModuleRegistry.get<{ getNativeLocales(): string[] } & TurboModule>(
-        "GtReactNative",
-      )?.getNativeLocales() ?? [];
-    // On iOS the first entry is NSLocale.currentLocale, whose language is the app's bundle
-    // localization (English only), not the user's; preferredLanguages follow it.
-    return Platform.OS === "ios" ? locales.slice(1) : locales;
-  } catch {
-    return [];
-  }
-}
-
 export function useLanguagePreference(): string {
   const preferences = useAtomValue(mobilePreferencesAtom);
-  return AsyncResult.isSuccess(preferences)
-    ? (preferences.value.language ?? DEFAULT_LOCALE)
-    : DEFAULT_LOCALE;
+  const serverLanguage = useAtomValue(activeEnvironmentLanguageAtom);
+  const localLanguage = AsyncResult.isSuccess(preferences) ? preferences.value.language : undefined;
+  const effectiveServer = serverLanguage && serverLanguage !== "system" ? serverLanguage : null;
+  return (
+    effectiveServer ??
+    (localLanguage && localLanguage !== "system" ? localLanguage : DEFAULT_LOCALE)
+  );
 }
 
-/** Translates the app into the saved language; "system" follows the device. Mounted once in App. */
+/** Translates the app from the explicit environment/app language setting without device locale sniffing. */
 export function I18nProvider(props: { readonly children: ReactNode }) {
+  const serverLanguage = useAtomValue(activeEnvironmentLanguageAtom);
   const { catalogLocale, formattingLocale } = resolveLocaleSelection(
     useLanguagePreference(),
-    readSystemLocales(),
+    serverLanguage && SUPPORTED_LOCALES.includes(serverLanguage) ? [serverLanguage] : [],
     SUPPORTED_LOCALES,
     DEFAULT_LOCALE,
   );
@@ -87,6 +78,9 @@ export function I18nProvider(props: { readonly children: ReactNode }) {
 function ActiveLocale() {
   const locale = useLocale();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- call-time m() outside React reads the committed locale, whose catalog GT has loaded
-  useEffect(() => setActiveLocale(locale), [locale]);
+  useEffect(() => {
+    setActiveLocale(locale);
+    setMobileEnvironmentLocale(locale);
+  }, [locale]);
   return null;
 }

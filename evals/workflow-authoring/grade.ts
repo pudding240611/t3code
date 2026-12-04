@@ -14,6 +14,11 @@ import * as Stream from "effect/Stream";
 
 import ProjectsMigration from "../../apps/server/src/persistence/Migrations/005_Projections.ts";
 import ProposalsMigration from "../../apps/server/src/persistence/Migrations/120_OptimizationProposals.ts";
+import CrossProjectMemoryMigration from "../../apps/server/src/persistence/Migrations/122_CrossProjectMemory.ts";
+import CrossProjectMemoryContainmentMigration from "../../apps/server/src/persistence/Migrations/123_CrossProjectMemoryContainment.ts";
+import AutonomousIterationMigration from "../../apps/server/src/persistence/Migrations/124_AutonomousIteration.ts";
+import MemoryConsolidationProvenanceMigration from "../../apps/server/src/persistence/Migrations/128_MemoryConsolidationProvenance.ts";
+import UpstreamRadarCursorsMigration from "../../apps/server/src/persistence/Migrations/129_UpstreamRadarCursors.ts";
 import * as ProcessRunner from "../../apps/server/src/processRunner.ts";
 import * as MuseBotProposalSource from "../../apps/server/src/proposals/MuseBotProposalSource.ts";
 import * as OptimizationProposals from "../../apps/server/src/proposals/OptimizationProposals.ts";
@@ -100,6 +105,11 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
       Effect.andThen(WorkflowQuotaWaitsMigration),
       Effect.andThen(ProjectsMigration),
       Effect.andThen(ProposalsMigration),
+      Effect.andThen(CrossProjectMemoryMigration),
+      Effect.andThen(CrossProjectMemoryContainmentMigration),
+      Effect.andThen(AutonomousIterationMigration),
+      Effect.andThen(MemoryConsolidationProvenanceMigration),
+      Effect.andThen(UpstreamRadarCursorsMigration),
       Effect.andThen(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;

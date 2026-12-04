@@ -1,7 +1,10 @@
 import {
+  ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   ProviderDriverKind,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
+  type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
@@ -28,7 +31,10 @@ import {
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
-import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import {
+  clampPercent,
+  makeUnavailableUsageLimits,
+} from "@t3tools/provider-core/server/usageLimits";
 import { canReadCpaQuota } from "./quotaPolicy.ts";
 import { canonicalCpaManagementEndpoint } from "@t3tools/shared/usageLimits";
 
@@ -40,10 +46,22 @@ export interface CliproxyHub {
   readonly isCurrent?: Effect.Effect<boolean>;
 }
 
+const QuotaObservation = Schema.Struct({
+  observed_at: ForwardCompatibleOptional(Schema.String),
+  signals: ForwardCompatibleOptional(Schema.Record(Schema.String, Schema.String)),
+});
+const AuthFileQuota = {
+  quota: ForwardCompatibleOptional(QuotaObservation),
+  model_quotas: ForwardCompatibleOptional(Schema.Record(Schema.String, QuotaObservation)),
+};
 const AuthFile = Schema.Struct({
   id: Schema.String,
   auth_index: Schema.String,
   provider: Schema.String,
+  name: ForwardCompatibleOptional(Schema.String),
+  supports_quota: ForwardCompatibleOptional(Schema.Boolean),
+  quota_provider: ForwardCompatibleOptional(Schema.String),
+  ...AuthFileQuota,
   email: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
   id_token: Schema.optional(
@@ -55,6 +73,50 @@ const AuthFile = Schema.Struct({
   ),
 });
 const AuthFiles = Schema.Struct({ files: Schema.Array(AuthFile) });
+const AuthFileRefresh = Schema.Struct({
+  ok: Schema.optional(Schema.Boolean),
+  auth: Schema.optional(
+    Schema.Struct({
+      ...AuthFileQuota,
+      // The v0 refresh endpoint returns runtime auth state, including quota nested under model_states.
+      model_states: ForwardCompatibleOptional(
+        Schema.Record(Schema.String, Schema.Struct({ quota: AuthFileQuota.quota })),
+      ),
+    }),
+  ),
+});
+const QuotaFetch = Schema.Struct({
+  subscription: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        plan: Schema.optional(Schema.String),
+        tier: Schema.optional(Schema.String),
+        tierName: Schema.optional(Schema.String),
+        tier_name: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
+  groups: Schema.optional(
+    ForwardCompatibleArray(
+      Schema.Struct({
+        displayName: Schema.optional(Schema.String),
+        display_name: Schema.optional(Schema.String),
+        buckets: Schema.optional(
+          ForwardCompatibleArray(
+            Schema.Struct({
+              window: Schema.optional(Schema.String),
+              remainingFraction: Schema.optional(Schema.NullOr(Schema.Number)),
+              remaining_fraction: Schema.optional(Schema.NullOr(Schema.Number)),
+              resetTime: Schema.optional(Schema.String),
+              reset_time: Schema.optional(Schema.String),
+              description: Schema.optional(Schema.String),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
 const AuthFileModels = Schema.Struct({
   models: Schema.Array(Schema.Struct({ id: Schema.String })),
 });
@@ -121,6 +183,9 @@ const CreditList = Schema.Struct({
 });
 
 const decodeAuthFiles = Schema.decodeUnknownEffect(AuthFiles);
+const decodeAuthFileRefresh = Schema.decodeUnknownEffect(AuthFileRefresh);
+const decodeQuotaFetch = Schema.decodeUnknownEffect(QuotaFetch);
+const decodeFiniteNumber = Schema.decodeUnknownOption(Schema.FiniteFromString);
 const decodeAuthFileModels = Schema.decodeUnknownEffect(AuthFileModels);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeApiResponse = Schema.decodeUnknownEffect(ApiResponse);
@@ -223,6 +288,206 @@ const listedIdentity = (account: AuthFile) => ({
     : {}),
 });
 
+const DEVIN_WINDOWS = [
+  { id: "daily", label: "Daily", kind: "session", windowDurationMins: 1440 },
+  { id: "weekly", label: "Weekly", kind: "weekly", windowDurationMins: 10080 },
+] as const;
+const CPA_QUOTA_MAX_AGE_MS = 120_000;
+const CPA_QUOTA_REQUEST_MS = 3_500;
+const CPA_QUOTA_BATCH_MS = 7_000;
+
+function validReset(resetsAt: string | undefined) {
+  return resetsAt && Number.isFinite(Date.parse(resetsAt)) ? { resetsAt } : {};
+}
+
+function usagePercent(value: string | undefined, remaining: boolean) {
+  const number = value?.trim().replace(/%$/, "").trim();
+  if (!number) return undefined;
+  return Option.getOrUndefined(
+    Option.map(
+      decodeFiniteNumber(number),
+      (percent) => Math.round(clampPercent(remaining ? 100 - percent : percent) * 10) / 10,
+    ),
+  );
+}
+
+function quotaWindowKind(name: string): ServerProviderUsageWindow["kind"] {
+  const words = name.toLowerCase().replace(/[_-]/g, " ");
+  if (/\b(?:weekly|7\s*(?:d|days?))\b/.test(words)) return "weekly";
+  if (/\b(?:monthly|30\s*(?:d|days?))\b/.test(words)) return "monthly";
+  if (/\b(?:daily|short|session|\d+\s*(?:h|hours?)|1\s*(?:d|days?))\b/.test(words)) {
+    return "session";
+  }
+  return "other";
+}
+
+function signalWindows(signals: Readonly<Record<string, string>>, devin: boolean) {
+  const windows: ServerProviderUsageWindow[] = [];
+  if (devin) {
+    for (const window of DEVIN_WINDOWS) {
+      const usedPercent = usagePercent(signals[`${window.id}_quota_remaining_percent`], true);
+      if (usedPercent !== undefined) {
+        windows.push({
+          ...window,
+          usedPercent,
+          ...validReset(signals[`${window.id}_quota_reset_at`]),
+        });
+      }
+    }
+  }
+  if (windows.length > 0) return windows;
+
+  const normalized = new Map(
+    Object.entries(signals).map(([key, value]) => [
+      key.trim().toLowerCase().replaceAll("-", "_"),
+      value,
+    ]),
+  );
+  const seen = new Set<string>();
+  for (const [key, value] of normalized) {
+    const parts = /^(.+)_(remaining|used)_percent$/.exec(key);
+    if (!parts?.[1]) continue;
+    const id = parts[1].replace(/_quota$/, "");
+    const usedPercent = usagePercent(value, parts[2] === "remaining");
+    if (!id || usedPercent === undefined || seen.has(id)) continue;
+    seen.add(id);
+    const label = id.charAt(0).toUpperCase() + id.slice(1).replaceAll("_", " ");
+    windows.push({
+      id,
+      label,
+      kind: quotaWindowKind(id),
+      usedPercent,
+      ...validReset(normalized.get(`${parts[1]}_reset_at`) ?? normalized.get(`${id}_reset_at`)),
+    });
+  }
+  if (windows.length > 0) return windows;
+
+  for (const [key, limitValue] of normalized) {
+    const parts = /^(.+)_limit$/.exec(key);
+    if (!parts?.[1]) continue;
+    const prefix = parts[1];
+    const limit = Option.getOrUndefined(decodeFiniteNumber(limitValue.trim()));
+    if (limit === undefined || limit <= 0) continue;
+    const remaining = Option.getOrUndefined(
+      decodeFiniteNumber((normalized.get(`${prefix}_remaining`) ?? "").trim()),
+    );
+    const used = Option.getOrUndefined(
+      decodeFiniteNumber((normalized.get(`${prefix}_used`) ?? "").trim()),
+    );
+    const fraction =
+      remaining !== undefined
+        ? 1 - remaining / limit
+        : used !== undefined
+          ? used / limit
+          : undefined;
+    if (fraction === undefined || !Number.isFinite(fraction)) continue;
+    const id = prefix.replace(/_quota$/, "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = id.charAt(0).toUpperCase() + id.slice(1).replaceAll("_", " ");
+    windows.push({
+      id,
+      label,
+      kind: quotaWindowKind(id),
+      usedPercent: Math.round(clampPercent(fraction * 100) * 10) / 10,
+      ...validReset(normalized.get(`${prefix}_reset_at`) ?? normalized.get(`${id}_reset_at`)),
+    });
+  }
+  return windows;
+}
+
+function observedQuota(account: Pick<AuthFile, "quota" | "model_quotas">, devin: boolean) {
+  const plan = account.quota?.signals?.plan?.trim() || undefined;
+  const windows = signalWindows(account.quota?.signals ?? {}, devin);
+  if (windows.length > 0) {
+    return {
+      plan,
+      windows,
+      observedAt: account.quota?.observed_at,
+      scopedModels: [] as string[],
+    };
+  }
+
+  const parsedModels = Object.entries(account.model_quotas ?? {}).map(([modelName, quota]) => ({
+    modelName,
+    quota,
+    observedMs: Date.parse(quota.observed_at ?? "") || 0,
+    windows: signalWindows(quota.signals ?? {}, devin),
+  }));
+  parsedModels.sort((a, b) => b.observedMs - a.observedMs);
+  const withWindows = parsedModels.filter((entry) => entry.windows.length > 0);
+  const newest = withWindows[0];
+  if (newest) {
+    return {
+      plan: plan ?? withWindows.map((entry) => entry.quota.signals?.plan?.trim()).find(Boolean),
+      windows: withWindows.flatMap((entry) =>
+        entry.windows.map((window) => ({
+          ...window,
+          ...(withWindows.length > 1 ? { id: `${window.id}:${entry.modelName}` } : {}),
+          modelIds: [entry.modelName],
+        })),
+      ),
+      observedAt: newest.quota.observed_at ?? account.quota?.observed_at,
+      scopedModels: withWindows.map((entry) => entry.modelName),
+    };
+  }
+  return {
+    plan,
+    windows,
+    observedAt: account.quota?.observed_at,
+    scopedModels: [] as string[],
+  };
+}
+
+function fetchedQuota(quota: typeof QuotaFetch.Type) {
+  const windows: ServerProviderUsageWindow[] = [];
+  const counts = new Map<string, number>();
+  for (const group of quota.groups ?? []) {
+    const name = group.displayName?.trim() || group.display_name?.trim();
+    for (const bucket of group.buckets ?? []) {
+      const fraction = bucket.remainingFraction ?? bucket.remaining_fraction;
+      if (fraction === undefined || fraction === null || !Number.isFinite(fraction)) continue;
+      const period = bucket.window?.trim() || bucket.description?.trim();
+      const label = [name, period].filter(Boolean).join(" · ") || "Quota";
+      const key = [name, period].filter(Boolean).join(":").toLowerCase() || "quota";
+      const count = (counts.get(key) ?? 0) + 1;
+      counts.set(key, count);
+      windows.push({
+        id: count === 1 ? key : `${key}:${count}`,
+        label,
+        kind: quotaWindowKind(period ?? name ?? ""),
+        usedPercent: Math.round((1 - Math.max(0, Math.min(1, fraction))) * 1000) / 10,
+        ...validReset(bucket.resetTime ?? bucket.reset_time),
+      });
+    }
+  }
+  const { plan, tier, tierName, tier_name } = quota.subscription ?? {};
+  return { plan: plan?.trim() || tier?.trim() || tierName?.trim() || tier_name?.trim(), windows };
+}
+
+function inferQuotaDriver(account: AuthFile, models: readonly string[] | undefined) {
+  if (account.provider === "antigravity") return ProviderDriverKind.make("antigravity");
+  for (const name of [
+    account.quota_provider ?? "",
+    ...(models ?? []),
+    ...Object.keys(account.model_quotas ?? {}),
+    account.provider,
+  ]) {
+    const model = name.split("/").at(-1)?.trim().toLowerCase() ?? "";
+    if (/^(?:claude|claudeagent|anthropic)(?:[-_]|$)/.test(model) || model === "devin") {
+      return ProviderDriverKind.make("claudeAgent");
+    }
+    if (/^(?:gpt|o[134]|codex|openai)(?:[-_.]|$)/.test(model)) {
+      return ProviderDriverKind.make("codex");
+    }
+    if (/^(?:grok|xai)(?:[-_]|$)/.test(model)) return ProviderDriverKind.make("grok");
+    if (/^(?:gemini|antigravity)(?:[-_]|$)/.test(model)) {
+      return ProviderDriverKind.make("antigravity");
+    }
+  }
+  return undefined;
+}
+
 const credits = Effect.fn("CliproxyApi.credits")(function* (call: HubCall) {
   const response = yield* decodeCreditList(yield* call(CREDIT_URL));
   const now = DateTime.toEpochMillis(yield* DateTime.now);
@@ -304,7 +569,7 @@ const CODEX_HUB: HubProvider = {
 
 const GROK_CLI_VERSION = "1.0.77";
 
-// Keyed by the auth-files `provider`. Other providers only have their model routes read.
+// Adapters that read upstream quota directly through the hub's api-call endpoint.
 const HUB_PROVIDERS = new Map<string, HubProvider>([
   ["codex", CODEX_HUB],
   [
@@ -482,6 +747,108 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return { id: account.id, driver: provider.driver, ...reading };
   });
 
+  const readHubQuota = Effect.fn("CliproxyApi.readHubQuota")(function* (
+    hub: CliproxyHub,
+    account: AuthFile,
+    models: readonly string[] | undefined,
+    deadline: number,
+  ) {
+    const devin = account.provider === "devin";
+    let { plan, windows, observedAt, scopedModels } = observedQuota(account, devin);
+    const hasHubQuota = devin || account.supports_quota === true || windows.length > 0;
+    if (!hasHubQuota) return undefined;
+    const driver = inferQuotaDriver(account, models);
+    if (driver === undefined || !canReadCpaQuota(hub, driver, hasHubQuota)) return undefined;
+
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    const parseIso = (value: string | undefined) => {
+      const ms = value ? Date.parse(value) : NaN;
+      return Number.isFinite(ms)
+        ? { ms, iso: DateTime.formatIso(DateTime.makeUnsafe(ms)) }
+        : undefined;
+    };
+    let observedMeta = parseIso(observedAt);
+    const hasInvalidTimestamp = observedAt !== undefined && observedMeta === undefined;
+    const isExpired = observedMeta !== undefined && nowMs - observedMeta.ms > CPA_QUOTA_MAX_AGE_MS;
+    const shouldRefreshDevin =
+      devin && (windows.length === 0 || observedMeta === undefined || isExpired);
+    const isStale = hasInvalidTimestamp || isExpired || (devin && observedMeta === undefined);
+    let refreshedFresh = false;
+    const readQuota = Effect.fnUntraced(function* <A>(
+      path: string,
+      body: Record<string, string>,
+      decode: (response: unknown) => Effect.Effect<A, Schema.SchemaError>,
+    ) {
+      const remaining = deadline - DateTime.toEpochMillis(yield* DateTime.now);
+      if (remaining <= 0) return undefined;
+      return yield* management(hub, path, body).pipe(
+        Effect.flatMap(decode),
+        Effect.timeout(Math.min(CPA_QUOTA_REQUEST_MS, remaining)),
+        Effect.orElseSucceed(() => undefined),
+      );
+    });
+    if (shouldRefreshDevin) {
+      const response = yield* readQuota(
+        "auth-files/refresh",
+        { name: account.name ?? account.id, auth_index: account.auth_index },
+        decodeAuthFileRefresh,
+      );
+      if (response?.ok !== false && response?.auth) {
+        const { quota, model_quotas, model_states } = response.auth;
+        const refreshed = observedQuota(
+          {
+            quota,
+            model_quotas:
+              model_quotas ??
+              Object.fromEntries(
+                Object.entries(model_states ?? {}).flatMap(([model, state]) =>
+                  state.quota ? [[model, state.quota]] : [],
+                ),
+              ),
+          },
+          devin,
+        );
+        if (refreshed.windows.length > 0) {
+          plan = refreshed.plan ?? plan;
+          windows = refreshed.windows;
+          if (refreshed.scopedModels.length > 0) scopedModels = refreshed.scopedModels;
+          observedMeta = parseIso(refreshed.observedAt) ?? {
+            ms: nowMs,
+            iso: DateTime.formatIso(now),
+          };
+          refreshedFresh = nowMs - observedMeta.ms <= CPA_QUOTA_MAX_AGE_MS;
+        }
+      }
+    }
+    if ((windows.length === 0 || (!refreshedFresh && isStale)) && account.supports_quota === true) {
+      const response = yield* readQuota(
+        "quota/fetch",
+        { auth_index: account.auth_index, provider: account.provider },
+        decodeQuotaFetch,
+      );
+      if (response) {
+        const fetched = fetchedQuota(response);
+        if (fetched.windows.length > 0) {
+          plan = fetched.plan ?? plan;
+          windows = fetched.windows;
+          observedMeta = { ms: nowMs, iso: DateTime.formatIso(now) };
+        }
+      }
+    }
+    if (windows.length === 0) return undefined;
+    const issuer = account.provider && account.provider !== driver ? account.provider : undefined;
+    return {
+      id: account.id,
+      driver,
+      ...(issuer ? { issuer } : {}),
+      ...listedIdentity(account),
+      ...(plan ? { plan } : {}),
+      ...(scopedModels.length > 0 ? { models: scopedModels } : {}),
+      usageLimits: { checkedAt: observedMeta?.iso ?? DateTime.formatIso(now), windows },
+    };
+  });
+
   const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
     hub: CliproxyHub,
   ): Effect.fn.Return<
@@ -502,27 +869,23 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
-    const readable: Array<{ account: AuthFile; provider: HubProvider }> = [];
-    const unread: AuthFile[] = [];
-    for (const account of accounts) {
-      if (account.disabled) continue;
-      const provider = HUB_PROVIDERS.get(account.provider);
-      if (provider && canReadCpaQuota(hub, provider.driver)) readable.push({ account, provider });
-      else unread.push(account);
-    }
-    const unreadProviders = [
-      ...new Set(unread.map(({ provider }) => provider.trim()).filter(Boolean)),
-    ].toSorted();
-    // Model lists are optional, so their lookups run apart from the quota reads and stop at one
-    // short deadline; a slow lookup must not push a refresh past its budget.
+    const active = accounts.filter((account) => !account.disabled);
     const models = new Map<AuthFile, readonly string[] | null>();
-    const [readings] = yield* Effect.all(
+    const [builtIn] = yield* Effect.all(
       [
-        Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
-          concurrency: 4,
-        }),
         Effect.forEach(
-          [...unread, ...readable.map(({ account }) => account)],
+          active,
+          (account) => {
+            const provider = HUB_PROVIDERS.get(account.provider);
+            return provider && canReadCpaQuota(hub, provider.driver)
+              ? readAccount(hub, account, provider)
+              : Effect.undefined;
+          },
+          { concurrency: 4 },
+        ),
+        // Optional route lookups share hub-wide deadlines to leave room for account listing.
+        Effect.forEach(
+          active,
           (account) =>
             routedModels(hub, account).pipe(
               Effect.tap((list) => Effect.sync(() => models.set(account, list))),
@@ -532,27 +895,58 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ],
       { concurrency: 2 },
     );
+    const deadline = DateTime.toEpochMillis(yield* DateTime.now) + CPA_QUOTA_BATCH_MS;
+    const hubQuota = yield* Effect.forEach(
+      active,
+      (account, index) => {
+        const builtInReading = builtIn[index];
+        const builtInFallbackEligible =
+          (builtInReading === undefined || builtInReading.usageLimits.unavailable !== undefined) &&
+          (account.supports_quota === true ||
+            account.quota !== undefined ||
+            account.model_quotas !== undefined);
+        return !HUB_PROVIDERS.has(account.provider) || builtInFallbackEligible
+          ? readHubQuota(hub, account, models.get(account) ?? undefined, deadline)
+          : Effect.undefined;
+      },
+      { concurrency: 4 },
+    );
+    const readings = active.map((_, index) => {
+      const builtInReading = builtIn[index];
+      if (builtInReading && builtInReading.usageLimits.unavailable === undefined) {
+        return builtInReading;
+      }
+      return hubQuota[index] ?? builtInReading;
+    });
+    const unread = active.filter((_, index) => readings[index] === undefined);
+    const unreadProviders = [
+      ...new Set(unread.map(({ provider }) => provider.trim()).filter(Boolean)),
+    ].toSorted();
     const unreadRoutes = unread.map((account) => models.get(account) ?? null);
     const unreadModels = unreadRoutes.includes(null)
       ? null
       : [...new Set(unreadRoutes.flatMap((models) => models ?? []))].toSorted();
-    const routeCoverageUnknown = accounts.some(
-      (account) => !account.disabled && models.get(account) == null,
-    );
+    const routeCoverageUnknown = active.some((account) => models.get(account) == null);
     return {
-      accounts: readings.map((reading, index) => {
-        const listed = models.get(readable[index]!.account);
-        return listed == null ? reading : { ...reading, models: listed };
+      accounts: active.flatMap((account, index) => {
+        const reading = readings[index];
+        if (!reading) return [];
+        const listed = models.get(account);
+        return [
+          listed == null ||
+          (listed.length === 0 && "models" in reading && reading.models !== undefined)
+            ? reading
+            : { ...reading, models: listed },
+        ];
       }),
       unreadProviders,
       routeCoverageUnknown,
-      disabledAccountCount: accounts.filter((account) => account.disabled).length,
+      disabledAccountCount: accounts.length - active.length,
       ...(routeCoverageUnknown
         ? {}
         : {
-            routableAccountCount: accounts.filter(
-              (account) => !account.disabled && models.get(account)!.length > 0,
-            ).length,
+            routableAccountCount: active.filter((account) => models.get(account)!.length > 0)
+              .length,
           }),
       ...(unread.length > 0 ? { unreadModels } : {}),
     };

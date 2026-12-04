@@ -218,6 +218,8 @@ export function WorkingSectionSettings() {
   const preferences = useAtomValue(mobilePreferencesAtom);
   const workingShelfEnabled =
     AsyncResult.isSuccess(preferences) && preferences.value.workingShelfEnabled !== false;
+  const threadTelemetryEnabled =
+    !AsyncResult.isSuccess(preferences) || preferences.value.threadTelemetryEnabled !== false;
 
   return (
     <View className="gap-3">
@@ -238,6 +240,19 @@ export function WorkingSectionSettings() {
           be moved.
         </T>
       </Text>
+      <SettingsSection title={gt("Thread view")}>
+        <SettingsSwitchRow
+          icon="bolt.circle"
+          label={gt("Telemetry and quotas")}
+          subtitle={gt(
+            "Show live turn speed, first-token latency, cache hit rate, and context usage above the composer.",
+          )}
+          value={threadTelemetryEnabled}
+          onValueChange={(value) => {
+            void savePreferences({ threadTelemetryEnabled: value });
+          }}
+        />
+      </SettingsSection>
     </View>
   );
 }

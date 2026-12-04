@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import { hasSensitiveMemoryContent, redactSensitiveExcerpt } from "../memory/MemoryContent.ts";
 import { ClaimKey, type ClaimOwner } from "../proposals/iterationClaim.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 
@@ -29,6 +30,8 @@ export const RecordLesson = Schema.Struct({
     "audit-rejected",
     "operational",
   ]),
+  failedCheckKey: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  detail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1600))),
 });
 export const LessonObservation = Schema.NullOr(
   Schema.Struct({
@@ -68,7 +71,7 @@ export const layer = Layer.effect(
     const recordLesson: WorkflowLessons["Service"]["recordLesson"] = Effect.fn(
       "WorkflowLessons.recordLesson",
     )(
-      function* ({ projectId, proposal, category }, owner) {
+      function* ({ projectId, proposal, category, failedCheckKey, detail }, owner) {
         if (category === "operational") return null;
         const owned = yield* proposals.ownedIteration(projectId, owner);
         if (
@@ -80,66 +83,191 @@ export const layer = Layer.effect(
           return yield* new WorkflowLessonError({ reason: "invalid_observation" });
         }
 
+        const normalizedCheck = failedCheckKey
+          ?.trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/gu, "-")
+          .replace(/^-+|-+$/gu, "")
+          .slice(0, 80);
+        const classKey = normalizedCheck ? `${category}:${normalizedCheck}` : category;
         const at = DateTime.formatIso(yield* DateTime.now);
         const reportingDay = at.slice(0, 10);
         const observationId = owner.runId;
         const ruleSummary = rules[category];
+        const lessonTitle = normalizedCheck
+          ? `${ruleSummary} (${normalizedCheck.slice(0, Math.max(1, 120 - ruleSummary.length - 3))})`
+          : ruleSummary;
         const evidenceRef = `workflow-run/${encodeURIComponent(owner.runId)}`;
         const [existing] = yield* sql<{ classKey: string }>`
         SELECT class_key AS classKey FROM workflow_lesson_observations
         WHERE project_id = ${projectId} AND observation_id = ${observationId}
       `;
         if (existing === undefined) {
-          const memoryId = yield* memory.saveWorkflowLesson(projectId, {
-            runId: owner.runId,
-            observationId,
-            title: ruleSummary,
-            content: `${ruleSummary}\nObservation: ${evidenceRef}`,
-          });
-          if (memoryId === null) return null;
+          const policy = yield* memory.getPolicy({ scope: "project", projectId });
+          if (policy.project?.allowAgentWrites !== true) return null;
+          const [projectRow] = yield* sql<{ archivedAt: string | null }>`
+            SELECT archived_at AS archivedAt FROM projection_projects
+            WHERE project_id = ${projectId} AND deleted_at IS NULL
+          `;
+          if (projectRow === undefined || projectRow.archivedAt !== null) return null;
+
+          const [activeMemory] = yield* sql<{ memoryId: MemoryId }>`
+            SELECT o.memory_id AS memoryId
+            FROM workflow_lesson_observations o
+            JOIN cross_project_memories m ON m.memory_id = o.memory_id
+            WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+              AND m.status = 'active'
+            ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
+          `;
+          let memoryId: MemoryId | null = activeMemory?.memoryId ?? null;
+          if (memoryId === null) {
+            const redactedDetail =
+              detail === undefined ? "" : redactSensitiveExcerpt(detail, 400).trim();
+            const safeDetail =
+              redactedDetail !== "" && !hasSensitiveMemoryContent(redactedDetail)
+                ? redactedDetail
+                : "";
+            const content = [
+              ruleSummary,
+              normalizedCheck ? `Check: ${normalizedCheck}` : undefined,
+              safeDetail ? `Detail: ${safeDetail}` : undefined,
+              `Observation: ${evidenceRef}`,
+            ]
+              .filter((part): part is string => part !== undefined)
+              .join("\n");
+            memoryId = yield* memory.saveWorkflowLesson(projectId, {
+              runId: owner.runId,
+              observationId,
+              title: lessonTitle,
+              content,
+            });
+            if (memoryId === null) return null;
+          }
           yield* sql`
           INSERT INTO workflow_lesson_observations
             (project_id, class_key, observation_id, reporting_day, memory_id, run_id,
              proposal_id, proposal_revision, outcome, rule_summary, evidence_ref, created_at)
-          VALUES (${projectId}, ${category}, ${observationId}, ${reportingDay}, ${memoryId},
+          VALUES (${projectId}, ${classKey}, ${observationId}, ${reportingDay}, ${memoryId},
                   ${owner.runId}, ${proposal.id}, ${proposal.revision}, ${owned.outcome},
-                  ${ruleSummary}, ${evidenceRef}, ${at})
+                  ${lessonTitle}, ${evidenceRef}, ${at})
         `;
-        } else if (existing.classKey !== category) {
+        } else if (existing.classKey !== classKey) {
           return yield* new WorkflowLessonError({ reason: "invalid_observation" });
         }
 
-        const [history] = yield* sql<{ distinctDays: number; promotedProposalId: string | null }>`
-        SELECT COUNT(DISTINCT reporting_day) AS distinctDays, MAX(promoted_proposal_id) AS promotedProposalId
-        FROM workflow_lesson_observations WHERE project_id = ${projectId} AND class_key = ${category}
-      `;
-        if (history === undefined)
-          return yield* new WorkflowLessonError({ reason: "storage_error" });
-        let promotedProposalId = history.promotedProposalId;
-        if (promotedProposalId === null && history.distinctDays >= 3) {
-          const refs = yield* sql<{ ref: string }>`
+        const [latestPromoted] = yield* sql<{
+          proposalId: string;
+          disposition: string | null;
+          updatedAt: string | null;
+          cycleCount: number;
+        }>`
+          SELECT o.promoted_proposal_id AS proposalId, p.disposition AS disposition, p.updated_at AS updatedAt,
+            (SELECT COUNT(DISTINCT promoted_proposal_id) FROM workflow_lesson_observations
+             WHERE project_id = ${projectId} AND class_key = ${classKey}
+               AND promoted_proposal_id IS NOT NULL) AS cycleCount
+          FROM workflow_lesson_observations o
+          LEFT JOIN optimization_proposals p
+            ON p.project_id = o.project_id AND p.proposal_id = o.promoted_proposal_id
+          WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+            AND o.promoted_proposal_id IS NOT NULL
+          ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
+        `;
+        if (latestPromoted === undefined) {
+          const [history] = yield* sql<{ distinctDays: number }>`
+            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
+            FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND class_key = ${classKey}
+          `;
+          if (history === undefined)
+            return yield* new WorkflowLessonError({ reason: "storage_error" });
+          let promotedProposalId: string | null = null;
+          if (history.distinctDays >= 3) {
+            const refs = yield* sql<{ ref: string }>`
+              SELECT MIN(evidence_ref) AS ref FROM workflow_lesson_observations
+              WHERE project_id = ${projectId} AND class_key = ${classKey}
+              GROUP BY reporting_day ORDER BY reporting_day LIMIT 3
+            `;
+            const promoted = yield* proposals.submit(
+              {
+                projectId,
+                title: lessonTitle,
+                body: `This workflow lesson was observed on three distinct UTC reporting days.\nClass: ${classKey}`,
+                externalId: `lesson-promotion/v1/${classKey}`,
+                evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
+              },
+              { kind: "workflow", identity: "lesson-promotion/v1" },
+            );
+            promotedProposalId = promoted.proposal.id;
+            yield* sql`
+              UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promotedProposalId}
+              WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
+            `;
+          }
+          return { distinctDays: history.distinctDays, promotedProposalId };
+        }
+
+        if (latestPromoted.disposition !== "dismissed") {
+          yield* sql`
+            UPDATE workflow_lesson_observations SET promoted_proposal_id = ${latestPromoted.proposalId}
+            WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
+          `;
+          const [cycleHistory] = yield* sql<{ distinctDays: number }>`
+            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
+            FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND class_key = ${classKey}
+              AND promoted_proposal_id = ${latestPromoted.proposalId}
+          `;
+          return {
+            distinctDays: Math.max(1, cycleHistory?.distinctDays ?? 1),
+            promotedProposalId: latestPromoted.proposalId,
+          };
+        }
+
+        const [post] = yield* sql<{ distinctDays: number }>`
+          SELECT COUNT(DISTINCT reporting_day) AS distinctDays
+          FROM workflow_lesson_observations
+          WHERE project_id = ${projectId} AND class_key = ${classKey}
+            AND promoted_proposal_id IS NULL
+        `;
+        const postDays = post?.distinctDays ?? 0;
+        if (postDays === 0) {
+          const [prior] = yield* sql<{ distinctDays: number }>`
+            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
+            FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND class_key = ${classKey}
+              AND promoted_proposal_id = ${latestPromoted.proposalId}
+          `;
+          return {
+            distinctDays: Math.max(1, prior?.distinctDays ?? 1),
+            promotedProposalId: latestPromoted.proposalId,
+          };
+        }
+        if (postDays < 3) {
+          return { distinctDays: postDays, promotedProposalId: null };
+        }
+        const cycle = latestPromoted.cycleCount + 1;
+        const refs = yield* sql<{ ref: string }>`
           SELECT MIN(evidence_ref) AS ref FROM workflow_lesson_observations
-          WHERE project_id = ${projectId} AND class_key = ${category}
+          WHERE project_id = ${projectId} AND class_key = ${classKey}
+            AND promoted_proposal_id IS NULL
           GROUP BY reporting_day ORDER BY reporting_day LIMIT 3
         `;
-          const promoted = yield* proposals.submit(
-            {
-              projectId,
-              title: ruleSummary,
-              body: "This workflow lesson was observed on three distinct UTC reporting days.",
-              externalId: `lesson-promotion/v1/${category}`,
-              evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
-            },
-            { kind: "workflow", identity: "lesson-promotion/v1" },
-          );
-          promotedProposalId = promoted.proposal.id;
-        }
-        if (promotedProposalId !== null)
-          yield* sql`
-        UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promotedProposalId}
-        WHERE project_id = ${projectId} AND class_key = ${category} AND promoted_proposal_id IS NULL
-      `;
-        return { distinctDays: history.distinctDays, promotedProposalId };
+        const promoted = yield* proposals.submit(
+          {
+            projectId,
+            title: lessonTitle,
+            body: `This workflow lesson recurred on three distinct UTC reporting days after a prior promotion was dismissed (cycle ${cycle}).\nClass: ${classKey}`,
+            externalId: `lesson-promotion/v1/${classKey}/cycle-${cycle}`,
+            evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
+          },
+          { kind: "workflow", identity: "lesson-promotion/v1" },
+        );
+        yield* sql`
+          UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promoted.proposal.id}
+          WHERE project_id = ${projectId} AND class_key = ${classKey}
+            AND promoted_proposal_id IS NULL
+        `;
+        return { distinctDays: postDays, promotedProposalId: promoted.proposal.id };
       },
       sql.withTransaction,
       Effect.mapError((error) =>

@@ -55,18 +55,33 @@ describe("classifyCatalogModels", () => {
 
   it("matches qualified slugs through the driver's family without changing their ids", () => {
     const catalog: ModelCatalog.ProviderCatalog = {
-      models: [catalogModel("model-old", "legacy")],
+      models: [
+        {
+          ...catalogModel("model-test", "current"),
+          capabilities: { orchestrationRoles: ["coder", "reviewer"], reasoningTier: "deep" },
+        },
+        catalogModel("model-old", "legacy"),
+      ],
       defaultChatModel: undefined,
     };
+    const capabilities = {
+      optionDescriptors: [{ id: "toggle", type: "boolean", label: "Toggle" }],
+    } as const;
     assert.deepStrictEqual(
       ModelCatalog.classifyCatalogModels(
-        [model({ slug: "vendor.model-test", isLegacy: true }), model({ slug: "vendor.model-old" })],
+        [
+          model({ slug: "vendor.model-test", isLegacy: true, capabilities }),
+          model({ slug: "vendor.model-old" }),
+        ],
         catalog,
         prefixFamily,
-      ).map((entry) => [entry.slug, entry.isLegacy ?? false]),
+      ),
       [
-        ["vendor.model-test", false],
-        ["vendor.model-old", true],
+        model({
+          slug: "vendor.model-test",
+          capabilities: { ...catalog.models[0]?.capabilities, ...capabilities },
+        }),
+        model({ slug: "vendor.model-old", isLegacy: true }),
       ],
     );
   });

@@ -33,6 +33,65 @@ const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
 
+describe("model orchestration settings", () => {
+  it("removes role bindings omitted from a replacement", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.modelOrchestration;
+    const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      modelOrchestration: {
+        ...defaults,
+        enabled: true,
+        roleBindings: {
+          review: {
+            primary: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+          },
+        },
+      },
+    });
+    expect(settings.modelOrchestration.enabled).toBe(true);
+    expect(settings.modelOrchestration.roleBindings.review?.primary.model).toBe("gpt-6-astra");
+    expect(
+      applyServerSettingsPatch(settings, { modelOrchestration: defaults }).modelOrchestration,
+    ).toEqual(defaults);
+  });
+
+  it("merges partial modelOrchestration toggles and per-role patches without clobbering sibling bindings", () => {
+    const base = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      modelOrchestration: {
+        enabled: true,
+        autoAdaptEffort: true,
+        primaryOrchestrator: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        roleBindings: {
+          review: {
+            primary: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+          },
+          design: {
+            primary: {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              model: "claude-opus-5-5",
+            },
+          },
+        },
+      },
+    });
+    const toggled = applyServerSettingsPatch(base, {
+      modelOrchestration: { autoAdaptEffort: false },
+    });
+    expect(toggled.modelOrchestration.enabled).toBe(true);
+    expect(toggled.modelOrchestration.autoAdaptEffort).toBe(false);
+    expect(toggled.modelOrchestration.primaryOrchestrator?.model).toBe("gpt-5.4");
+    expect(toggled.modelOrchestration.roleBindings.review?.primary.model).toBe("gpt-6-astra");
+    expect(toggled.modelOrchestration.roleBindings.design?.primary.model).toBe("claude-opus-5-5");
+
+    const clearedReview = applyServerSettingsPatch(toggled, {
+      modelOrchestration: { roleBindingPatches: { review: null } },
+    });
+    expect(clearedReview.modelOrchestration.roleBindings.review).toBeUndefined();
+    expect(clearedReview.modelOrchestration.roleBindings.design?.primary.model).toBe(
+      "claude-opus-5-5",
+    );
+  });
+});
+
 describe("fallbackTextGenerationModelSelection", () => {
   it("uses Big Pickle when only OpenCode is enabled", () => {
     expect(

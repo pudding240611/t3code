@@ -1,6 +1,8 @@
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { Button } from "../../components/ui/Button";
 import { ThreadSubagentGroup } from "./thread-subagent-group";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
+import { getMobileEnvironmentTimeZone } from "./messageTimestamp";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import {
   WorkLogLabel,
@@ -894,6 +896,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const { row, expanded } = props;
   const gt = useGT();
   const messages = useMessages();
+  const formattingLocale = useFormattingLocale();
   const openLinkedThread = useOpenLinkedThread();
   const canSignInToMcp = useAtomValue(
     threadEnvironment.mcpSignInStart.permissionAtom(props.environmentId),
@@ -924,14 +927,16 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     const message = workLogFailureMessage(failureItem.failure, messages);
     const timestamp = new Date(row.createdAt);
     const resetAt = failureItem.failure.resetAt;
-    // The reset time is the viewer's local time; naming the zone keeps it unambiguous.
+    // Reset times always use the isolated cloud development environment's timezone.
+    const environmentTimeZone = getMobileEnvironmentTimeZone();
     const resetTime = resetAt
-      ? `${new Date(resetAt).toLocaleString(undefined, {
+      ? `${new Intl.DateTimeFormat(formattingLocale, {
           month: "short",
           day: "numeric",
           hour: "numeric",
           minute: "2-digit",
-        })} (${new Intl.DateTimeFormat().resolvedOptions().timeZone})`
+          timeZone: environmentTimeZone,
+        }).format(new Date(resetAt))} (${environmentTimeZone})`
       : null;
     const label = warning
       ? resetTime

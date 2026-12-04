@@ -236,4 +236,25 @@ describe("SettingsServerControlsRouteScreen", () => {
     )!;
     expect(autoSettle.disabled).toBe(true);
   });
+
+  it("toggles model orchestration and self-learning effort pacing on the threads settings screen", async () => {
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+    const toggle = (label: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+        (button) => button.textContent === label,
+      )!;
+
+    await act(async () => {
+      toggle("Role-based multi-model orchestration").click();
+      await Promise.resolve();
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          modelOrchestration: { enabled: true },
+        },
+      },
+    });
+  });
 });

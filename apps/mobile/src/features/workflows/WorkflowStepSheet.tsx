@@ -1,8 +1,4 @@
-import {
-  allWorkflowRunNodes,
-  groupWorkflowRuns,
-  workflowResultLines,
-} from "@t3tools/client-runtime/workflows";
+import { resolveWorkflowRunNode, workflowResultLines } from "@t3tools/client-runtime/workflows";
 import { EnvironmentId } from "@t3tools/contracts";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
@@ -40,12 +36,13 @@ export function WorkflowStepSheet({ route }: StaticScreenProps<WorkflowStepParam
   const detail = useEnvironmentQuery(
     serverEnvironment.workflowRun({ environmentId, input: { runId: route.params.runId } }),
   );
-  const node =
-    live.data === null
-      ? undefined
-      : allWorkflowRunNodes(
-          groupWorkflowRuns(live.data.workflows, live.data.runs, live.data.questions),
-        ).find((candidate) => candidate.run.runId === route.params.runId);
+  const node = resolveWorkflowRunNode(
+    live.data?.workflows ?? [],
+    live.data?.runs ?? [],
+    live.data?.questions ?? [],
+    route.params.runId,
+    detail.data,
+  );
   const steps = detail.data?.steps;
   const feed = node === undefined || steps === undefined ? [] : workflowRunFeedOf(node, steps);
   const beat = feed

@@ -44,6 +44,7 @@ import {
   getFilesystemBrowsePath,
   getFilesystemBrowseTabCompletion,
 } from "@t3tools/client-runtime/state/filesystem";
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import { proposalCopy } from "@t3tools/client-runtime/state/optimization-proposals";
 import {
   isAtomCommandInterrupted,
@@ -75,6 +76,7 @@ import {
   FolderGit2Icon,
   FolderIcon,
   LightbulbIcon,
+  RadarIcon,
   CloudIcon,
   FolderPlusIcon,
   MessageSquareDashedIcon,
@@ -1793,6 +1795,17 @@ function OpenCommandPaletteDialog(props: {
             ? paletteRouteTarget.threadRef.environmentId
             : null),
       );
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:dispatch",
+    searchTerms: ["proposals", "upstream radar", "memory hygiene", "iterations"],
+    title: messages(dispatchCopy.openCommand),
+    icon: <RadarIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/dispatch" });
     },
   });
 

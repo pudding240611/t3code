@@ -1,7 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  OptimizationProposalId,
+  ProjectId,
+  ProviderDriverKind,
+} from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -248,12 +253,159 @@ it.effect("promotes exactly one project lesson after three distinct UTC days", (
   }).pipe(Effect.provide(bank)),
 );
 
+it.effect(
+  "reuses active memory per classKey, redacts secrets in detail, and re-promotes after dismissal",
+  () =>
+    Effect.gen(function* () {
+      yield* seed("/fixture/repo");
+      const proposals = yield* OptimizationProposals.OptimizationProposals;
+      const lessons = yield* WorkflowLessons.WorkflowLessons;
+      const sql = yield* SqlClient.SqlClient;
+      const observe = Effect.fnUntraced(function* (sequence: number, detail?: string) {
+        const proposal = yield* accepted(`check-failure ${sequence}`);
+        const run = owner(`dedup-run-${sequence}`);
+        const request = { projectId, proposal };
+        yield* proposals.claimNextAccepted({ ...request, baseRevision: beginAt }, run);
+        yield* proposals.finishClaim({ ...request, outcome: "reverted" }, run);
+        return yield* lessons.recordLesson(
+          {
+            ...request,
+            category: "verification-failed",
+            failedCheckKey: "Targeted Tests!",
+            ...(detail === undefined ? {} : { detail }),
+          },
+          run,
+        );
+      });
+
+      const day1a = yield* observe(
+        1,
+        "AssertionError: expected x\nAuthorization: Bearer secret_leak_987",
+      );
+      const day1b = yield* observe(2, "second run same day");
+      assert.deepEqual(day1a, { distinctDays: 1, promotedProposalId: null });
+      assert.deepEqual(day1b, { distinctDays: 1, promotedProposalId: null });
+
+      const memories = yield* sql<{ title: string; content: string }>`
+        SELECT title, content FROM cross_project_memories WHERE project_id = ${projectId}
+      `;
+      assert.lengthOf(memories, 1);
+      assert.include(memories[0]?.title ?? "", "(targeted-tests)");
+      assert.include(memories[0]?.content ?? "", "AssertionError: expected x");
+      assert.notInclude(memories[0]?.content ?? "", "secret_leak_987");
+
+      yield* TestClock.adjust("1 day");
+      assert.deepEqual(yield* observe(3), { distinctDays: 2, promotedProposalId: null });
+      yield* TestClock.adjust("1 day");
+      const cycle1 = yield* observe(4);
+      assert.equal(cycle1?.distinctDays, 3);
+      assert.isString(cycle1?.promotedProposalId);
+      const firstId = OptimizationProposalId.make(cycle1!.promotedProposalId!);
+
+      yield* proposals.triage({
+        projectId,
+        proposalId: firstId,
+        expectedRevision: 1,
+        disposition: "dismissed",
+      });
+
+      yield* TestClock.adjust("1 day");
+      assert.deepEqual(yield* observe(5), { distinctDays: 1, promotedProposalId: null });
+      yield* TestClock.adjust("1 day");
+      assert.deepEqual(yield* observe(6), { distinctDays: 2, promotedProposalId: null });
+      yield* TestClock.adjust("1 day");
+      const cycle2 = yield* observe(7);
+      assert.equal(cycle2?.distinctDays, 3);
+      assert.isString(cycle2?.promotedProposalId);
+      assert.notEqual(cycle2?.promotedProposalId, firstId);
+      const secondProposal = yield* proposals.get({
+        projectId,
+        proposalId: OptimizationProposalId.make(cycle2!.promotedProposalId!),
+      });
+      assert.equal(secondProposal.disposition, "new");
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM cross_project_memories WHERE project_id = ${projectId}`,
+        1,
+      );
+      assert.lengthOf(
+        yield* sql`SELECT external_id FROM optimization_proposal_provenance WHERE external_id LIKE 'lesson-promotion/v1/verification-failed:targeted-tests%'`,
+        2,
+      );
+
+      // Same-millisecond observation after dismissal and later priority edits on dismissed
+      // proposals still count toward cycle 3, and 80-char failedCheckKey stays <= 120 chars.
+      const secondId = OptimizationProposalId.make(cycle2!.promotedProposalId!);
+      yield* proposals.triage({
+        projectId,
+        proposalId: secondId,
+        expectedRevision: 1,
+        disposition: "dismissed",
+      });
+      assert.deepEqual(yield* observe(8), { distinctDays: 1, promotedProposalId: null });
+      yield* TestClock.adjust("1 day");
+      yield* proposals.triage({
+        projectId,
+        proposalId: secondId,
+        expectedRevision: 2,
+        disposition: "dismissed",
+        priority: 2,
+      });
+      assert.deepEqual(yield* observe(9), { distinctDays: 2, promotedProposalId: null });
+      yield* TestClock.adjust("1 day");
+      const cycle3 = yield* observe(10);
+      assert.equal(cycle3?.distinctDays, 3);
+      assert.isString(cycle3?.promotedProposalId);
+      assert.notEqual(cycle3?.promotedProposalId, secondId);
+
+      const longKeyRun = owner("iter-run-long-key");
+      const propLong = yield* proposals.submit(
+        { projectId, title: "Long key prop", body: "Check title limit." },
+        { kind: "workflow", identity: "lesson-long-key-test" },
+      );
+      yield* proposals.triage({
+        projectId,
+        proposalId: propLong.proposal.id,
+        expectedRevision: 1,
+        disposition: "accepted",
+      });
+      yield* proposals.claimNextAccepted(
+        { projectId, proposal: { id: propLong.proposal.id, revision: 2 }, baseRevision: beginAt },
+        longKeyRun,
+      );
+      yield* proposals.finishClaim(
+        {
+          projectId,
+          proposal: { id: propLong.proposal.id, revision: 2 },
+          outcome: "reverted",
+        },
+        longKeyRun,
+      );
+      const longRes = yield* lessons.recordLesson(
+        {
+          projectId,
+          proposal: { id: propLong.proposal.id, revision: 2 },
+          category: "verification-failed",
+          failedCheckKey: "k".repeat(80),
+        },
+        longKeyRun,
+      );
+      assert.equal(longRes?.distinctDays, 1);
+      const longMem = yield* sql<{ title: string }>`
+        SELECT m.title FROM workflow_lesson_observations o
+        JOIN cross_project_memories m ON m.memory_id = o.memory_id
+        WHERE o.project_id = ${projectId} AND o.class_key = ${`verification-failed:${"k".repeat(80)}`}
+      `;
+      assert.lengthOf(longMem, 1);
+      assert.isAtMost((longMem[0]?.title ?? "").length, 120);
+    }).pipe(Effect.provide(bank)),
+);
+
 type Binding = Effect.Success<
   ReturnType<RemoteWorkspace.RemoteWorkspace["Service"]["bindingStateForProject"]>
 >;
 
 const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
-  behavior: "approve" | "reject" | "drift" | "red" | "hold" | "quota",
+  behavior: "approve" | "reject" | "drift" | "red" | "repair-verify" | "hold" | "quota",
   binding: Binding = { status: "unbound" },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -309,8 +461,14 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
         const worktreeFile = path.join(workspace.worktreePath, "code.txt");
         assert.notEqual(workspace.worktreePath, cwd);
         if (request.origin.step.startsWith("write")) {
+          const writeInvalid =
+            behavior === "red" ||
+            (behavior === "repair-verify" && request.origin.step === "write-1");
+          if (behavior === "repair-verify" && request.origin.step === "write-2") {
+            assert.include(request.prompt, "whitespace");
+          }
           yield* fs
-            .writeFileString(worktreeFile, behavior === "red" ? "candidate \n" : "candidate\n")
+            .writeFileString(worktreeFile, writeInvalid ? "candidate \n" : "candidate\n")
             .pipe(Effect.orDie);
         }
         if (behavior === "drift" && request.origin.step.startsWith("audit")) {
@@ -475,7 +633,10 @@ const integration = integrationData.pipe(
   Layer.provideMerge(gitLayer),
   Layer.provideMerge(dependencies),
 );
-const exercise = (behavior: "approve" | "reject" | "drift" | "red", outcome: "kept" | "reverted") =>
+const exercise = (
+  behavior: "approve" | "reject" | "drift" | "red" | "repair-verify",
+  outcome: "kept" | "reverted",
+) =>
   Effect.gen(function* () {
     const test = yield* fixture(behavior);
     const run = yield* test.boot(Effect.flatMap(test.start, ({ runId }) => test.ended(runId)));
@@ -486,8 +647,19 @@ const exercise = (behavior: "approve" | "reject" | "drift" | "red", outcome: "ke
     const models = test.launches.map(({ model }) => model?.instanceId);
     assert.deepEqual(
       models.slice(0, 3),
-      behavior === "red" ? ["planner", "writer"] : ["planner", "writer", "auditor"],
+      behavior === "red" || behavior === "repair-verify"
+        ? ["planner", "writer", "writer"]
+        : ["planner", "writer", "auditor"],
     );
+    if (behavior === "repair-verify") {
+      assert.deepEqual(models, ["planner", "writer", "writer", "auditor"]);
+    }
+    if (behavior === "approve") {
+      assert.deepEqual(
+        test.launches.map(({ role }) => role),
+        ["design", "implementation", "review"],
+      );
+    }
     yield* test.unchanged;
     const sql = yield* SqlClient.SqlClient;
     if (outcome === "reverted") {
@@ -523,6 +695,10 @@ it.live("rolls back after a rejected audit and its single revision pass", () =>
 it.live("rolls back when the checkout changes during audit", () => exercise("drift", "reverted"));
 it.live("rolls back a real failed verification and records the lesson", () =>
   exercise("red", "reverted"),
+);
+it.live(
+  "repairs an initial verification failure with the failureExcerpt on attempt 2 and keeps it",
+  () => exercise("repair-verify", "kept"),
 );
 
 it.live.each<Binding>([

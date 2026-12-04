@@ -21,6 +21,7 @@ import {
   MemoryRecallMode,
   MemoryStatus,
   type EnvironmentId,
+  type MemoryConsolidateResult,
   type MemoryDetail,
   type MemoryGetPolicyInput,
   type MemoryId,
@@ -368,6 +369,16 @@ function MemoryEditor({
       ) : query.isPending ? (
         <Text>{gt("Loading…")}</Text>
       ) : null}
+      {detail?.consolidatedFromIds?.length ? (
+        <Text className="text-foreground-muted">
+          {gt("Consolidated from: {ids}", { ids: detail.consolidatedFromIds.join(", ") })}
+        </Text>
+      ) : null}
+      {detail?.consolidatedIntoId ? (
+        <Text className="text-foreground-muted">
+          {gt("Consolidated into: {id}", { id: detail.consolidatedIntoId })}
+        </Text>
+      ) : null}
       <View className="flex-row flex-wrap gap-2">
         {detail && canWrite ? (
           <Button
@@ -414,7 +425,17 @@ function MemoryBank({
   const [filters, setFilters] = useState({ query: "", topic: "" });
   const [cursors, setCursors] = useState<readonly string[]>([]);
   const [selected, setSelected] = useState<MemoryId | "new" | null>(null);
+  const [preview, setPreview] = useState<{
+    readonly key: string;
+    readonly result: MemoryConsolidateResult;
+  } | null>(null);
+  const previewScopeKey = `${environmentId}:${target.scope}:${target.scope === "project" ? target.projectId : ""}:${kind}`;
+  const previewRequest = useRef(0);
+  const activePreview = preview?.key === previewScopeKey ? preview.result : null;
   const canWrite = useAtomValue(memoryEnvironment.save.permissionAtom(environmentId));
+  const canConsolidate = useAtomValue(memoryEnvironment.consolidate.permissionAtom(environmentId));
+  const consolidate = useAtomCommand(memoryEnvironment.consolidate, commandOptions);
+  const consolidateWrite = useMemoryWrite();
   const cursor = cursors.at(-1);
   const filter = memoryFilter(
     {
@@ -498,6 +519,8 @@ function MemoryBank({
           onChange={(value) => {
             setKind(value);
             setCursors([]);
+            previewRequest.current += 1;
+            setPreview(null);
           }}
         />
         <View className="flex-row flex-wrap gap-2">
@@ -505,8 +528,88 @@ function MemoryBank({
           {canWrite ? (
             <Button label={m(memoryCopy.add)} tone="primary" onPress={() => setSelected("new")} />
           ) : null}
+          {canConsolidate ? (
+            <Button
+              label={m(memoryCopy.consolidatePreview)}
+              disabled={consolidateWrite.busy}
+              onPress={() => {
+                const requestId = ++previewRequest.current;
+                const requestKey = previewScopeKey;
+                void consolidateWrite
+                  .run(() =>
+                    consolidate({
+                      environmentId,
+                      input: {
+                        ...target,
+                        ...(kind === "all" ? {} : { kind }),
+                        dryRun: true,
+                      },
+                    }),
+                  )
+                  .then((next) => {
+                    if (next !== null && previewRequest.current === requestId) {
+                      setPreview({ key: requestKey, result: next });
+                    }
+                  });
+              }}
+            />
+          ) : null}
         </View>
-        <Failure error={query.failure} />
+        <Failure error={query.failure ?? consolidateWrite.error} />
+        {activePreview ? (
+          <View className="gap-2 rounded-xl border border-border-subtle p-3">
+            {activePreview.clusters.length === 0 ? (
+              <Text className="text-foreground-muted">{m(memoryCopy.consolidateEmpty)}</Text>
+            ) : (
+              <>
+                <Text className="font-t3-medium">
+                  {m(memoryCopy.consolidateSummary, {
+                    clusters: activePreview.clusters.length,
+                    archived: activePreview.archivedCount,
+                    created: activePreview.createdCount,
+                  })}
+                </Text>
+                {activePreview.clusters.map((cluster) => (
+                  <Text key={cluster.sourceIds.join(",")} className="text-foreground-muted">
+                    {m(memoryKinds[cluster.kind])}: {cluster.mergedTitle} (
+                    {cluster.sourceIds.length})
+                  </Text>
+                ))}
+                {canConsolidate ? (
+                  <Button
+                    label={m(memoryCopy.consolidateApply)}
+                    tone="primary"
+                    disabled={consolidateWrite.busy}
+                    onPress={() => {
+                      const expectedSources = activePreview.clusters.flatMap(
+                        (cluster) => cluster.sourceRevisions,
+                      );
+                      void consolidateWrite
+                        .run(() =>
+                          consolidate({
+                            environmentId,
+                            input: {
+                              ...target,
+                              ...(kind === "all" ? {} : { kind }),
+                              dryRun: false,
+                              expectedSources,
+                            },
+                          }),
+                        )
+                        .then((applied) => {
+                          if (applied !== null) {
+                            previewRequest.current += 1;
+                            setPreview(null);
+                            refresh();
+                          }
+                        });
+                    }}
+                  />
+                ) : null}
+              </>
+            )}
+          </View>
+        ) : null}
         {query.isPending && query.data === null ? <Text>{gt("Loading…")}</Text> : null}
         {search.data?.approximate ? (
           <Text className="text-foreground-muted">{m(memoryCopy.refine)}</Text>

@@ -1,5 +1,10 @@
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
-import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ScopedThreadRef,
+  UsageLimitsReport,
+  UsageModelPriceOverride,
+} from "@t3tools/contracts";
 import { localUsageEstimateTitle, quotaLinkIssueLabel } from "@t3tools/shared/usageLimitsCopy";
 import { T, useGT, useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
@@ -8,15 +13,22 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import { MobileThreadTelemetryFromThread } from "./ThreadTelemetryCard";
 
 export function ComposerUsageLimits({
   report,
   environmentId,
+  threadRef = null,
+  activeModel = null,
+  priceOverrides,
   maxHeight,
   onClose,
 }: {
   readonly report: UsageLimitsReport;
   readonly environmentId: EnvironmentId;
+  readonly threadRef?: ScopedThreadRef | null;
+  readonly activeModel?: string | null;
+  readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>>;
   readonly maxHeight: number;
   readonly onClose: () => void;
 }) {
@@ -37,6 +49,15 @@ export function ComposerUsageLimits({
   return (
     <View className="overflow-hidden rounded-[20px] border-continuous bg-card">
       <ScrollView bounces={false} showsVerticalScrollIndicator={false} style={{ maxHeight }}>
+        {threadRef ? (
+          <View className="px-4 pt-3 pb-1">
+            <MobileThreadTelemetryFromThread
+              threadRef={threadRef}
+              activeModel={activeModel}
+              priceOverrides={priceOverrides}
+            />
+          </View>
+        ) : null}
         {report.accounts.map((account, index) => {
           const resetCreditInput =
             account.resetCreditInput ??

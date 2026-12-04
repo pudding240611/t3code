@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   parseThreadSegmentFromAttachmentId,
   toSafeThreadAttachmentSegment,
@@ -165,20 +166,22 @@ const make = Effect.gen(function* () {
     return row;
   }, storage);
 
-  const isPrivate = Effect.fn("PrivateMemoryThreads.isPrivate")((threadId: ThreadId) =>
-    fence(threadId).pipe(Effect.map((row) => row !== undefined)),
+  const isPrivate = Effect.fn("PrivateMemoryThreads.isPrivate")(
+    (threadId: ThreadId) => fence(threadId).pipe(Effect.map((row) => row !== undefined)),
+    NodeSqliteClient.readOnly,
   );
 
-  const isPrivateNativeThread = Effect.fn("PrivateMemoryThreads.isPrivateNativeThread")(function* (
-    driver: ProviderDriverKind,
-    nativeId: string,
-  ) {
-    const rows = yield* sql`
+  const isPrivateNativeThread = Effect.fn("PrivateMemoryThreads.isPrivateNativeThread")(
+    function* (driver: ProviderDriverKind, nativeId: string) {
+      const rows = yield* sql`
         SELECT 1 FROM cross_project_memory_private_native_threads
         WHERE driver = ${driver} AND native_id = ${nativeId}
       `;
-    return rows.length !== 0;
-  }, storage);
+      return rows.length !== 0;
+    },
+    NodeSqliteClient.readOnly,
+    storage,
+  );
 
   const recordNativeThread = Effect.fn("PrivateMemoryThreads.recordNativeThread")(function* (
     threadId: ThreadId,
@@ -192,33 +195,36 @@ const make = Effect.gen(function* () {
       `;
   }, storage);
 
-  const isPrivateAttachment = Effect.fn("PrivateMemoryThreads.isPrivateAttachment")(function* (
-    attachmentId: string,
-    exceptThreadId?: ThreadId,
-  ) {
-    const segment = parseThreadSegmentFromAttachmentId(attachmentId);
-    if (segment === null) return false;
-    const rows = yield* sql`
+  const isPrivateAttachment = Effect.fn("PrivateMemoryThreads.isPrivateAttachment")(
+    function* (attachmentId: string, exceptThreadId?: ThreadId) {
+      const segment = parseThreadSegmentFromAttachmentId(attachmentId);
+      if (segment === null) return false;
+      const rows = yield* sql`
       SELECT 1 FROM cross_project_memory_private_threads
       WHERE attachment_segment = ${segment}
         ${exceptThreadId === undefined ? sql`` : sql`AND thread_id <> ${exceptThreadId}`}
       LIMIT 1
     `;
-    return rows.length !== 0;
-  }, storage);
+      return rows.length !== 0;
+    },
+    NodeSqliteClient.readOnly,
+    storage,
+  );
 
-  const filterVisible = Effect.fn("PrivateMemoryThreads.filterVisible")(function* (
-    threadIds: ReadonlyArray<ThreadId>,
-  ) {
-    if (threadIds.length === 0) return new Set<ThreadId>();
-    const hidden = new Set(
-      (yield* sql<{ thread_id: ThreadId }>`
+  const filterVisible = Effect.fn("PrivateMemoryThreads.filterVisible")(
+    function* (threadIds: ReadonlyArray<ThreadId>) {
+      if (threadIds.length === 0) return new Set<ThreadId>();
+      const hidden = new Set(
+        (yield* sql<{ thread_id: ThreadId }>`
       SELECT thread_id FROM cross_project_memory_private_threads
       WHERE thread_id IN ${sql.in(threadIds)}
     `).map((row) => row.thread_id),
-    );
-    return new Set(threadIds.filter((id) => !hidden.has(id)));
-  }, storage);
+      );
+      return new Set(threadIds.filter((id) => !hidden.has(id)));
+    },
+    NodeSqliteClient.readOnly,
+    storage,
+  );
 
   const policy = Effect.fn("PrivateMemoryThreads.policy")((projectId: ProjectId) =>
     memory
@@ -280,7 +286,7 @@ const make = Effect.gen(function* () {
       return yield* new PrivateMemoryThreadError({ reason: "policy-tightened" });
     }
     return true;
-  });
+  }, NodeSqliteClient.readOnly);
 
   const recordRun: PrivateMemoryThreads["Service"]["recordRun"] = Effect.fn(
     "PrivateMemoryThreads.recordRun",
@@ -300,10 +306,15 @@ const make = Effect.gen(function* () {
     storage,
   );
 
-  const hasRunGrant = Effect.fn("PrivateMemoryThreads.hasRunGrant")(function* (runId: RunId) {
-    const rows = yield* sql`SELECT 1 FROM cross_project_memory_run_grants WHERE run_id = ${runId}`;
-    return rows.length !== 0;
-  }, storage);
+  const hasRunGrant = Effect.fn("PrivateMemoryThreads.hasRunGrant")(
+    function* (runId: RunId) {
+      const rows =
+        yield* sql`SELECT 1 FROM cross_project_memory_run_grants WHERE run_id = ${runId}`;
+      return rows.length !== 0;
+    },
+    NodeSqliteClient.readOnly,
+    storage,
+  );
 
   const authorizeRun = Effect.fn("PrivateMemoryThreads.authorizeRun")(function* (
     run: MemoryRun,

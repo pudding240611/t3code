@@ -15,6 +15,7 @@ import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
+  trustedSubpathsEqual,
   withMessageSenderNote,
   type CheckpointId,
   type MessageId,
@@ -553,18 +554,13 @@ export const layer: Layer.Layer<
       return {
         isCurrentAttemptInStatus,
         loadInheritedBackgroundTurnItems: () =>
-          projectionStore.getRuntimeRecoveryProjection(input.threadId).pipe(
-            Effect.map((current) =>
-              RunExecutionService.selectInheritedBackgroundTurnItems({
-                threadId: input.threadId,
-                currentProviderThreadId: input.providerThreadId,
-                currentRunOrdinal: input.runOrdinal,
-                runs: current.runs,
-                turnItems: current.turnItems,
-              }),
-            ),
-            Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems)),
-          ),
+          projectionStore
+            .getInheritedBackgroundTurnItems(
+              input.threadId,
+              input.providerThreadId,
+              input.runOrdinal,
+            )
+            .pipe(Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems))),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () => isCurrentAttemptIn(["starting", "running"]),
         hasUnpairedRunInterruptRequest: () =>
@@ -582,8 +578,10 @@ export const layer: Layer.Layer<
             )
             .pipe(Effect.catchCause(() => Effect.succeed(false))),
         hasWorkspaceMoved: () =>
-          projectionStore.getRuntimeRecoveryProjection(input.threadId).pipe(
-            Effect.map((current) => current.thread.worktreePath !== input.worktreePath),
+          projectionStore.findThread(input.threadId).pipe(
+            Effect.map(
+              (current) => current !== null && current.worktreePath !== input.worktreePath,
+            ),
             Effect.catchCause(() => Effect.succeed(false)),
           ),
         loadUnsettledWork: (threadId: ThreadId, nodeIds: ReadonlyArray<NodeId>) =>
@@ -1121,18 +1119,12 @@ export const layer: Layer.Layer<
           }),
         };
       }
-      const selectInheritedBackgroundItems = (
-        current: ProjectionStore.ProjectionRuntimeRecoveryState,
-      ): ReturnType<typeof RunExecutionService.selectInheritedBackgroundTurnItems> =>
-        RunExecutionService.selectInheritedBackgroundTurnItems({
-          threadId: current.thread.id,
-          currentProviderThreadId: providerThread.id,
-          currentRunOrdinal: run.ordinal,
-          runs: current.runs,
-          turnItems: current.turnItems,
-        });
       const recoveryResult = yield* Effect.result(
-        projectionStore.getRuntimeRecoveryProjection(projection.thread.id),
+        projectionStore.getInheritedBackgroundTurnItems(
+          projection.thread.id,
+          providerThread.id,
+          run.ordinal,
+        ),
       );
       if (recoveryResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recoveryResult.failure;
@@ -1143,7 +1135,7 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const inheritedBackgroundTurnItems = selectInheritedBackgroundItems(recoveryResult.success);
+      const inheritedBackgroundTurnItems = recoveryResult.success;
       const providerSessionId = providerThread.providerSessionId;
       const runControls = makeRunControls({
         threadId: projection.thread.id,
@@ -1212,11 +1204,18 @@ export const layer: Layer.Layer<
         return;
       }
       const remoteTarget = remoteBinding?.status === "active" ? remoteBinding.target : undefined;
-      let resolvedRuntimePolicy = resolvedPolicy.success;
+      const basePolicy = resolvedPolicy.success;
+      let resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
+        remoteBinding !== undefined && remoteBinding.status !== "unbound"
+          ? (({ workspace: _workspace, ...rest }) => rest)(basePolicy)
+          : basePolicy;
       if (remoteTarget !== undefined) {
         resolvedRuntimePolicy = {
           ...resolvedRuntimePolicy,
-          workspaceInstructions: RemoteWorkspace.instructions(remoteTarget.project),
+          workspaceInstructions: RemoteWorkspace.instructions(
+            remoteTarget.project,
+            remoteTarget.trustedSubpaths,
+          ),
           workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with zxcz Code's MCP server connected.`,
         };
       } else if (remoteBinding?.status === "unavailable") {
@@ -2334,6 +2333,7 @@ export const layer: Layer.Layer<
         slashCommand && !compactCommand ? undefined : lastDeliveredRemoteTarget(projection);
       const previousProject = previousRemoteTarget?.remoteWorkspaceTarget;
       const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
+      const previousTrustedSubpaths = previousRemoteTarget?.remoteWorkspaceTrustedSubpaths;
       let remoteTargetChange: string | undefined;
       if (previousProject !== undefined) {
         if (remoteBinding?.status === "unbound") {
@@ -2345,6 +2345,8 @@ export const layer: Layer.Layer<
             remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
           } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
             remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
+          } else if (!trustedSubpathsEqual(previousTrustedSubpaths, remoteTarget.trustedSubpaths)) {
+            remoteTargetChange = `Trusted WebCodex subdirectories for "${remoteTarget.project}" were updated.`;
           }
         }
       }
@@ -2437,6 +2439,10 @@ export const layer: Layer.Layer<
           ? {
               remoteWorkspaceTarget: promptedRemoteProject,
               remoteWorkspaceOriginFingerprint: remoteTarget?.originFingerprint ?? null,
+              ...(remoteTarget?.trustedSubpaths === undefined ||
+              remoteTarget.trustedSubpaths.length === 0
+                ? {}
+                : { remoteWorkspaceTrustedSubpaths: remoteTarget.trustedSubpaths }),
             }
           : slashCommand || remoteTargetChange === undefined
             ? {}

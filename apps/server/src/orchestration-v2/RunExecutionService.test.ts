@@ -50,6 +50,7 @@ import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -3234,6 +3235,53 @@ it.effect("keeps a provider's stop reason on a completed run", () =>
   }),
 );
 
+it.effect.each([true, false])(
+  "learns from a completed run only when its terminal commits (%s)",
+  (commits) =>
+    Effect.gen(function* () {
+      const observations: Array<{ readonly role: string; readonly tokensUsed: number }> = [];
+      yield* captureRootRunTermination({
+        key: `observed-run-${commits}`,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        rejectTerminalWrite: !commits,
+        taskRole: "review",
+        observation: ({ role }) =>
+          Effect.succeed(({ tokensUsed }) =>
+            Effect.sync(() => {
+              observations.push({ role, tokensUsed });
+            }),
+          ),
+        events: (ids) =>
+          Stream.make(
+            {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: {
+                id: ids.rootProviderTurnId,
+                providerThreadId: ids.providerThreadId,
+                nodeId: ids.rootNodeId,
+                runAttemptId: ids.attemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "completed",
+                startedAt: null,
+                completedAt: null,
+                turnTokenUsage: {
+                  usageStatus: "complete",
+                  usageScope: "main_agent",
+                  hasSubagents: false,
+                  inputTokens: 340,
+                  outputTokens: 60,
+                },
+              },
+            },
+            rootTerminalEvent(ids, "completed"),
+          ),
+      });
+      assert.deepEqual(observations, commits ? [{ role: "review", tokensUsed: 400 }] : []);
+    }),
+);
+
 it.effect("records a finished run as failed when its ownership check cannot be read", () =>
   Effect.gen(function* () {
     const { observed } = yield* captureRootRunTermination({
@@ -4101,6 +4149,8 @@ it.effect.each(["completed", "failed"] as const)(
 
 function captureRootRunTermination(input: {
   readonly key: string;
+  readonly taskRole?: OrchestrationV2Run["taskRole"];
+  readonly observation?: QuotaEffortLearner.QuotaEffortLearner["Service"]["observeRun"];
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -4265,6 +4315,14 @@ function captureRootRunTermination(input: {
         ),
       ),
       Layer.provideMerge(PreviewAgentActivity.layer),
+      Layer.provide(
+        input.observation === undefined
+          ? Layer.empty
+          : Layer.mock(QuotaEffortLearner.QuotaEffortLearner)({
+              applyAutoEffort: ({ modelSelection }) => Effect.succeed(modelSelection),
+              observeRun: input.observation,
+            }),
+      ),
     );
 
     const previewActivityEnded = yield* Effect.gen(function* () {
@@ -4316,6 +4374,7 @@ function captureRootRunTermination(input: {
           threadId: ids.threadId,
           ordinal: 1,
           providerInstanceId,
+          ...(input.taskRole === undefined ? {} : { taskRole: input.taskRole }),
         } as OrchestrationV2Run,
         rootNode: {
           id: ids.rootNodeId,

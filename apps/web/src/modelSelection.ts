@@ -333,6 +333,7 @@ export function defaultModelSelectionsAreMixed(
             {
               ...clientSettings,
               ...settings,
+              language: settings.language ?? clientSettings.language,
               ...resolveModelPreferences(settings, clientSettings),
             },
             providers,

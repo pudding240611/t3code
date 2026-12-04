@@ -64,6 +64,7 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { ModelOrchestrationTaskRole } from "./model.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -866,6 +867,7 @@ export const OrchestrationV2Run = Schema.Struct({
   workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
   workflowOwnerLocal: Schema.optionalKey(Schema.Literal(true)),
   delegatedTaskId: Schema.optional(NodeId),
+  taskRole: Schema.optionalKey(ModelOrchestrationTaskRole),
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
   restartCancelledBackgroundWork: Schema.optional(
     Schema.Array(OrchestrationV2RestartCancelledBackgroundWork),
@@ -934,13 +936,19 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
     Schema.Union([
       Schema.Null,
       Schema.Literal("local-only"),
-      Schema.Struct({ project: TrimmedNonEmptyString, originFingerprint: TrimmedNonEmptyString }),
+      Schema.Struct({
+        project: TrimmedNonEmptyString,
+        originFingerprint: TrimmedNonEmptyString,
+        trustedSubpaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+      }),
     ]),
   ),
   /** WebCodex project ID associated with this attempt's workspace guidance. */
   remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
   /** Origin fingerprint for the target in this attempt's prompt, or null for an unavailable or removed binding. */
   remoteWorkspaceOriginFingerprint: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** Trusted subdirectories associated with this attempt's WebCodex workspace guidance. */
+  remoteWorkspaceTrustedSubpaths: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 
@@ -3402,6 +3410,7 @@ export const OrchestrationV2Command = Schema.Union([
         titleSeed: Schema.optional(TrimmedNonEmptyString),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
         senderThreadId: Schema.optional(ThreadId),
+        taskRole: Schema.optionalKey(ModelOrchestrationTaskRole),
         outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
         localWorkspaceOnly: Schema.optional(Schema.Literal(true)),
         workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
@@ -3649,6 +3658,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    taskRole: Schema.optionalKey(ModelOrchestrationTaskRole),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
@@ -3833,6 +3843,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    taskRole: Schema.optionalKey(ModelOrchestrationTaskRole),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,

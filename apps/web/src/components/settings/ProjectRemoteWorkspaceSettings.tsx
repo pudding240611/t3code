@@ -1,12 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   formatRemoteWorkspaceTarget,
+  formatTrustedSubpathsInput,
   parseRemoteWorkspaceTarget,
+  parseTrustedSubpathsInput,
 } from "@t3tools/client-runtime/state/remote-workspace";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationReadScope,
   RemoteWorkspaceRpcError,
+  trustedSubpathsEqual,
   type EnvironmentId,
   type RemoteWorkspaceConfigureInput,
   type RemoteWorkspaceStatus,
@@ -114,11 +117,15 @@ function RemoteWorkspaceEnvironmentSettings({
             const target = Object.hasOwn(status.bindings, member.id)
               ? (status.bindings[member.id] ?? null)
               : null;
+            const trustedSubpaths = Object.hasOwn(status.trustedSubpaths ?? {}, member.id)
+              ? status.trustedSubpaths?.[member.id]
+              : undefined;
             return (
               <WorkspaceBinding
                 key={JSON.stringify([member.physicalProjectKey, status.endpoint])}
                 member={member}
                 target={target}
+                trustedSubpaths={trustedSubpaths}
                 configured={status.configured}
                 endpoint={status.endpoint}
                 refreshing={statusQuery.isPending}
@@ -147,6 +154,7 @@ function RemoteWorkspaceEnvironmentSettings({
 function WorkspaceBinding({
   member,
   target,
+  trustedSubpaths,
   configured,
   endpoint,
   refreshing,
@@ -154,6 +162,7 @@ function WorkspaceBinding({
 }: {
   member: SidebarProjectGroupMember;
   target: string | null;
+  trustedSubpaths: ReadonlyArray<string> | undefined;
   configured: boolean;
   endpoint: string | null;
   refreshing: boolean;
@@ -169,26 +178,42 @@ function WorkspaceBinding({
     reportDefect: false,
   });
   const targetId = useId();
+  const subpathsId = useId();
   const [draft, setDraft] = useState<string | null>(null);
+  const [subpathsDraft, setSubpathsDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const input = (draft ?? target ?? "").trim();
+  const savedSubpathsText = formatTrustedSubpathsInput(trustedSubpaths);
+  const parsedSubpaths = parseTrustedSubpathsInput(subpathsDraft ?? savedSubpathsText);
+  const subpathsChanged =
+    parsedSubpaths !== null && !trustedSubpathsEqual(parsedSubpaths, trustedSubpaths);
   const active = configured && target !== null;
   const canRun = canEdit && !busy && !refreshing;
   const canSave =
-    canRun && endpoint !== null && input !== target && parseRemoteWorkspaceTarget(input) !== null;
+    canRun &&
+    endpoint !== null &&
+    parsedSubpaths !== null &&
+    (input !== target || subpathsChanged) &&
+    parseRemoteWorkspaceTarget(input) !== null;
 
   async function save(next: string | null) {
     if (!canRun) return;
+    if (next !== null && parsedSubpaths === null) return;
+    const bindingInput =
+      next !== null && parsedSubpaths !== null && subpathsChanged
+        ? { projectId, target: next, expectedOrigin: endpoint, trustedSubpaths: parsedSubpaths }
+        : { projectId, target: next, expectedOrigin: endpoint };
     setBusy(true);
     setFailure(null);
     const result = await bind({
       environmentId,
-      input: { projectId, target: next, expectedOrigin: endpoint },
+      input: bindingInput,
     });
     setBusy(false);
     if (result._tag === "Success") {
       setDraft(null);
+      setSubpathsDraft(null);
     } else {
       const error = squashAtomCommandFailure(result);
       setFailure(
@@ -223,6 +248,16 @@ function WorkspaceBinding({
           ) : null}
           <p className="break-all">{formatRemoteWorkspaceTarget(target)}</p>
           <code className="break-all">{target}</code>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
+            <dt>
+              <T>Trusted subdirectories</T>
+            </dt>
+            <dd className="break-all">
+              {trustedSubpaths?.length
+                ? trustedSubpaths.join(", ")
+                : gt("Entire bound project root")}
+            </dd>
+          </dl>
         </div>
       ) : null}
       {canEdit ? (
@@ -263,6 +298,41 @@ function WorkspaceBinding({
                 <T>Unbind target</T>
               </Button>
             ) : null}
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={subpathsId} className="block text-xs font-medium">
+              <T>Trusted subdirectories (optional)</T>
+            </label>
+            <Input
+              id={subpathsId}
+              size="sm"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="packages/app, services/api"
+              value={subpathsDraft ?? savedSubpathsText}
+              disabled={!canRun || endpoint === null}
+              aria-invalid={parsedSubpaths === null}
+              onChange={(event) => setSubpathsDraft(event.currentTarget.value)}
+            />
+            <p
+              className={
+                parsedSubpaths === null
+                  ? "text-xs text-destructive-foreground"
+                  : "text-xs text-muted-foreground"
+              }
+            >
+              {parsedSubpaths === null ? (
+                <T>
+                  Enter relative subdirectory paths inside the bound project without leading slashes
+                  or parent segments.
+                </T>
+              ) : (
+                <T>
+                  Leave blank to allow the entire bound project root, or list relative directories
+                  separated by commas.
+                </T>
+              )}
+            </p>
           </div>
           {endpoint === null ? (
             <p className="text-xs text-muted-foreground">

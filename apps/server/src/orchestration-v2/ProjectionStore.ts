@@ -594,6 +594,9 @@ export interface ProjectionStoreV2Shape {
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly hasUnstartedWorktreePreparationFailure: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
@@ -761,6 +764,14 @@ export interface ProjectionStoreV2Shape {
   readonly getRuntimeRecoveryProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
+  readonly getInheritedBackgroundTurnItems: (
+    threadId: ThreadId,
+    providerThreadId: ProviderThreadId,
+    beforeRunOrdinal: number,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly id: TurnItemId; readonly runId: RunId }>,
+    ProjectionStoreV2Error
+  >;
   readonly getPendingNativeUserInputs: (
     threadId: ThreadId,
     providerTurnId: ProviderTurnId,
@@ -6145,6 +6156,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ),
       );
 
+    const getInheritedBackgroundTurnItems: ProjectionStoreV2Shape["getInheritedBackgroundTurnItems"] =
+      Effect.fn("ProjectionStore.getInheritedBackgroundTurnItems")(
+        function* (threadId, providerThreadId, beforeRunOrdinal) {
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* requireThread(threadId);
+              return yield* sql<{ readonly id: TurnItemId; readonly runId: RunId }>`
+                SELECT item.turn_item_id AS id, item.run_id AS runId
+                FROM orchestration_v2_projection_turn_items AS item
+                  INDEXED BY orchestration_v2_projection_turn_items_active_ordinal_idx
+                INNER JOIN orchestration_v2_projection_runs AS run
+                  ON run.thread_id = item.thread_id AND run.run_id = item.run_id
+                WHERE item.thread_id = ${threadId}
+                  AND item.status IN ('pending', 'running', 'waiting')
+                  AND item.provider_thread_id = ${providerThreadId}
+                  AND item.run_id IS NOT NULL
+                  AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                  AND run.ordinal < ${beforeRunOrdinal}
+                  AND run.status IN ('interrupted', 'failed', 'cancelled')
+                ORDER BY item.ordinal ASC
+              `;
+            }),
+          );
+        },
+        (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+      );
+
     const selectThread = Effect.fn("ProjectionStore.selectThread")(function* (threadId: ThreadId) {
       const audience = yield* PrivateThreadAudience;
       return yield* sql<PayloadRow>`
@@ -6994,6 +7032,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         LIMIT 1`.pipe(
           Effect.map((rows) => rows.length > 0),
           Effect.mapError(controlReadError(childThreadId)),
+        ),
+      );
+    const hasUnstartedWorktreePreparationFailure: ProjectionStoreV2Shape["hasUnstartedWorktreePreparationFailure"] =
+      Effect.fn("ProjectionStore.hasUnstartedWorktreePreparationFailure")((threadId) =>
+        sql<{ readonly pending: number }>`SELECT EXISTS (
+          SELECT 1
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId}
+            AND status IN ('failed', 'interrupted')
+            AND CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.startedAt') IS NULL
+                AND json_extract(payload_json, '$.workspacePreparation.type') = 'worktree'
+              ELSE 0 END
+        ) AS pending`.pipe(
+          Effect.map((rows) => Number(rows[0]?.pending ?? 0) === 1),
+          Effect.mapError(controlReadError(threadId)),
         ),
       );
     const getNextTurnItemOrdinal: ProjectionStoreV2Shape["getNextTurnItemOrdinal"] = (threadId) =>
@@ -10169,6 +10223,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
+      getInheritedBackgroundTurnItems: readOnReader(getInheritedBackgroundTurnItems),
       getRunningTurnContext: readOnReader(getRunningTurnContext),
       getActiveTurnAuthority: readOnReader(getActiveTurnAuthority),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
@@ -10193,6 +10248,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
+      hasUnstartedWorktreePreparationFailure: readOnReader(hasUnstartedWorktreePreparationFailure),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),
       getMessagesById: readOnReader(getMessagesById),

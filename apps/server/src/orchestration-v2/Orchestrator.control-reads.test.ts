@@ -621,11 +621,13 @@ it.effect(
       (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
       VALUES ('obsolete', ${threadId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
       assert.equal((yield* Effect.exit(projections.getThreadProjection(threadId)))._tag, "Failure");
+      yield* sql`UPDATE orchestration_v2_projection_messages SET role = 'user' WHERE message_id = 'obsolete'`;
       yield* orchestrator.dispatch({
         type: "queue.resume",
         commandId: CommandId.make("resume-empty-queue"),
         threadId,
       });
+      yield* sql`UPDATE orchestration_v2_projection_messages SET role = 'assistant' WHERE message_id = 'obsolete'`;
       yield* orchestrator.dispatch({
         type: "thread.metadata.update",
         commandId: CommandId.make("rename-control"),
@@ -918,9 +920,9 @@ it.effect("keeps the store's read failure as the cause when a command projection
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sql = yield* SqlClient.SqlClient;
     const now = DateTime.formatIso(yield* DateTime.now);
-    const unreadableMessage = ThreadId.make("thread:control-unreadable-message");
+    const unreadableQueue = ThreadId.make("thread:control-unreadable-queue");
     const unreadableRequest = ThreadId.make("thread:control-unreadable-request");
-    for (const threadId of [unreadableMessage, unreadableRequest]) {
+    for (const threadId of [unreadableQueue, unreadableRequest]) {
       yield* orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make(`create:${threadId}`),
@@ -936,9 +938,9 @@ it.effect("keeps the store's read failure as the cause when a command projection
         creationSource: "web",
       });
     }
-    yield* sql`INSERT INTO orchestration_v2_projection_messages
-      (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('obsolete-user', ${unreadableMessage}, NULL, NULL, 'user', 0, ${now}, ${now}, '{"obsolete":true}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('unreadable-run', ${unreadableQueue}, 1, 'codex', 'queued', ${now}, '{}')`;
     yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
       (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
       VALUES ('request:unreadable', ${unreadableRequest}, 'node:unreadable', 'user-input', 'pending', ${now}, '{}')`;
@@ -946,7 +948,7 @@ it.effect("keeps the store's read failure as the cause when a command projection
       {
         type: "queue.resume",
         commandId: CommandId.make("resume-unreadable"),
-        threadId: unreadableMessage,
+        threadId: unreadableQueue,
       },
       {
         type: "thread.user-input.dismiss",
@@ -1775,6 +1777,22 @@ it.effect.each([false, true])(
           commandId: CommandId.make("resume-stale-question"),
           threadId: parentThreadId,
         });
+        // An older failed run that had started is checked via EXISTS without decoding its payload.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
+        VALUES ('obsolete-failed-run', ${parentThreadId}, 0, 'codex', NULL, 'failed', '1969-12-31T23:59:58.000Z', '1969-12-31T23:59:59.000Z', '{"startedAt":"1969-12-31T23:59:58.000Z","workspacePreparation":{"type":"worktree","baseRef":"main"},"obsolete":true}')`;
+        assert.isFalse(yield* projections.hasUnstartedWorktreePreparationFailure(parentThreadId));
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-with-old-started-failure"),
+          threadId: parentThreadId,
+        });
+        yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{"startedAt":null,"workspacePreparation":{"type":"worktree","baseRef":"main"},"obsolete":true}'
+        WHERE run_id = 'obsolete-failed-run'`;
+        assert.isTrue(yield* projections.hasUnstartedWorktreePreparationFailure(parentThreadId));
+        yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'obsolete-failed-run'`;
       } else {
         yield* reactor.handle(taskCompleted);
       }

@@ -96,6 +96,8 @@ const detail = Schema.Struct({
   source,
   lineageId: MemoryId,
   supersedesId: Schema.NullOr(MemoryId),
+  consolidatedFromIds: Schema.optionalKey(Schema.Array(MemoryId).check(Schema.isMaxLength(24))),
+  consolidatedIntoId: Schema.optionalKey(Schema.NullOr(MemoryId)),
 });
 export const MemoryDetail = Schema.Union([
   Schema.Struct({ ...globalTarget.fields, ...detail.fields }),
@@ -177,6 +179,50 @@ export const MemoryUpdateInput = versionedId.mapFields((fields) => ({
   }),
 }));
 export type MemoryUpdateInput = typeof MemoryUpdateInput.Type;
+
+const memoryRevisionRef = Schema.Struct({
+  id: MemoryId,
+  revision: recordRevision,
+});
+
+export const MemoryConsolidateCluster = Schema.Struct({
+  kind: MemoryKind,
+  sourceIds: Schema.Array(MemoryId).check(Schema.isMaxLength(20)),
+  sourceRevisions: Schema.Array(memoryRevisionRef).check(Schema.isMaxLength(20)),
+  mergedTitle: title,
+  mergedContent: content,
+  topics,
+  consolidatedId: Schema.NullOr(MemoryId),
+});
+export type MemoryConsolidateCluster = typeof MemoryConsolidateCluster.Type;
+
+export const MemoryConsolidateInput = Schema.Union([
+  Schema.Struct({
+    ...globalTarget.fields,
+    dryRun: Schema.optionalKey(Schema.Boolean),
+    kind: Schema.optionalKey(MemoryKind),
+    expectedSources: Schema.optionalKey(
+      Schema.Array(memoryRevisionRef).check(Schema.isMaxLength(200)),
+    ),
+  }),
+  Schema.Struct({
+    ...projectTarget.fields,
+    dryRun: Schema.optionalKey(Schema.Boolean),
+    kind: Schema.optionalKey(MemoryKind),
+    expectedSources: Schema.optionalKey(
+      Schema.Array(memoryRevisionRef).check(Schema.isMaxLength(200)),
+    ),
+  }),
+]);
+export type MemoryConsolidateInput = typeof MemoryConsolidateInput.Type;
+
+export const MemoryConsolidateResult = Schema.Struct({
+  dryRun: Schema.Boolean,
+  archivedCount: NonNegativeInt,
+  createdCount: NonNegativeInt,
+  clusters: Schema.Array(MemoryConsolidateCluster).check(Schema.isMaxLength(50)),
+});
+export type MemoryConsolidateResult = typeof MemoryConsolidateResult.Type;
 
 const environmentPolicyFields = {
   agentsEnabled: Schema.Boolean,

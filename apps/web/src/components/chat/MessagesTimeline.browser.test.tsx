@@ -1474,30 +1474,30 @@ it("renders recovery guidance for a stored OOM failure", async () => {
 });
 
 describe("MessagesTimeline usage limit notice", () => {
-  it("labels the retry time with the viewer's timezone", async () => {
+  it("labels the retry time with the cloud environment timezone", async () => {
+    const { setActiveEnvironmentTimeZone } = await import("../../timestampFormat");
+    setActiveEnvironmentTimeZone("UTC");
     await using screen = await renderTimeline(usageLimitEntries("2026-03-17T19:30:00.000Z"));
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     expect(screen.text()).toMatch(/Usage limit reached\. Retry after .+\./);
-    expect(screen.text()).toContain(`(${timeZone})`);
+    expect(screen.text()).toContain("(UTC)");
   });
 
-  it("keeps the retry time in the named zone after the viewer's timezone changes", async () => {
+  it("keeps the retry time in the cloud environment timezone regardless of viewer timezone", async () => {
+    const { setActiveEnvironmentTimeZone } = await import("../../timestampFormat");
     const resetAt = "2026-07-01T19:30:00.000Z";
     const session = cdp();
+    setActiveEnvironmentTimeZone("America/New_York");
     await session.send("Emulation.setTimezoneOverride", { timezoneId: "Europe/Madrid" });
     try {
-      {
-        await using _madrid = await renderTimeline(usageLimitEntries(resetAt));
-      }
-      await session.send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
       await using screen = await renderTimeline(usageLimitEntries(resetAt));
-      const newYorkTime = new Date(resetAt).toLocaleTimeString(undefined, {
+      const newYorkTime = new Date(resetAt).toLocaleTimeString("en", {
         hour: "numeric",
         minute: "2-digit",
         timeZone: "America/New_York",
       });
       expect(screen.text()).toContain(`${newYorkTime} (America/New_York)`);
     } finally {
+      setActiveEnvironmentTimeZone("UTC");
       await session.send("Emulation.setTimezoneOverride", { timezoneId: "" });
     }
   });

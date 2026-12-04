@@ -54,11 +54,14 @@ function scopedWindowId(displayName: string): string {
   return `${SCOPED_WINDOW_PREFIX}${scopeToken(displayName)}`;
 }
 
-/** A model-scoped weekly allowance blocks only its own model; an unknown model is not blocked. */
+/** A model-scoped allowance blocks only its own model; an unknown model is not blocked. */
 export function windowLimitsModel(
-  window: Pick<ServerProviderUsageWindow, "id">,
+  window: Pick<ServerProviderUsageWindow, "id" | "modelIds">,
   model: string | null,
 ): boolean {
+  if (window.modelIds !== undefined && (model === null || !window.modelIds.includes(model))) {
+    return false;
+  }
   if (!window.id.startsWith(SCOPED_WINDOW_PREFIX)) return true;
   return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
 }

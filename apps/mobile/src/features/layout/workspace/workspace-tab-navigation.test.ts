@@ -244,6 +244,7 @@ describe("Settings links", () => {
       SettingsAbout: "settings/about",
       SettingsAppearance: "settings/appearance",
       SettingsMemory: "settings/memory",
+      SettingsDispatch: "settings/dispatch",
     };
     const router = StackRouter({});
     const options = { routeNames: Object.keys(screens), routeParamList: {}, routeGetIdList: {} };
@@ -262,6 +263,7 @@ describe("Settings links", () => {
     expect(names(appearance)).toEqual(["Home", "Settings", "SettingsAppearance"]);
     expect(appearance.routes[1]!.key).toBe(open.routes[1]!.key);
     expect(names(follow("settings/memory"))).toEqual(["Home", "Settings", "SettingsMemory"]);
+    expect(names(follow("settings/dispatch"))).toEqual(["Home", "Settings", "SettingsDispatch"]);
   });
 
   it("opens the sign-in link as a modal over the workspace", () => {

@@ -327,6 +327,74 @@ describe("new thread model fallback", () => {
       ).toEqual(usesFallback ? fallback : defaultSelection);
     },
   );
+
+  it("prefers primaryOrchestrator when model orchestration is enabled and falls back if exhausted", () => {
+    const primary = { instanceId: available.instanceId, model: "claude-opus-5" };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [available.instanceId]: { driver: available.driver, enabled: true, config: {} },
+      },
+      modelOrchestration: {
+        enabled: true,
+        autoAdaptEffort: true,
+        primaryOrchestrator: primary,
+        roleBindings: {},
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        providers: [provider({}), available],
+        settings,
+      }).selection,
+    ).toEqual(primary);
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        explicitSelection: selection,
+        providers: [provider({}), available],
+        settings,
+      }).selection,
+    ).toEqual(selection);
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        fallbackSelection: selection,
+        providers: [
+          provider({}),
+          {
+            ...available,
+            usageLimits: {
+              checkedAt: limited.checkedAt,
+              windows: [{ ...window, usedPercent: 100 }],
+            },
+          },
+        ],
+        settings,
+      }).selection,
+    ).toEqual(selection);
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        providers: [
+          provider({}),
+          {
+            ...available,
+            models: [
+              {
+                slug: "claude-sonnet-4-6",
+                name: "Sonnet",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          },
+        ],
+        settings,
+      }).selection,
+    ).toEqual(defaults.defaultSelection);
+  });
 });
 
 describe("pace", () => {
@@ -1733,6 +1801,38 @@ describe("/usage-limits", () => {
       )?.accounts.map((account) => account.id);
     expect(ids(proxy, "gpt-5.6-sol[1m]")).toEqual(["codex", "hub:oss"]);
     expect(ids(proxy, "gpt-5.6-sol(high)[1m]")).toEqual(["codex", "hub:oss"]);
+    const linkedHub = {
+      ...routed[0]!,
+      accounts: [
+        ...routed[0]!.accounts,
+        ...(
+          [
+            ["gemini", "antigravity", "gemini-3"],
+            ["devin", "claudeAgent", "devin/claude-opus-5-5"],
+            ["claude", "claudeAgent", "claude-opus-5-5"],
+          ] as const
+        ).map(([id, driver, model]) => ({
+          id,
+          driver: ProviderDriverKind.make(driver),
+          models: [model],
+          usageLimits: limits,
+        })),
+      ],
+    };
+    for (const [model, accountId] of [
+      ["devin/claude-opus-5-5[1m]", "hub:devin"],
+      ["gemini-3", "hub:gemini"],
+    ] as const) {
+      expect(
+        collectProviderUsageLimits(
+          proxy.instanceId,
+          [selected, { ...proxy, quotaMode: "linked_source" }],
+          [linkedHub],
+          now,
+          model,
+        )?.accounts.map((account) => account.id),
+      ).toEqual([accountId]);
+    }
     // regression: #30778 another hub's model list does not decide this hub's routing
     const other = {
       ...routed[0]!,
@@ -2201,5 +2301,50 @@ describe("ChatGPT sharing presentation", () => {
         auth: { status: "unauthenticated", subscriptionSharing: true },
       }),
     ).toBe(false);
+  });
+});
+
+describe("hub issuer account identity isolation", () => {
+  it("keeps native Claude and Devin hub accounts with the same email separate", () => {
+    const checkedAt = "2026-09-03T11:00:00.000Z";
+    const native = provider({
+      instanceId: ProviderInstanceId.make("claude"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt,
+        windows: [{ id: "fiveHour", label: "5h", kind: "session", usedPercent: 10 }],
+      },
+    });
+    const hub = {
+      id: UsageLimitSourceId.make("hub"),
+      kind: "cliproxy" as const,
+      label: "hub",
+      checkedAt,
+      accounts: [
+        {
+          id: "devin.json",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          issuer: "devin",
+          email: "shared@example.com",
+          usageLimits: {
+            checkedAt,
+            windows: [{ id: "daily", label: "Daily", kind: "session" as const, usedPercent: 45 }],
+          },
+        },
+      ],
+    };
+    const accounts = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("local"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [native], usageLimitSources: [hub] },
+          },
+        ],
+      ]),
+    );
+    expect(accounts).toHaveLength(2);
   });
 });

@@ -231,6 +231,16 @@ function startWithMissingWorktree(
               ),
             });
           },
+          findThread: () => Effect.succeed(projection.thread),
+          getInheritedBackgroundTurnItems: () => {
+            projectionReadCount += 1;
+            return Effect.fail(
+              new ProjectionStore.ProjectionStoreReadError({
+                threadId,
+                cause: "simulated inherited-background projection failure",
+              }),
+            );
+          },
           getRuntimeRecoveryProjection: () => {
             projectionReadCount += 1;
             return Effect.fail(
@@ -1361,6 +1371,30 @@ function makeLocalCommandHarness(input: {
           ),
         }),
   );
+  const getInheritedBackgroundTurnItems = vi.fn<
+    ProjectionStore.ProjectionStoreV2Shape["getInheritedBackgroundTurnItems"]
+  >((requestedThreadId, currentProviderThreadId, currentRunOrdinal) =>
+    input.recoveryReadFailure !== undefined
+      ? Effect.fail(
+          new ProjectionStore.ProjectionStoreReadError({
+            threadId,
+            cause: input.recoveryReadFailure,
+          }),
+        )
+      : Effect.as(
+          failReadIfRunning,
+          RunExecutionService.selectInheritedBackgroundTurnItems({
+            threadId: requestedThreadId,
+            currentProviderThreadId,
+            currentRunOrdinal,
+            runs: projection.runs,
+            turnItems: projection.turnItems,
+          }),
+        ),
+  );
+  const findThread = vi.fn<ProjectionStore.ProjectionStoreV2Shape["findThread"]>(() =>
+    Effect.as(failReadIfRunning, projection.thread),
+  );
   const getRun = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getRun"]>((_threadId, id) =>
     Effect.as(
       failReadIfRunning,
@@ -1430,6 +1464,8 @@ function makeLocalCommandHarness(input: {
           quotaRecoveryHasNewerInput,
           getTurnItem: () => Effect.succeed(null),
           getRuntimeRecoveryProjection,
+          getInheritedBackgroundTurnItems,
+          findThread,
           getRun,
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
@@ -1478,6 +1514,8 @@ function makeLocalCommandHarness(input: {
     quotaRecoveryHasNewerInput,
     getTurnStartContext,
     getRuntimeRecoveryProjection,
+    getInheritedBackgroundTurnItems,
+    findThread,
     getRun,
     setProjection: (next: OrchestrationV2ThreadProjection) => {
       projection = next;
@@ -1791,6 +1829,8 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
     harness.getRuntimeRecoveryProjection.mockImplementation(() =>
       Effect.succeed(harness.projection()),
     );
+    harness.getInheritedBackgroundTurnItems.mockImplementation(() => Effect.succeed([]));
+    harness.findThread.mockImplementation(() => Effect.succeed(harness.projection().thread));
     harness.getRun.mockImplementation((_threadId, id) =>
       Effect.succeed(harness.projection().runs.find((candidate) => candidate.id === id)),
     );
@@ -3724,11 +3764,13 @@ effectIt.effect("checks the run's status without loading the thread's history", 
     if (controls === undefined) return;
     expect(yield* controls.shouldStartProviderTurn!()).toBe(true);
     expect(yield* controls.shouldFinalizeRun!()).toBe(true);
-    // Each check needs one run row; the recovery projection reads every run and open turn item.
-    // The one read left is the start's inherited background items snapshot, not a status check.
     expect(
       harness.getRuntimeRecoveryProjection.mock.calls.length,
-      "recovery projection reads beyond the inherited background items snapshot",
+      "full runtime recovery projection read during normal turn start",
+    ).toBe(0);
+    expect(
+      harness.getInheritedBackgroundTurnItems.mock.calls.length,
+      "narrow inherited background items read beyond the startup snapshot",
     ).toBe(1);
   }),
 );
@@ -4036,4 +4078,98 @@ effectIt.effect.each([
       expect(JSON.stringify(harness.projection())).not.toContain("<memory_digest>");
     });
   },
+);
+
+effectIt.effect(
+  "omits local workspace folders for WebCodex turns, pins trustedSubpaths, and announces trusted subdirectory changes",
+  () =>
+    Effect.gen(function* () {
+      const target = "agent:fixture:remote";
+      const delivered: Array<OrchestrationV2ThreadProjection> = [];
+      for (const [trustedSubpaths, expectNotice] of [
+        [["packages/app"], false],
+        [["packages/app", "packages/shared"], true],
+      ] as const) {
+        const harness = makeLocalCommandHarness({
+          text: "Check remote tests",
+          sideChat: { contextRun: "delivered" },
+        });
+        const projection = harness.projection();
+        harness.setProjection({
+          ...projection,
+          runs: [...delivered.flatMap((prior) => prior.runs), ...projection.runs],
+          attempts: [...delivered.flatMap((prior) => prior.attempts), ...projection.attempts],
+          providerTurns: delivered.flatMap((prior) => prior.providerTurns),
+        });
+        harness.resolveRuntimePolicy.mockReturnValue(
+          Effect.succeed({
+            cwd: "/tmp/local-project",
+            runtimeMode: projection.thread.runtimeMode,
+            interactionMode: projection.thread.interactionMode,
+            workspace: {
+              folders: [{ name: "local", path: "/tmp/local-project", isGitRepository: false }],
+              extraRoots: ["/tmp/extra-local"],
+            },
+          }),
+        );
+        harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+        yield* harness.start.pipe(
+          Effect.provide(
+            Layer.mock(RemoteWorkspace.RemoteWorkspace)({
+              bindingStateForProject: () =>
+                Effect.succeed({
+                  status: "active",
+                  target: { project: target, originFingerprint: "origin", trustedSubpaths },
+                }),
+            }),
+          ),
+        );
+        const sent = harness.startTurn.mock.calls[0]?.[0];
+        expect(sent?.runtimePolicy.workspace).toBeUndefined();
+        expect(sent?.runtimePolicy.workspaceInstructions).toContain(trustedSubpaths.join(", "));
+        if (expectNotice) {
+          expect(sent?.runtimePolicy.workspaceInstructions).toContain(
+            `Trusted WebCodex subdirectories for "${target}" were updated.`,
+          );
+          expect(sent?.runtimePolicy.workspaceInstructionsWithoutMcp).toContain(
+            `Trusted WebCodex subdirectories for "${target}" were updated.`,
+          );
+        } else {
+          expect(sent?.runtimePolicy.workspaceInstructions).not.toContain(
+            "Trusted WebCodex subdirectories for",
+          );
+        }
+        const started = harness.startRootRun.mock.calls[0]![0];
+        expect(started.attempt.authorizedRemoteWorkspace).toEqual({
+          project: target,
+          originFingerprint: "origin",
+          trustedSubpaths,
+        });
+        expect(started.attempt.remoteWorkspaceTrustedSubpaths).toEqual(trustedSubpaths);
+        const ordinal = delivered.length + 1;
+        const runId = RunId.make(`subpath-run-${ordinal}`);
+        const attemptId = RunAttemptId.make(`subpath-attempt-${ordinal}`);
+        const providerTurnId = ProviderTurnId.make(`subpath-turn-${ordinal}`);
+        delivered.push({
+          ...projection,
+          runs: [{ ...started.run, id: runId, ordinal, status: "completed" }],
+          attempts: [
+            { ...started.attempt, id: attemptId, runId, providerTurnId, status: "completed" },
+          ],
+          providerTurns: [
+            {
+              id: providerTurnId,
+              providerThreadId: started.providerThread.id,
+              nodeId: started.rootNode.id,
+              runAttemptId: attemptId,
+              nativeTurnRef: null,
+              ordinal,
+              status: "completed",
+              startedAt: started.attempt.startedAt,
+              completedAt: started.attempt.startedAt,
+            },
+          ],
+        });
+      }
+    }),
 );

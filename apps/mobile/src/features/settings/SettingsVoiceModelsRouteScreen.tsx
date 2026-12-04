@@ -1,4 +1,4 @@
-import { T, useGT, Var } from "gt-react-native";
+import { T, useGT, useLocale, Var } from "gt-react-native";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { LegendList } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
@@ -34,7 +34,7 @@ export function SettingsVoiceModelsRouteScreen({
       )?.models ?? []
     ).map((model) => [model.id, model.benchmark]),
   );
-  const language = new Intl.DateTimeFormat().resolvedOptions().locale.split("-")[0]!.toLowerCase();
+  const language = useLocale().split(/[-_]/)[0]!.toLowerCase();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   // Catalog order, not state order: re-sorting when a download finishes would move rows under a tap.

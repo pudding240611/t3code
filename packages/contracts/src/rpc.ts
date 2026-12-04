@@ -245,6 +245,7 @@ import {
 } from "./remoteWorkspace.ts";
 import * as Memory from "./memory.ts";
 import * as OptimizationProposals from "./optimizationProposals.ts";
+import * as UpstreamRadar from "./upstreamRadar.ts";
 import {
   PullRequestActionInput,
   PullRequestActivity,
@@ -743,6 +744,7 @@ export const WS_METHODS = {
   memoryUpdate: "memory.update",
   memoryArchive: "memory.archive",
   memoryRestore: "memory.restore",
+  memoryConsolidate: "memory.consolidate",
   memoryGetPolicy: "memory.getPolicy",
   memorySetPolicy: "memory.setPolicy",
   optimizationProposalsSubmit: "optimizationProposals.submit",
@@ -751,6 +753,8 @@ export const WS_METHODS = {
   optimizationProposalsTriage: "optimizationProposals.triage",
   optimizationProposalsHandoff: "optimizationProposals.handoff",
   optimizationProposalsPullMuse: "optimizationProposals.pullMuse",
+  upstreamRadarListSources: "upstreamRadar.listSources",
+  upstreamRadarScan: "upstreamRadar.scan",
   remoteWorkspaceGetStatus: "remoteWorkspace.getStatus",
   remoteWorkspaceConfigure: "remoteWorkspace.configure",
   remoteWorkspaceSetProjectBinding: "remoteWorkspace.setProjectBinding",
@@ -1643,6 +1647,12 @@ const WsMemoryRestoreRpc = Rpc.make(WS_METHODS.memoryRestore, {
   error: MemoryError,
 }).annotate(Rpc.ParseOptions, { reportInput: false });
 
+const WsMemoryConsolidateRpc = Rpc.make(WS_METHODS.memoryConsolidate, {
+  payload: Memory.MemoryConsolidateInput,
+  success: Memory.MemoryConsolidateResult,
+  error: MemoryError,
+}).annotate(Rpc.ParseOptions, { reportInput: false });
+
 const WsMemoryGetPolicyRpc = Rpc.make(WS_METHODS.memoryGetPolicy, {
   payload: Memory.MemoryGetPolicyInput,
   success: Memory.MemoryPolicy,
@@ -1694,6 +1704,23 @@ const WsOptimizationProposalsPullMuseRpc = Rpc.make(WS_METHODS.optimizationPropo
   payload: OptimizationProposals.OptimizationProposalPullMuseInput,
   success: OptimizationProposals.OptimizationProposalPullMuseResult,
   error: OptimizationProposalError,
+});
+
+const UpstreamRadarError = Schema.Union([
+  UpstreamRadar.UpstreamRadarRpcError,
+  EnvironmentAuthorizationError,
+]);
+
+const WsUpstreamRadarListSourcesRpc = Rpc.make(WS_METHODS.upstreamRadarListSources, {
+  payload: UpstreamRadar.UpstreamRadarListSourcesInput,
+  success: UpstreamRadar.UpstreamRadarListSourcesResult,
+  error: UpstreamRadarError,
+});
+
+const WsUpstreamRadarScanRpc = Rpc.make(WS_METHODS.upstreamRadarScan, {
+  payload: UpstreamRadar.UpstreamRadarScanInput,
+  success: UpstreamRadar.UpstreamRadarScanResult,
+  error: UpstreamRadarError,
 });
 
 const RemoteWorkspaceError = Schema.Union([RemoteWorkspaceRpcError, EnvironmentAuthorizationError]);
@@ -2689,6 +2716,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsMemoryUpdateRpc,
   WsMemoryArchiveRpc,
   WsMemoryRestoreRpc,
+  WsMemoryConsolidateRpc,
   WsMemoryGetPolicyRpc,
   WsMemorySetPolicyRpc,
   WsOptimizationProposalsSubmitRpc,
@@ -2697,6 +2725,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOptimizationProposalsTriageRpc,
   WsOptimizationProposalsHandoffRpc,
   WsOptimizationProposalsPullMuseRpc,
+  WsUpstreamRadarListSourcesRpc,
+  WsUpstreamRadarScanRpc,
   WsRemoteWorkspaceGetStatusRpc,
   WsRemoteWorkspaceConfigureRpc,
   WsRemoteWorkspaceSetProjectBindingRpc,

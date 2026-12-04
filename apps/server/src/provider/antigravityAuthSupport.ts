@@ -333,23 +333,26 @@ const antigravityUserConfigFiles = [
   ["AGENTS.md"],
   ["GEMINI.md"],
   ["config", "skills.json"],
+  ["config", "mcp_config.json"],
 ] as const;
 
-/** Private GEMINI_HOME isolates credentials/hooks/MCP; link global skills and rules from the real ~/.gemini. */
-const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
-  readonly profileDirectory: string;
-  readonly userHome: string;
-  readonly platform: NodeJS.Platform;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
+const ANTIGRAVITY_EMPTY_MCP_CONFIG_KEY = "config/mcp_config.json";
+
+const linkTargets = (
+  input: {
+    readonly profileDirectory: string;
+    readonly userHome: string;
+    readonly platform: NodeJS.Platform;
+  },
+  path: Path.Path,
+) => {
   const userGemini = path.join(input.userHome, ".gemini");
   const links = antigravityUserSkillDirectories(path, input.profileDirectory);
   const targets = antigravityUserSkillDirectories(path, userGemini);
   const directoryType = input.platform === "win32" ? "junction" : "dir";
-  for (const [link, target, type] of [
-    [links[0], targets[0], directoryType],
-    [links[1], targets[1], directoryType],
+  return [
+    [links[0], targets[0], directoryType, false] as const,
+    [links[1], targets[1], directoryType, false] as const,
     // File symlinks need elevation or Developer Mode on Windows, so config files are copied there.
     ...(input.platform === "win32"
       ? []
@@ -359,9 +362,21 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
               path.join(input.profileDirectory, ...segments),
               path.join(userGemini, ...segments),
               "file",
+              segments.join("/") === ANTIGRAVITY_EMPTY_MCP_CONFIG_KEY,
             ] as const,
         )),
-  ] as const) {
+  ] as const;
+};
+
+/** Private GEMINI_HOME isolates credentials and hooks; link global skills, rules and MCP servers from the real ~/.gemini. */
+const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
+  readonly profileDirectory: string;
+  readonly userHome: string;
+  readonly platform: NodeJS.Platform;
+}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const [link, target, type, allowEmptyPlaceholder] of linkTargets(input, path)) {
     yield* Effect.gen(function* () {
       // The harness creates these folders itself, and mkdir fails on a dangling link.
       if (!(yield* fs.exists(target))) {
@@ -375,11 +390,17 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
       const existing = yield* fs.readLink(link).pipe(
         Effect.map((value): string | undefined => path.resolve(path.dirname(link), value)),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-        // An empty folder is the harness's placeholder from a launch without the link.
-        // rmdir refuses a non-empty folder, so content added meanwhile is never deleted.
+        // An empty folder or file is the harness's placeholder from a launch without the link
+        // (the CLI writes a 0-byte mcp_config.json). rmdir refuses a non-empty folder.
         Effect.catch((error) =>
           Effect.tryPromise({
-            try: () => NodeFSP.rmdir(link),
+            try: async () => {
+              const info = await NodeFSP.lstat(link);
+              if (allowEmptyPlaceholder && info.isFile() && info.size === 0) {
+                return NodeFSP.unlink(link);
+              }
+              return NodeFSP.rmdir(link);
+            },
             catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
           }).pipe(
             Effect.as(undefined),
@@ -429,11 +450,16 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
     };
     for (const segments of antigravityUserConfigFiles) {
       const key = segments.join("/");
+      const allowEmptyPlaceholder = key === ANTIGRAVITY_EMPTY_MCP_CONFIG_KEY;
       const link = path.join(input.profileDirectory, ...segments);
       const target = path.join(input.userHome, ".gemini", ...segments);
       yield* Effect.gen(function* () {
         const current = yield* readOptional(link);
-        if (current !== undefined && current !== copies[key]) {
+        if (
+          current !== undefined &&
+          (!allowEmptyPlaceholder || current !== "") &&
+          current !== copies[key]
+        ) {
           delete copies[key];
           return;
         }

@@ -24,6 +24,7 @@ import { feedbackCommand } from "./cli/feedback.ts";
 import { threadCommand } from "./cli/thread.ts";
 import { memoryCommand } from "./cli/memory.ts";
 import { proposalsCommand } from "./cli/proposals.ts";
+import { radarCommand } from "./cli/radar.ts";
 import { workflowCommand } from "./cli/workflow.ts";
 import { runDefaultServerCommand, serveCommand, startCommand } from "./cli/server.ts";
 import { updateCommand } from "./cli/update.ts";
@@ -98,6 +99,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       feedbackCommand,
       workflowCommand,
       proposalsCommand,
+      radarCommand,
       memoryCommand,
       upCommand,
       statusCommand,

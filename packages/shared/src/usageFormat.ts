@@ -294,8 +294,9 @@ export function makeWindow(
   days: number,
   now = new Date(),
   resolution: UsageResolution = "day",
+  preferredTimeZone = "UTC",
 ): UsageSummaryInput {
-  let timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  let timeZone = preferredTimeZone.trim() || "UTC";
   let format: Intl.DateTimeFormat;
   try {
     format = new Intl.DateTimeFormat("en-CA", {

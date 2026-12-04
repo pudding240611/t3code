@@ -75,9 +75,19 @@ t3 workflow start personal-development --input "$(cat development.json)" --key p
 
 Optimization proposals are suggestions for a registered project. Submit one yourself or collect them from a bot. The proposal keeps its sources together so you can review the evidence before starting work.
 
-Open **Optimization proposals** in Project Settings for the checkout that owns the proposal. On web and desktop, you can also open it from the command palette while working in that project. Review the description, evidence, and sources, then accept or dismiss the proposal. Reopen a dismissed proposal to return it to **New**.
+Open **Optimization proposals** in Project Settings for the checkout that owns the proposal, or open **Dispatch console** (**Open dispatch console** in the command palette) to review proposals, active iterations, upstream radar scans, and memory hygiene in one place. Review the description, evidence, and sources, then accept or dismiss the proposal. Reopen a dismissed proposal to return it to **New**. If an autonomous iteration ends as **Reverted** or **Needs attention**, retry it from the proposal view or with `t3 proposals triage <proposal-id> --project <project-id> --revision <n> --disposition accepted --retry`.
 
 Hand off an accepted proposal to a model from any enabled coding agent, or to a workflow on the checkout's environment if you have terminal access. To use `personal-development`, register the workflow as [described above](#run-multi-agent-development-on-one-machine) and choose lead and reviewer models from different provider instances. The workflow starts in review mode. You can open the resulting thread or run from the proposal's handoff history.
+
+### Scan upstream git remotes
+
+For local projects (not bound to WebCodex), **Upstream radar** inspects configured upstream git remotes, scores candidate fixes, and ingests them as deduplicated optimization proposals while tracking the last scanned commit per remote.
+
+```sh
+t3 radar sources --project your-project-id
+t3 radar scan --project your-project-id --fetch --dry-run
+t3 radar scan --project your-project-id --fetch
+```
 
 ### Collect from OpenSWE Muse Bot
 
@@ -151,7 +161,7 @@ const build = Effect.fn(function* () {
 
 Each candidate takes the same fields as an agent's `model` and an optional `when`. Pass the destination `project` to skip disabled instances and unavailable models before checking quota. The default `"any"` allows instances with unknown quota. Use `"paced"` for candidates that need a fresh reading with no known pace or short-window pressure. Use `"surplus"` for higher-cost candidates that need a fresh reading with short-window headroom and at least one weekly or monthly window. In every applicable long window, the percentage of the budget used must be below the percentage of time elapsed. Eligible reset cards add to the long-window budget of the account that holds them. Redeem cards manually. Exhausted candidates are skipped, and ordinary candidates under quota pressure are considered after the other choices.
 
-For custom routing, call `T3.quota.read({ instanceIds?, refresh? })` inside a `step` or `onEnd`, and use `T3.quota.Snapshot` as the step's return schema if you want to keep the readings. It reads enabled instances on this server and refreshes by default. Native limits appear under `windows`, and gateway limits are grouped anonymously under `pool.readings`. Provider instances that share a matched CLIProxyAPI gateway route use the same upstream quota pool. Instances without readings have `status: "unknown"`. `T3.quota.select(candidates, snapshot, now)` is pure and takes an epoch timestamp in milliseconds. Both `choose` and `select` accept `sessionThresholdPercent` (90), `aheadMarginPercent` (15), and `maxAgeMs` (15 minutes). Set `refresh: false` on `read` or `choose` to use cached readings.
+For custom routing, call `T3.quota.read({ instanceIds?, refresh? })` inside a `step` or `onEnd`, and use `T3.quota.Snapshot` as the step's return schema if you want to keep the readings. It reads enabled instances on this server and refreshes by default. Native limits appear under `windows`, and gateway limits are grouped anonymously under `pool.readings`. Provider instances that share a matched CLIProxyAPI gateway route use the same upstream quota pool. Instances without readings have `status: "unknown"`. `T3.quota.select(candidates, snapshot, now)` is pure and takes an epoch timestamp in milliseconds. Both `choose` and `select` accept `sessionThresholdPercent` (90), `aheadMarginPercent` (15), and `maxAgeMs` (15 minutes). Set `refresh: false` on `read` or `choose` to use cached readings, or pair it with `refreshStaleSources: true` to refresh only stale or unread linked usage-limit sources.
 
 Use `strategy: "codex-pace"` to rank Codex candidates by available headroom and time to renewal. Set `workload: "heavy"` for a step that needs fresh readings from both the five-hour and weekly windows. Reset cards can affect the ranking, and redemption remains manual.
 

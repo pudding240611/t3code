@@ -3,12 +3,14 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProjectId, type MemorySearchResult, type MemorySaveInput } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as CrossProjectMemory from "./CrossProjectMemory.ts";
+import { hasSensitiveMemoryContent, redactSensitiveExcerpt } from "./MemoryContent.ts";
 
 const projectId = ProjectId.make("memory-project");
 const otherId = ProjectId.make("other-project");
@@ -39,11 +41,11 @@ const withMemory = <A, E, R>(program: Effect.Effect<A, E, R>, from121 = false) =
       if (from121) {
         yield* runMigrations({ toMigrationInclusive: 121 });
         yield* insertProject(projectId);
-        assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 124 }), [
-          [122, "CrossProjectMemory"],
-          [123, "CrossProjectMemoryContainment"],
-          [124, "AutonomousIteration"],
-        ]);
+        const applied = yield* runMigrations();
+        assert.includeMembers(
+          applied.map(([, name]) => name),
+          ["CrossProjectMemory", "CrossProjectMemoryContainment", "MemoryConsolidationProvenance"],
+        );
       } else {
         yield* runMigrations();
         yield* insertProject(projectId);
@@ -564,6 +566,259 @@ describe("CrossProjectMemory", () => {
           assert.isNotEmpty((yield* bank.list(project)).memories);
           yield* sql`UPDATE projection_projects SET archived_at = NULL WHERE project_id = ${projectId}`;
           assert.include((yield* build(2_048)).text, "Global note");
+        }),
+      ),
+  );
+
+  it("redacts ANSI escapes and credentials while keeping failing excerpt tail", () => {
+    const raw = [
+      "prefix noise ".repeat(30),
+      "\u001b[31mFAIL\u001b[0m src/foo.test.ts",
+      "Authorization: Bearer super_secret_token_999",
+      "password=my_secret_pw",
+      "https://user:topsecret@example.com/hook?token=abc123456",
+      "Expected: true, Received: false",
+    ].join("\n");
+    const excerpt = redactSensitiveExcerpt(raw, 260);
+    assert.isAtMost(excerpt.length, 260);
+    assert.notInclude(excerpt, "\u001b[");
+    assert.notInclude(excerpt, "super_secret_token_999");
+    assert.notInclude(excerpt, "my_secret_pw");
+    assert.notInclude(excerpt, "topsecret");
+    assert.notInclude(excerpt, "abc123456");
+    assert.include(excerpt, "Expected: true, Received: false");
+    assert.isFalse(hasSensitiveMemoryContent(excerpt));
+  });
+
+  it.effect(
+    "consolidates duplicate unpinned memories within kind/scope and records provenance",
+    () =>
+      withMemory(
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const sql = yield* SqlClient.SqlClient;
+
+          const first = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Check targeted vitest files",
+              content: "Run targeted vitest checks before commit.",
+              topics: ["testing"],
+              confidence: "medium",
+            },
+            "cli",
+          );
+          yield* TestClock.adjust("1 second");
+          const second = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Verify targeted test files",
+              content: "Run targeted vitest checks before commit.\nKeep fixtures deterministic.",
+              topics: ["testing", "vitest"],
+              confidence: "high",
+            },
+            "cli",
+          );
+          // Pinned, owner-edited, different kind, and global scope must stay excluded/isolated.
+          const pinnedNote = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Pinned testing note",
+              content: "Always keep pinned notes separate.",
+              topics: ["testing"],
+              pinned: true,
+            },
+            "user",
+          );
+          const ownerEdited = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Editable lesson",
+              content: "Original line.",
+              topics: ["testing"],
+            },
+            "cli",
+          );
+          yield* bank.update({
+            id: ownerEdited.memory.id,
+            expectedRevision: ownerEdited.memory.revision,
+            patch: { content: "Human refined testing note." },
+          });
+          const globalNote = yield* bank.save(
+            {
+              scope: "global",
+              kind: "lesson",
+              title: "Global testing convention",
+              content: "Global lesson should never merge with project lessons.",
+              topics: ["testing"],
+            },
+            "cli",
+          );
+
+          const preview = yield* bank.consolidate(
+            { scope: "project", projectId, dryRun: true },
+            "user",
+          );
+          assert.isTrue(preview.dryRun);
+          assert.equal(preview.archivedCount, 2);
+          assert.equal(preview.createdCount, 1);
+          assert.lengthOf(preview.clusters, 1);
+          assert.sameMembers(
+            [...preview.clusters[0]!.sourceIds],
+            [first.memory.id, second.memory.id],
+          );
+          // Dry-run must not archive anything.
+          assert.equal((yield* bank.get({ id: first.memory.id })).status, "active");
+
+          const applied = yield* bank.consolidate({ scope: "project", projectId }, "user");
+          assert.isFalse(applied.dryRun);
+          assert.equal(applied.archivedCount, 2);
+          assert.equal(applied.createdCount, 1);
+          const mergedId = applied.clusters[0]?.consolidatedId;
+          assert.isDefined(mergedId);
+
+          assert.equal((yield* bank.get({ id: first.memory.id })).status, "archived");
+          assert.equal((yield* bank.get({ id: second.memory.id })).status, "archived");
+          assert.equal((yield* bank.get({ id: pinnedNote.memory.id })).status, "active");
+          assert.equal((yield* bank.get({ id: ownerEdited.memory.id })).status, "active");
+          assert.equal((yield* bank.get({ id: globalNote.memory.id })).status, "active");
+
+          const merged = yield* bank.get({ id: mergedId! });
+          assert.equal(merged.status, "active");
+          assert.include(merged.content, "Run targeted vitest checks before commit.");
+          assert.include(merged.content, "Keep fixtures deterministic.");
+          assert.sameMembers([...merged.topics], ["testing", "vitest"]);
+
+          const provenance = yield* sql<{ sourceId: string }>`
+            SELECT source_memory_id AS sourceId
+            FROM cross_project_memory_consolidations
+            WHERE consolidated_memory_id = ${mergedId!}
+          `;
+          assert.sameMembers(
+            provenance.map((row) => row.sourceId),
+            [first.memory.id, second.memory.id],
+          );
+
+          // Global scope consolidation works cleanly with CLI/user source constraints.
+          yield* bank.save(
+            {
+              scope: "global",
+              kind: "lesson",
+              title: "Global testing convention 2",
+              content: "Global duplicate note on testing.",
+              topics: ["testing"],
+            },
+            "cli",
+          );
+          const globalApplied = yield* bank.consolidate({ scope: "global" }, "cli");
+          assert.equal(globalApplied.archivedCount, 2);
+          assert.equal(globalApplied.createdCount, 1);
+          const mergedGlobalId = globalApplied.clusters[0]?.consolidatedId;
+          assert.isNotNull(mergedGlobalId);
+          if (mergedGlobalId) {
+            const detail = yield* bank.get({ id: mergedGlobalId });
+            assert.equal(detail.consolidatedFromIds?.length, 2);
+            const sourceId = detail.consolidatedFromIds?.[0];
+            if (sourceId) {
+              assert.equal((yield* bank.get({ id: sourceId })).consolidatedIntoId, mergedGlobalId);
+            }
+          }
+
+          // Pinned different-kind collision and >1,200-char line overflow are skipped safely,
+          // and expectedSources drift fails with revision_conflict.
+          const colA = yield* bank.save(
+            {
+              scope: "global",
+              kind: "lesson",
+              title: "Collision source",
+              content: "Shared overflow line A.",
+              topics: ["collision"],
+            },
+            "user",
+          );
+          const colB = yield* bank.save(
+            {
+              scope: "global",
+              kind: "lesson",
+              title: "Collision source 2",
+              content: "Shared overflow line B.",
+              topics: ["collision"],
+            },
+            "user",
+          );
+          const mergedCollisionContent =
+            colA.memory.id < colB.memory.id
+              ? "Shared overflow line A.\nShared overflow line B."
+              : "Shared overflow line B.\nShared overflow line A.";
+          const pinnedCollision = yield* bank.save(
+            {
+              scope: "global",
+              kind: "decision",
+              title: "Pinned target",
+              content: mergedCollisionContent,
+              topics: ["collision"],
+              pinned: true,
+            },
+            "user",
+          );
+          const collisionPreview = yield* bank.consolidate(
+            { scope: "global", kind: "lesson", dryRun: true },
+            "user",
+          );
+          assert.equal(collisionPreview.clusters.length, 0);
+          assert.equal((yield* bank.get({ id: colA.memory.id })).status, "active");
+          assert.equal((yield* bank.get({ id: colB.memory.id })).status, "active");
+          assert.equal((yield* bank.get({ id: pinnedCollision.memory.id })).status, "active");
+
+          const long1 = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Overflow A",
+              content: "a".repeat(700),
+              topics: ["overflow"],
+            },
+            "user",
+          );
+          const long2 = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Overflow B",
+              content: "b".repeat(700),
+              topics: ["overflow"],
+            },
+            "user",
+          );
+          const overflowPreview = yield* bank.consolidate(
+            { scope: "project", projectId, kind: "lesson", dryRun: true },
+            "user",
+          );
+          assert.equal(overflowPreview.clusters.length, 0);
+          assert.equal((yield* bank.get({ id: long1.memory.id })).status, "active");
+          assert.equal((yield* bank.get({ id: long2.memory.id })).status, "active");
+
+          const driftError = yield* Effect.flip(
+            bank.consolidate(
+              {
+                scope: "project",
+                projectId,
+                expectedSources: [{ id: long1.memory.id, revision: 99 }],
+              },
+              "user",
+            ),
+          );
+          assert.equal(driftError.reason, "revision_conflict");
         }),
       ),
   );

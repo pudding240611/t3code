@@ -400,6 +400,7 @@ export function applyServerSettingsPatch(
     providerHealthRefreshInterval,
     backgroundActivityProfile,
     backgroundActivity,
+    modelOrchestration,
     worktreeCleanup: worktreeCleanupPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
@@ -502,9 +503,36 @@ export function applyServerSettingsPatch(
       },
     };
   }
+  const mergedModelOrchestration = (() => {
+    if (modelOrchestration === undefined) return current.modelOrchestration;
+    const baseRoleBindings =
+      modelOrchestration.roleBindings !== undefined
+        ? { ...modelOrchestration.roleBindings }
+        : { ...current.modelOrchestration.roleBindings };
+    if (modelOrchestration.roleBindingPatches !== undefined) {
+      for (const [role, binding] of Object.entries(modelOrchestration.roleBindingPatches)) {
+        if (binding === null) {
+          delete baseRoleBindings[role];
+        } else {
+          baseRoleBindings[role] = binding;
+        }
+      }
+    }
+    return {
+      enabled: modelOrchestration.enabled ?? current.modelOrchestration.enabled,
+      autoAdaptEffort:
+        modelOrchestration.autoAdaptEffort ?? current.modelOrchestration.autoAdaptEffort,
+      primaryOrchestrator:
+        modelOrchestration.primaryOrchestrator !== undefined
+          ? modelOrchestration.primaryOrchestrator
+          : current.modelOrchestration.primaryOrchestrator,
+      roleBindings: baseRoleBindings,
+    };
+  })();
   const next = deepMerge(current, patchForMerge);
   const nextWithReplacementsBase = {
     ...next,
+    modelOrchestration: mergedModelOrchestration,
     favorites,
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined

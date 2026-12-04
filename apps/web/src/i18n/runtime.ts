@@ -27,8 +27,9 @@ let snapshot: I18nSnapshot = {
 };
 let requestedLocale: ReturnType<typeof resolveWebLocaleSelection> = {
   catalogLocale: DEFAULT_LOCALE,
-  formattingLocale: undefined,
+  formattingLocale: DEFAULT_LOCALE,
 };
+let serverLanguagePreference: string | null = null;
 
 function loadLocale(locale: string): Promise<void> {
   if (locale in loadedTranslations) return Promise.resolve();
@@ -65,9 +66,19 @@ function activateLocale(locale: string): void {
 }
 
 function applyLanguageSetting(): void {
-  // Not desktopBridge.getSystemLocale(): that is the regional/time locale, not the UI language.
-  requestedLocale = resolveWebLocaleSelection(getClientSettings().language, navigator.languages);
+  const clientLanguage = getClientSettings().language;
+  const preferredLanguage =
+    serverLanguagePreference ?? (clientLanguage !== "system" ? clientLanguage : DEFAULT_LOCALE);
+  requestedLocale = resolveWebLocaleSelection(preferredLanguage, serverLanguagePreference);
   void whenLocaleReady();
+}
+
+export function setServerLanguagePreference(language: string | null | undefined): void {
+  const trimmed = language?.trim();
+  const normalized = !trimmed || trimmed === "system" ? null : trimmed;
+  if (serverLanguagePreference === normalized) return;
+  serverLanguagePreference = normalized;
+  applyLanguageSetting();
 }
 
 /** GT's own locale setters write the saved setting, which stays the only source of truth. */

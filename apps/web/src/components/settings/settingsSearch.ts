@@ -508,6 +508,22 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "model-orchestration-enabled",
+    title: msg("Role-based multi-model orchestration"),
+    to: "/settings/threads",
+    scope: "environment",
+    searchTerms: [
+      msg("orchestration specialist model routing design review research test general"),
+    ],
+  },
+  {
+    id: "model-orchestration-auto-adapt-effort",
+    title: msg("Self-learning quota and effort pacing"),
+    to: "/settings/threads",
+    scope: "environment",
+    searchTerms: [msg("adaptive effort reasoning quota burn pacing 5h weekly")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

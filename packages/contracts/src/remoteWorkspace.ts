@@ -1,6 +1,60 @@
 import * as Schema from "effect/Schema";
 import { ProjectId } from "./baseSchemas.ts";
 
+const TRUSTED_SUBPATH_CONTROL = /[\p{Cc}\\:]/u;
+
+function normalizeTrustedSubpath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 256 ||
+    TRUSTED_SUBPATH_CONTROL.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith("~")
+  ) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function canonicalizeTrustedSubpaths(entries: ReadonlyArray<string>): string[] | null {
+  const normalized: string[] = [];
+  for (const entry of entries) {
+    const next = normalizeTrustedSubpath(entry);
+    if (next === null) return null;
+    normalized.push(next);
+  }
+  normalized.sort();
+  const result: string[] = [];
+  for (const item of normalized) {
+    if (result.some((prefix) => item === prefix || item.startsWith(`${prefix}/`))) {
+      continue;
+    }
+    result.push(item);
+  }
+  return result;
+}
+
+export function trustedSubpathsEqual(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  const a = left ?? [];
+  const b = right ?? [];
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+export const RemoteWorkspaceTrustedSubpath = Schema.String.check(
+  Schema.makeFilter((value) => normalizeTrustedSubpath(value) === value, {
+    expected: "a relative path inside the bound project without '..' or leading '/'",
+  }),
+);
+
 export const RemoteWorkspaceTarget = Schema.String.check(
   Schema.isPattern(/^agent:[\w.-]+:[\w.-]+$/),
 );
@@ -11,6 +65,9 @@ export const RemoteWorkspaceStatus = Schema.Struct({
   patConfigured: Schema.Boolean,
   configIssue: Schema.NullOr(Schema.String),
   bindings: Schema.Record(ProjectId, RemoteWorkspaceTarget),
+  trustedSubpaths: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
+  ),
 });
 export type RemoteWorkspaceStatus = typeof RemoteWorkspaceStatus.Type;
 
@@ -29,6 +86,7 @@ export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
   projectId: ProjectId,
   target: Schema.NullOr(RemoteWorkspaceTarget),
   expectedOrigin: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  trustedSubpaths: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
 });
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;
@@ -62,6 +120,7 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
     "invalid_endpoint",
     "invalid_pat",
     "invalid_target",
+    "invalid_trusted_path",
     "endpoint_required",
     "origin_conflict",
     "binding_file",
@@ -78,6 +137,8 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
         return "Enter a valid WebCodex personal access token.";
       case "invalid_target":
         return "Enter a WebCodex target in the form agent:<runner>:<project>.";
+      case "invalid_trusted_path":
+        return "Enter relative subdirectories inside the bound project, without '..' or leading '/'.";
       case "endpoint_required":
         return "Configure the WebCodex endpoint first.";
       case "origin_conflict":

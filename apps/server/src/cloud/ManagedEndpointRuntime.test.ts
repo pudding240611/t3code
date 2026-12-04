@@ -432,7 +432,7 @@ describe("CloudManagedEndpointRuntime", () => {
   ) {
     const spawned: Array<ChildProcess.StandardCommand> = [];
     const killed: Array<number> = [];
-    const outputs: Array<Queue.Queue<Uint8Array>> = [];
+    const outputs: Array<Queue.Queue<Option.Option<Uint8Array>>> = [];
     const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
     const started = yield* Queue.unbounded<number>();
     const spawner = ChildProcessSpawner.make((command) =>
@@ -450,15 +450,20 @@ describe("CloudManagedEndpointRuntime", () => {
             description: "cloudflared temporarily unavailable",
           });
         }
-        const output = yield* Queue.unbounded<Uint8Array>();
+        const output = yield* Queue.unbounded<Option.Option<Uint8Array>>();
         const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
         outputs[index] = output;
         exits[index] = exit;
         const handle = ChildProcessSpawner.makeHandle({
           ...makeHandle({
             pid: 800 + index,
-            exitCode: Deferred.await(exit),
-            output: Stream.fromQueue(output),
+            exitCode: Deferred.await(exit).pipe(
+              Effect.tap(() => Queue.offer(output, Option.none())),
+            ),
+            output: Stream.fromQueue(output).pipe(
+              Stream.takeWhile(Option.isSome),
+              Stream.map((chunk) => chunk.value),
+            ),
             onKill: () => {
               killed.push(800 + index);
               Deferred.doneUnsafe(exit, Exit.succeed(ChildProcessSpawner.ExitCode(143)));
@@ -472,7 +477,7 @@ describe("CloudManagedEndpointRuntime", () => {
       }),
     );
     const emit = (index: number, lines: string) =>
-      Queue.offer(outputs[index]!, new TextEncoder().encode(lines));
+      Queue.offer(outputs[index]!, Option.some(new TextEncoder().encode(lines)));
     const observe = (
       runtime: ManagedEndpointRuntime.CloudManagedEndpointRuntime["Service"],
       index: number,
@@ -738,6 +743,88 @@ describe("CloudManagedEndpointRuntime", () => {
         expect(fixture.spawned[0]!.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
       }).pipe(Effect.scoped);
     }),
+  );
+
+  it.effect("falls back to HTTP/2 when QUIC registration keeps timing out at startup", () =>
+    Effect.gen(function* () {
+      // cloudflared exits after its first QUIC registration fails, before its own fallback runs.
+      const registrationTimeout =
+        '2026-12-03T11:10:31Z ERR Register tunnel error from server side error="context deadline exceeded" connIndex=0 event=0 ip=2606:4700:a0::5\n' +
+        '2026-12-03T11:10:33Z ERR initial tunnel connection failed error="control stream error: context deadline exceeded"\n';
+      const fixture = yield* makeTransportSpawner();
+      const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+      yield* runtime.applyConfig(tunnelConfig);
+      for (let attempt = 0; attempt < 10; attempt++) {
+        expect(yield* Queue.take(fixture.started)).toBe(attempt);
+        if (fixture.spawned[attempt]!.args.includes("--protocol")) break;
+        yield* fixture.emit(attempt, registrationTimeout);
+        yield* TestClock.adjust(Duration.seconds(7));
+        yield* Deferred.succeed(fixture.exits[attempt]!, ChildProcessSpawner.ExitCode(1));
+        yield* TestClock.adjust(Duration.seconds(61));
+      }
+      expect(fixture.spawned.at(-1)!.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+    }),
+  );
+
+  it.effect(
+    "counts at most one QUIC startup failure per connector even when stderr trails exit",
+    () =>
+      Effect.gen(function* () {
+        const encoder = new TextEncoder();
+        const registrationTimeout =
+          '2026-12-03T11:10:31Z ERR Register tunnel error from server side error="context deadline exceeded" connIndex=0 event=0\n' +
+          '2026-12-03T11:10:33Z ERR initial tunnel connection failed error="control stream error: context deadline exceeded"\n';
+        const spawned: Array<ChildProcess.StandardCommand> = [];
+        const started = yield* Queue.unbounded<number>();
+        const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
+        const flushLastOutput: Array<Deferred.Deferred<void>> = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command)) {
+              return yield* Effect.die("Expected standard command.");
+            }
+            const index = spawned.length;
+            spawned.push(command);
+            const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            const release = yield* Deferred.make<void>();
+            exits[index] = exit;
+            flushLastOutput[index] = release;
+            const output = Stream.concat(
+              Stream.make(encoder.encode(registrationTimeout.repeat(3))),
+              Stream.fromEffect(
+                Deferred.await(release).pipe(Effect.as(encoder.encode(registrationTimeout))),
+              ),
+            );
+            const handle = makeHandle({
+              pid: 950 + index,
+              exitCode: Deferred.await(exit),
+              output,
+              onKill: () => {
+                Deferred.doneUnsafe(exit, Exit.succeed(ChildProcessSpawner.ExitCode(143)));
+                Deferred.doneUnsafe(release, Exit.succeed(undefined));
+              },
+            });
+            yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+            yield* Queue.offer(started, index);
+            return handle;
+          }),
+        );
+        const runtime = yield* buildCloudManagedEndpointRuntime(spawner);
+        yield* runtime.applyConfig(tunnelConfig);
+
+        // Three dying connectors emit trailing QUIC timeouts after exitCode resolves.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          expect(yield* Queue.take(started)).toBe(attempt);
+          expect(spawned[attempt]!.args).not.toContain("--protocol");
+          yield* Deferred.succeed(exits[attempt]!, ChildProcessSpawner.ExitCode(1));
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(flushLastOutput[attempt]!, undefined);
+          yield* TestClock.adjust(Duration.seconds(61));
+        }
+        // Only the fourth spawn switches to HTTP/2 (one count per connector, not per line).
+        expect(yield* Queue.take(started)).toBe(3);
+        expect(spawned[3]!.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+      }),
   );
 
   it.effect(

@@ -1,4 +1,5 @@
 import {
+  canonicalizeTrustedSubpaths,
   WS_METHODS,
   type EnvironmentId,
   type ProjectId,
@@ -9,12 +10,15 @@ import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { parseProjectKey, projectKey } from "./entities.ts";
+import { reuseUnchanged } from "./serverConfigProjection.ts";
 import {
   createAtomCommandScheduler,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
   selectEnvironmentQueryData,
 } from "./runtime.ts";
+
+const LOCAL_PROJECT_TARGET = { kind: "local" as const };
 
 export function parseRemoteWorkspaceTarget(target: string) {
   const [, runner, project] = /^agent:([\w.-]+):([\w.-]+)$/.exec(target) ?? [];
@@ -24,6 +28,18 @@ export function parseRemoteWorkspaceTarget(target: string) {
 export function formatRemoteWorkspaceTarget(target: string): string | null {
   const parsed = parseRemoteWorkspaceTarget(target);
   return parsed === null ? null : `${parsed.runner} / ${parsed.project}`;
+}
+
+export function parseTrustedSubpathsInput(value: string): string[] | null {
+  const entries = value
+    .split(/[\n,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return canonicalizeTrustedSubpaths(entries);
+}
+
+export function formatTrustedSubpathsInput(subpaths: ReadonlyArray<string> | undefined): string {
+  return (subpaths ?? []).join(", ");
 }
 
 const documentForeground = Atom.make((get) => {
@@ -48,16 +64,36 @@ export function createRemoteWorkspaceEnvironmentAtoms<R, E>(
   const status = (environmentId: EnvironmentId) => statusQuery({ environmentId, input: {} });
   const projectTargetAtom = Atom.family((key: string) => {
     const { environmentId, projectId } = parseProjectKey(key);
+    let previousWebTarget: {
+      readonly kind: "webcodex";
+      readonly target: string;
+      readonly trustedSubpaths?: ReadonlyArray<string>;
+    } | null = null;
     return Atom.make((get) => {
       const current = selectEnvironmentQueryData(get(status(environmentId)));
-      if (current === null) return null;
+      if (current === null) {
+        previousWebTarget = null;
+        return null;
+      }
       const target = Object.hasOwn(current.bindings, projectId)
         ? current.bindings[projectId]
         : undefined;
-      return current.configured && target !== undefined
-        ? { kind: "webcodex" as const, target }
-        : { kind: "local" as const };
-    });
+      const trustedSubpaths =
+        current.trustedSubpaths && Object.hasOwn(current.trustedSubpaths, projectId)
+          ? current.trustedSubpaths[projectId]
+          : undefined;
+      if (!current.configured || target === undefined) {
+        previousWebTarget = null;
+        return LOCAL_PROJECT_TARGET;
+      }
+      const nextTarget = {
+        kind: "webcodex" as const,
+        target,
+        ...(trustedSubpaths && trustedSubpaths.length > 0 ? { trustedSubpaths } : {}),
+      };
+      previousWebTarget = reuseUnchanged(previousWebTarget, nextTarget);
+      return previousWebTarget;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-data:remote-workspace:target:${key}`));
   });
   const jobsRevision = Atom.family((_environmentId: EnvironmentId) => Atom.make(0));
   const jobs = createEnvironmentRpcQueryAtomFamily(runtime, {

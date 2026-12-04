@@ -116,6 +116,27 @@ export const primaryServerSettingsAtom = Atom.make(
   (get): ServerSettings => get(primaryServerConfigAtom)?.settings ?? DEFAULT_SERVER_SETTINGS,
 ).pipe(Atom.withLabel("web-primary-server-settings"));
 
+export const primaryServerTimeZoneAtom = Atom.make((get): string => {
+  const primaryZone = get(primaryServerConfigAtom)?.environment.timeZone;
+  if (primaryZone) return primaryZone;
+  for (const environment of get(environmentConnectionsAtom).values()) {
+    const zone = environment.serverConfig?.environment.timeZone;
+    if (environment.connection.phase === "connected" && zone) return zone;
+  }
+  return "UTC";
+}).pipe(Atom.withLabel("web-primary-server-timezone"));
+
+export const primaryServerLanguageAtom = Atom.make((get): string | null => {
+  const primary = get(primaryServerConfigAtom);
+  if (primary !== null) return primary.settings.language ?? null;
+  for (const environment of get(environmentConnectionsAtom).values()) {
+    if (environment.connection.phase === "connected" && environment.serverConfig !== null) {
+      return environment.serverConfig.settings.language ?? null;
+    }
+  }
+  return null;
+}).pipe(Atom.withLabel("web-primary-server-language"));
+
 export const primaryServerProvidersAtom = Atom.make(
   (get): ReadonlyArray<ServerProvider> =>
     get(primaryServerConfigAtom)?.providers ?? EMPTY_SERVER_PROVIDERS,

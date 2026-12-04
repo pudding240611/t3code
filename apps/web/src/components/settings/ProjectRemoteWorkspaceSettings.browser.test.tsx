@@ -109,9 +109,23 @@ function setup(status = emptyStatus, canWrite = true) {
     .mockReset()
     .mockImplementation(async ({ input }: { input: RemoteWorkspaceSetProjectBindingInput }) => {
       const current = registry.get(readStatus).value;
-      const next = {
-        ...current,
+      const nextSubpaths = { ...current.trustedSubpaths };
+      if (
+        input.target === null ||
+        input.trustedSubpaths === null ||
+        (input.trustedSubpaths !== undefined && input.trustedSubpaths.length === 0)
+      ) {
+        delete nextSubpaths[input.projectId];
+      } else if (input.trustedSubpaths != null) {
+        nextSubpaths[input.projectId] = [...input.trustedSubpaths];
+      }
+      const next: RemoteWorkspaceStatus = {
+        configured: current.configured,
+        endpoint: current.endpoint,
+        patConfigured: current.patConfigured,
+        configIssue: current.configIssue,
         bindings: input.target === null ? {} : { [input.projectId]: input.target },
+        ...(Object.keys(nextSubpaths).length > 0 ? { trustedSubpaths: nextSubpaths } : {}),
       };
       registry.set(readStatus, AsyncResult.success(next));
       return AsyncResult.success(next);
@@ -270,4 +284,58 @@ it("clears a stale token draft and keeps the origin conflict visible", async () 
   await expect
     .element(screen.getByRole("textbox", { name: "WebCodex endpoint URL" }))
     .toHaveValue(nextEndpoint);
+});
+
+it("configures, validates, and clears per-project trusted subdirectories", async () => {
+  using fixture = setup({
+    ...emptyStatus,
+    endpoint,
+    configured: true,
+    patConfigured: true,
+    bindings: { [projectId]: target },
+  });
+  await using screen = await render(
+    <RegistryContext.Provider value={fixture.registry}>
+      <ProjectRemoteWorkspaceSettings members={[member]} />
+    </RegistryContext.Provider>,
+  );
+  const save = screen.getByRole("button", { name: "Save target" });
+  const subpathsInput = screen.getByRole("textbox", { name: "Trusted subdirectories (optional)" });
+  await expect.element(screen.getByText("Entire bound project root")).toBeVisible();
+  await expect.element(save).toBeDisabled();
+
+  await subpathsInput.fill("../outside");
+  await expect.element(subpathsInput).toHaveAttribute("aria-invalid", "true");
+  await expect
+    .element(screen.getByText(/without leading slashes or parent segments/i))
+    .toBeVisible();
+  await expect.element(save).toBeDisabled();
+
+  await subpathsInput.fill("packages/app, packages/shared");
+  await expect.element(save).toBeEnabled();
+  await save.click();
+  expect(bridge.bind).toHaveBeenCalledWith({
+    environmentId,
+    input: {
+      projectId,
+      target,
+      expectedOrigin: endpoint,
+      trustedSubpaths: ["packages/app", "packages/shared"],
+    },
+  });
+  await expect.element(screen.getByText("packages/app, packages/shared")).toBeVisible();
+
+  await subpathsInput.fill("");
+  await expect.element(save).toBeEnabled();
+  await save.click();
+  expect(bridge.bind).toHaveBeenLastCalledWith({
+    environmentId,
+    input: {
+      projectId,
+      target,
+      expectedOrigin: endpoint,
+      trustedSubpaths: [],
+    },
+  });
+  await expect.element(screen.getByText("Entire bound project root")).toBeVisible();
 });

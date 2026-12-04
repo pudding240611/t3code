@@ -9,6 +9,7 @@ import {
   type OptimizationProposalGetInput,
   type OptimizationProposalHandoff,
   type OptimizationProposalHandoffInput,
+  type OptimizationProposalIterationOutcome,
   type OptimizationProposalMuseSource,
   type OptimizationProposalPullMuseResult,
   type OptimizationProposalSourceKind,
@@ -145,6 +146,13 @@ export const proposalHandoffStatusLabels = {
   failed: msg("Failed", { $context: "proposal handoff status" }),
 } satisfies Record<OptimizationProposalHandoff["status"], string>;
 
+export const proposalIterationOutcomeLabels = {
+  claimed: msg("Iteration running", { $context: "proposal iteration status" }),
+  kept: msg("Kept", { $context: "proposal iteration status" }),
+  reverted: msg("Reverted", { $context: "proposal iteration status" }),
+  needs_attention: msg("Needs attention", { $context: "proposal iteration status" }),
+} satisfies Record<OptimizationProposalIterationOutcome, string>;
+
 type MuseSourceResult = NonNullable<OptimizationProposalPullMuseResult["sources"]["ideas"]>;
 export const proposalMuseErrorLabels = {
   auth_required: msg("Sign-in required"),
@@ -201,6 +209,7 @@ export function proposalTriageInput(
   detail: Pick<OptimizationProposalDetail, "id" | "projectId" | "revision">,
   disposition: OptimizationProposalDisposition,
   priority?: number,
+  retryIteration?: boolean,
 ): OptimizationProposalTriageInput {
   return {
     projectId: detail.projectId,
@@ -208,6 +217,7 @@ export function proposalTriageInput(
     expectedRevision: detail.revision,
     disposition,
     ...(priority === undefined ? {} : { priority }),
+    ...(retryIteration ? { retryIteration: true } : {}),
   };
 }
 
@@ -300,6 +310,8 @@ export const proposalCopy = {
   reopen: msg("Reopen", { $context: "return a dismissed proposal to new" }),
   accept: msg("Accept", { $context: "accept an optimization proposal" }),
   dismiss: msg("Dismiss", { $context: "dismiss an optimization proposal" }),
+  retryIteration: msg("Retry iteration"),
+  latestIteration: msg("Iteration"),
   handoff: msg("Hand off proposal"),
   destination: msg("Handoff destination"),
   chooseModel: msg("Choose a model"),

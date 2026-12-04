@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ThreadId,
   UsageLimitSourceId,
   type ServerProvider,
   type UsageLimitSourceSnapshot,
@@ -52,7 +53,7 @@ import {
   workflow,
 } from "./workflow.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
-import { isLocalWriterSettled } from "./WorkflowAgentThreads.ts";
+import { isLocalWriterSettled, readCompletedTurn } from "./WorkflowAgentThreads.ts";
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1750,6 +1751,54 @@ it.effect("releases a deleted workspace writer once its runs and session detach 
   }),
 );
 
+it.effect("reads only run-scoped records when collecting a completed workflow agent reply", () =>
+  Effect.gen(function* () {
+    const seen: Array<{ fields: ReadonlyArray<string>; filter: unknown }> = [];
+    for (const activeAttemptId of [null, "attempt-1"] as const) {
+      const run = {
+        id: RunId.make("run-completed"),
+        status: "completed",
+        activeAttemptId,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.2-sol",
+        },
+      } as Parameters<typeof readCompletedTurn>[2];
+      const read = yield* readCompletedTurn(
+        (_threadId, fields, filter) => {
+          seen.push({ fields, filter });
+          return Effect.succeed({ messages: [], turnItems: [], providerTurns: [] });
+        },
+        ThreadId.make("thread-reply"),
+        run,
+      );
+      assert.equal(read.ending, "completed");
+    }
+    assert.deepStrictEqual(seen, [
+      {
+        fields: ["messages", "turnItems", "providerTurns"],
+        filter: {
+          messageRoles: ["assistant"],
+          messageRunIds: ["run-completed"],
+          turnItemRunId: "run-completed",
+          turnItemTypes: ["assistant_message", "error", "system_notice", "run_interrupt_result"],
+          providerTurnAttemptIds: [],
+        },
+      },
+      {
+        fields: ["messages", "turnItems", "providerTurns"],
+        filter: {
+          messageRoles: ["assistant"],
+          messageRunIds: ["run-completed"],
+          turnItemRunId: "run-completed",
+          turnItemTypes: ["assistant_message", "error", "system_notice", "run_interrupt_result"],
+          providerTurnAttemptIds: ["attempt-1"],
+        },
+      },
+    ]);
+  }),
+);
+
 it.effect("personal development hands off quota-limited work and rechecks after a revision", () =>
   Effect.gen(function* () {
     const { boot, agents } = yield* harness();
@@ -3053,6 +3102,10 @@ it.effect("an invoked run reports how it ended, and cancelling the parent cancel
         for (const runId of spawned) {
           assert.equal((yield* workflows.waitFor(runId, status("completed"))).result, "grown");
         }
+        assert.sameMembers(
+          ((yield* workflows.get(spawner.runId)).children ?? []).map((run) => run.runId),
+          [...spawned],
+        );
 
         // A name taken twice pauses the run before the kid it names is started.
         const clash = yield* workflows.start("clash", {}, { idempotencyKey: "c" });

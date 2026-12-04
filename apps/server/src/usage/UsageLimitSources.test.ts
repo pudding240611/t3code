@@ -726,6 +726,22 @@ it.each([
     model: "claude-sonnet-4-6",
     expected: at(1),
   },
+  {
+    name: "ignores 100% windows scoped via modelIds to another model",
+    accounts: [
+      {
+        models: ["claude-sonnet-4-6", "claude-opus-4-6"],
+        windows: [
+          {
+            ...spent("session", 5),
+            modelIds: ["claude-opus-4-6"],
+          },
+        ],
+      },
+    ],
+    model: "claude-sonnet-4-6",
+    expected: null,
+  },
 ])("hub pool reset: $name", ({ accounts, model, expected }) => {
   expect(
     UsageLimitSources.hubPoolResetAt(
@@ -978,4 +994,186 @@ it.effect("workflows refresh the explicit gateway and discard its readings when 
       ),
     );
   }),
+);
+
+it.effect(
+  "refreshes only stale or unread linked sources when refreshStaleSources is true with refresh: false",
+  () =>
+    Effect.gen(function* () {
+      const freshId = UsageLimitSourceId.make("fresh-hub");
+      const staleId = UsageLimitSourceId.make("stale-hub");
+      const freshEndpoint = "http://fresh.test";
+      const staleEndpoint = "http://stale.test";
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const makeSnapshot = (
+        id: UsageLimitSourceId,
+        endpoint: string,
+        unreadProviders?: readonly string[],
+      ): UsageLimitSourceSnapshot => ({
+        id,
+        kind: "cliproxy",
+        label: id,
+        endpoint,
+        checkedAt: nowIso,
+        accounts: [
+          {
+            id: `${id}-acct`,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 10 }],
+            },
+          },
+        ],
+        ...(unreadProviders === undefined ? {} : { unreadProviders }),
+      });
+
+      let current: readonly UsageLimitSourceSnapshot[] = [
+        makeSnapshot(freshId, freshEndpoint),
+        makeSnapshot(staleId, staleEndpoint, ["devin"]),
+      ];
+      const sourceRefreshes: UsageLimitSourceId[] = [];
+      let providerRefreshes = 0;
+
+      const freshProviderId = ProviderInstanceId.make("fresh-provider");
+      const staleProviderId = ProviderInstanceId.make("stale-provider");
+      const baseProvider: ServerProvider = {
+        instanceId: freshProviderId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        installed: true,
+        enabled: true,
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated", endpoint: freshEndpoint },
+        version: null,
+        checkedAt: nowIso,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      };
+
+      const layer = WorkflowQuota.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            Layer.mock(ProjectService.ProjectService)({}),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [freshProviderId]: {
+                  driver: baseProvider.driver,
+                  quotaMode: "linked_source",
+                  linkedUsageSourceId: freshId,
+                },
+                [staleProviderId]: {
+                  driver: baseProvider.driver,
+                  quotaMode: "linked_source",
+                  linkedUsageSourceId: staleId,
+                },
+              },
+              usageLimitSources: {
+                [freshId]: {
+                  kind: "cliproxy",
+                  url: freshEndpoint,
+                  managementKey: "",
+                  enabled: true,
+                },
+                [staleId]: {
+                  kind: "cliproxy",
+                  url: staleEndpoint,
+                  managementKey: "",
+                  enabled: true,
+                },
+              },
+            }),
+          ),
+        ),
+        Layer.provide(
+          ProviderRegistryMock.layer(
+            [
+              {
+                ...baseProvider,
+                instanceId: freshProviderId,
+                auth: { status: "authenticated", endpoint: freshEndpoint },
+                quotaMode: "linked_source",
+                linkedUsageSourceId: freshId,
+              },
+              {
+                ...baseProvider,
+                instanceId: staleProviderId,
+                auth: { status: "authenticated", endpoint: staleEndpoint },
+                quotaMode: "linked_source",
+                linkedUsageSourceId: staleId,
+              },
+            ],
+            {
+              refreshUsageLimits: () =>
+                Effect.sync(() => {
+                  providerRefreshes++;
+                }),
+            },
+          ),
+        ),
+        Layer.provide(
+          Layer.mock(UsageLimitSources.UsageLimitSources)({
+            current: Effect.sync(() => current),
+            refreshSource: (id) =>
+              Effect.sync(() => {
+                sourceRefreshes.push(id);
+                if (id === staleId) {
+                  current = [
+                    makeSnapshot(freshId, freshEndpoint),
+                    makeSnapshot(staleId, staleEndpoint),
+                  ];
+                }
+              }),
+            refresh: Effect.void,
+          }),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const quota = yield* WorkflowQuota.WorkflowQuota;
+        // Cache-only read without refreshStaleSources must stay strictly cached.
+        const cachedOnly = yield* quota.read({ refresh: false });
+        expect(providerRefreshes).toBe(0);
+        expect(sourceRefreshes).toEqual([]);
+        expect(
+          cachedOnly.find((entry) => entry.instanceId === staleProviderId)?.pool?.incomplete,
+        ).toBe(true);
+
+        // Opt-in refreshStaleSources refreshes only the unread/stale source.
+        const refreshed = yield* quota.read({ refresh: false, refreshStaleSources: true });
+        expect(providerRefreshes).toBe(0);
+        expect(sourceRefreshes).toEqual([staleId]);
+        expect(
+          refreshed.find((entry) => entry.instanceId === staleProviderId)?.pool?.incomplete,
+        ).toBe(false);
+
+        // A single failed-probe or aged routable account still triggers stale refresh when maxAgeMs is tight.
+        const freshSnapshot = makeSnapshot(freshId, freshEndpoint);
+        const templateAccount = freshSnapshot.accounts[0]!;
+        current = [
+          {
+            ...freshSnapshot,
+            accounts: [
+              ...freshSnapshot.accounts,
+              {
+                ...templateAccount,
+                id: "acct-probe-failed",
+                email: "failed@example.com",
+                models: ["gpt-5.4"],
+                usageLimits: {
+                  checkedAt: templateAccount.usageLimits.checkedAt ?? "2026-12-01T00:00:00.000Z",
+                  windows: [],
+                  unavailable: { reason: "probeFailed", message: "HTTP 502" },
+                },
+              },
+            ],
+          },
+          makeSnapshot(staleId, staleEndpoint),
+        ];
+        yield* quota.read({ refresh: false, refreshStaleSources: true, maxAgeMs: 60_000 });
+        expect(sourceRefreshes).toEqual([staleId, freshId]);
+      }).pipe(Effect.provide(layer));
+    }),
 );

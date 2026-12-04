@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import {
   proposalCopy,
   proposalEvidenceLabels,
@@ -10,6 +11,7 @@ import {
   proposalHandoffStatusLabels,
   proposalHistoryPageSize,
   proposalHttpUrl,
+  proposalIterationOutcomeLabels,
   proposalListLimit,
   proposalMuseErrorLabels,
   proposalMuseSourceLabels,
@@ -52,6 +54,8 @@ import { useEnvironmentQuery } from "../../../state/query";
 import { serverEnvironment } from "../../../state/server";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../../state/session";
 import { useAtomCommand } from "../../../state/use-atom-command";
+import { scopedProjectKey } from "../../../lib/scopedEntities";
+import { openSettings } from "../settings-navigation";
 import { useOpenThreadLink } from "../../threads/useOpenThreadLink";
 import { SettingsSection } from "./SettingsSection";
 import { proposalHandoffTarget } from "./OptimizationProposalsSection.logic";
@@ -143,6 +147,7 @@ export function OptimizationProposalsSection({
   title?: string | undefined;
 }) {
   const m = useMessages();
+  const navigation = useNavigation();
   const { environmentId, id: projectId } = member;
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const denied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationReadScope);
@@ -167,6 +172,17 @@ export function OptimizationProposalsSection({
           setSelected(null);
         }}
       />
+      {canRead && expanded ? (
+        <ListActionRow
+          label={m(dispatchCopy.openCommand)}
+          icon="arrow.triangle.branch"
+          onPress={() =>
+            openSettings(navigation, "SettingsDispatch", {
+              projectKey: scopedProjectKey(environmentId, projectId),
+            })
+          }
+        />
+      ) : null}
       {canRead && expanded ? (
         selected !== null ? (
           <ProposalDetail
@@ -218,6 +234,9 @@ export function OptimizationProposalsSection({
                     : m(proposalCopy.provenanceCount, { count: proposal.provenanceCount }),
                   m(proposalCopy.priority, { priority: proposal.priority ?? 0 }),
                   m(proposalCopy.revision, { revision: proposal.revision }),
+                  proposal.latestIteration
+                    ? `${m(proposalCopy.latestIteration)}: ${m(proposalIterationOutcomeLabels[proposal.latestIteration.outcome])}`
+                    : undefined,
                   formatTime(proposal.updatedAt),
                 ]
                   .filter(Boolean)
@@ -443,6 +462,7 @@ function ProposalDetail({
   onClose: () => void;
 }) {
   const m = useMessages();
+  const navigation = useNavigation();
   const [provenanceOffset, setProvenanceOffset] = useState(0);
   const [handoffOffset, setHandoffOffset] = useState(0);
   const query = useEnvironmentQuery(
@@ -482,6 +502,28 @@ function ProposalDetail({
               <Text textRole="footnote" className="text-foreground-muted">
                 {m(proposalCopy.revision, { revision: detail.revision })}
               </Text>
+              {(() => {
+                const latestIteration = detail.latestIteration;
+                if (!latestIteration) return null;
+                return (
+                  <>
+                    <Chip
+                      size="small"
+                      label={m(proposalIterationOutcomeLabels[latestIteration.outcome])}
+                    />
+                    <Button
+                      tone="text"
+                      label={m(proposalCopy.workflowLink)}
+                      onPress={() =>
+                        navigation.navigate("WorkflowRun", {
+                          environmentId,
+                          runId: latestIteration.runId,
+                        })
+                      }
+                    />
+                  </>
+                );
+              })()}
             </View>
           </View>
           <Text selectable>{detail.body}</Text>
@@ -675,11 +717,18 @@ function ProposalActions({
   };
   const busy = write.busy || refreshing;
 
-  async function updateTriage(disposition: OptimizationProposalDisposition, priority?: number) {
+  async function updateTriage(
+    disposition: OptimizationProposalDisposition,
+    priority?: number,
+    retryIteration?: boolean,
+  ) {
     if (!canTriage || busy) return;
     setHandedOff(false);
     await write.run(() =>
-      triage({ environmentId, input: proposalTriageInput(detail, disposition, priority) }),
+      triage({
+        environmentId,
+        input: proposalTriageInput(detail, disposition, priority, retryIteration),
+      }),
     );
   }
 
@@ -736,6 +785,17 @@ function ProposalActions({
             tone="primary"
             disabled={busy}
             onPress={() => void updateTriage("new")}
+          />
+        ) : null}
+        {canTriage &&
+        detail.disposition === "accepted" &&
+        detail.latestIteration?.proposalRevision === detail.revision &&
+        (detail.latestIteration.outcome === "reverted" ||
+          detail.latestIteration.outcome === "needs_attention") ? (
+          <Button
+            label={m(proposalCopy.retryIteration)}
+            disabled={busy}
+            onPress={() => void updateTriage("accepted", undefined, true)}
           />
         ) : null}
         {canAgent && detail.disposition === "accepted" ? (

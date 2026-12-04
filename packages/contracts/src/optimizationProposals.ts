@@ -64,6 +64,24 @@ export const OptimizationProposalHandoff = Schema.Struct({
 });
 export type OptimizationProposalHandoff = typeof OptimizationProposalHandoff.Type;
 
+export const OptimizationProposalIterationOutcome = Schema.Literals([
+  "claimed",
+  "kept",
+  "reverted",
+  "needs_attention",
+]);
+export type OptimizationProposalIterationOutcome = typeof OptimizationProposalIterationOutcome.Type;
+
+export const OptimizationProposalIterationSummary = Schema.Struct({
+  proposalRevision: revision,
+  runId: shortText,
+  attemptCount: revision,
+  outcome: OptimizationProposalIterationOutcome,
+  finalHead: Schema.NullOr(shortText),
+  updatedAt: timestamp,
+});
+export type OptimizationProposalIterationSummary = typeof OptimizationProposalIterationSummary.Type;
+
 export const OptimizationProposalSummary = Schema.Struct({
   id: OptimizationProposalId,
   projectId,
@@ -73,6 +91,7 @@ export const OptimizationProposalSummary = Schema.Struct({
   revision,
   createdAt: timestamp,
   updatedAt: timestamp,
+  latestIteration: Schema.optionalKey(Schema.NullOr(OptimizationProposalIterationSummary)),
 });
 export type OptimizationProposalSummary = typeof OptimizationProposalSummary.Type;
 
@@ -134,6 +153,7 @@ export const OptimizationProposalTriageInput = Schema.Struct({
   expectedRevision: revision,
   disposition: OptimizationProposalDisposition,
   priority: Schema.optionalKey(OptimizationProposalPriority),
+  retryIteration: Schema.optionalKey(Schema.Boolean),
 });
 export type OptimizationProposalTriageInput = typeof OptimizationProposalTriageInput.Type;
 

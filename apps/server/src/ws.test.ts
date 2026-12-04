@@ -143,6 +143,7 @@ import {
 } from "./proposals/OptimizationProposals.testkit.ts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
+import * as UpstreamRadar from "./proposals/UpstreamRadar.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -906,6 +907,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(CrossProjectMemory.CrossProjectMemory)({}),
   Layer.mock(OptimizationProposals.OptimizationProposals)({}),
   Layer.mock(MuseBotProposalSource.MuseBotProposalSource)({}),
+  Layer.mock(UpstreamRadar.UpstreamRadar)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
   Layer.mock(RelayClient.RelayClient)({}),
   Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
@@ -3130,7 +3132,12 @@ const makeWorkflowClient = Effect.fn("test.makeWorkflowClient")(function* (
     Layer.mock(Workflows.Workflows)({
       get: (runId) =>
         runId === workflowRun.runId
-          ? Effect.succeed({ run: workflowRun, steps: [workflowStep], references: [] })
+          ? Effect.succeed({
+              run: workflowRun,
+              steps: [workflowStep],
+              references: [],
+              children: [],
+            })
           : Effect.fail(new Workflows.WorkflowRunNotFoundError({ runId })),
       answer: (runId, name, value, answeredBy) =>
         Effect.sync(() => calls.push({ answer: [runId, name], value, answeredBy })),

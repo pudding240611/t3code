@@ -1,3 +1,4 @@
+import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import { memoryCopy } from "@t3tools/client-runtime/state/memory";
 import { foldSearchQuery, rankSearchItems, scoreSearchTerms } from "@t3tools/shared/paletteSearch";
 import { msg } from "gt-react-native";
@@ -80,6 +81,13 @@ const SETTINGS_SEARCH_TERMS = {
     "cron",
     msg("recurring", { $context: "settings search keyword" }),
     msg("webhook", { $context: "settings search keyword" }),
+  ],
+  SettingsDispatch: [
+    dispatchCopy.title,
+    dispatchCopy.sectionRadar,
+    dispatchCopy.sectionProposals,
+    dispatchCopy.sectionMemory,
+    dispatchCopy.retryAction,
   ],
   SettingsMemory: [memoryCopy.environment, memoryCopy.recallMode, memoryCopy.project],
   SettingsProjectOverview: [

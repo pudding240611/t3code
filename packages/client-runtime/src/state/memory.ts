@@ -103,6 +103,7 @@ type WriteMethod =
   | typeof WS_METHODS.memoryUpdate
   | typeof WS_METHODS.memoryArchive
   | typeof WS_METHODS.memoryRestore
+  | typeof WS_METHODS.memoryConsolidate
   | typeof WS_METHODS.memorySetPolicy;
 
 export function createMemoryEnvironmentAtoms<R, E>(
@@ -275,6 +276,7 @@ export function createMemoryEnvironmentAtoms<R, E>(
     update: write(WS_METHODS.memoryUpdate),
     archive: write(WS_METHODS.memoryArchive),
     restore: write(WS_METHODS.memoryRestore),
+    consolidate: write(WS_METHODS.memoryConsolidate),
     setPolicy: write(WS_METHODS.memorySetPolicy),
   };
 }
@@ -312,6 +314,12 @@ export const memoryCopy = {
   privateScope: msg("This chat can recall {scope}. Your provider may retain recalled text."),
   projectOnly: msg("project memories"),
   projectAndGlobal: msg("project and global memories"),
+  consolidatePreview: msg("Preview consolidation"),
+  consolidateApply: msg("Consolidate duplicates"),
+  consolidateEmpty: msg("No duplicate memories to consolidate."),
+  consolidateSummary: msg(
+    "{clusters, plural, one {{clusters} cluster} other {{clusters} clusters}} ({archived} archived, {created} merged)",
+  ),
 };
 
 export const memoryKinds = {

@@ -6,7 +6,7 @@ import * as Stream from "effect/Stream";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 
 const makeProviderRegistryMock = (
-  providers: ReadonlyArray<ServerProvider> = [],
+  providers: ReadonlyArray<ServerProvider>,
 ): ProviderRegistry.ProviderRegistry["Service"] => ({
   getProviders: Effect.succeed(providers),
   refresh: () => Effect.succeed(providers),
@@ -26,5 +26,11 @@ const makeProviderRegistryMock = (
   streamChanges: Stream.empty,
 });
 
-export const layer = (providers: ReadonlyArray<ServerProvider> = []) =>
-  Layer.succeed(ProviderRegistry.ProviderRegistry, makeProviderRegistryMock(providers));
+export const layer = (
+  providers: ReadonlyArray<ServerProvider> = [],
+  overrides: Partial<ProviderRegistry.ProviderRegistry["Service"]> = {},
+) =>
+  Layer.succeed(ProviderRegistry.ProviderRegistry, {
+    ...makeProviderRegistryMock(providers),
+    ...overrides,
+  });

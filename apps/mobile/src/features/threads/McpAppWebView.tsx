@@ -31,7 +31,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { m } from "../../i18n/messages";
+import { getMobileEnvironmentTimeZone } from "./messageTimestamp";
 import { shareGeneratedAttachment } from "../../lib/attachmentDownload";
 import { mobileHtmlRenderTheme } from "../../lib/htmlRenderTheme";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
@@ -40,6 +42,7 @@ import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
 import { useAssetUrlState } from "../../state/assets";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useThreadShell } from "../../state/entities";
+import { useEnvironments } from "../../state/environments";
 import { mcpAppEnvironment } from "../../state/mcpApps";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
@@ -204,9 +207,16 @@ export function ThreadMcpApp(props: {
   );
   const awaitingUser =
     conversation?.hasPendingApprovals === true || conversation?.hasPendingUserInput === true;
+  const formattingLocale = useFormattingLocale();
+  const { environments } = useEnvironments();
+  const environmentTimeZone =
+    environments.find((env) => env.environmentId === props.environmentId)?.serverConfig?.environment
+      .timeZone ?? getMobileEnvironmentTimeZone();
   const live = {
     awaitingUser,
     theme,
+    formattingLocale,
+    environmentTimeZone,
     props,
     asset,
     callTool,
@@ -228,6 +238,8 @@ export function ThreadMcpApp(props: {
     // Building the context is not free, so resend only when one of its inputs changed.
     if (
       previous.theme !== live.theme ||
+      previous.formattingLocale !== live.formattingLocale ||
+      previous.environmentTimeZone !== live.environmentTimeZone ||
       previous.insets !== live.insets ||
       previous.toolDefinition !== live.toolDefinition ||
       previous.props.width !== live.props.width ||
@@ -289,8 +301,8 @@ export function ThreadMcpApp(props: {
             }
           : { width: current.props.width, maxHeight: MCP_APP_INLINE_MAX_HEIGHT },
         platform: "mobile",
-        locale: Intl.DateTimeFormat().resolvedOptions().locale,
-        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        locale: current.formattingLocale,
+        timeZone: current.environmentTimeZone,
         userAgent: `t3-code/${Constants.expoConfig?.version ?? "0.0.0"}`,
         deviceCapabilities: { touch: true, hover: false },
         safeAreaInsets: isFullscreen

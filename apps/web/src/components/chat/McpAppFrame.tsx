@@ -32,7 +32,10 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { Button } from "~/components/ui/button";
 import { isElectron } from "~/env";
 import { m } from "~/i18n/messages";
+import { getI18nSnapshot } from "~/i18n/runtime";
 import { cn } from "~/lib/utils";
+import { getActiveEnvironmentTimeZone } from "~/timestampFormat";
+import { useEnvironment } from "~/state/environments";
 import { useEnvironmentQuery } from "~/state/query";
 import { useTurnItemDetail } from "~/state/queries";
 import { mcpAppEnvironment } from "~/state/mcpApps";
@@ -171,6 +174,10 @@ export function McpAppFrame(props: {
     reportFailure: false,
   });
 
+  const environmentTimeZone =
+    useEnvironment(props.environmentId)?.serverConfig?.environment.timeZone ??
+    getActiveEnvironmentTimeZone();
+
   // Read live values without rebuilding the host and losing the app session.
   const readLive = useStableCallback(() => ({
     theme,
@@ -182,6 +189,7 @@ export function McpAppFrame(props: {
     updateModelContext,
     displayMode,
     toolDefinition,
+    environmentTimeZone,
   }));
   const hostRef = useRef<McpAppHost | null>(null);
 
@@ -249,8 +257,8 @@ export function McpAppFrame(props: {
               }
             : { width: current.width, maxHeight: MCP_APP_MAX_HEIGHT },
         platform: isElectron ? "desktop" : "web",
-        locale: navigator.language,
-        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        locale: getI18nSnapshot().formattingLocale ?? getI18nSnapshot().locale,
+        timeZone: current.environmentTimeZone,
         userAgent: `t3-code/${APP_VERSION}`,
         deviceCapabilities: {
           touch: window.matchMedia("(pointer: coarse)").matches,
@@ -415,11 +423,11 @@ export function McpAppFrame(props: {
     };
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes theme, width, display mode and tool definition to the MCP app host in the iframe
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes theme, width, display mode, tool definition and environment timezone to the MCP app host in the iframe
   useEffect(() => {
     hostRef.current?.updateHostContext();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Context changes trigger a resend.
-  }, [theme, width, displayMode, toolDefinition]);
+  }, [theme, width, displayMode, toolDefinition, environmentTimeZone]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sends the current tool call to the MCP app host, again for each new iframe document
   useEffect(() => {

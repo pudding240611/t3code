@@ -135,4 +135,34 @@ describe("applyServerConfigProjection provider catalogs", () => {
     expect(legacy.slashCommands).toBe(slashCommands);
     expect(legacy.loadedCatalogDigest).toBeUndefined();
   });
+
+  it("keeps config identity when provider statuses or usage limit sources repeat unchanged values", () => {
+    const baseSources = [
+      { id: "cpa", label: "CPA", status: "ready", updatedAt: "2026-09-06T16:00:00Z" },
+    ] as unknown as NonNullable<ServerConfig["usageLimitSources"]>;
+    const initial = Option.some({
+      config: {
+        providers: [provider({ checkedAt: "a", catalogDigest: "d1", loadedCatalogDigest: "d1" })],
+        usageLimitSources: baseSources,
+      } as unknown as ServerConfig,
+      latestEvent: {} as ServerConfigStreamEvent,
+      source: "live" as const,
+    });
+
+    const afterStatus = applyServerConfigProjection(initial, {
+      type: "providerStatuses",
+      payload: {
+        providers: [provider({ checkedAt: "a", catalogDigest: "d1" })],
+      },
+    } as unknown as ServerConfigStreamEvent);
+    expect(Option.getOrThrow(afterStatus).config).toBe(Option.getOrThrow(initial).config);
+
+    const afterSources = applyServerConfigProjection(initial, {
+      type: "usageLimitSourcesUpdated",
+      payload: {
+        sources: structuredClone(baseSources),
+      },
+    } as unknown as ServerConfigStreamEvent);
+    expect(Option.getOrThrow(afterSources).config).toBe(Option.getOrThrow(initial).config);
+  });
 });

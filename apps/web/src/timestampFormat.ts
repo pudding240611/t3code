@@ -4,6 +4,33 @@ import { msg } from "gt-react";
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { getActiveLocale, m, type MessageResolver } from "./i18n/messages";
 
+let activeEnvironmentTimeZone = "UTC";
+const validatedTimeZoneCache = new Map<string, string>();
+
+function normalizeTimeZone(timeZone: string | null | undefined): string {
+  const candidate = timeZone?.trim();
+  if (!candidate) return "UTC";
+  const cached = validatedTimeZoneCache.get(candidate);
+  if (cached !== undefined) return cached;
+  let resolved = "UTC";
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    if (formatter.resolvedOptions().timeZone) {
+      resolved = candidate;
+    }
+  } catch {}
+  validatedTimeZoneCache.set(candidate, resolved);
+  return resolved;
+}
+
+export function setActiveEnvironmentTimeZone(timeZone: string | null | undefined): void {
+  activeEnvironmentTimeZone = normalizeTimeZone(timeZone);
+}
+
+export function getActiveEnvironmentTimeZone(): string {
+  return activeEnvironmentTimeZone;
+}
+
 function getTimestampFormatOptions(
   timestampFormat: TimestampFormat,
   includeSeconds: boolean,
@@ -24,25 +51,9 @@ function getTimestampFormatOptions(
   };
 }
 
-function resolveTimestampLocale(systemLocale: string | null | undefined): string | undefined {
-  const tag = systemLocale?.trim();
-  if (!tag) return undefined;
-
-  try {
-    // Reject structurally invalid tags; let ICU fall back for valid tags it lacks data for.
-    Intl.DateTimeFormat.supportedLocalesOf([tag]);
-    return tag;
-  } catch {
-    return undefined;
-  }
+function activeAppLocale(): string {
+  return getActiveLocale() || DEFAULT_LOCALE;
 }
-
-function readHostSystemLocale(): string | null {
-  if (typeof window === "undefined") return null;
-  return window.desktopBridge?.getSystemLocale() ?? null;
-}
-
-const timestampLocale = resolveTimestampLocale(readHostSystemLocale());
 
 const WEEKDAY_INDEXES = [0, 1, 2, 3, 4, 5, 6] as const;
 type WeekdayIndex = (typeof WEEKDAY_INDEXES)[number];
@@ -52,17 +63,9 @@ type LocaleWithWeekInfo = Intl.Locale & {
   getWeekInfo?: () => { readonly firstDay: number };
 };
 
-/**
- * First weekday of a locale as a `Date#getDay` index (0 is Sunday), or
- * `undefined` when the runtime has no week data, so callers keep their own
- * default.
- */
-function resolveWeekStartsOn(locale: string | undefined): WeekdayIndex | undefined {
+function resolveWeekStartsOn(locale: string): WeekdayIndex | undefined {
   try {
-    const resolved: LocaleWithWeekInfo = new Intl.Locale(
-      locale ?? Intl.DateTimeFormat().resolvedOptions().locale,
-    );
-    // Week info counts Monday as 1 and Sunday as 7.
+    const resolved: LocaleWithWeekInfo = new Intl.Locale(locale);
     const firstDay = resolved.getWeekInfo?.().firstDay ?? resolved.weekInfo?.firstDay;
     return firstDay === undefined ? undefined : WEEKDAY_INDEXES[firstDay % 7];
   } catch {
@@ -70,45 +73,33 @@ function resolveWeekStartsOn(locale: string | undefined): WeekdayIndex | undefin
   }
 }
 
-export const weekStartsOn = resolveWeekStartsOn(timestampLocale);
-
-// A formatter keeps the default zone it was built in, so default-zone formatters run in UTC
-// on the wall-clock time, which Date reads from the current zone.
-function wallClockAsUtc(date: Date): Date {
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-}
+export const weekStartsOn = resolveWeekStartsOn(DEFAULT_LOCALE);
 
 const timestampFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
 function getTimestampFormatter(
   timestampFormat: TimestampFormat,
   includeSeconds: boolean,
-  timeZone = "UTC",
-  locale = timestampLocale,
+  timeZone = activeEnvironmentTimeZone,
+  locale = activeAppLocale(),
 ): Intl.DateTimeFormat {
-  const cacheKey = `${timestampFormat}:${includeSeconds ? "seconds" : "minutes"}:${timeZone}:${locale ?? ""}`;
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const cacheKey = `${timestampFormat}:${includeSeconds ? "seconds" : "minutes"}:${resolvedZone}:${locale}`;
   const cachedFormatter = timestampFormatterCache.get(cacheKey);
   if (cachedFormatter) {
     return cachedFormatter;
   }
 
-  const hourCycle =
-    timestampFormat === "locale" && locale !== timestampLocale
-      ? getTimestampFormatter(timestampFormat, includeSeconds).resolvedOptions().hourCycle
-      : undefined;
   const formatter = new Intl.DateTimeFormat(locale, {
     ...getTimestampFormatOptions(timestampFormat, includeSeconds),
-    ...(hourCycle === undefined ? {} : { hourCycle }),
-    timeZone,
+    timeZone: resolvedZone,
   });
   timestampFormatterCache.set(cacheKey, formatter);
   return formatter;
 }
 
 function formatTime(date: Date, timestampFormat: TimestampFormat, timeZone?: string): string {
-  return timeZone
-    ? getTimestampFormatter(timestampFormat, false, timeZone).format(date)
-    : getTimestampFormatter(timestampFormat, false).format(wallClockAsUtc(date));
+  return getTimestampFormatter(timestampFormat, false, timeZone).format(date);
 }
 
 export function resolveHour12(timestampFormat: TimestampFormat): boolean {
@@ -120,20 +111,19 @@ export function parseTimestampDate(isoDate: string): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-// English keeps its ordinal day-before-month form; other UI languages use their own long date.
-const monthNameFormatter = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" });
 const longDateFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-function getLongDateFormatter(locale: string): Intl.DateTimeFormat {
-  let formatter = longDateFormatterCache.get(locale);
+function getLongDateFormatter(locale: string, timeZone: string): Intl.DateTimeFormat {
+  const cacheKey = `${locale}:${timeZone}`;
+  let formatter = longDateFormatterCache.get(cacheKey);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(locale, {
       day: "numeric",
       month: "long",
       year: "numeric",
-      timeZone: "UTC",
+      timeZone,
     });
-    longDateFormatterCache.set(locale, formatter);
+    longDateFormatterCache.set(cacheKey, formatter);
   }
   return formatter;
 }
@@ -157,53 +147,78 @@ export function formatChatTimestampTooltip(
   isoDate: string,
   timestampFormat: TimestampFormat,
   resolve: MessageResolver = m,
+  timeZone = activeEnvironmentTimeZone,
 ): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  const time = formatTime(date, timestampFormat);
-  const locale = getActiveLocale();
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const time = formatTime(date, timestampFormat, resolvedZone);
+  const locale = activeAppLocale();
   if (locale !== DEFAULT_LOCALE) {
-    const longDate = getLongDateFormatter(locale).format(wallClockAsUtc(date));
+    const longDate = getLongDateFormatter(locale, resolvedZone).format(date);
     return resolve(
       msg("{time}, {date}", { time, date: longDate, $context: "message time, then its date" }),
     );
   }
-  const day = date.getDate();
-  const month = monthNameFormatter.format(wallClockAsUtc(date));
-  const year = date.getFullYear();
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: resolvedZone,
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  }).formatToParts(date);
+  const day = Number(parts.find((entry) => entry.type === "day")?.value ?? date.getUTCDate());
+  const month = parts.find((entry) => entry.type === "month")?.value ?? "";
+  const year = parts.find((entry) => entry.type === "year")?.value ?? String(date.getUTCFullYear());
   return `${time}, ${day}${ordinalSuffix(day)} ${month} ${year}`;
 }
 
-export function formatFullTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
-  return new Date(isoDate).toLocaleString(
-    undefined,
-    timestampFormat === "locale" ? undefined : { hour12: timestampFormat === "12-hour" },
-  );
+export function formatFullTimestamp(
+  isoDate: string,
+  timestampFormat: TimestampFormat,
+  timeZone = activeEnvironmentTimeZone,
+): string {
+  const date = parseTimestampDate(isoDate);
+  if (!date) return "";
+  return new Intl.DateTimeFormat(activeAppLocale(), {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: normalizeTimeZone(timeZone),
+    ...(timestampFormat === "locale" ? {} : { hour12: timestampFormat === "12-hour" }),
+  }).format(date);
 }
 
 export function formatShortTimestamp(
   isoDate: string,
   timestampFormat: TimestampFormat,
   locale?: string,
+  timeZone = activeEnvironmentTimeZone,
 ): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  return getTimestampFormatter(timestampFormat, false, "UTC", locale).format(wallClockAsUtc(date));
+  return getTimestampFormatter(timestampFormat, false, timeZone, locale).format(date);
 }
 
-const dateTimeFormatterCache = new Map<TimestampFormat, Intl.DateTimeFormat>();
+const dateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-export function formatDateTimeTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
+export function formatDateTimeTimestamp(
+  isoDate: string,
+  timestampFormat: TimestampFormat,
+  timeZone = activeEnvironmentTimeZone,
+): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  let formatter = dateTimeFormatterCache.get(timestampFormat);
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const locale = activeAppLocale();
+  const key = `${timestampFormat}:${resolvedZone}:${locale}`;
+  let formatter = dateTimeFormatterCache.get(key);
   if (!formatter) {
-    formatter = new Intl.DateTimeFormat(timestampLocale, {
+    formatter = new Intl.DateTimeFormat(locale, {
       dateStyle: "medium",
       timeStyle: "short",
+      timeZone: resolvedZone,
       ...(timestampFormat === "locale" ? {} : { hour12: timestampFormat === "12-hour" }),
     });
-    dateTimeFormatterCache.set(timestampFormat, formatter);
+    dateTimeFormatterCache.set(key, formatter);
   }
   return formatter.format(date);
 }
@@ -212,8 +227,8 @@ export function formatDateTimeTimestamp(isoDate: string, timestampFormat: Timest
 export function formatTimeOfDay(timeOfDay: string, timestampFormat: TimestampFormat): string {
   const match = /^(\d{1,2}):(\d{2})$/.exec(timeOfDay);
   if (!match) return timeOfDay;
-  // Default-zone formatters run in UTC, so the host zone cannot shift the wall time.
-  return getTimestampFormatter(timestampFormat, false).format(
+  // Wall-clock schedules without a calendar date format in UTC so host/env offsets cannot shift HH:MM.
+  return getTimestampFormatter(timestampFormat, false, "UTC").format(
     Date.UTC(2000, 0, 1, Number(match[1]), Number(match[2])),
   );
 }
@@ -223,14 +238,8 @@ const numericDateWithYearOptions: Intl.DateTimeFormatOptions = {
   ...numericDateOptions,
   year: "numeric",
 };
-const numericDateFormatter = new Intl.DateTimeFormat(timestampLocale, {
-  ...numericDateOptions,
-  timeZone: "UTC",
-});
-const numericDateWithYearFormatter = new Intl.DateTimeFormat(timestampLocale, {
-  ...numericDateWithYearOptions,
-  timeZone: "UTC",
-});
+const numericDateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const calendarDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
 interface CalendarDay {
   year: number;
@@ -238,77 +247,84 @@ interface CalendarDay {
   index: number;
 }
 
-function calendarDay(date: Date, timeZone: string | undefined): CalendarDay {
-  if (!timeZone) {
-    const year = date.getFullYear();
-    return { year, index: Date.UTC(year, date.getMonth(), date.getDate()) / 86_400_000 };
+function calendarDay(date: Date, timeZone: string): CalendarDay {
+  const resolvedZone = normalizeTimeZone(timeZone);
+  let formatter = calendarDayFormatterCache.get(resolvedZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: resolvedZone,
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+    });
+    calendarDayFormatterCache.set(resolvedZone, formatter);
   }
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-  }).formatToParts(date);
+  const parts = formatter.formatToParts(date);
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     Number(parts.find((entry) => entry.type === type)?.value);
   const year = part("year");
   return { year, index: Date.UTC(year, part("month") - 1, part("day")) / 86_400_000 };
 }
 
-function formatNumericDate(date: Date, sameYear: boolean, timeZone: string | undefined): string {
-  if (!timeZone) {
-    return (sameYear ? numericDateFormatter : numericDateWithYearFormatter).format(
-      wallClockAsUtc(date),
-    );
+function formatNumericDate(date: Date, sameYear: boolean, timeZone: string): string {
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const locale = activeAppLocale();
+  const key = `${sameYear ? "day" : "full"}:${resolvedZone}:${locale}`;
+  let formatter = numericDateFormatterCache.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      ...(sameYear ? numericDateOptions : numericDateWithYearOptions),
+      timeZone: resolvedZone,
+    });
+    numericDateFormatterCache.set(key, formatter);
   }
-  return new Intl.DateTimeFormat(timestampLocale, {
-    ...(sameYear ? numericDateOptions : numericDateWithYearOptions),
-    timeZone,
-  }).format(date);
+  return formatter.format(date);
 }
 
 export function formatDayAwareTimestamp(
   isoDate: string,
   timestampFormat: TimestampFormat,
   nowMs: number = Date.now(),
-  timeZone?: string,
+  timeZone: string = activeEnvironmentTimeZone,
   resolve: MessageResolver = m,
 ): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  const time = formatTime(date, timestampFormat, timeZone);
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const time = formatTime(date, timestampFormat, resolvedZone);
 
-  const today = calendarDay(new Date(nowMs), timeZone);
-  const messageDay = calendarDay(date, timeZone);
+  const today = calendarDay(new Date(nowMs), resolvedZone);
+  const messageDay = calendarDay(date, resolvedZone);
   const dayDiff = today.index - messageDay.index;
 
   if (dayDiff <= 0) return time;
   if (dayDiff === 1) return resolve(msg("yesterday at {time}", { time }));
-  return `${formatNumericDate(date, messageDay.year === today.year, timeZone)} ${time}`;
+  return `${formatNumericDate(date, messageDay.year === today.year, resolvedZone)} ${time}`;
 }
 
-/** `timeZone` overrides the system's current zone. */
+/** Formats relative to the active cloud development environment's timezone (or explicit `timeZone`). */
 export function formatUpcomingTimestamp(
   isoDate: string,
   timestampFormat: TimestampFormat,
   nowMs: number = Date.now(),
-  timeZone?: string,
+  timeZone: string = activeEnvironmentTimeZone,
   resolve: MessageResolver = m,
 ): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  const time = formatTime(date, timestampFormat, timeZone);
+  const resolvedZone = normalizeTimeZone(timeZone);
+  const time = formatTime(date, timestampFormat, resolvedZone);
 
-  const today = calendarDay(new Date(nowMs), timeZone);
-  const targetDay = calendarDay(date, timeZone);
+  const today = calendarDay(new Date(nowMs), resolvedZone);
+  const targetDay = calendarDay(date, resolvedZone);
   const dayDiff = targetDay.index - today.index;
 
   if (dayDiff < 0) {
-    return formatDayAwareTimestamp(isoDate, timestampFormat, nowMs, timeZone, resolve);
+    return formatDayAwareTimestamp(isoDate, timestampFormat, nowMs, resolvedZone, resolve);
   }
   if (dayDiff === 0) return time;
   if (dayDiff === 1) return resolve(msg("tomorrow at {time}", { time }));
-  return `${formatNumericDate(date, targetDay.year === today.year, timeZone)} ${time}`;
+  return `${formatNumericDate(date, targetDay.year === today.year, resolvedZone)} ${time}`;
 }
 
 /** `label` is the whole phrase ("5m ago"); `value` and `suffix` split it for styled layouts. */

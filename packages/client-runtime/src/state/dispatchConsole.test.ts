@@ -1,0 +1,199 @@
+import {
+  OptimizationProposalId,
+  ProjectId,
+  type OptimizationProposalSummary,
+  type UpstreamRadarSource,
+  type WorkflowRun,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  autonomousIterationInputOverrides,
+  deriveDispatchSnapshot,
+  isProposalActivelyIterating,
+  isProposalRetryable,
+} from "./dispatchConsole.ts";
+
+const projectId = ProjectId.make("proj-1");
+
+const makeProposal = (
+  overrides: Partial<Omit<OptimizationProposalSummary, "id">> & { id: string; title: string },
+): OptimizationProposalSummary => ({
+  projectId,
+  disposition: "new",
+  priority: 0,
+  revision: 1,
+  latestIteration: null,
+  createdAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+  ...overrides,
+  id: OptimizationProposalId.make(overrides.id),
+});
+
+const makeRun = (
+  overrides: Partial<WorkflowRun> & { runId: string; status: WorkflowRun["status"] },
+): WorkflowRun => ({
+  workflow: "autonomous-iteration",
+  version: 1,
+  title: "Iteration run",
+  detail: null,
+  result: null,
+  pauses: 0,
+  retired: false,
+  resumesAt: null,
+  parentRunId: null,
+  parentStep: null,
+  startedAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+  endedAt: null,
+  ...overrides,
+});
+
+describe("dispatchConsole", () => {
+  it("classifies retryable, pending, ready, and actively iterating proposals by priority and revision", () => {
+    const retryable = makeProposal({
+      id: "p-retry",
+      title: "Fix stale check",
+      disposition: "accepted",
+      priority: 2,
+      revision: 3,
+      latestIteration: {
+        proposalRevision: 3,
+        runId: "run-1",
+        outcome: "reverted",
+        finalHead: null,
+        attemptCount: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      },
+    });
+    const staleFailed = makeProposal({
+      id: "p-ready-after-bump",
+      title: "Already bumped for retry",
+      disposition: "accepted",
+      priority: 3,
+      revision: 4,
+      latestIteration: {
+        proposalRevision: 3,
+        runId: "run-2",
+        outcome: "reverted",
+        finalHead: null,
+        attemptCount: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      },
+    });
+    const active = makeProposal({
+      id: "p-active",
+      title: "Currently running",
+      disposition: "accepted",
+      revision: 2,
+      latestIteration: {
+        proposalRevision: 2,
+        runId: "run-3",
+        outcome: "claimed",
+        finalHead: null,
+        attemptCount: 1,
+        updatedAt: "2026-12-03T00:00:00.000Z",
+      },
+    });
+    const pendingLow = makeProposal({
+      id: "p-low",
+      title: "Low priority",
+      priority: 1,
+      updatedAt: "2026-12-03T00:00:00.000Z",
+    });
+    const pendingHigh = makeProposal({
+      id: "p-high",
+      title: "High priority",
+      priority: 3,
+      updatedAt: "2026-12-02T00:00:00.000Z",
+    });
+
+    expect(isProposalRetryable(retryable)).toBe(true);
+    expect(isProposalRetryable(staleFailed)).toBe(false);
+    expect(isProposalActivelyIterating(active)).toBe(true);
+
+    const sources: UpstreamRadarSource[] = [
+      {
+        sourceKey: "upstream",
+        label: "upstream (main)",
+        remoteName: "upstream",
+        remoteUrl: "https://example.com/org/repo.git",
+        branchRef: "refs/remotes/upstream/main",
+        lastScannedSha: null,
+        scannedAt: null,
+      },
+    ];
+
+    const snapshot = deriveDispatchSnapshot({
+      proposals: [retryable, staleFailed, active, pendingLow, pendingHigh],
+      workflowRuns: [
+        makeRun({ runId: "r-wait", status: "waiting", updatedAt: "2026-12-03T02:00:00.000Z" }),
+        makeRun({ runId: "r-run", status: "running", updatedAt: "2026-12-03T01:00:00.000Z" }),
+        makeRun({ runId: "r-done", status: "completed", updatedAt: "2026-12-03T03:00:00.000Z" }),
+      ],
+      radarSources: sources,
+      lastRadarScan: {
+        dryRun: true,
+        scannedSources: sources,
+        createdCount: 0,
+        duplicateCount: 0,
+        candidates: [
+          {
+            sha: "abcdef123456",
+            subject: "fix: real candidate",
+            category: "bugfix",
+            score: 75,
+            filesChanged: 2,
+            proposalId: null,
+            outcome: null,
+          },
+          {
+            sha: "123456abcdef",
+            subject: "chore: lockfile",
+            category: "feature",
+            score: 0,
+            filesChanged: 1,
+            proposalId: null,
+            outcome: "skipped",
+          },
+        ],
+      },
+    });
+
+    expect(snapshot.retryableProposals.map((p) => p.id)).toEqual([retryable.id]);
+    expect(snapshot.acceptedReadyProposals.map((p) => p.id)).toEqual([staleFailed.id]);
+    expect(snapshot.activeIterationProposals.map((p) => p.id)).toEqual([active.id]);
+    expect(snapshot.pendingProposals.map((p) => p.id)).toEqual([pendingHigh.id, pendingLow.id]);
+    expect(snapshot.attentionRuns.map((r) => r.runId)).toEqual(["r-wait"]);
+    expect(snapshot.runningRuns.map((r) => r.runId)).toEqual(["r-run"]);
+    expect(snapshot.counts).toEqual({
+      attentionRuns: 1,
+      runningRuns: 1,
+      retryableProposals: 1,
+      pendingProposals: 2,
+      acceptedReadyProposals: 1,
+      activeIterations: 1,
+      radarSources: 1,
+      radarCandidates: 1,
+      memoryClusters: 0,
+    });
+
+    expect(autonomousIterationInputOverrides([])).toBeUndefined();
+    expect(
+      autonomousIterationInputOverrides([
+        { instanceId: "agy", model: "gemini-4-neon" },
+        { instanceId: "codex", model: "gpt-6.2-sol" },
+      ]),
+    ).toEqual({
+      planner: [
+        { instanceId: "agy", model: "gemini-4-neon" },
+        { instanceId: "codex", model: "gpt-6.2-sol" },
+      ],
+      writer: [
+        { instanceId: "agy", model: "gemini-4-neon" },
+        { instanceId: "codex", model: "gpt-6.2-sol" },
+      ],
+      auditor: [{ instanceId: "codex", model: "gpt-6.2-sol" }],
+    });
+  });
+});

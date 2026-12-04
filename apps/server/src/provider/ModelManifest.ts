@@ -56,6 +56,7 @@ const ManifestProviderModel = Schema.Struct({
   /** ISO date or timestamp of the model's public release, as published by its provider. */
   releasedAt: Schema.optional(Schema.String),
   profile: Schema.optional(TrimmedNonEmptyString),
+  capabilities: Schema.optional(ModelCapabilities),
   adapter: Schema.optional(Schema.Unknown),
 });
 
@@ -156,7 +157,10 @@ export function resolveProviderCatalog(
       ...(entry.aliases ? { aliases: entry.aliases } : {}),
       ...(showNewBadge ? { badge: "new" as const } : {}),
       status: entry.status,
-      capabilities: profile?.capabilities ?? null,
+      capabilities:
+        entry.capabilities === undefined
+          ? (profile?.capabilities ?? null)
+          : { ...profile?.capabilities, ...entry.capabilities },
       adapter: entry.adapter,
       profileAdapter: profile?.adapter,
     });

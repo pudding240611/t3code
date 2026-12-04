@@ -337,6 +337,7 @@ const developmentBody = (version: 4 | 5) =>
         agent
           .try(`review-${index + 1}`, {
             ...review,
+            role: "review",
             model,
             brief: [
               requirement,
@@ -357,6 +358,7 @@ const developmentBody = (version: 4 | 5) =>
 
     const planOptions = {
       ...review,
+      role: "design" as const,
       brief: [
         requirement,
         readOnly,
@@ -502,6 +504,7 @@ const developmentBody = (version: 4 | 5) =>
     let implementer = primary;
     const buildOptions = {
       ...target,
+      role: "implementation",
       model: implementer,
       runtimeMode: input.implementationMode ?? "approval-required",
       brief: buildBrief,
@@ -625,6 +628,7 @@ const developmentBody = (version: 4 | 5) =>
           };
       const auditOptions = {
         ...review,
+        role: "review" as const,
         model: auditor,
         brief: [
           `Audit the actual workspace changes against this requirement.\n${input.requirement}`,
@@ -674,6 +678,7 @@ const developmentBody = (version: 4 | 5) =>
         );
       const revisionOptions = {
         thread: built.thread,
+        role: "implementation" as const,
         localWorkspaceOnly: true,
         allowJsonReply: true,
         brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification: acceptedVerification })}`,
@@ -928,6 +933,7 @@ const developmentV3 = workflow(
         agent
           .try(`review-${index + 1}`, {
             ...review,
+            role: "review",
             model,
             brief: [
               requirement,
@@ -948,6 +954,7 @@ const developmentV3 = workflow(
 
     const planOptions = {
       ...review,
+      role: "design" as const,
       brief: [
         requirement,
         readOnly,
@@ -1077,6 +1084,7 @@ const developmentV3 = workflow(
     let implementer = primary;
     const buildOptions = {
       ...target,
+      role: "implementation",
       model: implementer,
       runtimeMode: input.implementationMode ?? "approval-required",
       brief: buildBrief,
@@ -1141,6 +1149,7 @@ const developmentV3 = workflow(
       }
       const audited = yield* agent(`audit-${pass}`, {
         ...review,
+        role: "review",
         model: auditor,
         brief: [
           `Audit the actual workspace changes against this requirement.\n${input.requirement}`,
@@ -1167,6 +1176,7 @@ const developmentV3 = workflow(
         );
       built = yield* agent("revise", {
         thread: built.thread,
+        role: "implementation",
         localWorkspaceOnly: true,
         brief: `${buildBrief}\n\nAddress the audit findings and verification result.\n${JSON.stringify({ audit: audited.value, verification })}`,
         returns: Implementation,

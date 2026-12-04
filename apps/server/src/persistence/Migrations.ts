@@ -136,6 +136,10 @@ import Migration0122 from "./Migrations/122_CrossProjectMemory.ts";
 import Migration0123 from "./Migrations/123_CrossProjectMemoryContainment.ts";
 import Migration0124 from "./Migrations/124_AutonomousIteration.ts";
 import Migration0125 from "./Migrations/125_AntigravityQuotaObservations.ts";
+import Migration0126 from "./Migrations/126_ModelQuotaEffortObservations.ts";
+import Migration0127 from "./Migrations/127_ModelQuotaEffortDriverIndex.ts";
+import Migration0128 from "./Migrations/128_MemoryConsolidationProvenance.ts";
+import Migration0129 from "./Migrations/129_UpstreamRadarCursors.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -264,6 +268,10 @@ const migrationEntries = [
   [123, "CrossProjectMemoryContainment", Migration0123],
   [124, "AutonomousIteration", Migration0124],
   [125, "AntigravityQuotaObservations", Migration0125],
+  [126, "ModelQuotaEffortObservations", Migration0126],
+  [127, "ModelQuotaEffortDriverIndex", Migration0127],
+  [128, "MemoryConsolidationProvenance", Migration0128],
+  [129, "UpstreamRadarCursors", Migration0129],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

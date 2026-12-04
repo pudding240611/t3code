@@ -8,6 +8,7 @@ import {
   WorkflowReferenceKind,
   type WorkflowQuestion,
   type WorkflowRun,
+  type WorkflowRunDetail,
   type WorkflowRunReference,
   type WorkflowRunsSnapshot,
   type WorkflowRunSubject,
@@ -223,12 +224,47 @@ function flattenWorkflowRunNodes(
   return nodes.flatMap((node) => [node, ...flattenWorkflowRunNodes(node.children)]);
 }
 
+export function isWorkflowRunNotFoundFailure(failure: unknown, error: string | null): boolean {
+  if (
+    failure !== null &&
+    failure !== undefined &&
+    typeof failure === "object" &&
+    "_tag" in failure &&
+    failure._tag === "WorkflowRequestError" &&
+    "message" in failure &&
+    typeof failure.message === "string"
+  ) {
+    return failure.message.includes("not found");
+  }
+  return error !== null && error.includes("was not found");
+}
+
 /** Every run in the list, in the order it is listed. */
 export function allWorkflowRunNodes(groups: WorkflowRunGroups): ReadonlyArray<WorkflowRunNode> {
   return flattenWorkflowRunNodes([
     ...groups.needsYou,
     ...groups.workflows.flatMap((section) => [...section.active, ...section.finished]),
   ]);
+}
+
+/** Resolves a run node from the live snapshot, falling back to a single run's detail and children. */
+export function resolveWorkflowRunNode(
+  workflows: ReadonlyArray<WorkflowSummary>,
+  runs: ReadonlyArray<WorkflowRun>,
+  questions: ReadonlyArray<WorkflowQuestion>,
+  runId: string,
+  detail: WorkflowRunDetail | null | undefined,
+): WorkflowRunNode | undefined {
+  const merged = new Map(runs.map((run) => [run.runId, run] as const));
+  if (detail !== null && detail !== undefined) {
+    if (!merged.has(detail.run.runId)) merged.set(detail.run.runId, detail.run);
+    for (const child of detail.children ?? []) {
+      if (!merged.has(child.runId)) merged.set(child.runId, child);
+    }
+  }
+  return allWorkflowRunNodes(groupWorkflowRuns(workflows, [...merged.values()], questions)).find(
+    (candidate) => candidate.run.runId === runId,
+  );
 }
 
 /** The run to show when none was picked: the first that waits on a person, else one under way. */

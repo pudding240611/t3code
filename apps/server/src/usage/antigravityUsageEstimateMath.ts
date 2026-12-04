@@ -213,11 +213,17 @@ const percent = (mass: number, capacity: number) =>
   Math.round(Math.min(100, (100 * mass) / capacity));
 const iso = (instant: number) => DateTime.formatIso(DateTime.makeUnsafe(instant));
 
-export function estimateAntigravityUsage(
+export interface AntigravityUsageCalibration {
+  readonly windowDurationMs: number | undefined;
+  readonly medianTokensToExhaustion?: number;
+  readonly medianCallsToExhaustion?: number;
+}
+
+export function calibrateAntigravityUsage(
   observations: ReadonlyArray<AntigravityQuotaObservation>,
   modelFamily: string,
   now: number,
-): ServerProviderUsageEstimate {
+): { estimate: ServerProviderUsageEstimate; calibration?: AntigravityUsageCalibration } {
   const { ended, current } = recoveries(observations);
   const cycles = [...ended, current];
   const period = repeatablePeriod(
@@ -259,7 +265,7 @@ export function estimateAntigravityUsage(
     updatedAt: iso(updatedAt),
   } as const;
   if (samples.length < MIN_CALIBRATION_CYCLES || active.boundary === undefined) {
-    return { ...base, state: "calibrating" };
+    return { estimate: { ...base, state: "calibrating" } };
   }
 
   const observedLowerBound = Math.max(
@@ -277,15 +283,31 @@ export function estimateAntigravityUsage(
     Math.min(...samples.map(({ observedMass }) => observedMass)),
   );
   const upper = Math.max(...samples.map(({ upper }) => upper));
-  if (lower >= upper) return { ...base, state: "calibrating" };
+  if (lower >= upper) return { estimate: { ...base, state: "calibrating" } };
   const capacity = Math.max(lower, median(samples.map(({ observedMass }) => observedMass)));
   const mass = useTokens ? localTokens : localCalls;
   return {
-    ...base,
-    state: active.episode === undefined ? "estimated" : "exhausted",
-    confidence: useTokens && period !== undefined ? "medium" : "low",
-    usedPercent: percent(mass, capacity),
-    minPercent: percent(mass, upper),
-    maxPercent: percent(mass, lower),
+    estimate: {
+      ...base,
+      state: active.episode === undefined ? "estimated" : "exhausted",
+      confidence: useTokens && period !== undefined ? "medium" : "low",
+      usedPercent: percent(mass, capacity),
+      minPercent: percent(mass, upper),
+      maxPercent: percent(mass, lower),
+    },
+    calibration: {
+      windowDurationMs: period,
+      ...(useTokens
+        ? { medianTokensToExhaustion: capacity }
+        : { medianCallsToExhaustion: capacity }),
+    },
   };
+}
+
+export function estimateAntigravityUsage(
+  observations: ReadonlyArray<AntigravityQuotaObservation>,
+  modelFamily: string,
+  now: number,
+): ServerProviderUsageEstimate {
+  return calibrateAntigravityUsage(observations, modelFamily, now).estimate;
 }

@@ -1,39 +1,29 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
   formatChatTimestampTooltip,
   formatDayAwareTimestamp,
+  formatShortTimestamp,
   formatUpcomingTimestamp,
+  getActiveEnvironmentTimeZone,
+  setActiveEnvironmentTimeZone,
 } from "./timestampFormat";
 
-// Node re-resolves the default zone when TZ is assigned, like a renderer after the OS zone changes.
-function useTimeZone(timeZone: string): Disposable {
-  const previous = process.env.TZ;
-  process.env.TZ = timeZone;
-  return {
-    [Symbol.dispose]: () => {
-      if (previous === undefined) delete process.env.TZ;
-      else process.env.TZ = previous;
-    },
-  };
-}
+afterEach(() => {
+  setActiveEnvironmentTimeZone("UTC");
+});
 
-it("localizes the day period while honoring the system clock and explicit 24-hour mode", async () => {
-  using _zone = useTimeZone("UTC");
-  vi.stubGlobal("window", { desktopBridge: { getSystemLocale: () => "en-US" } });
-  vi.resetModules();
-  try {
-    const { formatShortTimestamp } = await import("./timestampFormat");
-    const date = "2026-11-19T18:05:00.000Z";
-    expect(formatShortTimestamp(date, "locale", "zh")).toBe("下午6:05");
-    expect(formatShortTimestamp(date, "24-hour", "zh")).toBe("18:05");
-  } finally {
-    vi.unstubAllGlobals();
-  }
+it("localizes the day period while honoring the configured clock mode in the environment zone", () => {
+  setActiveEnvironmentTimeZone("UTC");
+  const date = "2026-11-19T18:05:00.000Z";
+  expect(formatShortTimestamp(date, "12-hour", "zh")).toBe("下午6:05");
+  expect(formatShortTimestamp(date, "24-hour", "zh")).toBe("18:05");
+  expect(formatShortTimestamp(date, "locale", "zh")).toBe("18:05");
+  expect(formatShortTimestamp(date, "locale", "en")).toBe("6:05 PM");
 });
 
 describe("timestamps in an explicit time zone", () => {
-  // 23:00 UTC on July 1 is 7 PM on July 1 in New York, whatever the host zone.
+  // 23:00 UTC on July 1 is 7 PM on July 1 in New York, whatever the viewer's host zone.
   const now = Date.parse("2026-07-01T23:00:00.000Z");
   const zone = "America/New_York";
 
@@ -50,25 +40,24 @@ describe("timestamps in an explicit time zone", () => {
   });
 });
 
-describe("timestamps after the system time zone changes", () => {
-  // Built fresh with an explicit zone, so expectations follow the host locale but not a stale zone.
+describe("timestamps follow the active cloud environment time zone (isolated from viewer TZ)", () => {
   const timeIn = (iso: string, timeZone: string) =>
-    new Intl.DateTimeFormat(undefined, {
+    new Intl.DateTimeFormat("en", {
       hour: "numeric",
       minute: "2-digit",
       hour12: true,
       timeZone,
     }).format(new Date(iso));
   const dayIn = (iso: string, timeZone: string) =>
-    new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", timeZone }).format(
+    new Intl.DateTimeFormat("en", { month: "numeric", day: "numeric", timeZone }).format(
       new Date(iso),
     );
 
-  it("renders the gutter label in the new zone", () => {
+  it("renders the gutter label in the cloud environment zone", () => {
     const sameDay = "2026-11-07T04:45:43.877Z";
     const earlierInWeek = "2026-11-04T20:00:00.000Z";
     const now = Date.parse(sameDay);
-    using _zone = useTimeZone("America/New_York");
+    setActiveEnvironmentTimeZone("America/New_York");
     expect([
       formatDayAwareTimestamp(sameDay, "12-hour", now),
       formatDayAwareTimestamp(earlierInWeek, "12-hour", now),
@@ -77,7 +66,7 @@ describe("timestamps after the system time zone changes", () => {
       `${dayIn(earlierInWeek, "America/New_York")} ${timeIn(earlierInWeek, "America/New_York")}`,
     ]);
 
-    process.env.TZ = "Asia/Bangkok";
+    setActiveEnvironmentTimeZone("Asia/Bangkok");
     expect([
       formatDayAwareTimestamp(sameDay, "12-hour", now),
       formatDayAwareTimestamp(earlierInWeek, "12-hour", now),
@@ -87,16 +76,21 @@ describe("timestamps after the system time zone changes", () => {
     ]);
   });
 
-  it("renders the tooltip in the new zone", () => {
+  it("renders the tooltip in the cloud environment zone", () => {
     const monthEnd = "2026-10-31T20:00:00.000Z";
-    using _zone = useTimeZone("America/New_York");
+    setActiveEnvironmentTimeZone("America/New_York");
     expect(formatChatTimestampTooltip(monthEnd, "12-hour")).toBe(
       `${timeIn(monthEnd, "America/New_York")}, 31st October 2026`,
     );
 
-    process.env.TZ = "Asia/Bangkok";
+    setActiveEnvironmentTimeZone("Asia/Bangkok");
     expect(formatChatTimestampTooltip(monthEnd, "12-hour")).toBe(
       `${timeIn(monthEnd, "Asia/Bangkok")}, 1st November 2026`,
     );
+  });
+
+  it("degrades invalid timezones cleanly to UTC", () => {
+    setActiveEnvironmentTimeZone("Invalid/Zone");
+    expect(getActiveEnvironmentTimeZone()).toBe("UTC");
   });
 });

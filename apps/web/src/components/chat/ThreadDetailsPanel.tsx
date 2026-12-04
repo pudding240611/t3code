@@ -33,6 +33,7 @@ import {
   ThreadDetailsUsage,
   type ThreadDetailsUsageInput,
 } from "./ThreadDetailsUsage";
+import { ThreadTelemetryHud } from "./ThreadTelemetryHud";
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -327,9 +328,24 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 />
               ) : null}
 
-              {visible.usage ? <ThreadDetailsUsage {...props.usage} /> : null}
+              {visible.telemetryHud ? (
+                <ThreadTelemetryHud
+                  providerInstanceId={props.usage?.providerInstanceId ?? null}
+                  model={props.usage?.model ?? null}
+                  providers={props.usage?.providers ?? []}
+                  sources={props.usage?.sources ?? []}
+                  contextWindow={props.usage?.contextWindow ?? null}
+                  telemetry={props.usage?.telemetry ?? null}
+                  showContext={visible.context}
+                  showQuotas={visible.usage}
+                />
+              ) : null}
 
-              {visible.context && props.usage.contextWindow ? (
+              {visible.usage && !visible.telemetryHud ? (
+                <ThreadDetailsUsage {...props.usage} />
+              ) : null}
+
+              {visible.context && !visible.telemetryHud && props.usage?.contextWindow ? (
                 <ThreadDetailsContext usage={props.usage.contextWindow} />
               ) : null}
 

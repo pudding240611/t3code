@@ -36,7 +36,9 @@ import type { RpcSession } from "../rpc/session.ts";
 import {
   createRemoteWorkspaceEnvironmentAtoms,
   formatRemoteWorkspaceTarget,
+  formatTrustedSubpathsInput,
   parseRemoteWorkspaceTarget,
+  parseTrustedSubpathsInput,
 } from "@t3tools/client-runtime/state/remote-workspace";
 
 vi.mock("./session.ts", () => ({
@@ -71,6 +73,25 @@ describe("remote workspace state", () => {
     expect(formatRemoteWorkspaceTarget(target)).toBe("runner-1 / example.project");
     expect(parseRemoteWorkspaceTarget("agent:runner:../workspace")).toBeNull();
     expect(formatRemoteWorkspaceTarget("agent:runner:")).toBeNull();
+  });
+
+  it("parses and formats trusted subpaths and rejects escaping paths", () => {
+    expect(parseTrustedSubpathsInput(" , \n ")).toEqual([]);
+    expect(parseTrustedSubpathsInput("packages/app, src, packages/app/sub")).toEqual([
+      "packages/app",
+      "src",
+    ]);
+    expect(formatTrustedSubpathsInput(["packages/app", "src"])).toBe("packages/app, src");
+    for (const invalid of [
+      "/etc",
+      "../foo",
+      "a/../b",
+      "~/bar",
+      String.raw`C:\foo`,
+      "packages/app/",
+    ]) {
+      expect(parseTrustedSubpathsInput(invalid)).toBeNull();
+    }
   });
 
   it.effect("guards both writes and refreshes status, bindings, and jobs after mutations", () =>
@@ -129,10 +150,18 @@ describe("remote workspace state", () => {
         [WS_METHODS.remoteWorkspaceSetProjectBinding]: vi.fn(
           (input: RemoteWorkspaceSetProjectBindingInput) =>
             Effect.sync(() => {
+              const nextSubpaths =
+                input.target === null ||
+                input.trustedSubpaths === null ||
+                input.trustedSubpaths?.length === 0
+                  ? undefined
+                  : input.trustedSubpaths;
               status = {
                 ...status,
                 bindings: input.target === null ? {} : { [input.projectId]: input.target },
+                ...(nextSubpaths ? { trustedSubpaths: { [input.projectId]: nextSubpaths } } : {}),
               };
+              if (!nextSubpaths) delete (status as { trustedSubpaths?: unknown }).trustedSubpaths;
               return status;
             }),
         ),
@@ -212,7 +241,12 @@ describe("remote workspace state", () => {
       const settled = { suspendOnWaiting: true };
       expect((yield* AtomRegistry.getResult(registry, statusAtom, settled)).configured).toBe(false);
       expect((yield* AtomRegistry.getResult(registry, jobsAtom, settled)).jobs).toEqual([]);
-      expect(registry.get(projectTarget)).toEqual({ kind: "local" });
+      const localTarget = registry.get(projectTarget);
+      expect(localTarget).toEqual({ kind: "local" });
+      status = { ...status };
+      registry.refresh(statusAtom);
+      yield* AtomRegistry.getResult(registry, statusAtom, settled);
+      expect(registry.get(projectTarget)).toBe(localTarget);
       expect(registry.get(configure.permissionAtom(environmentId))).toBe(false);
       expect(registry.get(bind.permissionAtom(environmentId))).toBe(false);
       for (const command of [configure.run(registry, update), bind.run(registry, change)]) {
@@ -236,7 +270,12 @@ describe("remote workspace state", () => {
       expect(
         (yield* AtomRegistry.getResult(registry, statusAtom, settled)).bindings[projectId],
       ).toBe(target);
-      expect(registry.get(projectTarget)).toEqual({ kind: "webcodex", target });
+      const firstWebTarget = registry.get(projectTarget);
+      expect(firstWebTarget).toEqual({ kind: "webcodex", target });
+      status = { ...status };
+      registry.refresh(statusAtom);
+      yield* AtomRegistry.getResult(registry, statusAtom, settled);
+      expect(registry.get(projectTarget)).toBe(firstWebTarget);
       expect((yield* AtomRegistry.getResult(registry, jobsAtom, settled)).jobs).toHaveLength(1);
       const otherDevice = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
         Effect.sync(() => value.dispose()),
@@ -250,8 +289,19 @@ describe("remote workspace state", () => {
         target,
       );
       const nextTarget = "agent:runner-1:other.project";
-      yield* bind.run(registry, { environmentId, input: { projectId, target: nextTarget } });
+      yield* bind.run(registry, {
+        environmentId,
+        input: { projectId, target: nextTarget, trustedSubpaths: ["packages/app"] },
+      });
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(
+        (yield* AtomRegistry.getResult(registry, statusAtom, settled)).trustedSubpaths,
+      ).toEqual({ [projectId]: ["packages/app"] });
+      expect(registry.get(projectTarget)).toEqual({
+        kind: "webcodex",
+        target: nextTarget,
+        trustedSubpaths: ["packages/app"],
+      });
       expect(
         (yield* AtomRegistry.getResult(otherDevice, statusAtom, settled)).bindings[projectId],
       ).toBe(nextTarget);

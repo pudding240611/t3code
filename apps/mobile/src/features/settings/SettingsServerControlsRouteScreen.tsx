@@ -408,6 +408,69 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   />
                 </SettingsSection>
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
+                {!projectSelected ? (
+                  <SettingsSection
+                    title={gt("Model orchestration")}
+                    footer={managed("modelOrchestration")}
+                  >
+                    {(() => {
+                      const orchestrationEnabled =
+                        reference !== null &&
+                        displayTargets.every(
+                          (entry) =>
+                            entry.settings.modelOrchestration.enabled ===
+                            reference.settings.modelOrchestration.enabled,
+                        )
+                          ? reference.settings.modelOrchestration.enabled
+                          : null;
+                      const autoAdaptEffort =
+                        reference !== null &&
+                        displayTargets.every(
+                          (entry) =>
+                            entry.settings.modelOrchestration.autoAdaptEffort ===
+                            reference.settings.modelOrchestration.autoAdaptEffort,
+                        )
+                          ? reference.settings.modelOrchestration.autoAdaptEffort
+                          : null;
+                      return (
+                        <>
+                          <SettingsSwitchRow
+                            icon="arrow.triangle.branch"
+                            label={gt("Role-based multi-model orchestration")}
+                            subtitle={managedSubtitle(
+                              "modelOrchestration",
+                              gt(
+                                "Route delegated tasks to specialist models configured per role and use the primary orchestrator for new root threads.",
+                              ),
+                            )}
+                            value={orchestrationEnabled}
+                            disabled={disabledFor("modelOrchestration")}
+                            onValueChange={(value) =>
+                              write({ modelOrchestration: { enabled: value } })
+                            }
+                          />
+                          <View className="border-t border-border-subtle">
+                            <SettingsSwitchRow
+                              icon="bolt.circle"
+                              label={gt("Self-learning quota and effort pacing")}
+                              subtitle={managedSubtitle(
+                                "modelOrchestration",
+                                gt(
+                                  "Adapt Codex and Antigravity reasoning effort from 5-hour and weekly quota windows and learned turn burn.",
+                                ),
+                              )}
+                              value={autoAdaptEffort}
+                              disabled={disabledFor("modelOrchestration")}
+                              onValueChange={(value) =>
+                                write({ modelOrchestration: { autoAdaptEffort: value } })
+                              }
+                            />
+                          </View>
+                        </>
+                      );
+                    })()}
+                  </SettingsSection>
+                ) : null}
               </>
             ) : null}
 

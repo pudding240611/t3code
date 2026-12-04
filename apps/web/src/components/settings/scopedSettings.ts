@@ -32,7 +32,10 @@ import { m } from "../../i18n/messages";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
 
-export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+export type ScopedSettingsPatch = Omit<ServerSettingsPatch, "language"> &
+  Omit<ClientSettingsPatch, "language"> & {
+    readonly language?: string | null | undefined;
+  };
 
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
@@ -295,7 +298,9 @@ export function planScopedSettingsPatch(
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const refusesClientKeys = isProjectScope && options?.deviceOnly !== true;
   const clientKeys = Object.keys(patch).filter(
-    (key) => CLIENT_KEYS.has(key) && !SERVER_KEYS.has(key),
+    (key) =>
+      (CLIENT_KEYS.has(key) && !SERVER_KEYS.has(key)) ||
+      (key === "language" && typeof patch.language === "string"),
   );
   const serverPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => SERVER_KEYS.has(key)),

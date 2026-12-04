@@ -91,6 +91,7 @@ import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
 import * as PullRequestReviewGuides from "./persistence/PullRequestReviewGuides.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
+import * as UpstreamRadar from "./proposals/UpstreamRadar.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as DelegatedTaskAnalytics from "./telemetry/DelegatedTaskAnalytics.ts";
@@ -162,6 +163,7 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as AntigravityUsageEstimate from "./usage/AntigravityUsageEstimate.ts";
+import * as QuotaEffortLearner from "./usage/QuotaEffortLearner.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
@@ -857,7 +859,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
   Layer.provideMerge(layerPersistence),
   Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
-  Layer.provideMerge(ProviderRegistry.layer),
+  Layer.provideMerge(
+    Layer.merge(
+      ProviderRegistry.layer,
+      QuotaEffortLearner.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+    ),
+  ),
   Layer.provideMerge(
     ProviderInstanceRegistryHydration.layer.pipe(
       Layer.provide(SqlitePersistence.layerConfig),
@@ -968,17 +975,15 @@ const layerCommandReadiness = HttpRouter.middleware(
           { headers: { "Cache-Control": "no-store" } },
         );
       }
-      if (probation !== undefined) {
-        if (
-          request.method === "GET" &&
-          (route === "/" || route === "/ws" || route?.startsWith("/assets/"))
-        ) {
-          return yield* httpEffect;
-        }
-        return HttpServerResponse.empty({
-          status: 503,
-          headers: { "Cache-Control": "no-store", "Retry-After": "15" },
-        });
+      if (
+        probation !== undefined &&
+        (request.method === "GET" ||
+          request.method === "HEAD" ||
+          route === "/api/auth/session" ||
+          route === "/api/auth/browser-session" ||
+          route === "/api/auth/websocket-ticket")
+      ) {
+        return yield* httpEffect;
       }
       const handle =
         request.method === "GET" ||
@@ -1035,6 +1040,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),
+  Layer.provide(UpstreamRadar.layer),
   // delegate_task to a linked environment, from /mcp and the follower above.
   Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.

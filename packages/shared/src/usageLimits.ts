@@ -23,6 +23,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
+import { readCustomModelEntries } from "./model.ts";
 
 const MINUTE = 60_000;
 
@@ -87,7 +88,57 @@ export function resolveNewThreadModelSelection(input: {
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
 }) {
-  const selection = input.explicitSelection ?? input.defaultSelection;
+  const orchestrationPrimary =
+    !input.explicitSelection &&
+    input.settings?.modelOrchestration.enabled === true &&
+    input.settings.modelOrchestration.primaryOrchestrator !== null
+      ? input.settings.modelOrchestration.primaryOrchestrator
+      : null;
+  const primaryProvider = orchestrationPrimary
+    ? input.providers.find((entry) => entry.instanceId === orchestrationPrimary.instanceId)
+    : undefined;
+  const primaryModelConfig =
+    orchestrationPrimary && input.settings
+      ? (input.settings.providerInstances[orchestrationPrimary.instanceId]?.config as
+          | { customModels?: unknown }
+          | undefined)
+      : undefined;
+  const primaryModelAdvertised =
+    orchestrationPrimary !== null && primaryProvider !== undefined
+      ? (() => {
+          if (primaryProvider.models.length === 0) return true;
+          const rawModel = orchestrationPrimary.model;
+          const normalized =
+            primaryProvider.driver === "antigravity"
+              ? rawModel.replace(/-thinking-(?:low|medium|high|max)$/, "")
+              : rawModel;
+          return (
+            primaryProvider.models.some(
+              (candidate) =>
+                candidate.slug === normalized || candidate.aliases?.includes(normalized),
+            ) ||
+            readCustomModelEntries(primaryModelConfig?.customModels).some(
+              (entry) => entry.slug === rawModel || entry.slug === normalized,
+            )
+          );
+        })()
+      : false;
+  const useOrchestrationPrimary =
+    orchestrationPrimary !== null &&
+    primaryProvider !== undefined &&
+    primaryProvider.enabled &&
+    primaryProvider.installed &&
+    primaryProvider.auth.status !== "unauthenticated" &&
+    isProviderAvailable(primaryProvider) &&
+    primaryModelAdvertised &&
+    resolveProjectProviderInstanceEnabled(
+      input.settings!,
+      input.projectId ?? null,
+      orchestrationPrimary.instanceId,
+    );
+  const selection =
+    input.explicitSelection ??
+    (useOrchestrationPrimary ? orchestrationPrimary : input.defaultSelection);
   const unchanged = { selection, fallback: null };
   if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
@@ -345,16 +396,19 @@ function accountKey(
   driver: ServerProvider["driver"],
   email: string | undefined,
   limits?: ServerProviderUsageLimits,
+  issuer?: string | undefined,
 ): string | null {
+  const scope = issuer ? `${driver}:${issuer}` : driver;
   const normalizedEmail = email?.trim().toLowerCase();
-  if (normalizedEmail) return `${driver}:${normalizedEmail}`;
+  if (normalizedEmail) return `${scope}:${normalizedEmail}`;
   return limits?.credentialFingerprint
-    ? `${driver}:credential:${limits.credentialFingerprint}`
+    ? `${scope}:credential:${limits.credentialFingerprint}`
     : null;
 }
 
 interface AccountReport {
   readonly driver: ServerProvider["driver"];
+  readonly issuer?: string | undefined;
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
   readonly usageLimits?: ServerProviderUsageLimits | undefined;
@@ -371,13 +425,13 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
 function accountKeyResolver(reports: Iterable<AccountReport>) {
   const workspaces = new Map<string, Set<string>>();
   for (const report of reports) {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const key = accountKey(report.driver, report.email, report.usageLimits, report.issuer);
     if (key && report.workspaceId) {
       workspaces.set(key, (workspaces.get(key) ?? new Set()).add(report.workspaceId));
     }
   }
   return (report: AccountReport): string | null => {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const key = accountKey(report.driver, report.email, report.usageLimits, report.issuer);
     if (!key) return null;
     if (report.workspaceId) return `${key}:${report.workspaceId}`;
     const known = workspaces.get(key);
@@ -1188,6 +1242,29 @@ export function hubHasUnreadRoutes(
   return source.unreadModels.some((id) => id === full || id === base);
 }
 
+export function isUsageLimitSourceStale(
+  source: UsageLimitSourceSnapshot,
+  nowMs: number,
+  maxAgeMs = 5 * 60_000,
+): boolean {
+  if (
+    source.error !== undefined ||
+    (source.staleAccounts?.length ?? 0) > 0 ||
+    source.accounts.length === 0 ||
+    hubHasUnreadRoutes(source, null)
+  ) {
+    return true;
+  }
+  const routableAccounts = source.accounts.filter((account) => account.models?.length !== 0);
+  if (routableAccounts.length === 0) return true;
+  for (const account of routableAccounts) {
+    if (account.usageLimits.unavailable) return true;
+    const checkedAt = Date.parse(account.usageLimits.checkedAt ?? "");
+    if (!Number.isFinite(checkedAt) || nowMs - checkedAt > maxAgeMs) return true;
+  }
+  return false;
+}
+
 /** The hub accounts that serve a model: those that list it, else every account of the driver. */
 export function hubRoutes(
   sources: UsageLimitSourceSnapshots,
@@ -1252,12 +1329,14 @@ export function collectProviderUsageLimits(
   const drivers = new Set(
     shownHubs.flatMap((source) => source.accounts.filter(routes).map((account) => account.driver)),
   );
-  if (drivers.size === 0) drivers.add(selected.driver);
-  if (
-    !hubs.some((source) => hubHasUnreadRoutes(source, model)) &&
-    ![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources))
-  ) {
-    return null;
+  if (drivers.size === 0) {
+    if (
+      !hubs.some((source) => hubHasUnreadRoutes(source, model)) &&
+      !hasProviderUsageLimits(selected.driver, providers, sources)
+    ) {
+      return null;
+    }
+    drivers.add(selected.driver);
   }
   const resolveKey = accountKeyResolver([
     ...providers.filter((provider) => provider.enabled).map(nativeReport),

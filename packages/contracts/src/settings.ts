@@ -1413,7 +1413,42 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+export const ModelOrchestrationRoleBinding = Schema.Struct({
+  primary: ModelSelection,
+  fallbacks: Schema.optionalKey(Schema.Array(ModelSelection)),
+});
+export type ModelOrchestrationRoleBinding = typeof ModelOrchestrationRoleBinding.Type;
+
+export const ModelOrchestrationSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  autoAdaptEffort: Schema.Boolean,
+  primaryOrchestrator: Schema.NullOr(ModelSelection),
+  roleBindings: Schema.Record(Schema.String, ModelOrchestrationRoleBinding),
+});
+export type ModelOrchestrationSettings = typeof ModelOrchestrationSettings.Type;
+
+export const ModelOrchestrationSettingsPatch = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  autoAdaptEffort: Schema.optionalKey(Schema.Boolean),
+  primaryOrchestrator: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  roleBindings: Schema.optionalKey(Schema.Record(Schema.String, ModelOrchestrationRoleBinding)),
+  roleBindingPatches: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(ModelOrchestrationRoleBinding)),
+  ),
+});
+export type ModelOrchestrationSettingsPatch = typeof ModelOrchestrationSettingsPatch.Type;
+
 export const ServerSettings = Schema.Struct({
+  modelOrchestration: ModelOrchestrationSettings.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({
+        enabled: false,
+        autoAdaptEffort: true,
+        primaryOrchestrator: null,
+        roleBindings: {},
+      }),
+    ),
+  ),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
@@ -1665,6 +1700,9 @@ export const ServerSettings = Schema.Struct({
 
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
+
+  /** Environment UI language override (e.g. "zh", "en"), shared across connected Web/Mobile clients. */
+  language: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1855,7 +1893,8 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
   }
 }
 
-export type UnifiedSettings = Omit<ServerSettings, keyof ModelPreferences> & ClientSettings;
+export type UnifiedSettings = Omit<ServerSettings, keyof ModelPreferences | "language"> &
+  ClientSettings;
 export const DEFAULT_UNIFIED_SETTINGS: UnifiedSettings = {
   ...DEFAULT_SERVER_SETTINGS,
   ...DEFAULT_CLIENT_SETTINGS,
@@ -1868,6 +1907,7 @@ const ModelSelectionPatch = Schema.Struct({
 });
 
 export const ServerSettingsPatch = Schema.Struct({
+  modelOrchestration: Schema.optionalKey(ModelOrchestrationSettingsPatch),
   setModelFavorites: Schema.optionalKey(
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),
@@ -2073,6 +2113,8 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
+
+  language: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

@@ -1,30 +1,54 @@
-// Formatters pin the default zone when built, and Hermes keeps Date's local offset until a cold
-// start (react/react-native#59131), so formatting and day checks follow the zone Intl reports.
-function buildFormatters(timeZone: string) {
+let activeEnvironmentTimeZone = "UTC";
+let activeEnvironmentLocale = "en";
+
+function normalizeTimeZone(timeZone: string | null | undefined): string {
+  const candidate = timeZone?.trim();
+  if (!candidate) return "UTC";
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return formatter.resolvedOptions().timeZone ? candidate : "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+export function setMobileEnvironmentTimeZone(timeZone: string | null | undefined): void {
+  activeEnvironmentTimeZone = normalizeTimeZone(timeZone);
+}
+
+export function getMobileEnvironmentTimeZone(): string {
+  return activeEnvironmentTimeZone;
+}
+
+export function setMobileEnvironmentLocale(locale: string | null | undefined): void {
+  activeEnvironmentLocale = locale?.trim() || "en";
+}
+
+function buildFormatters(timeZone: string, locale: string) {
   return {
     timeZone,
-    time: new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", timeZone }),
-    date: new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", timeZone }),
-    dateWithYear: new Intl.DateTimeFormat(undefined, {
+    locale,
+    time: new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit", timeZone }),
+    date: new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", timeZone }),
+    dateWithYear: new Intl.DateTimeFormat(locale, {
       month: "numeric",
       day: "numeric",
       year: "numeric",
       timeZone,
     }),
-    year: new Intl.DateTimeFormat(undefined, { year: "numeric", timeZone }),
+    year: new Intl.DateTimeFormat(locale, { year: "numeric", timeZone }),
   };
 }
 
-// Reading the zone builds a formatter (tens of µs), so feed rows share one read per second.
-const ZONE_RECHECK_MS = 1_000;
 let formatters: ReturnType<typeof buildFormatters> | null = null;
-let zoneCheckedAt = 0;
 function currentFormatters() {
-  const now = Date.now();
-  if (formatters && Math.abs(now - zoneCheckedAt) < ZONE_RECHECK_MS) return formatters;
-  zoneCheckedAt = now;
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  if (!formatters || formatters.timeZone !== timeZone) formatters = buildFormatters(timeZone);
+  if (
+    !formatters ||
+    formatters.timeZone !== activeEnvironmentTimeZone ||
+    formatters.locale !== activeEnvironmentLocale
+  ) {
+    formatters = buildFormatters(activeEnvironmentTimeZone, activeEnvironmentLocale);
+  }
   return formatters;
 }
 
@@ -46,13 +70,15 @@ export function formatMessageTimestamp(
 
 /** `is24Hour` overrides the locale's hour cycle with the system clock preference when known. */
 export function createMessageTimeFormatter(is24Hour: boolean | undefined, locale?: string) {
-  let cached: { timeZone: string; formatter: Intl.DateTimeFormat } | null = null;
+  let cached: { timeZone: string; locale: string; formatter: Intl.DateTimeFormat } | null = null;
   return (input: string, nowMs?: number): string => {
-    const { timeZone } = currentFormatters();
-    if (cached?.timeZone !== timeZone) {
+    const { timeZone, locale: envLocale } = currentFormatters();
+    const resolvedLocale = locale ?? envLocale;
+    if (cached?.timeZone !== timeZone || cached.locale !== resolvedLocale) {
       cached = {
         timeZone,
-        formatter: new Intl.DateTimeFormat(locale, {
+        locale: resolvedLocale,
+        formatter: new Intl.DateTimeFormat(resolvedLocale, {
           hour: "numeric",
           minute: "2-digit",
           timeZone,

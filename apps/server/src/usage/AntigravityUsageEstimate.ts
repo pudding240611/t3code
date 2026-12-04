@@ -17,6 +17,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
   estimateAntigravityUsage,
+  calibrateAntigravityUsage,
+  type AntigravityUsageCalibration,
   type AntigravityQuotaObservation,
   type AntigravityQuotaOutcome,
   type AntigravityRetrySource,
@@ -55,6 +57,7 @@ const toObservation = (row: ObservationRow): AntigravityQuotaObservation => ({
 interface GenerationState {
   readonly id: string;
   readonly estimate: ServerProviderUsageEstimate;
+  readonly calibration?: AntigravityUsageCalibration;
 }
 
 export class AntigravityUsageEstimate extends Context.Service<
@@ -65,6 +68,10 @@ export class AntigravityUsageEstimate extends Context.Service<
     readonly read: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<ServerProviderUsageEstimate | undefined>;
+    readonly readCalibration: (
+      instanceId: ProviderInstanceId,
+      model: string,
+    ) => Effect.Effect<AntigravityUsageCalibration | undefined>;
     readonly resetAccount: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly record: (
       input: AntigravityQuotaObservation & {
@@ -78,7 +85,7 @@ export class AntigravityUsageEstimate extends Context.Service<
   }
 >()("t3/usage/AntigravityUsageEstimate") {}
 
-function resolveModelFamily(model: string | undefined): string {
+export function resolveAntigravityUsageModelFamily(model: string | undefined): string {
   const family = model
     ?.trim()
     .toLowerCase()
@@ -130,7 +137,7 @@ const make = Effect.gen(function* () {
     `;
     return {
       id: latest.account_generation,
-      estimate: estimateAntigravityUsage(rows.map(toObservation), latest.model_family, now),
+      ...calibrateAntigravityUsage(rows.map(toObservation), latest.model_family, now),
     };
   });
 
@@ -215,7 +222,7 @@ const make = Effect.gen(function* () {
         observedAt > 8.64e15
       )
         return;
-      const family = resolveModelFamily(input.model);
+      const family = resolveAntigravityUsageModelFamily(input.model);
       const tokens = count(input.tokens);
       const calls = count(input.calls);
       const complete = Number(input.complete);
@@ -292,6 +299,14 @@ const make = Effect.gen(function* () {
       return Date.parse(at) > (yield* Clock.currentTimeMillis)
         ? estimate
         : { ...estimate, reset: { kind: "unknown" } };
+    }),
+    readCalibration: Effect.fn("AntigravityUsageEstimate.readCalibration")(function* (
+      instanceId: ProviderInstanceId,
+      model: string,
+    ) {
+      const state = (yield* Ref.get(generations)).get(instanceId);
+      const family = resolveAntigravityUsageModelFamily(model);
+      return family && state?.estimate.modelFamily === family ? state.calibration : undefined;
     }),
     resetAccount,
     record,

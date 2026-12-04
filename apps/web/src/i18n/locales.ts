@@ -5,11 +5,10 @@ import gtConfig from "../../gt.config.json";
 export const DEFAULT_LOCALE = gtConfig.defaultLocale;
 export const SUPPORTED_LOCALES: ReadonlyArray<string> = [DEFAULT_LOCALE, ...gtConfig.locales];
 
-export function resolveWebLocaleSelection(language: string, browserLocales: ReadonlyArray<string>) {
-  const catalogLocale = resolveLocale(language, browserLocales, SUPPORTED_LOCALES, DEFAULT_LOCALE);
-  // Undefined formats with the host locale: "system", and English over a regional English browser.
-  const keepEnglishRegion =
-    language === DEFAULT_LOCALE && /^en(?:-|$)/i.test(browserLocales[0] ?? "");
-  const formattingLocale = language === catalogLocale && !keepEnglishRegion ? language : undefined;
-  return { catalogLocale, formattingLocale };
+/** Explicit workspace/app language only: never sniff browser or client OS locales. */
+export function resolveWebLocaleSelection(language: string, serverLanguage?: string | null) {
+  const candidates =
+    serverLanguage && SUPPORTED_LOCALES.includes(serverLanguage) ? [serverLanguage] : [];
+  const catalogLocale = resolveLocale(language, candidates, SUPPORTED_LOCALES, DEFAULT_LOCALE);
+  return { catalogLocale, formattingLocale: catalogLocale };
 }

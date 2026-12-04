@@ -36,7 +36,11 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { resolveHour12 } from "../../timestampFormat";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentPresentations } from "../../state/presentation";
-import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
+import {
+  primaryServerKeybindingsAtom,
+  primaryServerTimeZoneAtom,
+  serverEnvironment,
+} from "../../state/server";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -192,14 +196,29 @@ export function UsagePage() {
       ? gt("{label} ({shortcut})", { label: m(option.label), shortcut })
       : m(option.label);
   };
+  const environmentTimeZone = useAtomValue(primaryServerTimeZoneAtom);
   const [windowSelection, setWindowSelection] = useState(() => ({
     days: preferences.windowDays,
+    timeZone: environmentTimeZone,
     window: makeWindow(
       preferences.windowDays,
       undefined,
       preferences.windowDays === 1 ? "hour" : "day",
+      environmentTimeZone,
     ),
   }));
+  if (windowSelection.timeZone !== environmentTimeZone) {
+    setWindowSelection({
+      days: windowSelection.days,
+      timeZone: environmentTimeZone,
+      window: makeWindow(
+        windowSelection.days,
+        undefined,
+        windowSelection.days === 1 ? "hour" : "day",
+        environmentTimeZone,
+      ),
+    });
+  }
   const metric = preferences.metric;
   const showingLimits = metric === "limits";
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -247,7 +266,8 @@ export function UsagePage() {
     updatePreferences({ windowDays: days });
     setWindowSelection({
       days,
-      window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
+      timeZone: environmentTimeZone,
+      window: makeWindow(days, undefined, days === 1 ? "hour" : "day", environmentTimeZone),
     });
   };
   const selectMetric = (nextMetric: UsageMetric) => {
@@ -322,14 +342,20 @@ export function UsagePage() {
       });
       return;
     }
-    const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+    const nextWindow = makeWindow(
+      windowDays,
+      undefined,
+      isPast24Hours ? "hour" : "day",
+      environmentTimeZone,
+    );
     if (
       nextWindow.sinceDay !== window.sinceDay ||
       nextWindow.untilDay !== window.untilDay ||
+      nextWindow.timeZone !== window.timeZone ||
       nextWindow.sinceTime !== window.sinceTime ||
       nextWindow.untilTime !== window.untilTime
     ) {
-      setWindowSelection({ days: windowDays, window: nextWindow });
+      setWindowSelection({ days: windowDays, timeZone: environmentTimeZone, window: nextWindow });
     }
     refreshingRef.current = true;
     setIsRefreshing(true);

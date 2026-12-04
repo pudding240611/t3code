@@ -57,6 +57,10 @@ const state = vi.hoisted(() => ({
   },
   steps: {} as Record<string, ReadonlyArray<unknown>>,
   references: {} as Record<string, ReadonlyArray<unknown>>,
+  historicalRuns: {} as Record<string, WorkflowRun>,
+  historicalChildren: {} as Record<string, ReadonlyArray<WorkflowRun>>,
+  historicalError: null as string | null,
+  historicalPending: false,
   commands: [] as Array<readonly [label: string | undefined, input: unknown]>,
   permitted: true,
   detailError: null as string | null,
@@ -74,6 +78,10 @@ function setup(
   state.snapshot = { workflows: [], ...given };
   state.steps = steps;
   state.references = references;
+  state.historicalRuns = {};
+  state.historicalChildren = {};
+  state.historicalError = null;
+  state.historicalPending = false;
   state.commands = [];
   state.permitted = true;
   state.detailError = null;
@@ -105,21 +113,75 @@ vi.mock(import("../../state/server"), async (original) => {
 // Stands in for the live list and for one run's detail, which the mocked atoms above name.
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
-  useEnvironmentQuery: ((request: { readonly runId?: string }) => ({
-    data:
-      request === state.live
-        ? state.snapshot
-        : state.detailError !== null
+  useEnvironmentQuery: ((request: { readonly runId?: string } | null) => {
+    if (request === null) {
+      return {
+        data: null,
+        dataUpdatedAt: 0,
+        error: null,
+        failure: null,
+        isPending: false,
+        isSuccess: false,
+        refresh: vi.fn(),
+      };
+    }
+    if (request === (state.live as unknown)) {
+      return {
+        data: state.snapshot,
+        dataUpdatedAt: 0,
+        error: null,
+        failure: null,
+        isPending: false,
+        isSuccess: true,
+        refresh: vi.fn(),
+      };
+    }
+    const runId = request.runId ?? "";
+    const inSnapshot = (state.snapshot.runs as ReadonlyArray<WorkflowRun>).some(
+      (candidate) => candidate.runId === runId,
+    );
+    const historicalRun = state.historicalRuns[runId] ?? null;
+    if (!inSnapshot && historicalRun === null) {
+      if (state.historicalPending) {
+        return {
+          data: null,
+          dataUpdatedAt: 0,
+          error: null,
+          failure: null,
+          isPending: true,
+          isSuccess: false,
+          refresh: vi.fn(),
+        };
+      }
+      const message = state.historicalError ?? `Workflow run ${runId} was not found.`;
+      return {
+        data: null,
+        dataUpdatedAt: 0,
+        error: message,
+        failure: { _tag: "WorkflowRequestError", message },
+        isPending: false,
+        isSuccess: false,
+        refresh: vi.fn(),
+      };
+    }
+    return {
+      data:
+        state.detailError !== null
           ? null
           : {
-              run: null,
-              steps: state.steps[request.runId ?? ""] ?? [],
-              references: state.references[request.runId ?? ""] ?? [],
+              run: historicalRun,
+              steps: state.steps[runId] ?? [],
+              references: state.references[runId] ?? [],
+              children: state.historicalChildren[runId] ?? [],
             },
-    error: request === state.live ? null : state.detailError,
-    isPending: false,
-    refresh: vi.fn(),
-  })) as never,
+      dataUpdatedAt: 0,
+      error: state.detailError,
+      failure: null,
+      isPending: false,
+      isSuccess: state.detailError === null,
+      refresh: vi.fn(),
+    };
+  }) as never,
 }));
 vi.mock(import("../../state/use-atom-command"), async (original) => ({
   ...(await original()),
@@ -980,5 +1042,102 @@ describe("WorkflowRunsView", () => {
       .element(screen.getByRole("combobox", { name: "Kind of question" }))
       .not.toBeInTheDocument();
     localStorage.removeItem(KIND_KEY);
+  });
+
+  it("opens an older run via workflowRun fallback when absent from workflowsLive", async () => {
+    setup(
+      {
+        runs: [
+          run({ runId: "recent", title: "Recent release", status: "completed", endedAt: at(10) }),
+        ],
+        questions: [],
+      },
+      {
+        "old-run": [step({ name: "verify", kind: "step", status: "completed" })],
+      },
+    );
+    state.historicalRuns = {
+      "old-run": run({
+        runId: "old-run",
+        title: "Archived release 0.9",
+        status: "completed",
+        endedAt: at(3),
+      }),
+    };
+    await using _desktop = await desktop();
+    await using screen = await render(page("old-run"));
+
+    await expect
+      .element(screen.getByRole("heading", { name: "Archived release 0.9" }))
+      .toBeVisible();
+    // Keeps historical fallback out of the bounded live sidebar list.
+    const runs = screen.getByRole("navigation", { name: "Workflow runs" });
+    await expect
+      .element(runs.getByRole("button", { name: /Archived release 0\.9/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it("shows invoked child runs when viewing an older historical run", async () => {
+    setup(
+      {
+        runs: [
+          run({ runId: "recent", title: "Recent release", status: "completed", endedAt: at(10) }),
+        ],
+        questions: [],
+      },
+      {
+        "old-parent": [
+          step({ name: "check/start", kind: "step" }),
+          step({ name: "check", kind: "wait", status: "completed" }),
+        ],
+      },
+    );
+    state.historicalRuns = {
+      "old-parent": run({
+        runId: "old-parent",
+        title: "Archived parent 0.8",
+        status: "completed",
+        endedAt: at(3),
+      }),
+    };
+    state.historicalChildren = {
+      "old-parent": [
+        run({
+          runId: "old-child",
+          title: "Archived child check",
+          status: "completed",
+          parentRunId: "old-parent",
+          parentStep: "check",
+          startedAt: at(1),
+          endedAt: at(2),
+        }),
+      ],
+    };
+    const select = vi.fn();
+    await using _desktop = await desktop();
+    await using screen = await render(page("old-parent", { select }));
+
+    const flow = screen.getByRole("navigation", { name: "Steps so far" });
+    await flow.getByRole("button", { name: /Archived child check|check/ }).click();
+    const invoked = screen.getByRole("region", { name: "Archived child check" });
+    await invoked.getByRole("button", { name: "Open run" }).click();
+    expect(select).toHaveBeenCalledWith("old-child");
+  });
+
+  it("distinguishes loading and error states from not-here on historical lookup", async () => {
+    setup({ runs: [], questions: [] });
+    state.historicalPending = true;
+    {
+      await using screen = await render(page("old-run"));
+      await expect.element(screen.getByText("Loading the run…")).toBeVisible();
+    }
+
+    state.historicalPending = false;
+    state.historicalError = "Gateway timed out";
+    {
+      await using screen = await render(page("old-run"));
+      await expect.element(screen.getByText("Could not load the run")).toBeVisible();
+      await expect.element(screen.getByText("Gateway timed out")).toBeVisible();
+    }
   });
 });

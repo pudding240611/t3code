@@ -7,7 +7,7 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
-import { instanceHubs } from "@t3tools/shared/usageLimits";
+import { instanceHubs, isUsageLimitSourceStale } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -28,6 +28,8 @@ import type { QuotaCandidate, QuotaReading, QuotaSnapshot } from "./workflowQuot
 export interface QuotaReadOptions {
   readonly instanceIds?: readonly string[];
   readonly refresh?: boolean;
+  readonly refreshStaleSources?: boolean | undefined;
+  readonly maxAgeMs?: number | undefined;
 }
 
 export class WorkflowQuota extends Context.Service<
@@ -193,8 +195,47 @@ const make = Effect.gen(function* () {
       );
     const cachedProviders = selected(yield* providers.getProviders);
     const before = yield* sources.current;
-    if (options?.refresh === false || (ids !== undefined && cachedProviders.length === 0)) {
+    if (ids !== undefined && cachedProviders.length === 0) {
       return yield* instanceViews(cachedProviders, before);
+    }
+    if (options?.refresh === false) {
+      if (options.refreshStaleSources !== true) {
+        return yield* instanceViews(cachedProviders, before);
+      }
+      const quotaSettings = yield* settings.getQuotaSettings.pipe(
+        Effect.map(({ settings }) => settings),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (quotaSettings === undefined) {
+        return yield* instanceViews(cachedProviders, before);
+      }
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const staleIds = new Set(
+        cachedProviders.flatMap(({ auth, driver, instanceId, linkedUsageSourceInvalidated }) => {
+          if (!auth.endpoint || linkedUsageSourceInvalidated) return [];
+          const id = resolveLinkedQuotaSourceId(
+            quotaSettings,
+            driver,
+            auth.endpoint,
+            instanceId,
+            auth,
+          );
+          if (id === undefined) return [];
+          const snapshot = before.find((candidate) => candidate.id === id);
+          return snapshot === undefined ||
+            isUsageLimitSourceStale(snapshot, nowMs, options.maxAgeMs)
+            ? [id]
+            : [];
+        }),
+      );
+      if (staleIds.size === 0) {
+        return yield* instanceViews(cachedProviders, before);
+      }
+      yield* Effect.forEach(staleIds, sources.refreshSource, {
+        concurrency: 4,
+        discard: true,
+      }).pipe(Effect.timeout("8 seconds"), Effect.ignore, Effect.interruptible);
+      return yield* instanceViews(cachedProviders, yield* sources.current);
     }
 
     const quotaSettings = yield* settings.getQuotaSettings.pipe(

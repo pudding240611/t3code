@@ -4,13 +4,13 @@ import { resolveWebLocaleSelection } from "./locales";
 
 describe("resolveWebLocaleSelection", () => {
   it.each([
-    ["system", ["en-GB"], "en", undefined],
-    ["system", ["zh-TW", "en-GB"], "en", undefined],
-    ["en", ["en-GB"], "en", undefined],
-    ["en", ["de-DE"], "en", "en"],
-    ["de", ["en-US"], "de", "de"],
-  ] as const)("%s with browser languages %j", (language, browserLocales, catalog, formatting) => {
-    expect(resolveWebLocaleSelection(language, browserLocales)).toEqual({
+    ["system", undefined, "en", "en"],
+    ["system", "zh", "zh", "zh"],
+    ["en", "zh", "en", "en"],
+    ["zh", "en", "zh", "zh"],
+    ["de", null, "de", "de"],
+  ] as const)("%s with server language %j", (language, serverLanguage, catalog, formatting) => {
+    expect(resolveWebLocaleSelection(language, serverLanguage)).toEqual({
       catalogLocale: catalog,
       formattingLocale: formatting,
     });

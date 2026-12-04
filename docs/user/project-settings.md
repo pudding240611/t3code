@@ -70,19 +70,22 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 
 ## WebCodex workspaces
 
-Add a zxcz Code project with a local folder. In Web or Desktop, open **Settings → Projects → WebCodex remote workspace** or choose **WebCodex remote workspace** in the command palette for the current project. In the native mobile app, open **Settings → WebCodex remote workspaces** and select the project in the filter. Save the WebCodex server origin and a personal access token, then bind the project to its `agent:<runner ID>:<WebCodex project ID>` target. Each remote workspace needs its own zxcz Code project. The settings show the active target and a read-only list of remote validation jobs. The WebCodex badge in chat opens the settings for that checkout.
+Add a zxcz Code project with a local folder. In Web or Desktop, open **Settings → Projects → WebCodex remote workspace** or choose **WebCodex remote workspace** in the command palette for the current project. In the native mobile app, open **Settings → WebCodex remote workspaces** and select the project in the filter. Save the WebCodex server origin and a personal access token, then bind the project to its `agent:<runner ID>:<WebCodex project ID>` target. Optionally enter relative trusted subdirectories to confine remote reads, searches, edits, diffs, and checks to those directories instead of the entire bound project root. Each remote workspace needs its own zxcz Code project. The settings show the active target and a read-only list of remote validation jobs formatted in the zxcz Code server's time zone. The WebCodex badge in chat opens the settings for that checkout.
 
 Unbind the target to return a single checkout to its local folder. Clearing the token pauses remote access while retaining the bindings. Changing the endpoint clears the saved token unless you supply a replacement. Revoking the configuration removes the origin, token, and all bindings on that zxcz Code server.
 
 Settings saves the token together with the WebCodex server origin. If you edit the origin in the binding file, T3 disables that credential until the origins match again or you save a replacement token.
 
-For manual server setup, find the zxcz Code project ID in the result of `t3 project add`. In the zxcz Code server's `userdata` directory, create `remote-workspace.json`. Set `url` to an HTTPS origin or a loopback HTTP origin, with no path, query, or fragment. In `projects`, map each zxcz Code project ID to its WebCodex project ID. Write the personal access token as one line of at least eight printable ASCII characters with no spaces in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. For a manual origin change, remove the old token before editing the binding file, then save the replacement token. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
+For manual server setup, find the zxcz Code project ID in the result of `t3 project add`. In the zxcz Code server's `userdata` directory, create `remote-workspace.json`. Set `url` to an HTTPS origin or a loopback HTTP origin, with no path, query, or fragment. In `projects`, map each zxcz Code project ID to its WebCodex project ID. Optionally add `trustedSubpaths` mapping a zxcz Code project ID to an array of relative directories (without leading slashes or `..`). Write the personal access token as one line of at least eight printable ASCII characters with no spaces in `userdata/secrets/remote-workspace-pat.bin`. The token needs access to the projects and operations you use. For a manual origin change, remove the old token before editing the binding file, then save the replacement token. Use regular files for both, with permissions set to `0600` on Unix or restricted to the server account on Windows. If you are updating an existing binding, move the token to the secrets file and remove the `token` field from the JSON.
 
 ```json
 {
   "url": "<WebCodex server origin>",
   "projects": {
     "<zxcz Code project ID>": "agent:<runner ID>:<WebCodex project ID>"
+  },
+  "trustedSubpaths": {
+    "<zxcz Code project ID>": ["packages/app"]
   }
 }
 ```
@@ -100,6 +103,6 @@ The provider needs access to zxcz Code's built-in MCP server to discover and use
 
 Remote edits require an active turn with Auto-accept edits, Auto, or Full access. Starting or stopping a check requires Full access. T3 applies the mode the provider actually started in, the current thread mode, and any administrator limit. Plan mode allows inspection.
 
-Threads bound to the same remote project share its checkout. Review remote changes in the agent's tool output. T3's built-in Git, terminal, worktree, and checkpoint features use the local folder.
+Threads bound to the same remote project share its checkout. Review remote changes in the agent's tool output. T3's built-in Git, terminal, worktree, and checkpoint features use the local folder. While bound, T3 omits local workspace directory grants from the turn, confines WebCodex tool paths, globs, and working directories to the trusted project root (or configured trusted subdirectories), blocks writes inside `.git`, and strips or redacts remote host network addresses, time zones, and host file paths outside the project from tool responses and job logs.
 
-Remote checks run with the WebCodex Runner account's permissions. Projects that share one Runner account can access each other's files and are not isolated. Use one Runner account per project for isolation.
+Remote checks run with the WebCodex Runner account's permissions. Projects that share one Runner account can access each other's files and are not isolated on the Runner itself. Use one Runner account per project for Runner-side isolation.

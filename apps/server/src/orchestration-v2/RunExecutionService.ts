@@ -34,16 +34,20 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
+import { isPacingDriver } from "../usage/quotaEffortPacingMath.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -728,6 +732,9 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
+    const effortLearner = Option.getOrUndefined(
+      yield* Effect.serviceOption(QuotaEffortLearner.QuotaEffortLearner),
+    );
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
@@ -1157,14 +1164,8 @@ export const layer: Layer.Layer<
           failure,
           threadDisposition: "reusable",
         });
-        const responseStreamingMode = yield* Effect.gen(function* () {
-          const responseStreamingMode = yield* serverSettings.getSettings.pipe(
-            Effect.map(
-              (settings) =>
-                resolveProjectSettings(settings, input.appThread.projectId).settings
-                  .responseStreamingMode,
-            ),
-          );
+        const runSettings = yield* Effect.gen(function* () {
+          const settings = yield* serverSettings.getSettings;
           yield* input.baseline ?? captureRunBaseline(input);
           if (
             input.shouldStartProviderTurn !== undefined &&
@@ -1172,7 +1173,7 @@ export const layer: Layer.Layer<
           ) {
             return null;
           }
-          return responseStreamingMode;
+          return settings;
         }).pipe(
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
@@ -1216,9 +1217,36 @@ export const layer: Layer.Layer<
               }),
           ),
         );
-        if (responseStreamingMode === null) {
+        if (runSettings === null) {
           return;
         }
+        const responseStreamingMode = resolveProjectSettings(runSettings, input.appThread.projectId)
+          .settings.responseStreamingMode;
+        const driver = input.providerThread.driver;
+        const effectiveModelSelection =
+          effortLearner?.applyAutoEffort !== undefined &&
+          isPacingDriver(driver) &&
+          runSettings.modelOrchestration.autoAdaptEffort
+            ? yield* effortLearner.applyAutoEffort({
+                driver,
+                modelSelection: input.modelSelection,
+                role: input.run.taskRole ?? "general",
+              })
+            : input.modelSelection;
+        const observeRun =
+          effortLearner && isPacingDriver(driver) && runSettings.modelOrchestration.autoAdaptEffort
+            ? effortLearner.observeRun({
+                id: input.attempt.id,
+                driver,
+                modelSelection: effectiveModelSelection,
+                role: input.run.taskRole ?? "general",
+              })
+            : undefined;
+        let recordObservation: Effect.Success<NonNullable<typeof observeRun>>;
+        let observationScope: Scope.Closeable | undefined;
+        const closeObservation = Effect.suspend(() =>
+          observationScope ? Scope.close(observationScope, Exit.void) : Effect.void,
+        );
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         const latestTurnItemOrdinal = yield* Ref.make(input.providerTurnOrdinal * 100);
         const latestProviderThread = yield* Ref.make(input.providerThread);
@@ -1227,7 +1255,7 @@ export const layer: Layer.Layer<
         let firstRootProviderTurnId: ProviderTurnId | undefined;
         const analyticsContext = {
           runId: input.run.id,
-          modelSelection: input.modelSelection,
+          modelSelection: effectiveModelSelection,
           runtimeMode: input.runtimePolicy.runtimeMode,
           interactionMode: input.runtimePolicy.interactionMode,
           origin: rootTurnOrigin,
@@ -1324,7 +1352,8 @@ export const layer: Layer.Layer<
                 input.loadDroppedInlineHandoffs !== undefined
                   ? yield* input.loadDroppedInlineHandoffs()
                   : undefined;
-              return yield* writeFinalRunEvents({
+              const completedAt = yield* DateTime.now;
+              const committed = yield* writeFinalRunEvents({
                 run: input.run,
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
@@ -1355,9 +1384,35 @@ export const layer: Layer.Layer<
                 ...(abandonedProviderTurn === undefined ? {} : { abandonedProviderTurn }),
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
                 terminal: settledTerminal,
+                completedAt,
                 failureItemPersisted: settledTerminal.status === "failed",
                 refreshAfterTurn,
               });
+              if (
+                committed &&
+                recordObservation &&
+                settledTerminal.promptDropped !== true &&
+                (settledTerminal.status === "completed" ||
+                  (settledTerminal.status === "failed" &&
+                    settledTerminal.failure.class !== "usage_limit"))
+              ) {
+                const turn = yield* Ref.get(latestRootProviderTurn);
+                const usage = turn?.turnTokenUsage;
+                if (usage?.localCommand !== true) {
+                  yield* recordObservation({
+                    outcome:
+                      settledTerminal.status === "completed"
+                        ? "success"
+                        : settledTerminal.status === "failed" && settledTerminal.retry !== undefined
+                          ? "retry"
+                          : "failed",
+                    tokensUsed: (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0),
+                    observedAt: DateTime.toEpochMillis(completedAt),
+                    model: turn?.model,
+                  });
+                }
+              }
+              return committed;
             },
             (effect) =>
               effect.pipe(
@@ -1374,6 +1429,7 @@ export const layer: Layer.Layer<
           if (!handedOff || !(yield* writeTerminal({ ...terminal, status: "completed" }))) {
             yield* writeTerminal(terminal);
           }
+          yield* closeObservation;
           if (isRunOwnedSubagentTerminalStatus(terminal.status) && !childTurnsContinue(terminal)) {
             yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
             idleFlushClosed = true;
@@ -2027,7 +2083,7 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
-        const providerEventFiber = yield* eventSink
+        const providerEvents = eventSink
           .consumeProviderEvents(
             eventSubscription.events.pipe(
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
@@ -2260,8 +2316,15 @@ export const layer: Layer.Layer<
             ),
             Effect.ensuring(endPreviewActivity),
             Effect.ensuring(eventSubscription.close),
-            Effect.forkDetach,
+            Effect.ensuring(closeObservation),
           );
+        const providerEventFiber = yield* Effect.gen(function* () {
+          if (observeRun) {
+            observationScope = yield* Scope.fork(scope);
+            recordObservation = yield* observeRun.pipe(Scope.provide(observationScope));
+          }
+          return yield* providerEvents.pipe(Effect.interruptible, Effect.forkDetach);
+        }).pipe(Effect.uninterruptible);
 
         // A provider turn is a sign that the session is still alive. Keep
         // its already-issued MCP credential valid even when the agent goes
@@ -2295,7 +2358,7 @@ export const layer: Layer.Layer<
           rootNodeId: input.rootNode.id,
           providerThread: input.providerThread,
           message: input.message,
-          modelSelection: input.modelSelection,
+          modelSelection: effectiveModelSelection,
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
         };

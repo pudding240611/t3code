@@ -5,6 +5,7 @@ export const utf8 = (text: string) => encoder.encode(text);
 
 const disallowedControl = /(?![\t\n])\p{Cc}/u;
 const invisible = /\p{Default_Ignorable_Code_Point}/gu;
+const ansiSequence = /\u001b\[[0-9;?]*[ -/]*[@-~]/gu;
 
 const normalize = (value: string, scalars: number, bytes: number, lowercase = false) => {
   if (value.length > bytes * 2 || !value.isWellFormed()) return undefined;
@@ -32,6 +33,8 @@ const forgeToken =
 const serviceToken =
   /\b(?:xox[baprs]-[a-z0-9-]{12,}|npm_[a-z0-9]{20,}|pypi-[a-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[a-z0-9]{12,})/iu;
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/iu;
+const privateKeyBlock =
+  /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/giu;
 const jwt = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/u;
 const authHeader =
   /\bauthorization\s*["']?\s*[:=]\s*["']?\s*(?:bearer|basic)\s+(<[^>\n]{1,64}>|[^\s"'\x60,;]+)/giu;
@@ -266,4 +269,73 @@ export function renderMemoryDigest(
   return entries.length === 0
     ? { text: "", bytes: 0 }
     : { text: start + entries.join("") + end, bytes };
+}
+
+/** Strips ANSI codes and masks credentials before persisting or forwarding CLI excerpts. */
+export function redactSensitiveExcerpt(text: string, maxChars = 1200): string {
+  const normalized = text
+    .replace(ansiSequence, "")
+    .replace(/\r\n?/gu, "\n")
+    .replace(invisible, "")
+    .replace(privateKeyBlock, "[REDACTED PRIVATE KEY]");
+  const redactSecret = (candidate: string) =>
+    [privateKey, jwt, providerToken, forgeToken, serviceToken]
+      .reduce((acc, pattern) => acc.replace(pattern, "[REDACTED]"), candidate)
+      .replace(authHeader, (full, value: string) =>
+        isPlaceholder(value, true) ? full : full.replace(value, "[REDACTED]"),
+      )
+      .replace(jsonAssignment, (full, literal: string) => {
+        let value: string;
+        try {
+          value = JSON.parse(literal);
+        } catch {
+          value = literal.slice(1, -1);
+        }
+        return value && !isPlaceholder(value, true) ? full.replace(literal, '"[REDACTED]"') : full;
+      })
+      .replace(assignment, (full, backtickQuoted, doubleQuoted, singleQuoted, bare) => {
+        const value = backtickQuoted ?? doubleQuoted ?? singleQuoted ?? bare;
+        return value && !isPlaceholder(value, true) ? full.replace(value, "[REDACTED]") : full;
+      })
+      .replace(url, (full, scheme: string, rest: string) => {
+        let redacted = rest;
+        const authority = redacted.split(/[/?#]/u, 1)[0] ?? "";
+        const at = authority.lastIndexOf("@");
+        if (at >= 0) {
+          const userInfo = authority.slice(0, at);
+          const [user, password] = userInfo.split(/:(.*)/su, 2);
+          const safeSshUser = /^(?:git\+)?ssh$/iu.test(scheme) && user === "git";
+          if (
+            password
+              ? !isPlaceholder(password, true)
+              : user && !isPlaceholder(user, true) && !safeSshUser
+          ) {
+            redacted = redacted.replace(userInfo, "[REDACTED]");
+          }
+        }
+        redacted = redacted.replace(signedParameter, (param, value: string) =>
+          value && !isPlaceholder(value.replace(/[)\].,]+$/u, ""), true)
+            ? param.replace(value, "[REDACTED]")
+            : param,
+        );
+        return `${scheme}://${redacted}`;
+      });
+  const preRedacted = redactSecret(normalized);
+  const redactedLines = preRedacted.split("\n").map((line) => {
+    const cleaned = redactSecret(line).replace(/\p{Cc}/gu, "");
+    return hasSensitiveMemoryContent(cleaned) ? "[REDACTED LINE]" : cleaned;
+  });
+  const combined = redactedLines.join("\n").trim();
+  if (combined === "" || maxChars <= 0) return "";
+  if (hasSensitiveMemoryContent(combined)) return "[REDACTED]";
+  let bounded: string;
+  if (combined.length <= maxChars) {
+    bounded = combined;
+  } else if (maxChars <= 4) {
+    bounded = combined.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/u, "");
+  } else {
+    const tail = combined.slice(-(maxChars - 4)).replace(/^[\uDC00-\uDFFF]/u, "");
+    bounded = `...\n${tail}`;
+  }
+  return hasSensitiveMemoryContent(bounded) ? "[REDACTED]" : bounded;
 }

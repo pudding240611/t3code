@@ -277,6 +277,11 @@ function splitPatch(patch: UnifiedSettingsPatch): {
   const serverPatch: Record<string, unknown> = {};
   const clientPatch: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(patch)) {
+    if (key === "language") {
+      serverPatch[key] = value;
+      if (typeof value === "string") clientPatch[key] = value;
+      continue;
+    }
     if (SERVER_SETTINGS_KEYS.has(key)) {
       serverPatch[key] = value;
     } else {
@@ -342,6 +347,7 @@ export function mergeEnvironmentSettings(
   return {
     ...clientSettings,
     ...serverSettings,
+    language: serverSettings.language ?? clientSettings.language,
     ...resolveModelPreferences(serverSettings, clientSettings),
   };
 }

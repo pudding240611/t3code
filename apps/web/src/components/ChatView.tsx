@@ -348,6 +348,8 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ThreadTelemetryFloatingPill } from "./chat/ThreadTelemetryHud";
+import { resolveThreadDetailsVisibility } from "./chat/threadDetailsItems";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   offersWorkspaceModes,
@@ -382,6 +384,7 @@ import {
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
 } from "@t3tools/client-runtime/state/context-window";
+import { deriveTurnTelemetry } from "@t3tools/client-runtime/turn-telemetry";
 import {
   MOBILE_COMPOSER_VIEW_TRANSITION_NAME,
   MOBILE_DRAFT_HEADLINE_VIEW_TRANSITION_NAME,
@@ -451,6 +454,8 @@ const EMPTY_FEEDBACK_SUBMISSIONS: ReadonlyArray<CodexFeedbackSubmission> = [];
 const EMPTY_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const EMPTY_TURN_ITEMS: ThreadStructure["turnItems"] = [];
 const EMPTY_RUNS: ThreadStructure["runs"] = [];
+const EMPTY_PROVIDER_TURNS: ThreadStructure["providerTurns"] = [];
+const EMPTY_SUBAGENTS: ThreadStructure["subagents"] = [];
 const EMPTY_AUTO_UPDATE_ENVIRONMENTS: ReadonlyArray<EnvironmentPresentation> = [];
 const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ComposerBannerStackItem> = [];
 
@@ -1610,11 +1615,25 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
+  const showTelemetryHud = !embedded && resolveThreadDetailsVisibility(settings).telemetryHud;
   const activeContextWindow = deriveLatestContextWindowSnapshot(
     serverVisibleTurnItems ?? [],
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const activeTurnTelemetry = showTelemetryHud
+    ? deriveTurnTelemetry({
+        runs: serverProjection?.runs ?? EMPTY_RUNS,
+        providerTurns: serverProjection?.providerTurns ?? EMPTY_PROVIDER_TURNS,
+        visibleTurnItems: serverVisibleTurnItems ?? [],
+        subagents: serverProjection?.subagents ?? EMPTY_SUBAGENTS,
+        contextWindow: activeContextWindow,
+        activeProviderThreadId: activeProviderThread?.id ?? null,
+        activeModel: activeUsageModel,
+        priceOverrides: settings.usagePriceOverrides,
+        nowMs: Date.parse(`${nowMinute}:00Z`),
+      })
+    : null;
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -3848,6 +3867,19 @@ export default function ChatView(props: ChatViewProps) {
                   onScrollToEnd={() => scrollToEnd(true)}
                 />
               )}
+              {!embedded &&
+              !isDraftHeroState &&
+              resolveThreadDetailsVisibility(settings).telemetryHud ? (
+                <ThreadTelemetryFloatingPill
+                  bottom={Math.max(16, scrollToEndClearance + 6)}
+                  providerInstanceId={activeProviderInstanceId}
+                  model={activeUsageModel}
+                  providers={providerStatuses}
+                  sources={serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES}
+                  contextWindow={activeContextWindow}
+                  telemetry={activeTurnTelemetry}
+                />
+              ) : null}
             </div>
 
             <div
@@ -4306,6 +4338,7 @@ export default function ChatView(props: ChatViewProps) {
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    telemetry: activeTurnTelemetry,
                   }}
                 />
 

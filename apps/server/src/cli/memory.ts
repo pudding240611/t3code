@@ -3,6 +3,7 @@ import {
   EnvironmentHttpApi,
   MemoryArchiveInput,
   MemoryConfidence,
+  MemoryConsolidateInput,
   MemoryGetInput,
   MemoryGetPolicyInput,
   MemoryKind,
@@ -462,6 +463,39 @@ const policySet = Command.make("set", {
 
 const policy = Command.make("policy").pipe(Command.withSubcommands([policyGet, policySet]));
 
+const consolidate = Command.make("consolidate", {
+  ...common,
+  ...scopeFlags,
+  kind: kind.pipe(Flag.optional),
+  dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
+}).pipe(
+  Command.withDescription("Cluster and consolidate overlapping unpinned memories."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const target = yield* scope(flags, true);
+      const input = yield* decode(MemoryConsolidateInput, {
+        ...target,
+        ...(Option.isSome(flags.kind) ? { kind: flags.kind.value } : {}),
+        ...(flags.dryRun ? { dryRun: true } : {}),
+      });
+      const result = yield* withMemory(flags, WS_METHODS.memoryConsolidate, (client) =>
+        client[WS_METHODS.memoryConsolidate](input),
+      );
+      if (flags.json) return yield* printJson(result);
+      yield* Console.log(
+        `${result.dryRun ? "dry-run" : "consolidated"}: ${result.clusters.length} clusters, ${result.archivedCount} archived, ${result.createdCount} created`,
+      );
+      if (!result.dryRun) {
+        for (const cluster of result.clusters) {
+          yield* Console.log(
+            `${cluster.sourceIds.join(",")} -> ${cluster.consolidatedId ?? "none"}`,
+          );
+        }
+      }
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const memoryCommand = Command.make("memory").pipe(
   Command.withDescription("Manage the running environment's memory."),
   Command.withSubcommands([
@@ -472,6 +506,7 @@ export const memoryCommand = Command.make("memory").pipe(
     update,
     changeStatus("archive"),
     changeStatus("restore"),
+    consolidate,
     policy,
   ]),
 );

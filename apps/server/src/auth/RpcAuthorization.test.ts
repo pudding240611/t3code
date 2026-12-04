@@ -1305,6 +1305,7 @@ it.effect("enforces exact memory grants before running handlers", () =>
       [WS_METHODS.memoryUpdate, [AuthMemoryReadScope, AuthMemoryWriteScope]],
       [WS_METHODS.memoryArchive, [AuthMemoryReadScope, AuthMemoryWriteScope]],
       [WS_METHODS.memoryRestore, [AuthMemoryReadScope, AuthMemoryWriteScope]],
+      [WS_METHODS.memoryConsolidate, [AuthMemoryReadScope, AuthMemoryWriteScope]],
       [
         WS_METHODS.memorySetPolicy,
         [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope],
@@ -1362,4 +1363,96 @@ it.effect("enforces exact memory grants before running handlers", () =>
     ).toBe(1);
     expect(calls).toEqual(["list", "setPolicy"]);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "gates upstreamRadarListSources on orchestration read and scan on filesystem+orchestration",
+  () =>
+    Effect.gen(function* () {
+      const methods = [WS_METHODS.upstreamRadarListSources, WS_METHODS.upstreamRadarScan] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !methods.some((method) => method === tag),
+        ),
+      );
+      const handlers = group.toLayer({
+        [WS_METHODS.upstreamRadarListSources]: () => Effect.succeed({ sources: [] }),
+        [WS_METHODS.upstreamRadarScan]: () =>
+          Effect.succeed({
+            dryRun: true,
+            scannedSources: [],
+            candidates: [],
+            createdCount: 0,
+            duplicateCount: 0,
+          }),
+      });
+      expect(clientRpcRequiredScopes(WS_METHODS.upstreamRadarListSources, undefined)).toEqual([
+        AuthFilesystemReadScope,
+        AuthOrchestrationReadScope,
+      ]);
+      expect(clientRpcRequiredScopes(WS_METHODS.upstreamRadarScan, undefined)).toEqual([
+        AuthFilesystemReadScope,
+        AuthOrchestrationOperateScope,
+      ]);
+
+      const projectInput = { projectId: ProjectId.make("radar-proj") };
+      const noScope = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([]))),
+      );
+      expect(
+        yield* noScope[WS_METHODS.upstreamRadarListSources](projectInput).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthFilesystemReadScope,
+      });
+
+      const readerOnly = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+      );
+      expect(
+        yield* readerOnly[WS_METHODS.upstreamRadarListSources](projectInput).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthFilesystemReadScope,
+      });
+
+      const reader = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer([AuthFilesystemReadScope, AuthOrchestrationReadScope]),
+          ),
+        ),
+      );
+      expect((yield* reader[WS_METHODS.upstreamRadarListSources](projectInput)).sources).toEqual(
+        [],
+      );
+      expect(
+        yield* reader[WS_METHODS.upstreamRadarScan](projectInput).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+
+      const fsOnly = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthFilesystemReadScope]))),
+      );
+      expect(
+        yield* fsOnly[WS_METHODS.upstreamRadarScan](projectInput).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+
+      const operator = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer([AuthFilesystemReadScope, AuthOrchestrationOperateScope]),
+          ),
+        ),
+      );
+      expect((yield* operator[WS_METHODS.upstreamRadarScan](projectInput)).dryRun).toBe(true);
+    }).pipe(Effect.scoped),
 );

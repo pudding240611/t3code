@@ -14,8 +14,10 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { redactSensitiveExcerpt } from "../memory/MemoryContent.ts";
 import {
   GitRevision,
   VerificationRecipe,
@@ -25,10 +27,77 @@ import {
 
 const isRecipe = Schema.is(VerificationRecipe);
 const isGitRevision = Schema.is(GitRevision);
+const TargetedTestReport = Schema.Struct({
+  numTotalTests: Schema.Finite,
+  numPassedTests: Schema.optionalKey(Schema.Finite),
+  numFailedTests: Schema.optionalKey(Schema.Finite),
+});
+const decodeTargetedTestReport = Schema.decodeUnknownOption(
+  Schema.fromJsonString(TargetedTestReport),
+);
 const executionFailed = () => new RevisionVerificationError({ reason: "execution_failed" });
 const onHost = <A>(run: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: executionFailed });
 const hashText = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const VERIFICATION_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "CI",
+  "LD_LIBRARY_PATH",
+  "DYLD_LIBRARY_PATH",
+  "FONTCONFIG_FILE",
+  "FONTCONFIG_PATH",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_ENV",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "COREPACK_HOME",
+  "PNPM_HOME",
+  "NPM_CONFIG_CACHE",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "CHROME_BIN",
+  "CHROMIUM_BIN",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "PATHEXT",
+]);
+const VERIFICATION_ENV_PREFIXES = ["LC_", "XDG_", "VP_", "VITE_", "VITEST_"] as const;
+const verificationEnvironment = (tmpStateDir: string): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || key.startsWith("GIT_")) continue;
+    if (
+      VERIFICATION_ENV_ALLOWLIST.has(key) ||
+      VERIFICATION_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      env[key] = value;
+    }
+  }
+  env.T3CODE_HOME = tmpStateDir;
+  env.GOMAXPROCS = "2";
+  env.GOMEMLIMIT = "1800MiB";
+  delete env.T3_BOOT_SERVICE_UNIT;
+  delete env[SERVICE_LAUNCHER_CONTEXT_ENV];
+  return env;
+};
 const gitOptions = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 const gitEnvironment = () =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
@@ -292,10 +361,73 @@ const inside = (root: string, candidate: string) => {
   );
 };
 
+const isRegularFile = async (file: string): Promise<boolean> => {
+  try {
+    return (await NodeFSP.lstat(file)).isFile();
+  } catch (error) {
+    if (missingFile(error) === null) return false;
+    throw error;
+  }
+};
+
+const resolveTargetedTestFiles = async (
+  cwd: string,
+  baseRevision: string,
+  signal: AbortSignal,
+): Promise<ReadonlyArray<string>> => {
+  const real = await NodeFSP.realpath(cwd);
+  const [tracked, untracked, eligible] = await Promise.all([
+    gitRead(real, ["diff", "--name-only", "-z", "--diff-filter=ACMRT", baseRevision], signal),
+    gitRead(real, ["ls-files", "--others", "--exclude-standard", "-z"], signal),
+    gitRead(real, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], signal),
+  ]);
+  const eligibleFiles = new Set(
+    eligible
+      .split("\0")
+      .map((entry) => entry.replaceAll("\\", "/"))
+      .filter((entry) => entry.length > 0 && !entry.includes("\uFFFD")),
+  );
+  const changed = new Set(
+    `${tracked}\0${untracked}`
+      .split("\0")
+      .map((entry) => entry.replaceAll("\\", "/"))
+      .filter((entry) => entry.length > 0 && !entry.includes("\uFFFD")),
+  );
+  const resolved = new Set<string>();
+  for (const rel of changed) {
+    const abs = NodePath.resolve(real, rel);
+    if (!inside(real, abs)) continue;
+    if (/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(rel)) {
+      if (eligibleFiles.has(rel) && (await isRegularFile(abs))) resolved.add(rel);
+      continue;
+    }
+    if (!/\.[cm]?[jt]sx?$/u.test(rel)) continue;
+    const stems = new Set([
+      rel.replace(/\.[cm]?[jt]sx?$/u, ""),
+      rel.replace(/\.logic\.[cm]?[jt]sx?$/u, ""),
+    ]);
+    for (const stem of stems) {
+      for (const ext of [".test.ts", ".test.tsx", ".spec.ts"]) {
+        const candidateRel = `${stem}${ext}`;
+        const candidateAbs = NodePath.resolve(real, candidateRel);
+        if (
+          eligibleFiles.has(candidateRel) &&
+          inside(real, candidateAbs) &&
+          (await isRegularFile(candidateAbs))
+        ) {
+          resolved.add(candidateRel);
+        }
+      }
+    }
+  }
+  return [...resolved].sort();
+};
+
 interface CommandResult {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly timedOut: boolean;
+  readonly output: string;
 }
 
 const runRecipe = Effect.fn("RevisionVerification.runRecipe")(function* (
@@ -353,10 +485,19 @@ const runRecipe = Effect.fn("RevisionVerification.runRecipe")(function* (
           child.once("error", () => {});
           child.once("close", (exitCode, signal) => {
             NodeTimers.clearTimeout(timer);
+            const buffer = Buffer.concat(chunks);
             void log
-              .writeFile(Buffer.concat(chunks))
+              .writeFile(buffer)
               .then(
-                () => resume(Effect.succeed({ exitCode, signal, timedOut })),
+                () =>
+                  resume(
+                    Effect.succeed({
+                      exitCode,
+                      signal,
+                      timedOut,
+                      output: buffer.toString("utf8"),
+                    }),
+                  ),
                 () => resume(Effect.fail(executionFailed())),
               )
               .finally(resolve);
@@ -436,12 +577,21 @@ const verify = Effect.fn("RevisionVerification.verify")(function* (input: Verify
     return yield* new RevisionVerificationError({ reason: "invalid_recipe" });
   if (!isGitRevision(input.baseRevision))
     return yield* new RevisionVerificationError({ reason: "invalid_recipe" });
-  const argv =
-    input.recipe === "check-changed"
-      ? ([...recipes[input.recipe], input.baseRevision] as const)
-      : input.recipe === "git-diff-check"
-        ? ([...recipes[input.recipe], input.baseRevision, "--"] as const)
-        : recipes[input.recipe];
+  const targetedFiles =
+    input.recipe === "targeted-tests"
+      ? yield* onHost((signal) => resolveTargetedTestFiles(input.cwd, input.baseRevision, signal))
+      : null;
+  const noTargetedTests = targetedFiles !== null && targetedFiles.length === 0;
+  const argv: Argv =
+    input.recipe === "targeted-tests"
+      ? targetedFiles !== null && targetedFiles.length > 0
+        ? (["vp", "test", "run", "--maxWorkers=1", ...targetedFiles] as const)
+        : (["targeted-tests", "--none"] as const)
+      : input.recipe === "check-changed"
+        ? ([...recipes[input.recipe], input.baseRevision] as const)
+        : input.recipe === "git-diff-check"
+          ? ([...recipes[input.recipe], input.baseRevision, "--"] as const)
+          : recipes[input.recipe];
   const startedAt = yield* timestamp;
   const before = yield* snapshot(input.cwd, input.recipe);
   const matches = isExpectedRevision(input.expected, before);
@@ -459,30 +609,81 @@ const verify = Effect.fn("RevisionVerification.verify")(function* (input: Verify
       startedAt,
     ]),
   );
-  const result = matches
-    ? yield* Effect.gen(function* () {
-        const log = yield* onHost(async () => {
-          const cwd = await NodeFSP.realpath(input.cwd);
-          const root = await NodeFSP.realpath(NodeOS.tmpdir());
-          if (inside(cwd, root)) throw new Error("Verification logs must be outside the checkout.");
-          return NodePath.join(
-            await NodeFSP.mkdtemp(NodePath.join(root, "t3-revision-verification-")),
-            id + ".log",
+  const result =
+    matches && !noTargetedTests
+      ? yield* Effect.gen(function* () {
+          const tempDir = yield* onHost(async () => {
+            const cwd = await NodeFSP.realpath(input.cwd);
+            const root = await NodeFSP.realpath(NodeOS.tmpdir());
+            if (inside(cwd, root))
+              throw new Error("Verification logs must be outside the checkout.");
+            return await NodeFSP.mkdtemp(NodePath.join(root, "t3-revision-verification-"));
+          });
+          return yield* Effect.gen(function* () {
+            const log = NodePath.join(tempDir, id + ".log");
+            const reportPath = NodePath.join(tempDir, `${id}.report.json`);
+            const safeTargetedFiles =
+              targetedFiles === null
+                ? null
+                : targetedFiles.map((file) => (file.startsWith("-") ? `./${file}` : file));
+            const spawnedArgv: Argv =
+              input.recipe === "targeted-tests" && safeTargetedFiles !== null
+                ? ([
+                    "vp",
+                    "test",
+                    "run",
+                    "--maxWorkers=1",
+                    "--reporter=default",
+                    "--reporter=json",
+                    `--outputFile=${reportPath}`,
+                    ...safeTargetedFiles,
+                  ] as const)
+                : argv;
+            const env = verificationEnvironment(NodePath.join(tempDir, "test-state"));
+            const runResult = yield* runRecipe(input.cwd, spawnedArgv, log, env);
+            let hasExecutedTests = input.recipe !== "targeted-tests";
+            if (input.recipe === "targeted-tests") {
+              const rawReport = yield* onHost(() => NodeFSP.readFile(reportPath, "utf8")).pipe(
+                Effect.orElseSucceed(() => ""),
+              );
+              const decoded = decodeTargetedTestReport(rawReport);
+              if (Option.isSome(decoded)) {
+                const executed =
+                  (decoded.value.numPassedTests ?? 0) + (decoded.value.numFailedTests ?? 0);
+                hasExecutedTests = decoded.value.numTotalTests > 0 && executed > 0;
+              }
+            }
+            return { ...runResult, hasExecutedTests };
+          }).pipe(
+            Effect.ensuring(
+              onHost(() => NodeFSP.rm(tempDir, { recursive: true, force: true })).pipe(
+                Effect.ignore,
+              ),
+            ),
           );
-        });
-        const env: NodeJS.ProcessEnv = {
-          ...gitEnvironment(),
-          T3CODE_HOME: NodePath.join(NodePath.dirname(log), "test-state"),
-          GOMAXPROCS: "2",
-          GOMEMLIMIT: "1800MiB",
-        };
-        delete env.T3_BOOT_SERVICE_UNIT;
-        delete env[SERVICE_LAUNCHER_CONTEXT_ENV];
-        return yield* runRecipe(input.cwd, argv, log, env);
-      }).pipe(Effect.mapError(() => new RevisionVerificationError({ reason: "execution_failed" })))
-    : null;
+        }).pipe(
+          Effect.mapError(() => new RevisionVerificationError({ reason: "execution_failed" })),
+        )
+      : null;
   const after = yield* snapshot(input.cwd, input.recipe);
   const endedAt = yield* timestamp;
+  const zeroTestRun =
+    result !== null && input.recipe === "targeted-tests" && !result.hasExecutedTests;
+  const outcome: VerificationRecord["outcome"] =
+    !matches || !isSameRevision(before, after)
+      ? "stale"
+      : !noTargetedTests && !zeroTestRun && result?.exitCode === 0 && !result.timedOut
+        ? "passed"
+        : "failed";
+  const exitCode = noTargetedTests ? (matches ? 1 : null) : (result?.exitCode ?? null);
+  const rawFailure = noTargetedTests
+    ? "No targeted test files matched the changed paths."
+    : result !== null && zeroTestRun && result.exitCode === 0
+      ? result.output.trim() === ""
+        ? "Targeted test runner reported zero executed tests."
+        : `${result.output}\nTargeted test runner reported zero executed tests.`
+      : (result?.output ?? "");
+  const failureExcerpt = outcome === "failed" ? redactSensitiveExcerpt(rawFailure, 1200) : "";
   return {
     id,
     runId: input.runId,
@@ -500,14 +701,10 @@ const verify = Effect.fn("RevisionVerification.verify")(function* (input: Verify
     after,
     startedAt,
     endedAt,
-    exitCode: result?.exitCode ?? null,
+    exitCode,
     signal: result?.signal ?? null,
-    outcome:
-      !matches || !isSameRevision(before, after)
-        ? "stale"
-        : result?.exitCode === 0 && !result.timedOut
-          ? "passed"
-          : "failed",
+    ...(failureExcerpt.length > 0 ? { failureExcerpt } : {}),
+    outcome,
   } satisfies VerificationRecord;
 });
 

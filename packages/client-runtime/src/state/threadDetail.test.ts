@@ -269,6 +269,50 @@ describe("timelineVisibleTurnItemsAtom", () => {
     expect(registry.get(timelineAtom)[0]?.item).toMatchObject({ text: "Hello", streaming: false });
     registry.dispose();
   });
+
+  it("reuses quietThreadAtom item arrays and quietVisibleTurnItemsAtom when only non-item structure changes", () => {
+    const initial = withItem({ ...assistant, streaming: false, status: "completed" });
+    const stateAtom = Atom.make(
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        data: Option.some<OrchestrationV2ThreadProjection>(initial),
+      }),
+    );
+    const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
+    const quietAtom = details.quietThreadAtom(ref);
+    const quietVisibleAtom = details.quietVisibleTurnItemsAtom(ref);
+    const registry = AtomRegistry.make();
+    registry.mount(quietAtom);
+    registry.mount(quietVisibleAtom);
+
+    const firstQuiet = registry.get(quietAtom);
+    const firstVisible = registry.get(quietVisibleAtom);
+    expect(firstQuiet).not.toBeNull();
+
+    // Update non-item structure (thread.title) with cloned turnItems/visibleTurnItems arrays.
+    const nextProjection: OrchestrationV2ThreadProjection = {
+      ...initial,
+      thread: { ...initial.thread, title: "Updated title" },
+      turnItems: [...initial.turnItems],
+      visibleTurnItems: [...initial.visibleTurnItems],
+      updatedAt: later,
+    };
+    registry.set(
+      stateAtom,
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        data: Option.some(nextProjection),
+      }),
+    );
+
+    const secondQuiet = registry.get(quietAtom);
+    const secondVisible = registry.get(quietVisibleAtom);
+    expect(secondQuiet).not.toBe(firstQuiet);
+    expect(secondQuiet?.projection.turnItems).toBe(firstQuiet?.projection.turnItems);
+    expect(secondQuiet?.projection.visibleTurnItems).toBe(firstQuiet?.projection.visibleTurnItems);
+    expect(secondVisible).toBe(firstVisible);
+    registry.dispose();
+  });
 });
 
 it("only compares replaced entries in a streamed reducer delta", () => {

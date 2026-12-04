@@ -26,6 +26,7 @@ const call = Effect.fn("RemoteWorkspaceToolkit.call")(function* (
               error.reason === "read_only" ||
               error.reason === "full_access_required" ||
               error.reason === "local_only" ||
+              error.reason === "invalid_path" ||
               error.reason === "target_changed"
                 ? "capability_denied"
                 : "invalid_request",

@@ -8,6 +8,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { Activity, DurableDeferred } from "effect/workflow";
 
+import type { ModelOrchestrationTaskRole } from "@t3tools/contracts";
+
 import { checkOptions } from "./options.ts";
 import { stepReferences } from "./runReferences.ts";
 import {
@@ -56,6 +58,7 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   readonly environment?: string;
   /** Only run in a project on this server that has no WebCodex binding. */
   readonly localWorkspaceOnly?: boolean;
+  readonly role?: ModelOrchestrationTaskRole;
   readonly thread?: AgentThread;
   /**
    * The issue this job is about. Its thread shows the issue, and the issue's page lists the
@@ -100,6 +103,7 @@ const AGENT_OPTIONS = [
   "interactionMode",
   "allowPlanFallback",
   "localWorkspaceOnly",
+  "role",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -277,6 +281,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         model: options.model,
         project: options.project,
         localWorkspaceOnly: options.localWorkspaceOnly,
+        ...(options.role === undefined ? {} : { role: options.role }),
         environment: thread === undefined ? options.environment : thread.environment,
         thread: thread?.threadId,
         issue: options.issue,

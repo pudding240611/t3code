@@ -146,10 +146,12 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.memoryUpdate]: AuthMemoryWriteScope,
   [WS_METHODS.memoryArchive]: AuthMemoryWriteScope,
   [WS_METHODS.memoryRestore]: AuthMemoryWriteScope,
+  [WS_METHODS.memoryConsolidate]: AuthMemoryWriteScope,
   [WS_METHODS.memoryGetPolicy]: AuthMemoryReadScope,
   [WS_METHODS.memorySetPolicy]: AuthSettingsWriteScope,
   [WS_METHODS.optimizationProposalsList]: AuthOrchestrationReadScope,
   [WS_METHODS.optimizationProposalsGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.upstreamRadarListSources]: AuthFilesystemReadScope,
   [WS_METHODS.remoteWorkspaceGetStatus]: AuthOrchestrationReadScope,
   [WS_METHODS.remoteWorkspaceConfigure]: AuthSettingsWriteScope,
   [WS_METHODS.remoteWorkspaceSetProjectBinding]: AuthSettingsWriteScope,
@@ -327,6 +329,10 @@ const MUTATING_STREAMS = new Set<string>([
   WS_METHODS.cloudInstallRelayClient,
 ]);
 
+const isMutatingRpcCall = (method: string, payload: unknown): boolean =>
+  MUTATING_STREAMS.has(method) ||
+  requiredScopesForRpcCall(method, payload).some((scope) => !scope.endsWith(":read"));
+
 /**
  * `onAuthorized` runs once after an authorized request succeeds; for a stream
  * RPC, that is when the stream completes. Every RPC passes through here, so it
@@ -338,6 +344,7 @@ export const layer = (
   authorizePrivateThreads?: (
     payload: unknown,
   ) => Effect.Effect<boolean, EnvironmentAuthorizationError>,
+  beforeMutation?: Effect.Effect<void>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const denied = deniedRpcScope(scopes, rpc._tag, payload);
@@ -354,9 +361,13 @@ export const layer = (
       onAuthorized === undefined
         ? guarded
         : Effect.tap(guarded, () => onAuthorized(rpc._tag, payload));
+    const gated =
+      beforeMutation !== undefined && isMutatingRpcCall(rpc._tag, payload)
+        ? Effect.andThen(beforeMutation, response)
+        : response;
     return RpcSchema.isStreamSchema(rpc.successSchema) && !MUTATING_STREAMS.has(rpc._tag)
-      ? response
-      : withUpdateAdmission(response);
+      ? gated
+      : withUpdateAdmission(gated);
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

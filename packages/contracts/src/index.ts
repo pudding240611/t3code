@@ -74,6 +74,7 @@ export * from "./resourceTelemetry.ts";
 export * from "./rpc.ts";
 export * from "./memory.ts";
 export * from "./optimizationProposals.ts";
+export * from "./upstreamRadar.ts";
 export * from "./remoteWorkspace.ts";
 export * from "./worktreeSetup.ts";
 export * from "./secretRequest.ts";

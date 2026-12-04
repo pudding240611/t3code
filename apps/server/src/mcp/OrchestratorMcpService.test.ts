@@ -76,6 +76,7 @@ import { buildUnavailableProviderSnapshot } from "../provider/unavailableProvide
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -2563,6 +2564,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2855,6 +2857,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -3314,10 +3317,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-            assertProviderInstanceEnabled: () => Effect.void,
             dispatch: (command) =>
               command.type === "delegated_task.wake-policy"
                 ? Ref.update(wakePolicies, (policies) => [
@@ -4852,6 +4855,277 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.equal(result.executedModel, executedModel);
             hasRun = false;
           }
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "selects a usable specialist for the role and respects explicit targets and effort",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const specialistId = ProviderInstanceId.make("codex-specialist");
+        const unavailableId = ProviderInstanceId.make("codex-unavailable");
+        const exhaustedId = ProviderInstanceId.make("codex-exhausted");
+        const parentSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const specialist = { instanceId: specialistId, model: "gpt-6-astra" };
+        const checkedAt = "1970-01-01T00:00:00.000Z";
+        const routing = {
+          enabled: true,
+          autoAdaptEffort: true,
+          primaryOrchestrator: parentSelection,
+          roleBindings: {
+            review: {
+              primary: { instanceId: exhaustedId, model: specialist.model },
+              fallbacks: [
+                { instanceId: unavailableId, model: specialist.model },
+                { ...specialist, model: "absent-model" },
+                specialist,
+              ],
+            },
+          },
+        } as const;
+        const settings = ServerSettings.layerTest({
+          modelOrchestration: routing,
+          providerInstances: {
+            [specialistId]: { driver, enabled: true },
+            [unavailableId]: { driver, enabled: true },
+            [exhaustedId]: { driver, enabled: true },
+          },
+        });
+        const commands: Array<
+          Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>
+        > = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: specialistId,
+          model: specialist.model,
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [], parentSelection)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "delegated_task.request") commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          settings,
+          providerRegistryLayer([
+            providerSnapshot({ instanceId: codexInstanceId, driver, model: parentSelection.model }),
+            providerSnapshot({
+              instanceId: unavailableId,
+              driver,
+              model: specialist.model,
+              enabled: false,
+            }),
+            {
+              ...providerSnapshot({ instanceId: exhaustedId, driver, model: specialist.model }),
+              usageLimits: {
+                checkedAt,
+                windows: [{ id: "primary", kind: "session", label: "5h", usedPercent: 100 }],
+              },
+            },
+            {
+              ...providerSnapshot({ instanceId: specialistId, driver }),
+              models: [
+                {
+                  slug: specialist.model,
+                  name: specialist.model,
+                  isCustom: false,
+                  capabilities: {
+                    orchestrationRoles: ["coder", "reviewer"],
+                    reasoningTier: "deep",
+                    costTier: "high",
+                    optionDescriptors: [
+                      {
+                        id: "reasoningEffort",
+                        type: "select",
+                        label: "Reasoning",
+                        options: [
+                          { id: "low", label: "Low" },
+                          { id: "high", label: "High" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, specialistId, unavailableId, exhaustedId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(QuotaEffortLearner.QuotaEffortLearner)({
+            recommendEffort: ({ role }) => Effect.succeed(role === "review" ? "high" : "low"),
+          }),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const capabilities = yield* service.capabilities(scope);
+          assert.deepEqual(capabilities.modelOrchestration, routing);
+          assert.include(
+            capabilities.providers.find((provider) => provider.providerInstanceId === specialistId)
+              ?.models[0],
+            {
+              reasoningTier: "deep",
+              costTier: "high",
+              recommendedEffort: "low",
+            },
+          );
+          assert.deepEqual(
+            capabilities.providers.find((provider) => provider.providerInstanceId === specialistId)
+              ?.models[0]?.roles,
+            ["coder", "reviewer"],
+          );
+
+          const request = { task: "Review the change.", role: "review", mode: "async" } as const;
+          yield* service.delegateTask(scope, request);
+          yield* service.delegateTask(scope, {
+            ...request,
+            target: { options: [{ id: "reasoningEffort", value: "low" }] },
+          });
+          yield* service.delegateTask(scope, {
+            ...request,
+            target: { model: parentSelection.model },
+          });
+          yield* service.delegateTask(scope, { ...request, role: "research" });
+          assert.deepEqual(
+            commands.map(({ modelSelection }) => modelSelection),
+            [
+              { ...specialist, options: [{ id: "reasoningEffort", value: "high" }] },
+              { ...specialist, options: [{ id: "reasoningEffort", value: "low" }] },
+              parentSelection,
+              parentSelection,
+            ],
+          );
+          assert.equal(commands[0]?.taskRole, "review");
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "falls back to roleBindings.general for unbound delegate roles and uses primaryOrchestrator on create_threads",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const specialistId = ProviderInstanceId.make("codex-general");
+        const orchestratorId = ProviderInstanceId.make("codex-orchestrator");
+        const parentSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const generalSpecialist = { instanceId: specialistId, model: "gpt-6-astra" };
+        const primaryOrchestrator = { instanceId: orchestratorId, model: "gpt-5.4" };
+        const routing = {
+          enabled: true,
+          autoAdaptEffort: false,
+          primaryOrchestrator,
+          roleBindings: {
+            general: { primary: generalSpecialist },
+          },
+        } as const;
+        const settings = ServerSettings.layerTest({
+          modelOrchestration: routing,
+          providerInstances: {
+            [specialistId]: { driver, enabled: true },
+            [orchestratorId]: { driver, enabled: true },
+          },
+        });
+        const delegated: Array<
+          Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>
+        > = [];
+        const created: Array<Extract<OrchestrationV2ServerCommand, { type: "thread.create" }>> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: specialistId,
+          model: generalSpecialist.model,
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(delegated.length > 0 ? [task] : [], parentSelection)
+                  : threadId === childThreadId
+                    ? childProjection
+                    : ({
+                        thread: {
+                          id: threadId,
+                          title: "Follow up",
+                          createdBy: "agent",
+                          creationSource: "mcp",
+                          modelSelection: created[0]?.modelSelection ?? primaryOrchestrator,
+                        },
+                        runs: [],
+                      } as unknown as OrchestrationV2ThreadProjection),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "delegated_task.request") delegated.push(command);
+                if (command.type === "thread.create") created.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          settings,
+          providerRegistryLayer([
+            providerSnapshot({ instanceId: codexInstanceId, driver, model: parentSelection.model }),
+            providerSnapshot({ instanceId: specialistId, driver, model: generalSpecialist.model }),
+            providerSnapshot({
+              instanceId: orchestratorId,
+              driver,
+              model: primaryOrchestrator.model,
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId, specialistId, orchestratorId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(QuotaEffortLearner.QuotaEffortLearner)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Write unit tests.",
+            role: "test",
+            mode: "async",
+          });
+          yield* service.createThreads(scope, {
+            threads: [{ title: "Follow up", prompt: "Inspect logs" }],
+          });
+          assert.equal(delegated[0]?.modelSelection.instanceId, specialistId);
+          assert.equal(delegated[0]?.modelSelection.model, generalSpecialist.model);
+          assert.equal(created[0]?.modelSelection.instanceId, orchestratorId);
+          assert.equal(created[0]?.modelSelection.model, primaryOrchestrator.model);
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
       }),
   );

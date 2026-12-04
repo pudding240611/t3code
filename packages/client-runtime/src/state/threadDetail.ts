@@ -148,13 +148,28 @@ function toThreadStructureThread(thread: AppThread): ThreadStructureThread {
   return structure;
 }
 
-function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadStructure {
+function toThreadStructure(
+  projection: OrchestrationV2ThreadProjection,
+  previous?: ThreadStructure | null,
+): ThreadStructure {
   const { updatedAt: _updatedAt, ...structure } = projection;
+  const turnItems = projection.turnItems.map(toThreadStructureTurnItem);
+  const visibleTurnItems = projection.visibleTurnItems.map(toThreadStructureVisibleTurnItem);
   return {
     ...structure,
     thread: toThreadStructureThread(projection.thread),
-    turnItems: projection.turnItems.map(toThreadStructureTurnItem),
-    visibleTurnItems: projection.visibleTurnItems.map(toThreadStructureVisibleTurnItem),
+    turnItems:
+      previous !== undefined &&
+      previous !== null &&
+      arrayElementsEqual(turnItems, previous.turnItems)
+        ? previous.turnItems
+        : turnItems,
+    visibleTurnItems:
+      previous !== undefined &&
+      previous !== null &&
+      arrayElementsEqual(visibleTurnItems, previous.visibleTurnItems)
+        ? previous.visibleTurnItems
+        : visibleTurnItems,
   };
 }
 
@@ -330,7 +345,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
       ) {
         previous = {
           environmentId: next.environmentId,
-          projection: toThreadStructure(next.projection),
+          projection: toThreadStructure(next.projection, previous?.projection),
         };
       }
       // Comparing the latest projection lets consecutive replacements bypass history scans.
@@ -375,11 +390,18 @@ export function createEnvironmentThreadDetailAtoms<E>(
 
   const quietVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
     const projectQuestionHistory = createQuestionHistoryProjector<ThreadStructureVisibleTurnItem>();
+    let previous = EMPTY_THREAD_STRUCTURE_TURN_ITEMS;
     return Atom.make((get) => {
       const thread = get(quietThreadAtomFamily(key));
-      return thread === null
-        ? EMPTY_THREAD_STRUCTURE_TURN_ITEMS
-        : projectQuestionHistory(thread.projection);
+      if (thread === null) {
+        previous = EMPTY_THREAD_STRUCTURE_TURN_ITEMS;
+        return previous;
+      }
+      const rows = projectQuestionHistory(thread.projection);
+      if (!arrayElementsEqual(rows, previous)) {
+        previous = rows;
+      }
+      return previous;
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-quiet-thread-visible-turn-items:${key}`),

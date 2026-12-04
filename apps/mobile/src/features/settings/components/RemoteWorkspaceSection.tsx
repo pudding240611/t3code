@@ -1,10 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
-import { parseRemoteWorkspaceTarget } from "@t3tools/client-runtime/state/remote-workspace";
+import {
+  formatTrustedSubpathsInput,
+  parseRemoteWorkspaceTarget,
+  parseTrustedSubpathsInput,
+} from "@t3tools/client-runtime/state/remote-workspace";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationReadScope,
   RemoteWorkspaceRpcError,
+  trustedSubpathsEqual,
   type EnvironmentId,
   type ProjectId,
   type RemoteWorkspaceConfigureInput,
@@ -20,10 +25,12 @@ import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
 import { useEnvironmentQuery } from "../../../state/query";
 import {
+  formatRemoteWorkspaceJobTimestamp,
   remoteWorkspaceBinding,
   remoteWorkspaceUpdate,
 } from "../../../state/remote-workspace.logic";
 import { remoteWorkspaceEnvironment } from "../../../state/remoteWorkspace";
+import { activeEnvironmentTimeZoneAtom, environmentServerConfigsAtom } from "../../../state/server";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../../state/session";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import type { SettingsTarget } from "../settings-environment-filter";
@@ -121,11 +128,19 @@ export function RemoteWorkspaceSection(props: {
               status={state}
               canEdit={canBind}
               busy={writing}
-              onBind={(target) =>
+              onBind={(target, trustedSubpaths) =>
                 runWrite(() =>
                   setBinding({
                     environmentId,
-                    input: { projectId: project.id, target, expectedOrigin: state.endpoint },
+                    input:
+                      trustedSubpaths === undefined
+                        ? { projectId: project.id, target, expectedOrigin: state.endpoint }
+                        : {
+                            projectId: project.id,
+                            target,
+                            expectedOrigin: state.endpoint,
+                            trustedSubpaths,
+                          },
                   }),
                 )
               }
@@ -270,16 +285,36 @@ function RemoteWorkspaceProject(props: {
   readonly status: RemoteWorkspaceStatus;
   readonly canEdit: boolean;
   readonly busy: boolean;
-  readonly onBind: (target: string | null) => Promise<boolean>;
+  readonly onBind: (
+    target: string | null,
+    trustedSubpaths?: ReadonlyArray<string>,
+  ) => Promise<boolean>;
 }) {
   const gt = useGT();
   const [targetDraft, setTargetDraft] = useState<string>();
+  const [subpathsDraft, setSubpathsDraft] = useState<string>();
   const binding = remoteWorkspaceBinding(props.status, props.project.id);
   const saved = binding?.target ?? null;
+  const savedSubpaths = binding?.trustedSubpaths;
+  const savedSubpathsText = formatTrustedSubpathsInput(savedSubpaths);
   const target = (targetDraft ?? saved ?? "").trim();
+  const parsedSubpaths = parseTrustedSubpathsInput(subpathsDraft ?? savedSubpathsText);
+  const subpathsChanged =
+    parsedSubpaths !== null && !trustedSubpathsEqual(parsedSubpaths, savedSubpaths);
   const targetLabel = gt("WebCodex target");
+  const subpathsLabel = gt("Trusted subdirectories (optional)");
+  const canSave =
+    !props.busy &&
+    parsedSubpaths !== null &&
+    (target !== saved || subpathsChanged) &&
+    parseRemoteWorkspaceTarget(target) !== null;
   const submit = async (value: string | null) => {
-    if (await props.onBind(value)) setTargetDraft(undefined);
+    const nextSubpaths =
+      value !== null && parsedSubpaths !== null && subpathsChanged ? parsedSubpaths : undefined;
+    if (await props.onBind(value, nextSubpaths)) {
+      setTargetDraft(undefined);
+      setSubpathsDraft(undefined);
+    }
   };
 
   return (
@@ -294,6 +329,13 @@ function RemoteWorkspaceProject(props: {
             ? gt("No WebCodex target")
             : gt("WebCodex target · {target}", { target: saved })}
         </Text>
+        {saved === null ? null : (
+          <Text selectable className="text-foreground-muted">
+            {savedSubpaths?.length
+              ? gt("Trusted subdirectories · {paths}", { paths: savedSubpaths.join(", ") })
+              : gt("Entire bound project root")}
+          </Text>
+        )}
       </View>
       {props.canEdit && props.status.endpoint !== null ? (
         <>
@@ -306,13 +348,32 @@ function RemoteWorkspaceProject(props: {
             autoCorrect={false}
             editable={!props.busy}
           />
+          <AppTextInput
+            accessibilityLabel={subpathsLabel}
+            placeholder="packages/app, services/api"
+            value={subpathsDraft ?? savedSubpathsText}
+            onChangeText={setSubpathsDraft}
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!props.busy}
+          />
+          <Text
+            className={parsedSubpaths === null ? "text-danger-foreground" : "text-foreground-muted"}
+            textRole="footnote"
+          >
+            {parsedSubpaths === null
+              ? gt(
+                  "Enter relative subdirectory paths inside the bound project without leading slashes or parent segments.",
+                )
+              : gt(
+                  "Leave blank to allow the entire bound project root, or list relative directories separated by commas.",
+                )}
+          </Text>
           <View className="flex-row flex-wrap gap-2">
             <Button
               label={gt("Save project binding")}
               tone="primary"
-              disabled={
-                props.busy || target === saved || parseRemoteWorkspaceTarget(target) === null
-              }
+              disabled={!canSave}
               onPress={() => void submit(target)}
             />
             {saved === null ? null : (
@@ -344,6 +405,9 @@ function RemoteValidationJobs(props: {
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
+  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  const activeTimeZone = useAtomValue(activeEnvironmentTimeZoneAtom);
+  const timeZone = serverConfigs.get(props.environmentId)?.environment.timeZone ?? activeTimeZone;
   const query = useEnvironmentQuery(
     expanded
       ? remoteWorkspaceEnvironment.projectJobs(props.environmentId, props.projectId, props.target)
@@ -372,16 +436,22 @@ function RemoteValidationJobs(props: {
                   ? gt("No validation jobs")
                   : gt("WebCodex validation jobs")}
           </Text>
-          {result?.jobs.map((job) => (
-            <View key={job.jobId} className="gap-1 border-t border-input-border pt-2">
-              <Text selectable className="font-t3-medium">
-                {job.jobId}
-              </Text>
-              <Text className="text-foreground-muted">
-                {[job.status, job.action].filter(Boolean).join(" · ")}
-              </Text>
-            </View>
-          ))}
+          {result?.jobs.map((job) => {
+            const jobTime = formatRemoteWorkspaceJobTimestamp(
+              job.endedAt ?? job.startedAt ?? job.createdAt,
+              timeZone,
+            );
+            return (
+              <View key={job.jobId} className="gap-1 border-t border-input-border pt-2">
+                <Text selectable className="font-t3-medium">
+                  {job.jobId}
+                </Text>
+                <Text className="text-foreground-muted">
+                  {[job.status, job.action, jobTime].filter(Boolean).join(" · ")}
+                </Text>
+              </View>
+            );
+          })}
           {result?.truncated ? (
             <Text className="text-foreground-muted">{gt("WebCodex returned a partial list.")}</Text>
           ) : null}

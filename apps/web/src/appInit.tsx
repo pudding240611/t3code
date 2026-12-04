@@ -57,12 +57,18 @@ import { startProviderAuthDelivery } from "./providerAuthDelivery";
 import { getRouter, type AppRouter } from "./router";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentProjects } from "./state/projects";
-import { primaryRelayTracingAllowedAtom, primaryServerConfigAtom } from "./state/server";
+import {
+  primaryRelayTracingAllowedAtom,
+  primaryServerConfigAtom,
+  primaryServerLanguageAtom,
+  primaryServerTimeZoneAtom,
+} from "./state/server";
 import { environmentShell } from "./state/shell";
 import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
 import { startWorkspaceFocus } from "./lib/workspaceFocus";
 import { m } from "./i18n/messages";
-import { startI18n, subscribeI18n } from "./i18n/runtime";
+import { setServerLanguagePreference, startI18n, subscribeI18n } from "./i18n/runtime";
+import { setActiveEnvironmentTimeZone } from "./timestampFormat";
 import { guardDomAgainstPageTranslation } from "./lib/pageTranslationGuard";
 import { installCommandPaletteCommands } from "./shortcuts/commandPaletteCommands";
 import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPickerShortcut";
@@ -275,6 +281,12 @@ export function startAppServices(): AppRouter {
   guardDomAgainstPageTranslation();
 
   startClientAppearance();
+  appAtomRegistry.subscribe(primaryServerTimeZoneAtom, setActiveEnvironmentTimeZone, {
+    immediate: true,
+  });
+  appAtomRegistry.subscribe(primaryServerLanguageAtom, setServerLanguagePreference, {
+    immediate: true,
+  });
   startI18n();
   startDocumentTitle(router);
   startHostEnvironmentLookup();

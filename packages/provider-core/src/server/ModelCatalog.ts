@@ -70,9 +70,14 @@ export function classifyCatalogModels(
     const entry =
       catalog?.models.find((candidate) => candidate.slug === model.slug) ??
       catalog?.models.find((candidate) => candidate.slug === familyOf(matching, model.slug));
-    if (entry?.status === "legacy") return model.isLegacy ? model : { ...model, isLegacy: true };
-    if (!model.isLegacy) return model;
-    const { isLegacy: _isLegacy, ...rest } = model;
+    const enriched = entry?.capabilities
+      ? { ...model, capabilities: { ...entry.capabilities, ...model.capabilities } }
+      : model;
+    if (entry?.status === "legacy") {
+      return enriched.isLegacy ? enriched : { ...enriched, isLegacy: true };
+    }
+    if (!enriched.isLegacy) return enriched;
+    const { isLegacy: _isLegacy, ...rest } = enriched;
     return rest;
   });
 }

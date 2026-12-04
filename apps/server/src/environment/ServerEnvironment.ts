@@ -208,6 +208,7 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopTelemetryControlFd !== undefined;
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone.trim() || "UTC";
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
     label,
@@ -216,6 +217,7 @@ export const make = Effect.gen(function* () {
       arch: platformArch(hostArchitecture),
       ...(machine === null ? {} : { machine }),
     },
+    timeZone,
     serverVersion: packageJson.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     ...(databaseMigration === undefined ? {} : { databaseMigration }),

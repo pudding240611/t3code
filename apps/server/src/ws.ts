@@ -284,6 +284,7 @@ import * as PrivateMemoryThreads from "./memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
 import * as MuseBotProposalSource from "./proposals/MuseBotProposalSource.ts";
+import * as UpstreamRadar from "./proposals/UpstreamRadar.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
 import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
@@ -1600,6 +1601,7 @@ export const layerWsRpc = (
       const memory = yield* CrossProjectMemory.CrossProjectMemory;
       const proposals = yield* OptimizationProposals.OptimizationProposals;
       const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
+      const upstreamRadar = yield* UpstreamRadar.UpstreamRadar;
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
       const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
       const deviceService = yield* DeviceService.DeviceService;
@@ -2574,6 +2576,10 @@ export const layerWsRpc = (
           memory.archive(input).pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.memoryRestore]: (input) =>
           memory.restore(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.memoryConsolidate]: (input) =>
+          memory
+            .consolidate(input, currentSession.subject === "memory-cli" ? "cli" : "user")
+            .pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.memoryGetPolicy]: (input) =>
           memory.getPolicy(input).pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.memorySetPolicy]: (input) =>
@@ -2614,6 +2620,10 @@ export const layerWsRpc = (
             ),
         [WS_METHODS.optimizationProposalsPullMuse]: (input) =>
           museProposals.pull(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.upstreamRadarListSources]: (input) =>
+          upstreamRadar.listSources(input).pipe(Effect.mapError((error) => error.toRpcError())),
+        [WS_METHODS.upstreamRadarScan]: (input) =>
+          upstreamRadar.scan(input).pipe(Effect.mapError((error) => error.toRpcError())),
         [WS_METHODS.workflowsSubscribe]: (input) =>
           input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
         [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,
@@ -4040,6 +4050,7 @@ export const layer = Layer.unwrap(
     const memory = yield* CrossProjectMemory.CrossProjectMemory;
     const proposals = yield* OptimizationProposals.OptimizationProposals;
     const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
+    const upstreamRadar = yield* UpstreamRadar.UpstreamRadar;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -4070,15 +4081,15 @@ export const layer = Layer.unwrap(
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const sessions = yield* SessionStore.SessionStore;
         const analytics = yield* AnalyticsService.AnalyticsService;
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         const probation = yield* (
           Option.getOrUndefined(launcher)?.probationStatus ?? Effect.undefined
         );
-        if (probation !== undefined) {
+        if (probation !== undefined && request.headers[SERVICE_HEALTH_PROBE_HEADER] === "1") {
           const unavailable = HttpServerResponse.empty({
             status: 503,
-            headers: { "Retry-After": "15" },
+            headers: { "Retry-After": "3" },
           });
-          if (request.headers[SERVICE_HEALTH_PROBE_HEADER] !== "1") return unavailable;
           const probe = yield* serverAuth
             .authenticateWebSocketUpgrade(request, "rpc", true)
             .pipe(Effect.option);
@@ -4192,6 +4203,7 @@ export const layer = Layer.unwrap(
                           .pipe(Effect.ignore);
                   },
                   authorizePrivateThreads,
+                  startup.awaitCommandReady.pipe(Effect.orDie),
                 ),
                 rpcInstrumentationLayer,
               ),
@@ -4244,9 +4256,10 @@ export const layer = Layer.unwrap(
                 ),
               ),
               Layer.provide(
-                Layer.merge(
+                Layer.mergeAll(
                   Layer.succeed(OptimizationProposals.OptimizationProposals, proposals),
                   Layer.succeed(MuseBotProposalSource.MuseBotProposalSource, museProposals),
+                  Layer.succeed(UpstreamRadar.UpstreamRadar, upstreamRadar),
                 ),
               ),
               Layer.provide(OtlpEndpointCheck.layer),

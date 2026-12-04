@@ -16,6 +16,7 @@ import {
   groupWorkflowRuns,
   listedWorkflowRuns,
   readWorkflowQuestion,
+  resolveWorkflowRunNode,
   workflowAgentSummary,
   isOwnWorkflowAnswer,
   workflowAnswer,
@@ -809,5 +810,32 @@ describe("workflowWithdrawal", () => {
     });
     expect(workflowWithdrawal({ choice: "Ship" })).toBeNull();
     expect(workflowWithdrawal(null)).toBeNull();
+  });
+});
+
+describe("resolveWorkflowRunNode", () => {
+  it("resolves a historical run with its invoked children when absent from workflowsLive", () => {
+    const parent = run("parent-old", { title: "Archived parent", status: "completed" });
+    const child = run("child-old", {
+      title: "Archived child",
+      status: "completed",
+      parentRunId: "parent-old",
+      parentStep: "delegate",
+      startedAt: at(2),
+    });
+    const resolved = resolveWorkflowRunNode(
+      [],
+      [run("live-run", { title: "Recent live run" })],
+      [],
+      "parent-old",
+      {
+        run: parent,
+        steps: [],
+        references: [],
+        children: [child],
+      },
+    );
+    expect(resolved?.run.runId).toBe("parent-old");
+    expect(resolved?.children.map((node) => node.run.runId)).toEqual(["child-old"]);
   });
 });

@@ -32,6 +32,7 @@ vi.mock("../../state/memory", async () => {
       update: { ...write },
       archive: write,
       restore: write,
+      consolidate: write,
       setPolicy: write,
     },
   };
@@ -171,4 +172,58 @@ it("returns to the first search page on Refresh and when a cursor is invalidated
   );
   await expect.element(previous).not.toBeEnabled();
   expect(search.mock.lastCall?.[1]).not.toHaveProperty("cursor");
+});
+
+it("displays consolidation provenance on memory detail", async () => {
+  const environmentId = EnvironmentId.make("one");
+  const projectId = ProjectId.make("project");
+  const timestamp = "2026-11-01T00:00:00Z";
+  const mergedId = MemoryId.make("293193d6-88bc-4efd-82ce-6916fd17011d");
+  const src1Id = MemoryId.make("393193d6-88bc-4efd-82ce-6916fd17011d");
+  const src2Id = MemoryId.make("493193d6-88bc-4efd-82ce-6916fd17011d");
+  const merged = {
+    id: mergedId,
+    scope: "project",
+    projectId,
+    title: "Consolidated note",
+    content: "Line one\nLine two",
+    kind: "lesson",
+    status: "active",
+    pinned: false,
+    confidence: "medium",
+    topics: ["testing"],
+    revision: 1,
+    source: { kind: "user" },
+    lineageId: mergedId,
+    supersedesId: null,
+    consolidatedFromIds: [src1Id, src2Id],
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  } satisfies MemoryDetail;
+  const registry = AtomRegistry.make();
+  const detail = Atom.make(AsyncResult.success<MemoryDetail>(merged));
+  const list = Atom.make(
+    AsyncResult.success({ memories: [{ ...merged, excerpt: merged.content }], nextCursor: null }),
+  );
+  using _detail = vi.spyOn(memoryEnvironment, "detail").mockReturnValue(detail);
+  using _list = vi.spyOn(memoryEnvironment, "list").mockReturnValue(list);
+  const member = {
+    environmentId,
+    id: projectId,
+    physicalProjectKey: "one:project",
+    workspaceRoot: "/workspace/project",
+    environmentLabel: "One",
+    title: "Project",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  } satisfies SidebarProjectGroupMember;
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ProjectMemorySettings members={[member]} />
+    </RegistryContext.Provider>,
+  );
+  await screen.getByRole("button", { name: "Open memory Consolidated note" }).click();
+  await expect.element(page.getByText(`Consolidated from: ${src1Id}, ${src2Id}`)).toBeVisible();
 });

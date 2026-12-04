@@ -466,7 +466,10 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
       slug,
       name,
       capabilities: capabilities
-        ? createModelCapabilities({ optionDescriptors: capabilities.optionDescriptors ?? [] })
+        ? {
+            ...capabilities,
+            ...createModelCapabilities({ optionDescriptors: capabilities.optionDescriptors ?? [] }),
+          }
         : null,
     });
   }
@@ -474,15 +477,17 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
 }
 
 export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelSetting {
-  const descriptors = entry.capabilities?.optionDescriptors ?? [];
   const name = entry.name !== entry.slug ? entry.name : undefined;
-  if (!name && descriptors.length === 0) return entry.slug;
+  const { optionDescriptors, ...metadata } = entry.capabilities ?? {};
+  const capabilities = {
+    ...metadata,
+    ...(optionDescriptors?.length ? createModelCapabilities({ optionDescriptors }) : {}),
+  };
+  if (!name && Object.keys(capabilities).length === 0) return entry.slug;
   return {
     slug: entry.slug,
     ...(name ? { name } : {}),
-    ...(descriptors.length > 0
-      ? { capabilities: createModelCapabilities({ optionDescriptors: descriptors }) }
-      : {}),
+    ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
   };
 }
 

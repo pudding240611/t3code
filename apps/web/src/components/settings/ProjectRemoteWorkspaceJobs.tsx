@@ -3,6 +3,7 @@ import { T, useGT } from "gt-react";
 import { useId } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
+import { useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
@@ -20,6 +21,7 @@ export function ProjectRemoteWorkspaceJobs({
 }) {
   const gt = useGT();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const environmentTimeZone = useEnvironment(environmentId)?.serverConfig?.environment.timeZone;
   const query = useEnvironmentQuery(
     remoteWorkspaceEnvironment.projectJobs(environmentId, projectId, target),
   );
@@ -31,7 +33,11 @@ export function ProjectRemoteWorkspaceJobs({
     const date = new Date(seconds * 1000);
     if (Number.isNaN(date.getTime())) return gt("Not available");
     const iso = date.toISOString();
-    return <time dateTime={iso}>{formatDateTimeTimestamp(iso, timestampFormat)}</time>;
+    return (
+      <time dateTime={iso}>
+        {formatDateTimeTimestamp(iso, timestampFormat, environmentTimeZone)}
+      </time>
+    );
   }
 
   return (

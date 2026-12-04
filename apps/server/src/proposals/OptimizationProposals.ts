@@ -7,6 +7,7 @@ import {
   type OptimizationProposalGetInput,
   type OptimizationProposalHandoff,
   type OptimizationProposalHandoffInput,
+  type OptimizationProposalIterationSummary,
   type OptimizationProposalListInput,
   type OptimizationProposalListResult,
   type OptimizationProposalProvenance,
@@ -31,6 +32,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
 import { GitRevision } from "../workflows/verificationRecord.ts";
@@ -139,6 +141,9 @@ type ProposalRow = OptimizationProposalSummary & {
   readonly body: string;
   readonly evidenceJson: string;
 };
+type IterationSummaryRow = OptimizationProposalIterationSummary & {
+  readonly proposalId: OptimizationProposalId;
+};
 type ProvenanceRow = Omit<
   OptimizationProposalProvenance,
   "sourceUrl" | "sourceStatus" | "sourceLabel"
@@ -224,15 +229,17 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const checkProject = Effect.fn("OptimizationProposals.checkProject")(function* (
-    projectId: ProjectId,
-  ) {
-    const [project] = yield* sql`
+  const checkProject = Effect.fn("OptimizationProposals.checkProject")(
+    function* (projectId: ProjectId) {
+      const [project] = yield* sql`
       SELECT 1 FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NULL
     `;
-    if (project === undefined)
-      return yield* new OptimizationProposalError({ reason: "project_not_found" });
-  }, mapStorage);
+      if (project === undefined)
+        return yield* new OptimizationProposalError({ reason: "project_not_found" });
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const readProposal = Effect.fn("OptimizationProposals.readProposal")(function* (input: Key) {
     const [row] = yield* sql<ProposalRow>`
@@ -248,6 +255,15 @@ const make = Effect.gen(function* () {
     if (row === undefined) return yield* new OptimizationProposalError({ reason: "not_found" });
     return row;
   });
+
+  const readLatestIteration = (projectId: ProjectId, proposalId: OptimizationProposalId) =>
+    sql<OptimizationProposalIterationSummary>`
+      SELECT proposal_revision AS proposalRevision, claiming_run_id AS runId,
+        attempt_count AS attemptCount, outcome, final_head AS finalHead, updated_at AS updatedAt
+      FROM optimization_proposal_iteration_receipts
+      WHERE project_id = ${projectId} AND proposal_id = ${proposalId}
+      ORDER BY proposal_revision DESC LIMIT 1
+    `.pipe(Effect.map(([latest]) => latest ?? null));
 
   const submit = Effect.fn("OptimizationProposals.submit")(function* (
     input: OptimizationProposalSubmitInput,
@@ -318,13 +334,12 @@ const make = Effect.gen(function* () {
     );
   }, mapStorage);
 
-  const list = Effect.fn("OptimizationProposals.list")(function* (
-    input: OptimizationProposalListInput,
-  ) {
-    yield* checkProject(input.projectId);
-    const disposition =
-      input.disposition === undefined ? sql`1 = 1` : sql`disposition = ${input.disposition}`;
-    const proposals = yield* sql<OptimizationProposalListResult["proposals"][number]>`
+  const list = Effect.fn("OptimizationProposals.list")(
+    function* (input: OptimizationProposalListInput) {
+      yield* checkProject(input.projectId);
+      const disposition =
+        input.disposition === undefined ? sql`1 = 1` : sql`disposition = ${input.disposition}`;
+      const rows = yield* sql<OptimizationProposalListResult["proposals"][number]>`
       SELECT ${summaryFields},
         (SELECT source_kind FROM optimization_proposal_provenance AS source
           WHERE source.project_id = proposal.project_id AND source.proposal_id = proposal.proposal_id
@@ -336,15 +351,43 @@ const make = Effect.gen(function* () {
       WHERE project_id = ${input.projectId} AND ${disposition}
       ORDER BY updated_at DESC, proposal_id LIMIT ${input.limit ?? 50}
     `;
-    return { proposals };
-  }, mapStorage);
+      if (rows.length === 0) return { proposals: [] };
+      const latestRows = yield* sql<IterationSummaryRow>`
+        SELECT r.proposal_id AS proposalId, r.proposal_revision AS proposalRevision,
+          r.claiming_run_id AS runId, r.attempt_count AS attemptCount, r.outcome,
+          r.final_head AS finalHead, r.updated_at AS updatedAt
+        FROM optimization_proposal_iteration_receipts r
+        WHERE r.project_id = ${input.projectId}
+          AND r.proposal_revision = (
+            SELECT MAX(r2.proposal_revision)
+            FROM optimization_proposal_iteration_receipts r2
+            WHERE r2.project_id = r.project_id AND r2.proposal_id = r.proposal_id
+          )
+      `;
+      const latestByProposal = new Map<
+        OptimizationProposalId,
+        OptimizationProposalIterationSummary
+      >();
+      for (const { proposalId, ...summary } of latestRows) {
+        latestByProposal.set(proposalId, summary);
+      }
+      return {
+        proposals: rows.map((row) => ({
+          ...row,
+          latestIteration: latestByProposal.get(row.id) ?? null,
+        })),
+      };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
-  const get = Effect.fn("OptimizationProposals.get")(function* (
-    input: OptimizationProposalGetInput,
-  ) {
-    const row = yield* readProposal(input);
-    const evidence = yield* decodeEvidence(row.evidenceJson);
-    const provenance = yield* sql<ProvenanceRow>`
+  const get = Effect.fn("OptimizationProposals.get")(
+    function* (input: OptimizationProposalGetInput) {
+      const row = yield* readProposal(input);
+      const latestIteration = yield* readLatestIteration(input.projectId, input.proposalId);
+      const evidence = yield* decodeEvidence(row.evidenceJson);
+      const provenance = yield* sql<ProvenanceRow>`
       SELECT source_id AS sourceId, source_kind AS sourceKind, external_id AS externalId,
         source_url AS sourceUrl, source_status AS sourceStatus, source_label AS sourceLabel,
         first_observed_at AS firstObservedAt, observed_at AS observedAt
@@ -353,42 +396,63 @@ const make = Effect.gen(function* () {
       ORDER BY first_observed_at, source_id, external_id
       LIMIT 101 OFFSET ${input.provenanceOffset ?? 0}
     `;
-    const handoffs = yield* sql<OptimizationProposalHandoff>`
+      const handoffs = yield* sql<OptimizationProposalHandoff>`
       SELECT ${handoffFields} FROM optimization_proposal_handoffs
       WHERE project_id = ${input.projectId} AND proposal_id = ${input.proposalId}
       ORDER BY created_at DESC, dispatch_key
       LIMIT 101 OFFSET ${input.handoffOffset ?? 0}
     `;
-    return {
-      ...summarize(row),
-      body: row.body,
-      evidence,
-      provenance: provenance
-        .slice(0, 100)
-        .map(({ sourceUrl, sourceStatus, sourceLabel, ...entry }) => ({
-          ...entry,
-          ...(sourceUrl === null ? {} : { sourceUrl }),
-          ...(sourceStatus === null ? {} : { sourceStatus }),
-          ...(sourceLabel === null ? {} : { sourceLabel }),
-        })),
-      handoffs: handoffs.slice(0, 100),
-      hasMoreProvenance: provenance.length > 100,
-      hasMoreHandoffs: handoffs.length > 100,
-    };
-  }, mapStorage);
+      return {
+        ...summarize(row),
+        latestIteration,
+        body: row.body,
+        evidence,
+        provenance: provenance
+          .slice(0, 100)
+          .map(({ sourceUrl, sourceStatus, sourceLabel, ...entry }) => ({
+            ...entry,
+            ...(sourceUrl === null ? {} : { sourceUrl }),
+            ...(sourceStatus === null ? {} : { sourceStatus }),
+            ...(sourceLabel === null ? {} : { sourceLabel }),
+          })),
+        handoffs: handoffs.slice(0, 100),
+        hasMoreProvenance: provenance.length > 100,
+        hasMoreHandoffs: handoffs.length > 100,
+      };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const triage = Effect.fn("OptimizationProposals.triage")(function* (
     input: OptimizationProposalTriageInput,
   ) {
     const { projectId, proposalId, expectedRevision, disposition } = input;
+    const retryIteration = input.retryIteration === true;
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        if (retryIteration && disposition !== "accepted") {
+          return yield* new OptimizationProposalError({ reason: "invalid_disposition" });
+        }
         const row = yield* readProposal(input);
         if (row.revision !== expectedRevision) {
           return yield* new OptimizationProposalError({ reason: "revision_conflict" });
         }
+        const latestIteration = yield* readLatestIteration(projectId, proposalId);
+        if (
+          retryIteration &&
+          (row.disposition !== "accepted" ||
+            latestIteration === null ||
+            latestIteration.proposalRevision !== expectedRevision ||
+            (latestIteration.outcome !== "reverted" &&
+              latestIteration.outcome !== "needs_attention"))
+        ) {
+          return yield* new OptimizationProposalError({ reason: "revision_conflict" });
+        }
         const priority = input.priority ?? row.priority;
-        if (row.disposition === disposition && row.priority === priority) return summarize(row);
+        if (!retryIteration && row.disposition === disposition && row.priority === priority) {
+          return { ...summarize(row), latestIteration };
+        }
 
         const updatedAt = yield* now;
         const [updated] = yield* sql`
@@ -399,8 +463,21 @@ const make = Effect.gen(function* () {
         `;
         if (updated === undefined)
           return yield* new OptimizationProposalError({ reason: "revision_conflict" });
+        if (disposition === "dismissed" && row.disposition !== "dismissed") {
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${proposalId}
+            WHERE project_id = ${projectId}
+              AND promoted_proposal_id IS NULL
+              AND class_key IN (
+                SELECT DISTINCT class_key FROM workflow_lesson_observations
+                WHERE project_id = ${projectId} AND promoted_proposal_id = ${proposalId}
+              )
+          `;
+        }
         return {
           ...summarize(row),
+          latestIteration,
           disposition,
           priority,
           revision: expectedRevision + 1,
@@ -412,8 +489,9 @@ const make = Effect.gen(function* () {
 
   const getClaim: OptimizationProposals["Service"]["getClaim"] = Effect.fn(
     "OptimizationProposals.getClaim",
-  )(function* ({ projectId, proposal }, owner) {
-    const [row] = yield* sql<Omit<ClaimResult, "summary" | "kind"> & { body: string }>`
+  )(
+    function* ({ projectId, proposal }, owner) {
+      const [row] = yield* sql<Omit<ClaimResult, "summary" | "kind"> & { body: string }>`
       SELECT p.proposal_id AS proposalId, p.revision, p.priority, p.title, p.body,
         r.attempt_count AS attemptCount, r.base_revision AS baseRevision,
         COALESCE((SELECT source_kind FROM optimization_proposal_provenance AS source
@@ -429,23 +507,30 @@ const make = Effect.gen(function* () {
         AND p.disposition = 'accepted' AND project.deleted_at IS NULL
         AND project.archived_at IS NULL
     `;
-    if (row === undefined) return null;
-    const { body, ...metadata } = row;
-    const title = safeBrief(metadata.title, 200) || "Optimization proposal";
-    return { ...metadata, kind: "optimization" as const, title, summary: safeBrief(body, 500) };
-  }, mapStorage);
+      if (row === undefined) return null;
+      const { body, ...metadata } = row;
+      const title = safeBrief(metadata.title, 200) || "Optimization proposal";
+      return { ...metadata, kind: "optimization" as const, title, summary: safeBrief(body, 500) };
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const ownedIteration: OptimizationProposals["Service"]["ownedIteration"] = Effect.fn(
     "OptimizationProposals.ownedIteration",
-  )(function* (projectId, owner) {
-    const [row] = yield* sql<typeof OwnedIteration.Type>`
+  )(
+    function* (projectId, owner) {
+      const [row] = yield* sql<typeof OwnedIteration.Type>`
       SELECT proposal_id AS id, proposal_revision AS revision, base_revision AS baseRevision, outcome
       FROM optimization_proposal_iteration_receipts
       WHERE project_id = ${projectId} AND claiming_run_id = ${owner.runId}
         AND workflow_name = ${owner.workflow} AND workflow_version = ${owner.version}
     `;
-    return row ?? null;
-  }, mapStorage);
+      return row ?? null;
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const claimNextAccepted: OptimizationProposals["Service"]["claimNextAccepted"] = Effect.fn(
     "OptimizationProposals.claimNextAccepted",
@@ -547,17 +632,18 @@ const make = Effect.gen(function* () {
       return yield* new OptimizationProposalError({ reason: "revision_conflict" });
   }, mapStorage);
 
-  const historyCursor = Effect.fn("OptimizationProposals.historyCursor")(function* (
-    projectId: ProjectId,
-    thread: string,
-  ) {
-    const [entry] = yield* sql<{ readonly sequence: number }>`
+  const historyCursor = Effect.fn("OptimizationProposals.historyCursor")(
+    function* (projectId: ProjectId, thread: string) {
+      const [entry] = yield* sql<{ readonly sequence: number }>`
       SELECT history_sequence AS sequence FROM optimization_proposal_provenance
       WHERE project_id = ${projectId} AND history_thread = ${thread} AND history_sequence IS NOT NULL
       ORDER BY history_sequence DESC LIMIT 1
     `;
-    return entry?.sequence ?? null;
-  }, mapStorage);
+      return entry?.sequence ?? null;
+    },
+    NodeSqliteClient.readOnly,
+    mapStorage,
+  );
 
   const claim = Effect.fn("OptimizationProposals.claim")(function* (
     input: OptimizationProposalHandoffInput,

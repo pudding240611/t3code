@@ -213,9 +213,15 @@ describe("runMigrations", () => {
         [123, "CrossProjectMemoryContainment"],
         [124, "AutonomousIteration"],
         [125, "AntigravityQuotaObservations"],
+        [126, "ModelQuotaEffortObservations"],
+        [127, "ModelQuotaEffortDriverIndex"],
+        [128, "MemoryConsolidationProvenance"],
+        [129, "UpstreamRadarCursors"],
       ]);
       for (const table of [
         "cross_project_memories",
+        "cross_project_memory_consolidations",
+        "upstream_radar_cursors",
         "cross_project_memory_terms",
         "cross_project_memory_topics",
         "cross_project_memory_environment_settings",
@@ -227,7 +233,7 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [125, "AntigravityQuotaObservations"]);
+      assert.deepEqual((yield* history).at(-1), [129, "UpstreamRadarCursors"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 

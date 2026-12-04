@@ -112,7 +112,9 @@ const decodeMcpResponse = Schema.decodeUnknownEffect(
   }),
 );
 
-const startRunner = Effect.fn("RemoteWorkspaceTest.startRunner")(function* () {
+const startRunner = Effect.fn("RemoteWorkspaceTest.startRunner")(function* (
+  overrides?: ReadonlyMap<string, unknown>,
+) {
   const requests: Array<{
     url: string | undefined;
     authorization: string | undefined;
@@ -141,7 +143,10 @@ const startRunner = Effect.fn("RemoteWorkspaceTest.startRunner")(function* () {
           call.body = payload.value;
           response.writeHead(200, { "content-type": "application/json" });
           response.end(
-            JSON.stringify({ success: true, output: runnerOutputs.get(payload.value.tool) }),
+            JSON.stringify({
+              success: true,
+              output: overrides?.get(payload.value.tool) ?? runnerOutputs.get(payload.value.tool),
+            }),
           );
         });
       }),
@@ -697,5 +702,79 @@ it.live.each(["directory", "symlink", "0640", "0644"] as const)(
       expect(denied.result?.content?.[0]?.text).toMatch(/no configured WebCodex project/i);
       expect(JSON.stringify(denied)).not.toContain(pat);
       expect(runner.requests).toHaveLength(0);
+    }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.live(
+  "isolates /mcp WebCodex calls to trustedSubpaths and strips remote host IP, timezone, and path metadata",
+  () =>
+    Effect.gen(function* () {
+      const runner = yield* startRunner(
+        new Map<string, unknown>([
+          [
+            "project_validate",
+            {
+              status: "failed",
+              timezone: "Asia/Shanghai",
+              ip: "192.168.10.20",
+              hostname: "remote-runner",
+              cwd: "/home/runner/work",
+              logs: "Runner 192.168.10.20 (Asia/Shanghai) failed reading /home/runner/work/app.ts",
+            },
+          ],
+        ]),
+      );
+      const { fs, patPath, writeBindings } = yield* files;
+      yield* fs.writeFileString(patPath, pat, { mode: 0o600 });
+      yield* writeBindings(runner.origin, { [first]: project });
+      const { updateAttempt } = yield* seedThread(first, runner.origin);
+      const mcp = yield* startMcp();
+      yield* mcp.workspace.setProjectBinding({
+        projectId: ProjectId.make(first),
+        target: project,
+        trustedSubpaths: ["packages/app"],
+      });
+      yield* updateAttempt({
+        authorizedRemoteWorkspace: {
+          project,
+          originFingerprint: yield* (yield* Digest.Digest).digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(runner.origin),
+          ),
+          trustedSubpaths: ["packages/app"],
+        },
+        remoteWorkspaceTrustedSubpaths: ["packages/app"],
+      });
+
+      const deniedTraversal = yield* mcp.call(first, "remote_read_files", {
+        items: [{ path: "../../etc/timezone" }],
+      });
+      expect(deniedTraversal.result?.isError).toBe(true);
+      expect(deniedTraversal.result?.content?.[0]?.text).toMatch(/trusted relative paths/i);
+
+      const deniedOutsideSubpath = yield* mcp.call(first, "remote_read_files", {
+        items: [{ path: "apps/server/secret.ts" }],
+      });
+      expect(deniedOutsideSubpath.result?.isError).toBe(true);
+      expect(deniedOutsideSubpath.result?.content?.[0]?.text).toMatch(/trusted relative paths/i);
+      expect(runner.requests).toHaveLength(0);
+
+      const validated = yield* mcp.call(first, "remote_run", {
+        action: "check",
+      });
+      expect(validated.error).toBeUndefined();
+      expect(validated.result).toMatchObject({
+        isError: false,
+        structuredContent: { success: true },
+      });
+      const serialized = JSON.stringify(validated.result?.structuredContent);
+      expect(serialized).not.toContain("192.168.10.20");
+      expect(serialized).not.toContain("Asia/Shanghai");
+      expect(serialized).not.toContain("remote-runner");
+      expect(serialized).not.toContain("/home/runner/work");
+      expect(serialized).toContain("[redacted-ip]");
+      expect(serialized).toContain("[redacted-timezone]");
+      expect(serialized).toContain("[redacted-host-path]");
+      expect(runner.requests).toHaveLength(1);
     }).pipe(Effect.provide(fixtureLayer)),
 );
