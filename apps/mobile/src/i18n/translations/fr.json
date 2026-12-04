@@ -5101,9 +5101,9 @@
   "16fb3b76d0abbb2e": "Fenêtre de contexte",
   "3d3ff812fc6497d8": "Voir les quotas",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "Télémétrie et quotas : {running} en cours, {tps}, {ttft}, {cache}, contexte {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "- s",
-  "9dcf4a09ae70c89b": "Télémétrie et quotas : {running} en cours, {tps}, {ttft}, {cache}, contexte {ctx}%",
   "291737ab481d0168": "Télémétrie et quotas : {running} en cours, {tps}, {ttft}, {cache}",
   "39852bc7b0bf6b8b": "Workflow {label}, {status}",
   "f1197e2b2d8111a8": "Réduit le workflow",
@@ -5376,13 +5376,7 @@
   "a3d040c4ef4fc6e9": "En avance sur le rythme",
   "b16fdf56b16d99c9": "Dans le rythme",
   "90f977e97ae8b6c6": "En dessous du rythme",
-  "897aceb6c7196649": "Compte",
-  "811008ce95331531": "Segment {index}, {account}, {remaining} % restant",
-  "bfb2d0ef476d295b": "Segment {index}, {account}, {remaining} % restant, {timeLeft} % de la fenêtre restant",
   "e71c96e5114f7718": "Afficher les détails du compte",
-  "e339cc2761dac83a": "Segment {index}, {account}, {remaining} % restant, {resetsIn}, {credits, plural, one {{credits} crédit de réinitialisation en réserve} other {{credits} crédits de réinitialisation en réserve}}",
-  "288ade531cfcf90c": "Segment {index}, {account}, {remaining} % restant, {resetsIn}",
-  "d0d366d02d9fd98e": "Segment {index}, {account}, {remaining} % restant, {credits, plural, one {{credits} crédit de réinitialisation en réserve} other {{credits} crédits de réinitialisation en réserve}}",
   "77cbc3b174e6bfb0": "Nombre de comptes accessibles par routage inconnu",
   "b1afc0e4a68f2e6a": "{count, plural, one {{count} compte accessible par routage} other {{count} comptes accessibles par routage}}",
   "aee6e3146aa89dda": "Prochaine recharge disponible dans {time}",
@@ -5397,22 +5391,6 @@
   "0d3e9f1f27c0e780": "Afficher l’e-mail du compte",
   "9217e0c91cee3cf8": "Connecté",
   "5f12a194d158f9b1": "Source",
-  "65a7507ffde6d3f8": [
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        " %"
-      ]
-    },
-    " ",
-    "restants"
-  ],
   "3b2479d6dc4e2c00": "La couverture des quotas est partielle. Certains comptes sont désactivés, exclus ou n’ont pas pu être vérifiés.",
   "c176ad178334edce": "Relevés par compte",
   "6af5e3cf03861f55": [

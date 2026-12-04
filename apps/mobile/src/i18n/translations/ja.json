@@ -5080,9 +5080,9 @@
   "16fb3b76d0abbb2e": "コンテキストウィンドウ",
   "3d3ff812fc6497d8": "クォータを表示",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "テレメトリとクォータ: {running} 件実行中、{tps}、{ttft}、{cache}、コンテキスト {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "-秒",
-  "9dcf4a09ae70c89b": "テレメトリとクォータ: {running} 件実行中、{tps}、{ttft}、{cache}、コンテキスト {ctx}%",
   "291737ab481d0168": "テレメトリとクォータ: {running} 件実行中、{tps}、{ttft}、{cache}",
   "39852bc7b0bf6b8b": "{label} ワークフロー、{status}",
   "f1197e2b2d8111a8": "ワークフローを折りたたみます",
@@ -5355,13 +5355,7 @@
   "a3d040c4ef4fc6e9": "ペースより速い",
   "b16fdf56b16d99c9": "ペースどおり",
   "90f977e97ae8b6c6": "ペースより遅い",
-  "897aceb6c7196649": "アカウント",
-  "811008ce95331531": "セグメント {index}、{account}、残り {remaining}%",
-  "bfb2d0ef476d295b": "セグメント {index}、{account}、残り {remaining}%、期間の残り {timeLeft}%",
   "e71c96e5114f7718": "アカウントの詳細を表示",
-  "e339cc2761dac83a": "セグメント {index}、{account}、残り {remaining}%、{resetsIn}、{credits, plural, other {リセットクレジット {credits} 件を保有}}",
-  "288ade531cfcf90c": "セグメント {index}、{account}、残り {remaining}%、{resetsIn}",
-  "d0d366d02d9fd98e": "セグメント {index}、{account}、残り {remaining}%、{credits, plural, other {リセットクレジット {credits} 件を保有}}",
   "77cbc3b174e6bfb0": "ルーティング可能なアカウント数は不明",
   "b1afc0e4a68f2e6a": "{count, plural, other {ルーティング可能なアカウント：{count}件}}",
   "aee6e3146aa89dda": "次の利用可能枠の回復まで{time}",
@@ -5376,22 +5370,6 @@
   "0d3e9f1f27c0e780": "アカウントのメールアドレスを表示",
   "9217e0c91cee3cf8": "サインイン済み",
   "5f12a194d158f9b1": "取得元",
-  "65a7507ffde6d3f8": [
-    "残り",
-    " ",
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        "%"
-      ]
-    }
-  ],
   "3b2479d6dc4e2c00": "クォータの確認範囲は一部に限られます。無効、対象外、または確認できなかったアカウントがあります。",
   "c176ad178334edce": "アカウント別のクォータ",
   "6af5e3cf03861f55": [

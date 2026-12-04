@@ -5109,9 +5109,9 @@
   "16fb3b76d0abbb2e": "Context window",
   "3d3ff812fc6497d8": "View quotas",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}, context {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "-s",
-  "9dcf4a09ae70c89b": "Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}, context {ctx}%",
   "291737ab481d0168": "Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}",
   "39852bc7b0bf6b8b": "{label} workflow, {status}",
   "f1197e2b2d8111a8": "Collapses the workflow",
@@ -5384,13 +5384,7 @@
   "a3d040c4ef4fc6e9": "Ahead of pace",
   "b16fdf56b16d99c9": "On pace",
   "90f977e97ae8b6c6": "Under pace",
-  "897aceb6c7196649": "Account",
-  "811008ce95331531": "Segment {index}, {account}, {remaining}% left",
-  "bfb2d0ef476d295b": "Segment {index}, {account}, {remaining}% left, {timeLeft}% of the window left",
   "e71c96e5114f7718": "Show account details",
-  "e339cc2761dac83a": "Segment {index}, {account}, {remaining}% left, {resetsIn}, {credits, plural, one {{credits} reset credit banked} other {{credits} reset credits banked}}",
-  "288ade531cfcf90c": "Segment {index}, {account}, {remaining}% left, {resetsIn}",
-  "d0d366d02d9fd98e": "Segment {index}, {account}, {remaining}% left, {credits, plural, one {{credits} reset credit banked} other {{credits} reset credits banked}}",
   "77cbc3b174e6bfb0": "Routable account count unknown",
   "b1afc0e4a68f2e6a": "{count, plural, one {{count} routable account} other {{count} routable accounts}}",
   "aee6e3146aa89dda": "Next eligible refill in {time}",
@@ -5405,22 +5399,6 @@
   "0d3e9f1f27c0e780": "Reveal account email",
   "9217e0c91cee3cf8": "Signed in",
   "5f12a194d158f9b1": "Source",
-  "65a7507ffde6d3f8": [
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        "%"
-      ]
-    },
-    " ",
-    "left"
-  ],
   "3b2479d6dc4e2c00": "Quota coverage is incomplete. Some seats are disabled, excluded, or could not be checked.",
   "c176ad178334edce": "Account readings",
   "6af5e3cf03861f55": [

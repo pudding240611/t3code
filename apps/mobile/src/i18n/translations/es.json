@@ -5100,9 +5100,9 @@
   "16fb3b76d0abbb2e": "Ventana de contexto",
   "3d3ff812fc6497d8": "Ver cuotas",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "Telemetría y cuotas: {running} en ejecución, {tps}, {ttft}, {cache}, contexto {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "- s",
-  "9dcf4a09ae70c89b": "Telemetría y cuotas: {running} en ejecución, {tps}, {ttft}, {cache}, contexto {ctx}%",
   "291737ab481d0168": "Telemetría y cuotas: {running} en ejecución, {tps}, {ttft}, {cache}",
   "39852bc7b0bf6b8b": "Flujo de trabajo {label}, {status}",
   "f1197e2b2d8111a8": "Contrae el flujo de trabajo",
@@ -5375,13 +5375,7 @@
   "a3d040c4ef4fc6e9": "Por encima del ritmo",
   "b16fdf56b16d99c9": "Al ritmo",
   "90f977e97ae8b6c6": "Por debajo del ritmo",
-  "897aceb6c7196649": "Cuenta",
-  "811008ce95331531": "Segmento {index}, {account}, queda un {remaining}%",
-  "bfb2d0ef476d295b": "Segmento {index}, {account}, queda un {remaining}%, queda un {timeLeft}% de la ventana",
   "e71c96e5114f7718": "Mostrar detalles de la cuenta",
-  "e339cc2761dac83a": "Segmento {index}, {account}, queda un {remaining}%, {resetsIn}, {credits, plural, one {{credits} crédito de restablecimiento acumulado} other {{credits} créditos de restablecimiento acumulados}}",
-  "288ade531cfcf90c": "Segmento {index}, {account}, queda un {remaining}%, {resetsIn}",
-  "d0d366d02d9fd98e": "Segmento {index}, {account}, queda un {remaining}%, {credits, plural, one {{credits} crédito de restablecimiento acumulado} other {{credits} créditos de restablecimiento acumulados}}",
   "77cbc3b174e6bfb0": "Se desconoce el número de cuentas aptas para el enrutamiento",
   "b1afc0e4a68f2e6a": "{count, plural, one {{count} cuenta apta para el enrutamiento} other {{count} cuentas aptas para el enrutamiento}}",
   "aee6e3146aa89dda": "Próxima reposición disponible en {time}",
@@ -5396,22 +5390,6 @@
   "0d3e9f1f27c0e780": "Mostrar el correo de la cuenta",
   "9217e0c91cee3cf8": "Sesión iniciada",
   "5f12a194d158f9b1": "Origen",
-  "65a7507ffde6d3f8": [
-    "Queda un",
-    " ",
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        " %"
-      ]
-    }
-  ],
   "3b2479d6dc4e2c00": "La cobertura de cuotas es parcial. Algunas cuentas están desactivadas, excluidas o no se pudieron comprobar.",
   "c176ad178334edce": "Lecturas por cuenta",
   "6af5e3cf03861f55": [

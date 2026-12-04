@@ -692,29 +692,51 @@ function ThreadTelemetryFloatingPillContent({
 
   const runningCount = telemetry?.runningCount ?? 0;
   const tpsText =
-    telemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(telemetry.tps) }) : gt("- t/s");
+    telemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(telemetry.tps) }) : null;
   const ttftText =
     telemetry?.ttftSeconds != null
       ? gt("{seconds}s", { seconds: telemetry.ttftSeconds.toFixed(1) })
-      : gt("-s");
+      : null;
   const cacheText =
-    telemetry?.cacheHitPercent != null ? `${telemetry.cacheHitPercent.toFixed(1)}%` : "-%";
+    telemetry?.cacheHitPercent != null ? `${telemetry.cacheHitPercent.toFixed(1)}%` : null;
   const ctxPct = telemetry?.contextUsedPercent ?? contextWindow?.usedPercentage ?? null;
   const summaryLabel =
     ctxPct !== null
       ? gt("Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}, context {ctx}%", {
           running: runningCount,
-          tps: tpsText,
-          ttft: ttftText,
-          cache: cacheText,
+          tps: tpsText ?? gt("- t/s"),
+          ttft: ttftText ?? gt("-s"),
+          cache: cacheText ?? "-%",
           ctx: Math.round(ctxPct),
         })
       : gt("Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}", {
           running: runningCount,
-          tps: tpsText,
-          ttft: ttftText,
-          cache: cacheText,
+          tps: tpsText ?? gt("- t/s"),
+          ttft: ttftText ?? gt("-s"),
+          cache: cacheText ?? "-%",
         });
+  const pillParts: ReadonlyArray<{ readonly key: string; readonly node: ReactNode }> = [
+    ...(tpsText !== null
+      ? [{ key: "tps", node: <span className="font-semibold text-success">{tpsText}</span> }]
+      : []),
+    ...(ttftText !== null ? [{ key: "ttft", node: <span>{ttftText}</span> }] : []),
+    ...(cacheText !== null
+      ? [{ key: "cache", node: <span className="font-semibold text-success">{cacheText}</span> }]
+      : []),
+    ...(ctxPct !== null
+      ? [
+          {
+            key: "ctx",
+            node: (
+              <span className="inline-flex items-center gap-1">
+                <ContextRingIcon percent={ctxPct} />
+                <span>{Math.round(ctxPct)}%</span>
+              </span>
+            ),
+          },
+        ]
+      : []),
+  ];
 
   return (
     <div
@@ -738,26 +760,20 @@ function ThreadTelemetryFloatingPillContent({
             render={
               <Button variant="glass" size="xs" data-chat-telemetry-pill aria-label={summaryLabel}>
                 <span className="flex items-center gap-1.5 tabular-nums">
-                  <span className="font-semibold text-success">{tpsText}</span>
-                  <span className="text-muted-foreground/50" aria-hidden>
-                    |
-                  </span>
-                  <span>{ttftText}</span>
-                  <span className="text-muted-foreground/50" aria-hidden>
-                    |
-                  </span>
-                  <span className="font-semibold text-success">{cacheText}</span>
-                  {ctxPct !== null ? (
-                    <>
-                      <span className="text-muted-foreground/50" aria-hidden>
-                        |
+                  {pillParts.length > 0 ? (
+                    pillParts.map((part, index) => (
+                      <span key={part.key} className="inline-flex items-center gap-1.5">
+                        {index > 0 ? (
+                          <span className="text-muted-foreground/50" aria-hidden>
+                            |
+                          </span>
+                        ) : null}
+                        {part.node}
                       </span>
-                      <span className="inline-flex items-center gap-1">
-                        <ContextRingIcon percent={ctxPct} />
-                        <span>{Math.round(ctxPct)}%</span>
-                      </span>
-                    </>
-                  ) : null}
+                    ))
+                  ) : (
+                    <span className="text-muted-foreground">-</span>
+                  )}
                 </span>
               </Button>
             }

@@ -245,3 +245,101 @@ it("renders cold-start calibrating estimates with direct retry and official Anti
   await expect.element(screen.getByText("Gemini Models · 5-hour")).toBeVisible();
   await expect.element(screen.getByText("Claude and GPT models · Weekly")).toBeVisible();
 });
+
+it("renders pooled CPA accounts as per-account cards with stacked windows and opens details on click", async () => {
+  const sourceId = UsageLimitSourceId.make("phi-cpa");
+  const presentations = new Map([
+    [
+      EnvironmentId.make("desk"),
+      {
+        entry: { target: { label: "Desk" } },
+        serverConfig: {
+          providers: [
+            {
+              ...managedChatGpt("phi-cpa-codex", "Codex"),
+              quotaMode: "linked_source",
+              linkedUsageSourceId: sourceId,
+              usageLimits: undefined,
+            },
+          ],
+          usageLimitSources: [
+            {
+              id: sourceId,
+              label: "Phi CPA",
+              kind: "cliproxy",
+              checkedAt,
+              accounts: [
+                {
+                  id: "seat-a",
+                  driver: ProviderDriverKind.make("codex"),
+                  email: "alpha@example.com",
+                  plan: "Team",
+                  usageLimits: {
+                    checkedAt,
+                    resetCredits: { availableCount: 2, nextCreditId: "credit-a" },
+                    windows: [
+                      {
+                        id: "session",
+                        label: "Session",
+                        kind: "session",
+                        usedPercent: 44,
+                        resetsAt: "2026-10-25T17:07:00.000Z",
+                      },
+                      {
+                        id: "weekly",
+                        label: "Weekly",
+                        kind: "weekly",
+                        usedPercent: 14,
+                        resetsAt: "2026-10-31T21:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  id: "seat-b",
+                  driver: ProviderDriverKind.make("codex"),
+                  email: "beta@example.com",
+                  plan: "Team",
+                  usageLimits: {
+                    checkedAt,
+                    resetCredits: { availableCount: 1, nextCreditId: "credit-b" },
+                    windows: [
+                      {
+                        id: "session",
+                        label: "Session",
+                        kind: "session",
+                        usedPercent: 32,
+                        resetsAt: "2026-10-25T17:07:00.000Z",
+                      },
+                      {
+                        id: "weekly",
+                        label: "Weekly",
+                        kind: "weekly",
+                        usedPercent: 12,
+                        resetsAt: "2026-10-31T21:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  ] as const);
+
+  await using screen = await render(
+    <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+  );
+
+  await expect.element(screen.getByText("alpha@example.com")).toBeVisible();
+  await expect.element(screen.getByText("beta@example.com")).toBeVisible();
+  await expect.element(screen.getByText("56% left")).toBeVisible();
+  await expect.element(screen.getByText("68% left")).toBeVisible();
+  await expect.element(screen.getByText("62%")).toBeVisible();
+  await expect.element(screen.getByText("87%")).toBeVisible();
+
+  await screen.getByRole("button", { name: /alpha@example\.com Session: 56% left/ }).click();
+  await expect.element(page.getByText("Restores")).toBeVisible();
+});

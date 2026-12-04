@@ -5107,9 +5107,9 @@
   "16fb3b76d0abbb2e": "Kontextfenster",
   "3d3ff812fc6497d8": "Kontingente anzeigen",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "Telemetrie und Kontingente: {running} aktiv, {tps}, {ttft}, {cache}, Kontext {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "- s",
-  "9dcf4a09ae70c89b": "Telemetrie und Kontingente: {running} aktiv, {tps}, {ttft}, {cache}, Kontext {ctx}%",
   "291737ab481d0168": "Telemetrie und Kontingente: {running} aktiv, {tps}, {ttft}, {cache}",
   "39852bc7b0bf6b8b": "Workflow {label}, {status}",
   "f1197e2b2d8111a8": "Klappt den Workflow ein",
@@ -5382,13 +5382,7 @@
   "a3d040c4ef4fc6e9": "Über dem Tempo",
   "b16fdf56b16d99c9": "Im Tempo",
   "90f977e97ae8b6c6": "Unter dem Tempo",
-  "897aceb6c7196649": "Konto",
-  "811008ce95331531": "Segment {index}, {account}, {remaining} % übrig",
-  "bfb2d0ef476d295b": "Segment {index}, {account}, {remaining} % übrig, {timeLeft} % des Zeitfensters übrig",
   "e71c96e5114f7718": "Kontodetails anzeigen",
-  "e339cc2761dac83a": "Segment {index}, {account}, {remaining} % übrig, {resetsIn}, {credits, plural, one {{credits} Reset-Guthaben angespart} other {{credits} Reset-Guthaben angespart}}",
-  "288ade531cfcf90c": "Segment {index}, {account}, {remaining} % übrig, {resetsIn}",
-  "d0d366d02d9fd98e": "Segment {index}, {account}, {remaining} % übrig, {credits, plural, one {{credits} Reset-Guthaben angespart} other {{credits} Reset-Guthaben angespart}}",
   "77cbc3b174e6bfb0": "Anzahl routbarer Konten unbekannt",
   "b1afc0e4a68f2e6a": "{count, plural, one {{count} routbares Konto} other {{count} routbare Konten}}",
   "aee6e3146aa89dda": "Nächste verfügbare Auffüllung in {time}",
@@ -5403,22 +5397,6 @@
   "0d3e9f1f27c0e780": "Konto-E-Mail anzeigen",
   "9217e0c91cee3cf8": "Angemeldet",
   "5f12a194d158f9b1": "Quelle",
-  "65a7507ffde6d3f8": [
-    "noch",
-    " ",
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        " %"
-      ]
-    }
-  ],
   "3b2479d6dc4e2c00": "Die Kontingentabdeckung ist unvollständig. Einige Konten sind deaktiviert, ausgeschlossen oder konnten nicht geprüft werden.",
   "c176ad178334edce": "Kontingente pro Konto",
   "6af5e3cf03861f55": [

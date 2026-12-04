@@ -440,4 +440,192 @@ describe("deriveTurnTelemetry", () => {
     // 500 tokens over 10s = 50 tok/s (from olderOrdinalRun, which started work later than ordinal 3).
     expect(telemetry.tps).toBeCloseTo(50, 1);
   });
+
+  it("carries forward previous completed usage metrics while an active turn streams before reporting counters", () => {
+    const providerThreadId = ProviderThreadId.make("pt-live-fallback");
+    const completedRunId = RunId.make("run-completed");
+    const activeRunId = RunId.make("run-active");
+    const completedAttempt = RunAttemptId.make("attempt-completed");
+    const activeAttempt = RunAttemptId.make("attempt-active");
+    const completedTurnId = ProviderTurnId.make("turn-completed");
+    const activeTurnId = ProviderTurnId.make("turn-active");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: completedRunId,
+          ordinal: 1,
+          status: "completed",
+          providerThreadId,
+          activeAttemptId: completedAttempt,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity_a2"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T02:24:54.000Z"),
+          startedAt: t("2026-12-04T02:24:54.000Z"),
+          workStartedAt: t("2026-12-04T02:24:54.000Z"),
+          completedAt: t("2026-12-04T02:25:54.000Z"),
+        },
+        {
+          id: activeRunId,
+          ordinal: 2,
+          status: "running",
+          providerThreadId,
+          activeAttemptId: activeAttempt,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity_a2"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T03:05:16.000Z"),
+          startedAt: t("2026-12-04T03:05:16.000Z"),
+          workStartedAt: t("2026-12-04T03:05:16.000Z"),
+          completedAt: null,
+        },
+      ],
+      providerTurns: [
+        {
+          id: completedTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-1"),
+          runAttemptId: completedAttempt,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed",
+          startedAt: t("2026-12-04T02:24:54.000Z"),
+          completedAt: t("2026-12-04T02:25:54.000Z"),
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 6_000_000,
+            cachedInputTokens: 5_940_000,
+            outputTokens: 6_000,
+          },
+        },
+        {
+          id: activeTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-2"),
+          runAttemptId: activeAttempt,
+          nativeTurnRef: null,
+          ordinal: 2,
+          status: "running",
+          startedAt: t("2026-12-04T03:05:16.000Z"),
+          completedAt: null,
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("item-live"),
+            threadId: ThreadId.make("thread-live"),
+            runId: activeRunId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: activeTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "assistant_message",
+            status: "running",
+            title: null,
+            messageId: "msg-live" as never,
+            streaming: true,
+            startedAt: t("2026-12-04T03:05:22.700Z"),
+            completedAt: null,
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+      // Simulate minute-truncated nowMs earlier than turnStartMs.
+      nowMs: Date.parse("2026-12-04T03:05:00.000Z"),
+    });
+
+    expect(telemetry.runningCount).toBe(1);
+    expect(telemetry.ttftSeconds).toBeCloseTo(6.7, 1);
+    expect(telemetry.tps).toBeCloseTo(100, 1);
+    expect(telemetry.cacheHitPercent).toBeCloseTo(99, 1);
+    expect(telemetry.turnCostUsd).not.toBeNull();
+    expect(telemetry.measuredModel).toBe("gemini-4-neon");
+  });
+
+  it("derives runningCount, TTFT, and usage fallback on provider-native subagent threads without runs", () => {
+    const providerThreadId = ProviderThreadId.make("pt-native-subagent");
+    const completedTurnId = ProviderTurnId.make("sub-turn-1");
+    const activeTurnId = ProviderTurnId.make("sub-turn-2");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [],
+      providerTurns: [
+        {
+          id: completedTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("sub-node-1"),
+          runAttemptId: null,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed",
+          startedAt: t("2026-12-03T04:16:07.000Z"),
+          completedAt: t("2026-12-03T04:17:07.000Z"),
+          model: "gpt-6.2-sol",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 1_800_000,
+            cachedInputTokens: 1_710_000,
+            outputTokens: 3_600,
+            models: ["gpt-6.2-sol"],
+          },
+        },
+        {
+          id: activeTurnId,
+          providerThreadId,
+          nodeId: NodeId.make("sub-node-2"),
+          runAttemptId: null,
+          nativeTurnRef: null,
+          ordinal: 2,
+          status: "running",
+          startedAt: t("2026-12-03T04:20:18.000Z"),
+          completedAt: null,
+          model: "gpt-6.2-sol",
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("sub-item-1"),
+            threadId: ThreadId.make("thread:subagent:native"),
+            runId: null,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: activeTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "assistant_message",
+            status: "running",
+            title: null,
+            messageId: "sub-msg-1" as never,
+            streaming: true,
+            startedAt: t("2026-12-03T04:20:21.500Z"),
+            completedAt: null,
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+    });
+
+    expect(telemetry.runningCount).toBe(1);
+    expect(telemetry.ttftSeconds).toBeCloseTo(3.5, 1);
+    expect(telemetry.tps).toBeCloseTo(60, 1);
+    expect(telemetry.cacheHitPercent).toBeCloseTo(95, 1);
+    expect(telemetry.turnCostUsd).not.toBeNull();
+    expect(telemetry.measuredModel).toBe("gpt-6.2-sol");
+  });
 });

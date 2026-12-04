@@ -330,29 +330,39 @@ function MobileThreadTelemetryRowContent(props: {
 
   const runningCount = telemetry?.runningCount ?? 0;
   const tpsText =
-    telemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(telemetry.tps) }) : gt("- t/s");
+    telemetry?.tps != null ? gt("{tps} t/s", { tps: Math.round(telemetry.tps) }) : null;
   const ttftText =
     telemetry?.ttftSeconds != null
       ? gt("{seconds}s", { seconds: telemetry.ttftSeconds.toFixed(1) })
-      : gt("-s");
+      : null;
   const cacheText =
-    telemetry?.cacheHitPercent != null ? `${telemetry.cacheHitPercent.toFixed(1)}%` : "-%";
+    telemetry?.cacheHitPercent != null ? `${telemetry.cacheHitPercent.toFixed(1)}%` : null;
   const ctxPct = telemetry?.contextUsedPercent ?? contextWindow?.usedPercentage ?? null;
   const summaryLabel =
     ctxPct !== null
       ? gt("Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}, context {ctx}%", {
           running: runningCount,
-          tps: tpsText,
-          ttft: ttftText,
-          cache: cacheText,
+          tps: tpsText ?? gt("- t/s"),
+          ttft: ttftText ?? gt("-s"),
+          cache: cacheText ?? "-%",
           ctx: Math.round(ctxPct),
         })
       : gt("Telemetry and quotas: {running} running, {tps}, {ttft}, {cache}", {
           running: runningCount,
-          tps: tpsText,
-          ttft: ttftText,
-          cache: cacheText,
+          tps: tpsText ?? gt("- t/s"),
+          ttft: ttftText ?? gt("-s"),
+          cache: cacheText ?? "-%",
         });
+  const rowParts: ReadonlyArray<{
+    readonly key: string;
+    readonly text: string;
+    readonly highlight?: boolean;
+  }> = [
+    ...(tpsText !== null ? [{ key: "tps", text: tpsText, highlight: true }] : []),
+    ...(ttftText !== null ? [{ key: "ttft", text: ttftText }] : []),
+    ...(cacheText !== null ? [{ key: "cache", text: cacheText, highlight: true }] : []),
+    ...(ctxPct !== null ? [{ key: "ctx", text: `${Math.round(ctxPct)}%` }] : []),
+  ];
 
   return (
     <View className="px-4 pb-2">
@@ -375,19 +385,24 @@ function MobileThreadTelemetryRowContent(props: {
             {gt("{count} running", { count: runningCount })}
           </Text>
         </View>
-        <View className="flex-row items-center gap-1.5">
-          <Text className="text-xs font-t3-medium text-emerald-500">{tpsText}</Text>
-          <Text className="text-xs text-foreground-muted">|</Text>
-          <Text className="text-xs text-foreground">{ttftText}</Text>
-          <Text className="text-xs text-foreground-muted">|</Text>
-          <Text className="text-xs font-t3-medium text-emerald-500">{cacheText}</Text>
-          {ctxPct !== null ? (
-            <>
-              <Text className="text-xs text-foreground-muted">|</Text>
-              <Text className="text-xs text-foreground">{Math.round(ctxPct)}%</Text>
-            </>
-          ) : null}
-        </View>
+        {rowParts.length > 0 ? (
+          <View className="flex-row items-center gap-1.5">
+            {rowParts.map((part, index) => (
+              <View key={part.key} className="flex-row items-center gap-1.5">
+                {index > 0 ? <Text className="text-xs text-foreground-muted">|</Text> : null}
+                <Text
+                  className={
+                    part.highlight
+                      ? "text-xs font-t3-medium text-emerald-500"
+                      : "text-xs text-foreground"
+                  }
+                >
+                  {part.text}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
       </Pressable>
       {expanded ? (
         <View className="mt-2">

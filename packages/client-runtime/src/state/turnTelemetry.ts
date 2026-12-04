@@ -277,6 +277,69 @@ function selectTargetTurn(
   return latest;
 }
 
+function turnHasTokenCounts(turn: OrchestrationV2ProviderTurn): boolean {
+  const turnUsage = turn.turnTokenUsage;
+  if (
+    turnUsage !== undefined &&
+    (turnUsage.inputTokens !== undefined || turnUsage.outputTokens !== undefined)
+  ) {
+    return true;
+  }
+  const liveUsage = turn.tokenUsage;
+  return (
+    liveUsage !== undefined &&
+    (liveUsage.inputTokens !== undefined || liveUsage.outputTokens !== undefined)
+  );
+}
+
+function selectLatestTurnWithUsage(
+  deliveredTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  activeProviderThreadId: string | null | undefined,
+  excludeTurnId?: string | null,
+): OrchestrationV2ProviderTurn | null {
+  const scoped =
+    activeProviderThreadId != null
+      ? deliveredTurns.filter((turn) => turn.providerThreadId === activeProviderThreadId)
+      : deliveredTurns;
+  let latest: OrchestrationV2ProviderTurn | null = null;
+  for (const candidate of scoped) {
+    if (excludeTurnId != null && candidate.id === excludeTurnId) continue;
+    if (!turnHasTokenCounts(candidate)) continue;
+    if (latest === null || candidate.ordinal >= latest.ordinal) {
+      latest = candidate;
+    }
+  }
+  return latest;
+}
+
+function findLatestItemMs(
+  visibleTurnItems: DeriveTurnTelemetryInput["visibleTurnItems"],
+  targetRun: DeriveTurnTelemetryInput["runs"][number] | null,
+  targetTurn: OrchestrationV2ProviderTurn | null,
+): number | null {
+  let latest: number | null = null;
+  for (const { item } of visibleTurnItems) {
+    if (!GENERATION_ITEM_TYPES.has(item.type)) continue;
+    const matchesRun =
+      targetRun !== null &&
+      item.runId === targetRun.id &&
+      (targetTurn === null || item.providerTurnId == null || item.providerTurnId === targetTurn.id);
+    const matchesTurn =
+      targetRun === null && targetTurn !== null && item.providerTurnId === targetTurn.id;
+    if (!matchesRun && !matchesTurn) continue;
+
+    for (const candidate of [
+      item.completedAt,
+      "updatedAt" in item ? item.updatedAt : null,
+      item.startedAt,
+    ]) {
+      const ts = epochMs(candidate);
+      if (ts !== null && (latest === null || ts > latest)) latest = ts;
+    }
+  }
+  return latest;
+}
+
 function findFirstOutputMs(
   visibleTurnItems: DeriveTurnTelemetryInput["visibleTurnItems"],
   targetRun: DeriveTurnTelemetryInput["runs"][number] | null,
@@ -488,13 +551,19 @@ export function hasTurnTelemetryData(
 /** Derives per-thread turn speed, TTFT, cache efficiency, turn cost, and segmented context usage. */
 export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTelemetrySnapshot {
   const nowMs = input.nowMs ?? null;
+  const deliveredTurns = input.providerTurns.filter(isDeliveredProviderTurn);
   const activeRuns = input.runs.filter((run) => ACTIVE_RUN_STATUSES.has(run.status)).length;
+  // Provider-native subagent threads carry providerTurns without app-owned runs.
+  const activeTurnsWithoutRuns =
+    activeRuns === 0
+      ? deliveredTurns.filter((turn) => turn.status === "running" || turn.status === "pending")
+          .length
+      : 0;
   const activeSubagents = input.subagents.filter((subagent) =>
     isOrchestrationV2WorkActive(subagent.status),
   ).length;
-  const runningCount = activeRuns + activeSubagents;
+  const runningCount = activeRuns + activeTurnsWithoutRuns + activeSubagents;
 
-  const deliveredTurns = input.providerTurns.filter(isDeliveredProviderTurn);
   const orderedRuns =
     input.runs.length > 0
       ? input.runs.filter(isExecutedOrActiveRun).sort(compareRunsByWorkStarted)
@@ -507,60 +576,93 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
 
   const runStartMs =
     targetRun !== null ? epochMs(orchestrationV2RunWorkStartedAt(targetRun)) : null;
+  const effectiveStartMs =
+    runStartMs ?? (targetTurn?.startedAt != null ? epochMs(targetTurn.startedAt) : null);
   const firstOutputMs = findFirstOutputMs(
     input.visibleTurnItems,
     targetRun,
     targetTurn,
-    runStartMs,
+    effectiveStartMs,
   );
 
   const ttftSeconds =
-    runStartMs !== null && firstOutputMs !== null
-      ? Math.max(0, (firstOutputMs - runStartMs) / 1_000)
+    effectiveStartMs !== null && firstOutputMs !== null
+      ? Math.max(0, (firstOutputMs - effectiveStartMs) / 1_000)
       : null;
 
-  const usage = extractTurnUsage(
+  const rawUsage = extractTurnUsage(
     targetTurn,
     input.contextWindow,
     isTargetLatestTurn,
     targetRun !== null,
   );
+  const isTargetActive =
+    (targetTurn !== null && (targetTurn.status === "running" || targetTurn.status === "pending")) ||
+    (targetRun !== null && ACTIVE_RUN_STATUSES.has(targetRun.status));
+  const fallbackUsageTurn =
+    isTargetActive && rawUsage.inputTokens === null && rawUsage.outputTokens === null
+      ? selectLatestTurnWithUsage(deliveredTurns, input.activeProviderThreadId, targetTurn?.id)
+      : null;
+  const fallbackUsageRun =
+    fallbackUsageTurn !== null
+      ? (orderedRuns.find((run) => run.activeAttemptId === fallbackUsageTurn.runAttemptId) ?? null)
+      : null;
+  const metricsTurn = fallbackUsageTurn ?? targetTurn;
+  const metricsRun = fallbackUsageTurn !== null ? fallbackUsageRun : targetRun;
+  const usage =
+    fallbackUsageTurn !== null
+      ? extractTurnUsage(fallbackUsageTurn, input.contextWindow, false, fallbackUsageRun !== null)
+      : rawUsage;
 
   const cacheHitPercent =
     usage.inputTokens !== null && usage.inputTokens > 0 && usage.cachedInputTokens !== null
       ? Math.max(0, Math.min(100, (usage.cachedInputTokens / usage.inputTokens) * 100))
       : null;
 
-  const turnStartMs = targetTurn?.startedAt != null ? epochMs(targetTurn.startedAt) : runStartMs;
+  const metricsRunStartMs =
+    metricsRun !== null ? epochMs(orchestrationV2RunWorkStartedAt(metricsRun)) : null;
+  const metricsFirstOutputMs =
+    fallbackUsageTurn !== null
+      ? findFirstOutputMs(input.visibleTurnItems, metricsRun, metricsTurn, metricsRunStartMs)
+      : firstOutputMs;
+  const turnStartMs =
+    metricsTurn?.startedAt != null ? epochMs(metricsTurn.startedAt) : metricsRunStartMs;
   const turnCompletedMs =
-    targetTurn?.completedAt != null
-      ? epochMs(targetTurn.completedAt)
-      : targetRun?.completedAt != null
-        ? epochMs(targetRun.completedAt)
+    metricsTurn?.completedAt != null
+      ? epochMs(metricsTurn.completedAt)
+      : metricsRun?.completedAt != null
+        ? epochMs(metricsRun.completedAt)
         : null;
-  const isTargetActive =
-    (targetTurn !== null && (targetTurn.status === "running" || targetTurn.status === "pending")) ||
-    (targetRun !== null && ACTIVE_RUN_STATUSES.has(targetRun.status));
+  const isMetricsActive =
+    fallbackUsageTurn === null &&
+    ((metricsTurn !== null &&
+      (metricsTurn.status === "running" || metricsTurn.status === "pending")) ||
+      (metricsRun !== null && ACTIVE_RUN_STATUSES.has(metricsRun.status)));
   const liveUpdatedMs =
-    targetTurn?.tokenUsage?.updatedAt != null ? epochMs(targetTurn.tokenUsage.updatedAt) : null;
-  const activeEndMs =
-    liveUpdatedMs !== null && (turnStartMs === null || liveUpdatedMs > turnStartMs)
-      ? liveUpdatedMs
-      : nowMs;
-  const endMs = turnCompletedMs ?? (isTargetActive ? activeEndMs : null);
+    metricsTurn?.tokenUsage?.updatedAt != null ? epochMs(metricsTurn.tokenUsage.updatedAt) : null;
+  const latestItemMs = findLatestItemMs(input.visibleTurnItems, metricsRun, metricsTurn);
+  const validNowMs = nowMs !== null && (turnStartMs === null || nowMs > turnStartMs) ? nowMs : null;
+  const activeCandidates = [liveUpdatedMs, latestItemMs, validNowMs].filter(
+    (value): value is number => value !== null && (turnStartMs === null || value > turnStartMs),
+  );
+  const activeEndMs = activeCandidates.length > 0 ? Math.max(...activeCandidates) : null;
+  const endMs = turnCompletedMs ?? (isMetricsActive ? activeEndMs : null);
 
   let tps: number | null = null;
   if (usage.outputTokens !== null && usage.outputTokens > 0) {
     let genDurationMs: number | null = null;
     if (endMs !== null && turnStartMs !== null) {
       const decodeStartMs =
-        firstOutputMs !== null && firstOutputMs >= turnStartMs && endMs - firstOutputMs >= 200
-          ? firstOutputMs
+        metricsFirstOutputMs !== null &&
+        metricsFirstOutputMs >= turnStartMs &&
+        endMs - metricsFirstOutputMs >= 200
+          ? metricsFirstOutputMs
           : turnStartMs;
       const elapsed = endMs - decodeStartMs;
       if (elapsed >= 50) genDurationMs = elapsed;
     } else if (
       isTargetLatestTurn &&
+      fallbackUsageTurn === null &&
       input.contextWindow?.durationMs != null &&
       input.contextWindow.durationMs >= 50
     ) {
@@ -575,13 +677,20 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
     targetTurn?.turnTokenUsage?.models?.at(0) ??
     targetTurn?.model ??
     targetRun?.modelSelection.model ??
+    metricsTurn?.turnTokenUsage?.models?.at(0) ??
+    metricsTurn?.model ??
     input.activeModel ??
     null;
+  const costModel =
+    metricsTurn?.turnTokenUsage?.models?.at(0) ??
+    metricsTurn?.model ??
+    metricsRun?.modelSelection.model ??
+    measuredModel;
 
-  const explicitRates = resolveExplicitPriceOverride(measuredModel, input.priceOverrides);
-  const providerCost = isTargetLatestTurn ? (input.contextWindow?.cost ?? null) : null;
-  const rates =
-    explicitRates ?? (providerCost === null ? resolveFallbackRate(measuredModel) : null);
+  const explicitRates = resolveExplicitPriceOverride(costModel, input.priceOverrides);
+  const providerCost =
+    isTargetLatestTurn && fallbackUsageTurn === null ? (input.contextWindow?.cost ?? null) : null;
+  const rates = explicitRates ?? (providerCost === null ? resolveFallbackRate(costModel) : null);
   let turnCostUsd: number | null = null;
   let turnCostCurrency: string | null = null;
 

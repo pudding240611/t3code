@@ -1615,7 +1615,7 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  const showTelemetryHud = !embedded && resolveThreadDetailsVisibility(settings).telemetryHud;
+  const showTelemetryHud = resolveThreadDetailsVisibility(settings).telemetryHud;
   const activeContextWindow = deriveLatestContextWindowSnapshot(
     serverVisibleTurnItems ?? [],
     activeThreadLiveTokenUsage,
@@ -3867,9 +3867,7 @@ export default function ChatView(props: ChatViewProps) {
                   onScrollToEnd={() => scrollToEnd(true)}
                 />
               )}
-              {!embedded &&
-              !isDraftHeroState &&
-              resolveThreadDetailsVisibility(settings).telemetryHud ? (
+              {!isDraftHeroState && (embedded || !threadPanelOpen) && showTelemetryHud ? (
                 <ThreadTelemetryFloatingPill
                   bottom={Math.max(16, scrollToEndClearance + 6)}
                   providerInstanceId={activeProviderInstanceId}

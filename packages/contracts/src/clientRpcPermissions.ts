@@ -219,8 +219,6 @@ export function clientRpcRequiredScopes(
       return [AuthMemoryReadScope, AuthMemoryWriteScope];
     case WS_METHODS.memorySetPolicy:
       return [AuthMemoryReadScope, AuthMemoryWriteScope, AuthSettingsWriteScope];
-    case WS_METHODS.upstreamRadarListSources:
-      return [AuthFilesystemReadScope, AuthOrchestrationReadScope];
     case WS_METHODS.upstreamRadarScan:
       return [AuthFilesystemReadScope, AuthOrchestrationOperateScope];
   }

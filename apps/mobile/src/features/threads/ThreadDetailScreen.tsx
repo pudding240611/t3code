@@ -1799,7 +1799,9 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
-                    {!props.draftMode && props.selectedThreadDetailRef !== null ? (
+                    {!props.draftMode &&
+                    props.selectedThreadDetailRef !== null &&
+                    !(usageLimitsReport && activeUserInputRequestId === null) ? (
                       <MobileThreadTelemetryRow
                         threadRef={props.selectedThreadDetailRef}
                         activeModel={props.selectedThread.modelSelection.model}

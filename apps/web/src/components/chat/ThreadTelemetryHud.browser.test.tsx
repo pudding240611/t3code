@@ -158,3 +158,33 @@ it("respects showContext=false and showQuotas=false visibility flags", async () 
   expect(screen.container.textContent).not.toContain("Context window");
   expect(screen.container.querySelector('a[href="/usage"]')).toBeNull();
 });
+
+it("omits unavailable metric placeholders from the compact floating pill", async () => {
+  const host = document.createElement("div");
+  host.style.cssText = "position: relative; width: 900px; height: 480px;";
+  document.body.append(host);
+  try {
+    await using _screen = await render(
+      <ThreadTelemetryFloatingPill
+        bottom={16}
+        contextWindow={sampleContext}
+        telemetry={{
+          ...sampleTelemetry,
+          runningCount: 1,
+          tps: null,
+          cacheHitPercent: null,
+          turnCostUsd: null,
+        }}
+      />,
+      { container: host },
+    );
+
+    const pill = host.querySelector("[data-chat-telemetry-pill]");
+    expect(pill?.textContent).toContain("7.2s");
+    expect(pill?.textContent).toContain("25%");
+    expect(pill?.textContent).not.toContain("- t/s");
+    expect(pill?.textContent).not.toContain("-%");
+  } finally {
+    host.remove();
+  }
+});

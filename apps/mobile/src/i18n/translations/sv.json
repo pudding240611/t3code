@@ -5107,9 +5107,9 @@
   "16fb3b76d0abbb2e": "Kontextfönster",
   "3d3ff812fc6497d8": "Visa kvoter",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "Telemetri och kvoter: {running} körs, {tps}, {ttft}, {cache}, kontext {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "- s",
-  "9dcf4a09ae70c89b": "Telemetri och kvoter: {running} körs, {tps}, {ttft}, {cache}, kontext {ctx}%",
   "291737ab481d0168": "Telemetri och kvoter: {running} körs, {tps}, {ttft}, {cache}",
   "39852bc7b0bf6b8b": "Arbetsflödet {label}, {status}",
   "f1197e2b2d8111a8": "Fäller ihop arbetsflödet",
@@ -5382,13 +5382,7 @@
   "a3d040c4ef4fc6e9": "Före takten",
   "b16fdf56b16d99c9": "I takt",
   "90f977e97ae8b6c6": "Under takten",
-  "897aceb6c7196649": "Konto",
-  "811008ce95331531": "Segment {index}, {account}, {remaining} % kvar",
-  "bfb2d0ef476d295b": "Segment {index}, {account}, {remaining} % kvar, {timeLeft} % av fönstret kvar",
   "e71c96e5114f7718": "Visa kontodetaljer",
-  "e339cc2761dac83a": "Segment {index}, {account}, {remaining} % kvar, {resetsIn}, {credits, plural, one {{credits} återställningskredit sparad} other {{credits} återställningskrediter sparade}}",
-  "288ade531cfcf90c": "Segment {index}, {account}, {remaining} % kvar, {resetsIn}",
-  "d0d366d02d9fd98e": "Segment {index}, {account}, {remaining} % kvar, {credits, plural, one {{credits} återställningskredit sparad} other {{credits} återställningskrediter sparade}}",
   "77cbc3b174e6bfb0": "Okänt antal konton som kan ta emot trafik",
   "b1afc0e4a68f2e6a": "{count, plural, one {{count} konto kan ta emot trafik} other {{count} konton kan ta emot trafik}}",
   "aee6e3146aa89dda": "Nästa tillgängliga påfyllning om {time}",
@@ -5403,22 +5397,6 @@
   "0d3e9f1f27c0e780": "Visa kontots e-postadress",
   "9217e0c91cee3cf8": "Inloggad",
   "5f12a194d158f9b1": "Källa",
-  "65a7507ffde6d3f8": [
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        " %"
-      ]
-    },
-    " ",
-    "kvar"
-  ],
   "3b2479d6dc4e2c00": "Kvottäckningen är ofullständig. Vissa konton är inaktiverade, undantagna eller kunde inte kontrolleras.",
   "c176ad178334edce": "Avläsningar per konto",
   "6af5e3cf03861f55": [

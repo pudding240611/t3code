@@ -1387,10 +1387,9 @@ it.effect(
             duplicateCount: 0,
           }),
       });
-      expect(clientRpcRequiredScopes(WS_METHODS.upstreamRadarListSources, undefined)).toEqual([
-        AuthFilesystemReadScope,
-        AuthOrchestrationReadScope,
-      ]);
+      // Read-only queries must not enter clientRpcRequiredScopes (write-only RpcPermissionGuard boundary),
+      // while server RpcAuthorization still enforces both filesystem:read and orchestration:read.
+      expect(clientRpcRequiredScopes(WS_METHODS.upstreamRadarListSources, undefined)).toEqual([]);
       expect(clientRpcRequiredScopes(WS_METHODS.upstreamRadarScan, undefined)).toEqual([
         AuthFilesystemReadScope,
         AuthOrchestrationOperateScope,

@@ -5089,9 +5089,9 @@
   "16fb3b76d0abbb2e": "上下文窗口",
   "3d3ff812fc6497d8": "查看配额",
   "7cf67fc3aea04961": "{tps} t/s",
+  "9dcf4a09ae70c89b": "遥测与配额：{running} 运行中，{tps}，{ttft}，{cache}，上下文 {ctx}%",
   "e39595c34a455922": "- t/s",
   "b58fbe9b3b2a3543": "- 秒",
-  "9dcf4a09ae70c89b": "遥测与配额：{running} 运行中，{tps}，{ttft}，{cache}，上下文 {ctx}%",
   "291737ab481d0168": "遥测与配额：{running} 运行中，{tps}，{ttft}，{cache}",
   "39852bc7b0bf6b8b": "{label} 工作流，{status}",
   "f1197e2b2d8111a8": "折叠工作流",
@@ -5364,13 +5364,7 @@
   "a3d040c4ef4fc6e9": "用量消耗偏快",
   "b16fdf56b16d99c9": "用量消耗适中",
   "90f977e97ae8b6c6": "用量消耗偏慢",
-  "897aceb6c7196649": "账户",
-  "811008ce95331531": "分段 {index}，{account}，剩余 {remaining}%",
-  "bfb2d0ef476d295b": "分段 {index}，{account}，剩余 {remaining}%，窗口剩余 {timeLeft}%",
   "e71c96e5114f7718": "显示账户详情",
-  "e339cc2761dac83a": "分段 {index}，{account}，剩余 {remaining}%，{resetsIn}，{credits, plural, other {已存有 {credits} 个重置额度}}",
-  "288ade531cfcf90c": "分段 {index}，{account}，剩余 {remaining}%，{resetsIn}",
-  "d0d366d02d9fd98e": "分段 {index}，{account}，剩余 {remaining}%，{credits, plural, other {已存有 {credits} 个重置额度}}",
   "77cbc3b174e6bfb0": "可路由的账号数量未知",
   "b1afc0e4a68f2e6a": "{count, plural, other {{count} 个可路由账号}}",
   "aee6e3146aa89dda": "下次可用配额将在 {time}后恢复",
@@ -5385,22 +5379,6 @@
   "0d3e9f1f27c0e780": "显示账户邮箱",
   "9217e0c91cee3cf8": "已登录",
   "5f12a194d158f9b1": "来源",
-  "65a7507ffde6d3f8": [
-    "剩余",
-    " ",
-    {
-      "t": "Text",
-      "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "k": "_gt_value_2",
-          "v": "v"
-        },
-        "%"
-      ]
-    }
-  ],
   "3b2479d6dc4e2c00": "配额覆盖不完整。部分账号已停用、被排除或无法检查。",
   "c176ad178334edce": "各账号配额读数",
   "6af5e3cf03861f55": [
