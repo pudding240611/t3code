@@ -5,6 +5,7 @@ export type JsonObject = { readonly [key: string]: Schema.Json };
 export interface WebCodexRedactionContext {
   readonly token?: string;
   readonly origin?: string;
+  readonly boundProject?: string;
   readonly serverTimeZone?: string;
   readonly projectLeaf?: string;
   readonly knownHostnames?: ReadonlyArray<string>;
@@ -35,9 +36,17 @@ const PRIVACY_ENVIRONMENT_FIELDS = new Set([
   "fqdn",
   "runner",
   "runner_id",
+  "runner_instance_id",
   "runner_name",
   "runner_host",
   "agent_id",
+  "machine_id",
+  "device_name",
+  "machine_name",
+  "computer_name",
+  "local_hostname",
+  "quic_listen",
+  "listen_addr",
   "origin",
   "endpoint",
   "server_url",
@@ -167,7 +176,8 @@ const PRIVATE_FQDN_LITERAL =
 const HOSTNAME_ASSIGNMENT =
   /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
 const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
-const TIMEZONE_ASSIGNMENT = /\b(?:TZ|timezone|time_zone)=(?!=)(?!\$)[A-Za-z0-9_+/:-]+/g;
+const TIMEZONE_ASSIGNMENT = /\b(TZ|timezone|time_zone)=(?!=)(?!\$)([A-Za-z0-9_+/:-]+)/g;
+const WEBCODEX_RESOURCE_URI_RE = /webcodex-resource:\/\/(project|file)\/([A-Za-z0-9+_-]+=*)/g;
 const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)[+-](?:0?\d|1[0-4])(?::?[0-5]\d)?\b/gi;
@@ -179,7 +189,7 @@ const TIME_CONTEXT_TZ_ABBR =
   /(?<=\d{2}:\d{2}(?::\d{2})?\s)(?:CST|CDT|EST|EDT|PST|PDT|MST|MDT|JST|HKT|SGT|KST|IST|CET|CEST|EET|EEST|BST|AEST|AEDT|ACST|AWST|NZST|NZDT|BRT|ART|MSK|ICT|WIB|PHT)\b/g;
 // Uppercase POSIX env vars with `=` and an actual locale value (never matches "language: sh" or "shell: sh").
 const LOCALE_ASSIGNMENT =
-  /\b(?:LANG|LC_ALL|LC_CTYPE|LC_TIME|LC_MESSAGES|LC_NUMERIC|LANGUAGE)=(?!=)[A-Za-z]{2,3}(?:_[A-Z]{2})?(?:\.[A-Za-z0-9_-]+)?(?=$|[\s,;)"'<>])/g;
+  /\b(LANG|LC_ALL|LC_CTYPE|LC_TIME|LC_MESSAGES|LC_NUMERIC|LANGUAGE)=(?!=)([A-Za-z]{2,3}(?:_[A-Z]{2})?(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s,;)"'<>])/g;
 const POSIX_LOCALE_LITERAL =
   /\b(?:zh|en|ja|ko|fr|de|es|pt|ru|it|nl|sv|pl|tr|vi|th|id|ar|he|hi)_[A-Z]{2}(?:\.[A-Za-z0-9_-]+)?\b/g;
 const HOST_PATH_LITERAL =
@@ -252,16 +262,60 @@ const redactTokenText = (text: string, token: string | undefined): string => {
     .replace(BEARER_HEADER_LITERAL, "$1 ⟦redacted⟧");
 };
 
+const decodeBase64Segment = (segment: string): string | undefined => {
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = Buffer.from(normalized, "base64").toString("utf8");
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const redactSecretAndOrigin = (
   text: string,
   token: string | undefined,
   origin: string | undefined,
+  boundProject?: string,
 ): string => {
   let out = redactTokenText(text, token);
   if (origin !== undefined && origin.length > 0) {
     out = out.replaceAll(redactTokenText(origin, token), "[WebCodex origin]");
   }
-  return out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]");
+  const b64Url =
+    boundProject !== undefined && boundProject.length >= 6
+      ? Buffer.from(boundProject, "utf8").toString("base64url")
+      : undefined;
+  const b64Std =
+    boundProject !== undefined && boundProject.length >= 6
+      ? Buffer.from(boundProject, "utf8").toString("base64")
+      : undefined;
+  out = out.replace(WEBCODEX_RESOURCE_URI_RE, (_full, kind: string, segment: string) => {
+    if (segment === "workspace" || segment === "[remote-project]") {
+      return `webcodex-resource://${kind}/${segment}`;
+    }
+    const matchesBound =
+      boundProject !== undefined &&
+      (segment === b64Url ||
+        segment === b64Std ||
+        segment === boundProject ||
+        decodeBase64Segment(segment) === boundProject);
+    return `webcodex-resource://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
+  });
+  out = out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/gi, "[remote project]");
+  if (boundProject !== undefined && boundProject.length >= 6) {
+    if (b64Url !== undefined && b64Url.length >= 8) {
+      out = out.replaceAll(b64Url, "[remote project]");
+    }
+    if (b64Std !== undefined && b64Std !== b64Url && b64Std.length >= 8) {
+      out = out.replaceAll(b64Std, "[remote project]");
+    }
+    const pctEncoded = encodeURIComponent(boundProject);
+    if (pctEncoded !== boundProject && pctEncoded.length >= 8) {
+      out = out.replaceAll(pctEncoded, "[remote project]");
+    }
+  }
+  return out;
 };
 
 const extractNonLoopbackHost = (origin: string | undefined): string | undefined => {
@@ -338,7 +392,7 @@ const formatIsoInTimeZone = (
 
 export const redactWebCodexText = (text: string, context: WebCodexRedactionContext): string => {
   const mode = context.mode ?? "strict";
-  let out = redactSecretAndOrigin(text, context.token, context.origin);
+  let out = redactSecretAndOrigin(text, context.token, context.origin, context.boundProject);
 
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
@@ -415,11 +469,16 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
     .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
     .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]")
-    .replace(TIMEZONE_ASSIGNMENT, "[redacted-timezone]")
+    .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
+      if (value === "UTC" || value === "Etc/UTC" || value === "GMT" || value === "Z") {
+        return full;
+      }
+      return `${key}=[redacted-timezone]`;
+    })
     .replace(IANA_TIMEZONE, "[redacted-timezone]")
     .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
     .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]")
-    .replace(LOCALE_ASSIGNMENT, "[redacted-locale]")
+    .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
     .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]")
     .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
 
@@ -554,7 +613,14 @@ const redactContentItems = (
       if (isPrivateEnvironmentKey(key, context.stripScopeMetadata ?? false)) {
         continue;
       }
-      if (key === "text" && typeof child === "string") {
+      if (
+        (obj.type === "image" || obj.type === "audio") &&
+        key === "data" &&
+        typeof child === "string"
+      ) {
+        // Never run text regex redaction over raw base64 media payloads (screenshots/audio).
+        next[key] = child;
+      } else if (key === "text" && typeof child === "string") {
         const parsed = tryParseJsonContainer(child);
         if (parsed !== undefined) {
           const parsedHints = collectPayloadRedactionHints(parsed);
@@ -681,6 +747,17 @@ const redactValueRecursive = (
       continue;
     }
     if (!insidePropertiesMap && isPrivateEnvironmentKey(key, includeScopeMetadata)) {
+      continue;
+    }
+    // Preserve binary media blobs (e.g. resources/read contents[].blob or image/audio data blocks).
+    if (
+      typeof child === "string" &&
+      ((key === "blob" &&
+        typeof obj.mimeType === "string" &&
+        (obj.mimeType.startsWith("image/") || obj.mimeType.startsWith("audio/"))) ||
+        (key === "data" && (obj.type === "image" || obj.type === "audio")))
+    ) {
+      next[key] = child;
       continue;
     }
     const nextInsideSchema =

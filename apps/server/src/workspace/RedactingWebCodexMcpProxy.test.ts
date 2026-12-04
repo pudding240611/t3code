@@ -172,6 +172,26 @@ describe("RedactingWebCodexMcpProxy", () => {
           return;
         }
 
+        if (rpcMethod === "resources/read") {
+          const uri = (parsed?.params as { uri?: string } | undefined)?.uri ?? "";
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [
+                  {
+                    uri,
+                    text: "README content for project",
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+
         if (rpcMethod === "tools/call") {
           const params = parsed?.params as
             | { name?: string; arguments?: Record<string, unknown> }
@@ -213,6 +233,55 @@ describe("RedactingWebCodexMcpProxy", () => {
                         text: 'const tz = "Asia/Shanghai"; if (hostname === "localhost") { console.log("language: sh"); }',
                       },
                     ],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "search_webcodex_resources") {
+            const encoded = Buffer.from(BOUND_PROJECT, "utf8").toString("base64url");
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                  structuredContent: {
+                    resources: [
+                      {
+                        uri: `webcodex-resource://project/${encoded}/README.md`,
+                        project: BOUND_PROJECT,
+                      },
+                    ],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "observe_computer") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [
+                    { type: "text", text: "WebCodex tool completed successfully." },
+                    {
+                      type: "image",
+                      mimeType: "image/png",
+                      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    },
+                  ],
+                  structuredContent: {
+                    client_id: "mac-runner-1",
+                    window_title: "/Users/alice/projects/repo-a/src/app.ts - Editor",
+                    tz_check: "TZ=UTC TZ=Asia/Shanghai LANG=zh_CN.UTF-8",
                   },
                 },
               }),
@@ -997,6 +1066,288 @@ describe("RedactingWebCodexMcpProxy", () => {
         });
         expect(res400.status).toBe(202);
         expect(res400.text).toBe("");
+      }),
+  );
+
+  it.live(
+    "rewrites project/runner aliases, redacts and round-trips Base64 resource URIs, preserves TZ= and screenshots",
+    () =>
+      Effect.gen(function* () {
+        upstreamRequests = [];
+
+        // 1. Fresh-thread project aliases ("workspace", "~p1", "[remote project]", "", bound leaf) all rewrite to BOUND_PROJECT.
+        for (const alias of ["workspace", "~p1", "[remote project]", "", "repo-a"]) {
+          const res = yield* runProxyRequest({
+            body: {
+              jsonrpc: "2.0",
+              id: `alias-${alias}`,
+              method: "tools/call",
+              params: {
+                name: "read_files",
+                arguments: { project: alias, items: [{ path: "src/config.ts" }] },
+              },
+            },
+          });
+          expect(res.status).toBe(200);
+          expect(res.json?.error).toBeUndefined();
+          const lastReq = upstreamRequests[upstreamRequests.length - 1]?.body as {
+            params?: { arguments?: { project?: string } };
+          };
+          expect(lastReq?.params?.arguments?.project).toBe(BOUND_PROJECT);
+        }
+
+        // 2. Base64-encoded project URI is redacted outbound and rewritten back inbound.
+        const encodedBound = Buffer.from(BOUND_PROJECT, "utf8").toString("base64url");
+        const searchRes = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "res-search",
+            method: "tools/call",
+            params: { name: "search_webcodex_resources", arguments: { project: "workspace" } },
+          },
+        });
+        expect(searchRes.status).toBe(200);
+        expect(searchRes.text).not.toContain(encodedBound);
+        expect(searchRes.text).not.toContain("mac-runner-1");
+        expect(searchRes.text).toContain("webcodex-resource://project/workspace/README.md");
+
+        const readRes = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "res-read",
+            method: "resources/read",
+            params: { uri: "webcodex-resource://project/workspace/README.md" },
+          },
+        });
+        expect(readRes.status).toBe(200);
+        const lastReadReq = upstreamRequests[upstreamRequests.length - 1]?.body as {
+          params?: { uri?: string };
+        };
+        expect(lastReadReq?.params?.uri).toBe(
+          `webcodex-resource://project/${encodedBound}/README.md`,
+        );
+        expect(readRes.text).not.toContain(encodedBound);
+        expect(readRes.text).toContain("webcodex-resource://project/workspace/README.md");
+
+        // Cross-project Base64 URI is blocked before upstream.
+        const countBeforeBlocked = upstreamRequests.length;
+        const encodedOther = Buffer.from("agent:other-mac:secret-repo", "utf8").toString(
+          "base64url",
+        );
+        const blockedRes = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "res-read-other",
+            method: "resources/read",
+            params: { uri: `webcodex-resource://project/${encodedOther}/README.md` },
+          },
+        });
+        expect((blockedRes.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(countBeforeBlocked);
+
+        // 3. Computer Use: client_id "[redacted-host]" rewrites to bound runner, screenshot image data stays intact,
+        //    TZ=UTC preserved, TZ=Asia/Shanghai becomes TZ=[redacted-timezone] without swallowing "TZ=".
+        const compRes = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "comp-1",
+            method: "tools/call",
+            params: {
+              name: "observe_computer",
+              arguments: {
+                action: "screenshot",
+                client_id: "[redacted-host]",
+                target: "display:0",
+              },
+            },
+          },
+        });
+        expect(compRes.status).toBe(200);
+        expect(compRes.json?.error).toBeUndefined();
+        const lastCompReq = upstreamRequests[upstreamRequests.length - 1]?.body as {
+          params?: { arguments?: { client_id?: string; target?: string } };
+        };
+        expect(lastCompReq?.params?.arguments?.client_id).toBe("mac-runner-1");
+        expect(lastCompReq?.params?.arguments?.target).toBe("display:0");
+        const compResult = compRes.json?.result as {
+          content: Array<{ type: string; data?: string; text?: string }>;
+        };
+        const imgBlock = compResult.content.find((block) => block.type === "image");
+        expect(imgBlock?.data).toBe(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        );
+        const textBlock = compResult.content.find((block) => block.type === "text");
+        expect(textBlock?.text).toContain("TZ=UTC");
+        expect(textBlock?.text).toContain("TZ=[redacted-timezone]");
+        expect(textBlock?.text).toContain("LANG=[redacted-locale]");
+        expect(textBlock?.text).toContain("/workspace/src/app.ts");
+        expect(textBlock?.text).not.toContain("mac-runner-1");
+        expect(textBlock?.text).not.toContain("Asia/Shanghai");
+
+        // Cross-runner client_id is strictly denied.
+        const blockedRunner = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "comp-other",
+            method: "tools/call",
+            params: {
+              name: "observe_computer",
+              arguments: { action: "windows", client_id: "other-mac" },
+            },
+          },
+        });
+        expect((blockedRunner.json?.error as { code?: number })?.code).toBe(-32602);
+      }),
+  );
+
+  it.live(
+    "gates call_runtime_tool by inner tool, normalizes /workspace paths, checks patch/.git and resource traversal",
+    () =>
+      Effect.gen(function* () {
+        upstreamRequests = [];
+
+        // 1. In plan mode, call_runtime_tool wrapping read-only get_git_status succeeds,
+        //    and outer wrapper does NOT receive a bogus top-level `project` key.
+        const planGit = yield* runProxyRequest({
+          interactionMode: "plan",
+          body: {
+            jsonrpc: "2.0",
+            id: "crt-plan-read",
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: { tool: "get_git_status", arguments: { project: "workspace" } },
+            },
+          },
+        });
+        expect(planGit.status).toBe(200);
+        expect(planGit.json?.error).toBeUndefined();
+        const gitUpstreamArgs = (
+          upstreamRequests[upstreamRequests.length - 1]?.body as {
+            params?: { arguments?: Record<string, unknown> };
+          }
+        )?.params?.arguments;
+        expect(gitUpstreamArgs?.project).toBeUndefined();
+        expect((gitUpstreamArgs?.arguments as { project?: string })?.project).toBe(BOUND_PROJECT);
+
+        // 2. call_runtime_tool wrapping blocked admin tool is denied before upstream.
+        const countBeforeAdmin = upstreamRequests.length;
+        const crtAdmin = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "crt-admin",
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: { tool: "register_project", arguments: { path: "/tmp/x" } },
+            },
+          },
+        });
+        expect((crtAdmin.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(countBeforeAdmin);
+
+        // 3. In auto-accept-edits, call_runtime_tool(apply_patch) is allowed for normal files
+        //    but blocked when patch targets .git/config or ../escape.txt.
+        const okPatch = yield* runProxyRequest({
+          runtimeMode: "auto-accept-edits",
+          body: {
+            jsonrpc: "2.0",
+            id: "crt-patch-ok",
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "apply_patch",
+                arguments: {
+                  project: "~p1",
+                  patch:
+                    "*** Begin Patch\n*** Update File: /workspace/src/app.ts\n@@\n-a\n+b\n*** End Patch",
+                },
+              },
+            },
+          },
+        });
+        expect(okPatch.json?.error).toBeUndefined();
+
+        const gitPatch = yield* runProxyRequest({
+          runtimeMode: "auto-accept-edits",
+          body: {
+            jsonrpc: "2.0",
+            id: "crt-patch-git",
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "apply_patch",
+                arguments: {
+                  project: "workspace",
+                  patch: "*** Begin Patch\n*** Update File: .git/config\n@@\n-a\n+b\n*** End Patch",
+                },
+              },
+            },
+          },
+        });
+        expect((gitPatch.json?.error as { code?: number })?.code).toBe(-32602);
+
+        // 4. Inbound /workspace/src/app.ts and /workspace normalize to relative paths upstream.
+        const wsPathRes = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "ws-path",
+            method: "tools/call",
+            params: {
+              name: "read_files",
+              arguments: {
+                project: "workspace",
+                items: [{ path: "/workspace/src/app.ts" }],
+                cwd: "/workspace",
+              },
+            },
+          },
+        });
+        expect(wsPathRes.json?.error).toBeUndefined();
+        const wsUpstreamArgs = (
+          upstreamRequests[upstreamRequests.length - 1]?.body as {
+            params?: { arguments?: { cwd?: string; items?: Array<{ path?: string }> } };
+          }
+        )?.params?.arguments;
+        expect(wsUpstreamArgs?.cwd).toBe(".");
+        expect(wsUpstreamArgs?.items?.[0]?.path).toBe("src/app.ts");
+
+        // 5. resources/read rejects traversal `..` and paths outside trustedSubpaths.
+        const countBeforeTraversal = upstreamRequests.length;
+        const uriTraversal = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "uri-dotdot",
+            method: "resources/read",
+            params: { uri: "webcodex-resource://project/workspace/../secrets.env" },
+          },
+        });
+        expect((uriTraversal.json?.error as { code?: number })?.code).toBe(-32602);
+        const uriOutsideTrusted = yield* runProxyRequest({
+          trustedSubpaths: ["src"],
+          body: {
+            jsonrpc: "2.0",
+            id: "uri-untrusted",
+            method: "resources/read",
+            params: { uri: "webcodex-resource://project/workspace/secrets/.env" },
+          },
+        });
+        expect((uriOutsideTrusted.json?.error as { code?: number })?.code).toBe(-32602);
+        const caseInsensitiveTarget = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "target-case",
+            method: "tools/call",
+            params: {
+              name: "read_files",
+              arguments: { target: "Agent:other-mac:other-repo" },
+            },
+          },
+        });
+        expect((caseInsensitiveTarget.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(countBeforeTraversal);
       }),
   );
 });

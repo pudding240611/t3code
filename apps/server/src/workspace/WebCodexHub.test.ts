@@ -96,13 +96,36 @@ if (args[0] === "users" && args[1] === "create") {
 if (args[0] === "tokens" && args[1] === "create") {
   requireAdminAuthAndNoUnsupportedFlags("tokens create");
   const scopes = new Set(allFlags("--scope"));
-  for (const required of ["runtime:read", "runner:manage", "session:collaborate", "project:read", "project:write", "job:run"]) {
+  for (const required of [
+    "runtime:read",
+    "runner:manage",
+    "session:collaborate",
+    "project:read",
+    "project:write",
+    "job:run",
+    "browser:read",
+    "browser:control",
+    "computer:read",
+    "computer:control",
+    "computer:display_read",
+    "computer:pointer_control",
+    "computer:clipboard_read",
+    "computer:clipboard_write",
+    "plugin:inspect",
+    "plugin:invoke",
+    "mcp:local",
+  ]) {
     if (!scopes.has(required)) {
       console.error("missing required scope: " + required);
       process.exit(2);
     }
   }
-  console.log(JSON.stringify({ token: "wc_pat_mock_internal_token_987654", scopes: [...scopes] }));
+  console.log(JSON.stringify({ token: "wc_pat_mock_internal_token_987654", token_id: "pat-mock-1", scopes: [...scopes] }));
+  process.exit(0);
+}
+if (args[0] === "tokens" && args[1] === "revoke") {
+  requireAdminAuthAndNoUnsupportedFlags("tokens revoke");
+  console.log(JSON.stringify({ revoked: flag("--token-id") }));
   process.exit(0);
 }
 if (args[0] === "pairing" && args[1] === "create") {

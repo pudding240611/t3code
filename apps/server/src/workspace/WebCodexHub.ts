@@ -54,7 +54,7 @@ const DEFAULT_HUB_PORT = 18420;
 const DEFAULT_LISTEN_HOST = "127.0.0.1";
 const DEFAULT_USERNAME = "t3code";
 const DEFAULT_PAIRING_TTL_SECS = 600;
-const MANAGED_PAT_SCOPES = [
+const BASELINE_PAT_SCOPES = [
   "runtime:read",
   "runner:manage",
   "session:collaborate",
@@ -62,6 +62,28 @@ const MANAGED_PAT_SCOPES = [
   "project:write",
   "job:run",
 ] as const;
+
+const MANAGED_PAT_SCOPES = [
+  ...BASELINE_PAT_SCOPES,
+  "memory:read",
+  "memory:manage",
+  "job:detach",
+  "browser:read",
+  "browser:control",
+  "browser:launch",
+  "computer:read",
+  "computer:control",
+  "computer:launch",
+  "computer:display_read",
+  "computer:pointer_control",
+  "computer:clipboard_read",
+  "computer:clipboard_write",
+  "plugin:inspect",
+  "plugin:invoke",
+  "plugin:manage",
+  "mcp:local",
+] as const;
+const MANAGED_PAT_SCOPES_SIGNATURE = MANAGED_PAT_SCOPES.join(",");
 const MAX_RECENT_LOGS = 100;
 const READY_TIMEOUT_MS = 15_000;
 const READY_POLL_MS = 200;
@@ -82,6 +104,8 @@ const PersistedHubConfig = Schema.Struct({
   port: Schema.Int,
   runnerAdvertiseUrl: Schema.NullOr(Schema.String),
   username: Schema.String,
+  patScopesSignature: Schema.optional(Schema.String),
+  managedPatTokenId: Schema.optional(Schema.String),
 });
 type PersistedHubConfig = typeof PersistedHubConfig.Type;
 
@@ -837,8 +861,13 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   ) {
     if (!hubConfig.useManagedHub || Option.isNone(remoteWorkspace)) return;
     const endpoint = loopbackEndpointOf();
+    const expectedSignature = `${endpoint}::${hubConfig.username}::${MANAGED_PAT_SCOPES_SIGNATURE}`;
     const currentStatus = yield* remoteWorkspace.value.getStatus();
-    if (currentStatus.endpoint === endpoint && currentStatus.patConfigured) {
+    if (
+      currentStatus.endpoint === endpoint &&
+      currentStatus.patConfigured &&
+      hubConfig.patScopesSignature === expectedSignature
+    ) {
       patProvisioned = true;
       return;
     }
@@ -850,21 +879,25 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       { env, cwd: hubRootDir, timeoutMs: 15_000 },
     ).pipe(Effect.ignore);
 
-    const tokenRes = yield* runSubprocess(
-      cliBin,
-      [
-        "tokens",
-        "create",
-        "--server-url",
-        endpoint,
-        "--username",
-        hubConfig.username,
-        "--name",
-        "t3code-managed-hub",
-        ...MANAGED_PAT_SCOPES.flatMap((scope) => ["--scope", scope]),
-      ],
-      { env, cwd: hubRootDir, timeoutMs: 15_000 },
-    ).pipe(
+    const mintWithScopes = (scopes: ReadonlyArray<string>) =>
+      runSubprocess(
+        cliBin,
+        [
+          "tokens",
+          "create",
+          "--server-url",
+          endpoint,
+          "--username",
+          hubConfig.username,
+          "--name",
+          "t3code-managed-hub",
+          ...scopes.flatMap((scope) => ["--scope", scope]),
+        ],
+        { env, cwd: hubRootDir, timeoutMs: 15_000 },
+      );
+
+    let grantedScopesSignature = expectedSignature;
+    let tokenRes = yield* mintWithScopes(MANAGED_PAT_SCOPES).pipe(
       Effect.mapError(
         (cause) =>
           new WebCodexHubRpcError({
@@ -873,24 +906,60 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
           }),
       ),
     );
+    // Older webcodex-server versions (<0.5.1) may reject extended scopes; fall back to baseline scopes.
     if (tokenRes.code !== 0) {
-      const detail = redactLogLine((tokenRes.stderr || tokenRes.stdout).trim()).slice(0, 300);
-      return yield* new WebCodexHubRpcError({
-        reason: "pat_provision_failed",
-        detail: detail || `exit code ${tokenRes.code}`,
-      });
+      const fullDetail = redactLogLine((tokenRes.stderr || tokenRes.stdout).trim()).slice(0, 300);
+      appendLog(
+        "hub",
+        `extended PAT scopes rejected (${fullDetail || `exit ${tokenRes.code}`}); retrying with baseline scopes`,
+      );
+      const fallbackRes = yield* mintWithScopes(BASELINE_PAT_SCOPES).pipe(
+        Effect.mapError(
+          (cause) =>
+            new WebCodexHubRpcError({
+              reason: "pat_provision_failed",
+              detail: cause.message,
+            }),
+        ),
+      );
+      if (fallbackRes.code === 0) {
+        tokenRes = fallbackRes;
+        grantedScopesSignature = `${endpoint}::${hubConfig.username}::${BASELINE_PAT_SCOPES.join(",")}`;
+      } else if (currentStatus.endpoint === endpoint && currentStatus.patConfigured) {
+        // Keep working existing PAT rather than turning a running Hub into an error state.
+        appendLog(
+          "hub",
+          `PAT upgrade failed while an existing PAT is configured; keeping current credential`,
+        );
+        patProvisioned = true;
+        return;
+      } else {
+        const detail = redactLogLine((fallbackRes.stderr || fallbackRes.stdout).trim()).slice(
+          0,
+          300,
+        );
+        return yield* new WebCodexHubRpcError({
+          reason: "pat_provision_failed",
+          detail: detail || `exit code ${fallbackRes.code}`,
+        });
+      }
     }
     const parsed = asRecord(parseJsonSafe(tokenRes.stdout));
     const extractedPat =
       (typeof parsed?.token === "string" ? parsed.token.trim() : undefined) ??
       (typeof parsed?.pat === "string" ? parsed.pat.trim() : undefined) ??
       /\bwc_pat_[A-Za-z0-9._-]{8,}\b/.exec(tokenRes.stdout)?.[0];
+    const nextTokenId =
+      typeof parsed?.token_id === "string" && parsed.token_id.trim().length > 0
+        ? parsed.token_id.trim()
+        : undefined;
     if (!extractedPat) {
       return yield* new WebCodexHubRpcError({
         reason: "pat_provision_failed",
         detail: "WebCodex did not return a valid wc_pat_ token.",
       });
     }
+    const previousTokenId = hubConfig.managedPatTokenId;
     yield* remoteWorkspace.value
       .configure({
         action: "update",
@@ -906,6 +975,41 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
             }),
         ),
       );
+    // Best-effort revoke superseded managed token so upgrades do not accumulate active credentials.
+    if (previousTokenId !== undefined && previousTokenId !== nextTokenId) {
+      yield* runSubprocess(
+        cliBin,
+        [
+          "tokens",
+          "revoke",
+          "--server-url",
+          endpoint,
+          "--username",
+          hubConfig.username,
+          "--token-id",
+          previousTokenId,
+        ],
+        { env, cwd: hubRootDir, timeoutMs: 10_000 },
+      ).pipe(Effect.ignore);
+    }
+    const nextConfig: PersistedHubConfig = {
+      ...hubConfig,
+      patScopesSignature: grantedScopesSignature,
+      ...(nextTokenId === undefined ? {} : { managedPatTokenId: nextTokenId }),
+    };
+    hubConfig = nextConfig;
+    const encodedConfig = yield* encodeHubConfig(nextConfig).pipe(Effect.option);
+    if (Option.isSome(encodedConfig)) {
+      const writeResult = yield* writePrivateFile(configFilePath, encodedConfig.value).pipe(
+        Effect.result,
+      );
+      if (writeResult._tag === "Failure") {
+        appendLog(
+          "hub",
+          `warning: failed to persist hub PAT signature: ${writeResult.failure.detail}`,
+        );
+      }
+    }
     patProvisioned = true;
     appendLog("hub", `provisioned managed PAT and bound RemoteWorkspace to ${endpoint}`);
   });
@@ -1409,6 +1513,12 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
             port: nextPort,
             runnerAdvertiseUrl: nextAdvertiseUrl,
             username: nextUsername,
+            ...(hubConfig.patScopesSignature === undefined
+              ? {}
+              : { patScopesSignature: hubConfig.patScopesSignature }),
+            ...(hubConfig.managedPatTokenId === undefined
+              ? {}
+              : { managedPatTokenId: hubConfig.managedPatTokenId }),
           };
           const encoded = yield* encodeHubConfig(nextConfig).pipe(
             Effect.mapError(

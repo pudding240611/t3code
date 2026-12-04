@@ -29,7 +29,23 @@ const BLOCKED_ADMIN_TOOL_PATTERN =
   /^(?:register_project|unregister_project|remove_project|delete_project|create_project|update_project|list_projects|list_runners|ops_.*|admin_.*|pairing_.*|create_pairing.*|revoke_.*|create_token|delete_token|list_tokens|create_user|delete_user|manage_users|runner_tokens.*)$/i;
 
 const READ_ONLY_TOOL_PATTERN =
-  /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_job|observe_jobs|job_status|project_info|list_files|file_tree|tree$)/i;
+  /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_|job_status|project_info|list_files|file_tree|tree$|load_skill)/i;
+
+const RUNNER_CLIENT_ID_TOOL_PATTERN =
+  /^(?:observe_computer|control_computer|save_computer_snapshot|observe_browser|control_browser|plugin_tool)$/i;
+
+const NO_PROJECT_INJECTION_TOOLS = new Set([
+  "call_runtime_tool",
+  "observe_computer",
+  "control_computer",
+  "save_computer_snapshot",
+  "observe_browser",
+  "control_browser",
+  "get_runtime_status",
+  "read_tool_manifest",
+  "list_tools",
+  "mcp_tool",
+]);
 
 const FILE_EDIT_TOOL_PATTERN =
   /^(?:edit_|write_|create_file|patch_|apply_patch|apply_diff|replace_|rename_|move_|delete_file|mkdir|update_file|insert_|append_file)/i;
@@ -45,7 +61,6 @@ const CODE_CONTENT_TOOL_NAMES = new Set([
 const PROJECT_SCOPE_KEYS = new Set([
   "project",
   "project_id",
-  "target",
   "project_target",
   "workspace_project",
 ]);
@@ -196,54 +211,278 @@ const validatePathValue = (
   return checkSingle(value);
 };
 
-const inspectArgumentsRecursive = (
+const PROJECT_ALIASES = new Set([
+  "",
+  "workspace",
+  "/workspace",
+  "[remote project]",
+  "~p1",
+  "current",
+  "bound",
+]);
+
+const RUNNER_ALIASES = new Set([
+  "",
+  "workspace",
+  "[remote runner]",
+  "[redacted-host]",
+  "current",
+  "bound",
+]);
+
+const WEBCODEX_RESOURCE_URI_PREFIX = /^webcodex-resource:\/\/(project|file)\/([^/\s]+)([\s\S]*)$/;
+
+const encodeProjectBase64Url = (boundProject: string): string =>
+  Buffer.from(boundProject, "utf8").toString("base64url");
+
+const decodeProjectBase64Segment = (segment: string): string | undefined => {
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = Buffer.from(normalized, "base64").toString("utf8");
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const isAcceptedProjectAlias = (
+  raw: string,
+  boundProject: string,
+  boundLeaf: string | undefined,
+): boolean => {
+  const trimmed = raw.trim();
+  if (trimmed === boundProject) return true;
+  if (PROJECT_ALIASES.has(trimmed.toLowerCase())) return true;
+  if (boundLeaf !== undefined && trimmed === boundLeaf) return true;
+  return false;
+};
+
+const isAcceptedRunnerAlias = (raw: string, boundRunner: string): boolean => {
+  const trimmed = raw.trim();
+  return trimmed === boundRunner || RUNNER_ALIASES.has(trimmed.toLowerCase());
+};
+
+const normalizeWorkspaceVirtualPathEntry = (entry: string): string => {
+  const trimmed = entry.trim();
+  if (trimmed === "/workspace" || trimmed === "/workspace/") {
+    return ".";
+  }
+  if (trimmed.startsWith("/workspace/")) {
+    return trimmed.slice("/workspace/".length);
+  }
+  return entry;
+};
+
+const normalizeWorkspaceVirtualPathValue = (value: unknown): unknown => {
+  if (typeof value === "string") {
+    return normalizeWorkspaceVirtualPathEntry(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      typeof item === "string" ? normalizeWorkspaceVirtualPathEntry(item) : item,
+    );
+  }
+  return value;
+};
+
+const extractApplyPatchPaths = (patchText: string): Array<string> => {
+  const paths: Array<string> = [];
+  for (const line of patchText.split(/\r?\n/)) {
+    const match = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/.exec(line);
+    if (match?.[1]) {
+      paths.push(match[1].trim());
+    }
+  }
+  return paths;
+};
+
+const rewriteResourceUri = (
+  rawUri: string,
+  boundProject: string,
+  boundLeaf: string | undefined,
+  trustedSubpaths?: ReadonlyArray<string>,
+): { readonly ok: true; readonly uri: string } | { readonly ok: false; readonly error: string } => {
+  const trimmed = rawUri.trim();
+  const match = WEBCODEX_RESOURCE_URI_PREFIX.exec(trimmed);
+  if (!match) return { ok: true, uri: rawUri };
+  const kind = match[1] ?? "project";
+  const segment = match[2] ?? "";
+  const rest = match[3] ?? "";
+  const encodedBound = encodeProjectBase64Url(boundProject);
+  const projectMatches =
+    segment === encodedBound ||
+    isAcceptedProjectAlias(segment, boundProject, boundLeaf) ||
+    decodeProjectBase64Segment(segment) === boundProject;
+  if (!projectMatches) {
+    return {
+      ok: false,
+      error: "Cross-project access denied: this thread is pinned to its bound WebCodex project.",
+    };
+  }
+  if (rest.length > 0) {
+    const rawPathPart = rest.split(/[?#]/, 1)[0] ?? "";
+    const rawSegments = rawPathPart.split("/").filter((s) => s.length > 0);
+    for (const seg of rawSegments) {
+      let decodedSeg = seg;
+      try {
+        decodedSeg = decodeURIComponent(seg);
+      } catch {
+        return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+      }
+      if (
+        decodedSeg === ".." ||
+        decodedSeg.includes("..") ||
+        decodedSeg.includes("\\") ||
+        decodedSeg.includes("/")
+      ) {
+        return { ok: false, error: `Resource URI "${rawUri}" escapes the bound project root.` };
+      }
+    }
+    if (trustedSubpaths !== undefined && trustedSubpaths.length > 0 && rawSegments.length > 0) {
+      // Strip optional resource kind prefix (e.g. `files/<relpath>`).
+      const candidateSegments =
+        rawSegments[0] === "files" && rawSegments.length > 1 ? rawSegments.slice(1) : rawSegments;
+      const relPath = candidateSegments.map((seg) => decodeURIComponent(seg)).join("/");
+      if (!isWithinTrusted(relPath, trustedSubpaths, false)) {
+        return {
+          ok: false,
+          error: `Resource URI "${rawUri}" is outside trusted subpaths.`,
+        };
+      }
+    }
+  }
+  return { ok: true, uri: `webcodex-resource://${kind}/${encodedBound}${rest}` };
+};
+
+const rewriteAndValidateArguments = (
   value: unknown,
   boundProject: string,
   boundRunner: string | undefined,
+  boundLeaf: string | undefined,
   trustedSubpaths: ReadonlyArray<string> | undefined,
   enforceEditGitProtection: boolean,
+  enforceClientIdRunnerScope: boolean,
   depth = 0,
 ): string | undefined => {
   if (depth > 8 || value === null || typeof value !== "object") {
     return undefined;
   }
   if (Array.isArray(value)) {
-    for (const item of value) {
-      const error = inspectArgumentsRecursive(
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      if (
+        typeof item === "string" &&
+        (item.includes("webcodex-resource://project/") ||
+          item.includes("webcodex-resource://file/"))
+      ) {
+        const rewritten = rewriteResourceUri(item, boundProject, boundLeaf, trustedSubpaths);
+        if (!rewritten.ok) return rewritten.error;
+        value[i] = rewritten.uri;
+        continue;
+      }
+      const error = rewriteAndValidateArguments(
         item,
         boundProject,
         boundRunner,
+        boundLeaf,
         trustedSubpaths,
         enforceEditGitProtection,
+        enforceClientIdRunnerScope,
         depth + 1,
       );
       if (error !== undefined) return error;
     }
     return undefined;
   }
-  for (const [rawKey, child] of Object.entries(value as Record<string, unknown>)) {
+  const obj = value as Record<string, unknown>;
+  for (const [rawKey, child] of Object.entries(obj)) {
     const key = rawKey.toLowerCase();
-    if (PROJECT_SCOPE_KEYS.has(key) && typeof child === "string" && child.trim().length > 0) {
-      if (child.trim() !== boundProject) {
+    if (PROJECT_SCOPE_KEYS.has(key) && typeof child === "string") {
+      // Avoid rewriting empty `project: ""` deep inside free-form plugin/edit payloads.
+      if (child.trim().length === 0 && depth > 1) {
+        continue;
+      }
+      if (isAcceptedProjectAlias(child, boundProject, boundLeaf)) {
+        obj[rawKey] = boundProject;
+      } else {
         return "Cross-project access denied: this thread is pinned to its bound WebCodex project.";
       }
+      continue;
     }
-    if (RUNNER_SCOPE_KEYS.has(key) && typeof child === "string" && child.trim().length > 0) {
-      if (boundRunner !== undefined && child.trim() !== boundRunner) {
-        return "Cross-runner access denied: this thread is pinned to its bound WebCodex runner.";
+    if (key === "target" && typeof child === "string") {
+      const trimmed = child.trim();
+      if (/^agent:/i.test(trimmed)) {
+        if (trimmed !== boundProject) {
+          return "Cross-project access denied: this thread is pinned to its bound WebCodex project.";
+        }
+        continue;
+      }
+      if (
+        trimmed === "workspace" ||
+        trimmed === "/workspace" ||
+        trimmed === "[remote project]" ||
+        trimmed === "~p1"
+      ) {
+        obj[rawKey] = boundProject;
+        continue;
+      }
+    }
+    const isRunnerKey =
+      RUNNER_SCOPE_KEYS.has(key) || (enforceClientIdRunnerScope && key === "client_id");
+    if (isRunnerKey && typeof child === "string") {
+      if (boundRunner !== undefined) {
+        if (isAcceptedRunnerAlias(child, boundRunner)) {
+          obj[rawKey] = boundRunner;
+        } else {
+          return "Cross-runner access denied: this thread is pinned to its bound WebCodex runner.";
+        }
+      }
+      continue;
+    }
+    if (
+      typeof child === "string" &&
+      (child.includes("webcodex-resource://project/") ||
+        child.includes("webcodex-resource://file/"))
+    ) {
+      const rewritten = rewriteResourceUri(child, boundProject, boundLeaf, trustedSubpaths);
+      if (!rewritten.ok) return rewritten.error;
+      obj[rawKey] = rewritten.uri;
+      if (!PATH_ARGUMENT_KEYS.has(key)) {
+        continue;
       }
     }
     if (PATH_ARGUMENT_KEYS.has(key)) {
-      const pathError = validatePathValue(key, child, trustedSubpaths, enforceEditGitProtection);
+      const normalizedChild = normalizeWorkspaceVirtualPathValue(obj[rawKey]);
+      obj[rawKey] = normalizedChild;
+      const pathError = validatePathValue(
+        key,
+        normalizedChild,
+        trustedSubpaths,
+        enforceEditGitProtection,
+      );
       if (pathError !== undefined) return pathError;
     }
+    if (enforceEditGitProtection && key === "patch" && typeof child === "string") {
+      for (const patchPath of extractApplyPatchPaths(child)) {
+        const normalizedPatchPath = normalizeWorkspaceVirtualPathEntry(patchPath);
+        const patchPathError = validatePathValue(
+          "path",
+          normalizedPatchPath,
+          trustedSubpaths,
+          true,
+        );
+        if (patchPathError !== undefined) return patchPathError;
+      }
+    }
     if (child !== null && typeof child === "object") {
-      const nestedError = inspectArgumentsRecursive(
+      const nestedError = rewriteAndValidateArguments(
         child,
         boundProject,
         boundRunner,
+        boundLeaf,
         trustedSubpaths,
         enforceEditGitProtection,
+        enforceClientIdRunnerScope,
         depth + 1,
       );
       if (nestedError !== undefined) return nestedError;
@@ -318,6 +557,36 @@ const extractToolMetaFromListPayload = (
 const PLACEHOLDER_CONTENT_TEXT =
   /^(?:webcodex tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
 
+const LARGE_BINARY_FIELD_KEYS = new Set([
+  "data",
+  "blob",
+  "screenshot",
+  "image",
+  "image_base64",
+  "png_base64",
+  "jpeg_base64",
+]);
+
+const compactStructuredForTextSummary = (value: unknown, depth = 0): unknown => {
+  if (depth > 8 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => compactStructuredForTextSummary(item, depth + 1));
+  }
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      typeof child === "string" &&
+      child.length > 4096 &&
+      LARGE_BINARY_FIELD_KEYS.has(key.toLowerCase())
+    ) {
+      next[key] = `[binary omitted: ${child.length} chars]`;
+      continue;
+    }
+    next[key] = compactStructuredForTextSummary(child, depth + 1);
+  }
+  return next;
+};
+
 /**
  * WebCodex MCP returns the real tool payload in `result.structuredContent` and puts only a
  * placeholder string in `result.content[0].text`. Clients that only read `content[]` (such as
@@ -330,7 +599,7 @@ const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json
   const structured = result.structuredContent;
   if (structured === undefined || structured === null) return payload;
 
-  const serializedStructured = JSON.stringify(structured);
+  const serializedStructured = JSON.stringify(compactStructuredForTextSummary(structured));
   const existingContent = Array.isArray(result.content) ? result.content : [];
 
   const textBlocks = existingContent.filter(
@@ -342,17 +611,20 @@ const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json
   );
   if (alreadyContainsStructured) return payload;
 
-  const isOnlyPlaceholder =
-    existingContent.length === 0 ||
-    (existingContent.length === textBlocks.length &&
-      textBlocks.every(
-        (block) =>
-          block.text.trim().length === 0 || PLACEHOLDER_CONTENT_TEXT.test(block.text.trim()),
-      ));
+  const nonPlaceholderBlocks = (existingContent as Schema.Json[]).filter(
+    (entry) =>
+      !(
+        isRecord(entry) &&
+        entry.type === "text" &&
+        typeof entry.text === "string" &&
+        (entry.text.trim().length === 0 || PLACEHOLDER_CONTENT_TEXT.test(entry.text.trim()))
+      ),
+  );
 
-  const nextContent: Schema.Json[] = isOnlyPlaceholder
-    ? [{ type: "text", text: serializedStructured }]
-    : [...(existingContent as Schema.Json[]), { type: "text", text: serializedStructured }];
+  const nextContent: Schema.Json[] = [
+    ...nonPlaceholderBlocks,
+    { type: "text", text: serializedStructured },
+  ];
 
   return {
     ...(payload as Record<string, Schema.Json>),
@@ -646,11 +918,37 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             errorPayload: jsonRpcErrorObject(id, -32001, access.failure.message),
           };
         }
+        let preparedMessage: unknown = input.message;
+        if (
+          method === "resources/read" &&
+          isRecord(input.message.params) &&
+          typeof input.message.params.uri === "string"
+        ) {
+          const rewritten = rewriteResourceUri(
+            input.message.params.uri,
+            access.success.project,
+            extractProjectLeafFromTarget(access.success.project),
+            access.success.trustedSubpaths,
+          );
+          if (!rewritten.ok) {
+            return {
+              ok: false as const,
+              errorPayload: jsonRpcErrorObject(id, -32602, rewritten.error),
+            };
+          }
+          preparedMessage = {
+            ...input.message,
+            params: {
+              ...input.message.params,
+              uri: rewritten.uri,
+            },
+          };
+        }
         return {
           ok: true as const,
           access: access.success,
           method,
-          preparedMessage: input.message,
+          preparedMessage,
         };
       }
 
@@ -662,13 +960,25 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           errorPayload: jsonRpcErrorObject(id, -32602, "Tool name is required."),
         };
       }
-      if (isBlockedAdminTool(toolName)) {
+      const rawArgs = isRecord(params?.arguments) ? structuredClone(params.arguments) : {};
+      const innerRuntimeToolName =
+        toolName === "call_runtime_tool"
+          ? typeof rawArgs.tool === "string"
+            ? rawArgs.tool.trim()
+            : typeof rawArgs.name === "string"
+              ? rawArgs.name.trim()
+              : typeof rawArgs.tool_name === "string"
+                ? rawArgs.tool_name.trim()
+                : ""
+          : "";
+      const effectiveToolName = innerRuntimeToolName.length > 0 ? innerRuntimeToolName : toolName;
+      if (isBlockedAdminTool(toolName) || isBlockedAdminTool(effectiveToolName)) {
         return {
           ok: false as const,
           errorPayload: jsonRpcErrorObject(
             id,
             -32602,
-            `Tool "${toolName}" is blocked by workspace isolation.`,
+            `Tool "${effectiveToolName}" is blocked by workspace isolation.`,
           ),
         };
       }
@@ -685,7 +995,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const cachedMeta = toolMetaCache.get(`${baseAccess.success.origin}::${toolName}`);
-      const accessKind = classifyToolAccess(toolName, cachedMeta);
+      const effectiveCachedMeta =
+        effectiveToolName === toolName
+          ? cachedMeta
+          : toolMetaCache.get(`${baseAccess.success.origin}::${effectiveToolName}`);
+      const accessKind = classifyToolAccess(effectiveToolName, effectiveCachedMeta);
       const checkedAccess:
         | { readonly _tag: "Success"; readonly success: typeof baseAccess.success }
         | { readonly _tag: "Failure"; readonly failure: RemoteWorkspaceError } =
@@ -703,14 +1017,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const access = checkedAccess.success;
-      const rawArgs = isRecord(params?.arguments) ? { ...params.arguments } : {};
       const boundRunner = extractRunnerIdFromTarget(access.project);
-      const scopeError = inspectArgumentsRecursive(
+      const boundLeaf = extractProjectLeafFromTarget(access.project);
+      const enforceClientIdRunnerScope = RUNNER_CLIENT_ID_TOOL_PATTERN.test(effectiveToolName);
+      const scopeError = rewriteAndValidateArguments(
         rawArgs,
         access.project,
         boundRunner,
+        boundLeaf,
         access.trustedSubpaths,
         accessKind === "edit",
+        enforceClientIdRunnerScope,
       );
       if (scopeError !== undefined) {
         return {
@@ -722,7 +1039,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       // Inject pinned project target unless already set or explicitly disallowed by schema.
       const hasProjectAlready =
         typeof rawArgs.project === "string" || typeof rawArgs.project_id === "string";
-      if (!hasProjectAlready) {
+      if (!hasProjectAlready && !NO_PROJECT_INJECTION_TOOLS.has(toolName)) {
         if (cachedMeta?.hasProjectIdParam && !cachedMeta.hasProjectParam) {
           rawArgs.project_id = access.project;
         } else if (
@@ -749,7 +1066,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         ok: true as const,
         access,
         method,
-        toolName,
+        toolName: effectiveToolName,
         preparedMessage: {
           ...input.message,
           params: {
@@ -789,11 +1106,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       typeof request.headers["mcp-protocol-version"] === "string"
         ? request.headers["mcp-protocol-version"]
         : undefined;
-    const clientSessionHeader =
-      typeof request.headers["mcp-session-id"] === "string" &&
-      request.headers["mcp-session-id"].trim().length > 0
-        ? request.headers["mcp-session-id"].trim()
-        : undefined;
 
     if (request.method === "GET" || request.method === "DELETE") {
       const access = yield* remoteWorkspace
@@ -803,7 +1115,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return jsonRpcErrorResponse(null, -32001, access.failure.message, 403);
       }
       const key = sessionKey(threadId, access.success.origin);
-      const upstreamSession = clientSessionHeader ?? sessionIds.get(key);
+      const upstreamSession = sessionIds.get(key);
       if (request.method === "DELETE") {
         sessionIds.delete(key);
       }
@@ -820,10 +1132,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       if (forwarded.success.text.trim().length === 0) {
         return HttpServerResponse.empty({ status: forwarded.success.status });
       }
+      const scopeMemory = getScopeMemory(access.success.origin, access.success.project);
+      const projectLeaf = extractProjectLeafFromTarget(access.success.project);
       const redactionCtx: WebCodexRedactionContext = {
         token: access.success.token,
         origin: access.success.origin,
+        boundProject: access.success.project,
         ...(serverTimeZone === undefined ? {} : { serverTimeZone }),
+        ...(projectLeaf === undefined ? {} : { projectLeaf }),
+        projectRoots: [...scopeMemory.projectRoots],
+        knownHostnames: [...scopeMemory.hostnames],
+        knownUsernames: [...scopeMemory.usernames],
         mode: "strict",
       };
       if (forwarded.success.contentType.includes("text/event-stream")) {
@@ -834,6 +1153,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             false,
             access.success.origin,
             toolMetaCache,
+            scopeMemory,
           ),
           {
             status: forwarded.success.status,
@@ -841,6 +1161,20 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             headers: { "cache-control": "no-store" },
           },
         );
+      }
+      const parsedForwarded = yield* decodeUnknownJson(forwarded.success.text).pipe(Effect.result);
+      if (parsedForwarded._tag === "Success") {
+        recordHintsIntoMemory(scopeMemory, parsedForwarded.success);
+        const redactedJson = redactMcpResponsePayload(parsedForwarded.success, {
+          ...redactionCtx,
+          projectRoots: [...scopeMemory.projectRoots],
+          knownHostnames: [...scopeMemory.hostnames],
+          knownUsernames: [...scopeMemory.usernames],
+        });
+        return HttpServerResponse.jsonUnsafe(redactedJson, {
+          status: forwarded.success.status,
+          headers: { "cache-control": "no-store" },
+        });
       }
       return HttpServerResponse.text(redactWebCodexText(forwarded.success.text, redactionCtx), {
         status: forwarded.success.status,
@@ -879,6 +1213,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     let isInitialize = false;
     let isToolsCall = false;
     let isCodeContentTool = false;
+    const requestModeById = new Map<string, "code" | "schema" | "strict">();
 
     const expectsJsonRpcResponse = (msg: unknown): boolean =>
       isRecord(msg) && typeof msg.method === "string" && msg.id !== undefined;
@@ -895,13 +1230,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
       } else {
         resolvedAccess = prepared.access;
-        if (prepared.method === "tools/list") isToolsList = true;
+        let itemMode: "code" | "schema" | "strict" = "strict";
+        if (prepared.method === "tools/list") {
+          isToolsList = true;
+          itemMode = "schema";
+        }
         if (prepared.method === "initialize") isInitialize = true;
         if (prepared.method === "tools/call") {
           isToolsCall = true;
           if ("toolName" in prepared && CODE_CONTENT_TOOL_NAMES.has(prepared.toolName)) {
             isCodeContentTool = true;
+            itemMode = "code";
           }
+        }
+        if (isRecord(msg) && (typeof msg.id === "string" || typeof msg.id === "number")) {
+          requestModeById.set(String(msg.id), itemMode);
         }
         preparedMessages.push(prepared.preparedMessage);
       }
@@ -927,7 +1270,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     const key = sessionKey(threadId, resolvedAccess.origin);
-    let upstreamSession = isInitialize ? undefined : (clientSessionHeader ?? sessionIds.get(key));
+    let upstreamSession = isInitialize ? undefined : sessionIds.get(key);
 
     const sendPayload = isBatch ? preparedMessages : preparedMessages[0];
     let upstream = yield* forwardUpstream({
@@ -1027,15 +1370,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
     const scopeMemory = getScopeMemory(resolvedAccess.origin, resolvedAccess.project);
     const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
-    const buildRedactionContext = (): WebCodexRedactionContext => ({
+    const buildRedactionContext = (
+      modeOverride?: "code" | "schema" | "strict",
+    ): WebCodexRedactionContext => ({
       token: resolvedAccess.token,
       origin: resolvedAccess.origin,
+      boundProject: resolvedAccess.project,
       ...(serverTimeZone === undefined ? {} : { serverTimeZone }),
       ...(projectLeaf === undefined ? {} : { projectLeaf }),
       projectRoots: [...scopeMemory.projectRoots],
       knownHostnames: [...scopeMemory.hostnames],
       knownUsernames: [...scopeMemory.usernames],
-      mode: isToolsList ? "schema" : isCodeContentTool ? "code" : "strict",
+      mode: modeOverride ?? (isToolsList ? "schema" : isCodeContentTool ? "code" : "strict"),
       stripScopeMetadata: false,
     });
 
@@ -1100,11 +1446,20 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
     if (Array.isArray(parsed)) {
       const sanitizedList = parsed.map((item) => {
-        const filtered = isToolsList
+        const itemId =
+          isRecord(item) && (typeof item.id === "string" || typeof item.id === "number")
+            ? String(item.id)
+            : undefined;
+        const itemMode =
+          itemId !== undefined ? (requestModeById.get(itemId) ?? "strict") : "strict";
+        const itemIsToolsList = itemMode === "schema";
+        const filtered = itemIsToolsList
           ? extractToolMetaFromListPayload(item, resolvedAccess.origin, toolMetaCache)
           : item;
         return ensureTextContentForStructuredResult(
-          redactMcpResponsePayload(filtered, redactionContext, { isToolsList }),
+          redactMcpResponsePayload(filtered, buildRedactionContext(itemMode), {
+            isToolsList: itemIsToolsList,
+          }),
         );
       });
       return HttpServerResponse.jsonUnsafe([...sanitizedList, ...immediateErrors], {
