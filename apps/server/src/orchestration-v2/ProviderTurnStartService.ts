@@ -1215,6 +1215,7 @@ export const layer: Layer.Layer<
           workspaceInstructions: RemoteWorkspace.instructions(
             remoteTarget.project,
             remoteTarget.trustedSubpaths,
+            remoteTarget.mode,
           ),
           workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with zxcz Code's MCP server connected.`,
         };
@@ -2334,6 +2335,7 @@ export const layer: Layer.Layer<
       const previousProject = previousRemoteTarget?.remoteWorkspaceTarget;
       const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
       const previousTrustedSubpaths = previousRemoteTarget?.remoteWorkspaceTrustedSubpaths;
+      const previousMode = previousRemoteTarget?.remoteWorkspaceMode ?? "restricted";
       let remoteTargetChange: string | undefined;
       if (previousProject !== undefined) {
         if (remoteBinding?.status === "unbound") {
@@ -2345,6 +2347,8 @@ export const layer: Layer.Layer<
             remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
           } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
             remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
+          } else if (previousMode !== (remoteTarget.mode ?? "restricted")) {
+            remoteTargetChange = `WebCodex mode for "${remoteTarget.project}" switched from "${previousMode}" to "${remoteTarget.mode ?? "restricted"}".`;
           } else if (!trustedSubpathsEqual(previousTrustedSubpaths, remoteTarget.trustedSubpaths)) {
             remoteTargetChange = `Trusted WebCodex subdirectories for "${remoteTarget.project}" were updated.`;
           }
@@ -2439,6 +2443,9 @@ export const layer: Layer.Layer<
           ? {
               remoteWorkspaceTarget: promptedRemoteProject,
               remoteWorkspaceOriginFingerprint: remoteTarget?.originFingerprint ?? null,
+              ...(remoteTarget?.mode === undefined
+                ? {}
+                : { remoteWorkspaceMode: remoteTarget.mode }),
               ...(remoteTarget?.trustedSubpaths === undefined ||
               remoteTarget.trustedSubpaths.length === 0
                 ? {}

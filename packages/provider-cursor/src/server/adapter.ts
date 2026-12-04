@@ -228,6 +228,17 @@ export function cursorMcpServers(
         Authorization: session.authorizationHeader,
       },
     },
+    ...(session.webcodexEndpoint === undefined
+      ? {}
+      : {
+          webcodex: {
+            type: "http" as const,
+            url: session.webcodexEndpoint,
+            headers: {
+              Authorization: session.authorizationHeader,
+            },
+          },
+        }),
   };
 }
 

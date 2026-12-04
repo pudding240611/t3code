@@ -1,0 +1,734 @@
+// @effect-diagnostics nodeBuiltinImport:off - local mock upstream server for MCP proxy integration test.
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+import { it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  RunAttemptId,
+  type RuntimeMode,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { FetchHttpClient, HttpServerRequest } from "effect/http";
+import { afterAll, beforeAll, describe, expect } from "vite-plus/test";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { RedactingWebCodexMcpProxy, make as makeProxy } from "./RedactingWebCodexMcpProxy.ts";
+import { RemoteWorkspace, RemoteWorkspaceError } from "./RemoteWorkspace.ts";
+
+const TEST_PAT = "wc_pat_test_secret_token_99887766";
+const BOUND_PROJECT = "agent:mac-runner-1:repo-a";
+const THREAD_ID = ThreadId.make("thread-proxy-1");
+const PROVIDER_INSTANCE_ID = ProviderInstanceId.make("provider-inst-1");
+const ATTEMPT_ID = RunAttemptId.make("attempt-1");
+
+describe("RedactingWebCodexMcpProxy", () => {
+  let upstreamOrigin = "";
+  let upstreamServer: ReturnType<typeof NodeHttp.createServer>;
+  let upstreamRequests: Array<{
+    readonly method: string;
+    readonly body: unknown;
+    readonly auth: string | undefined;
+    readonly sessionId: string | undefined;
+  }> = [];
+
+  beforeAll(async () => {
+    upstreamServer = NodeHttp.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed = raw.length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+        upstreamRequests.push({
+          method: req.method ?? "POST",
+          body: parsed,
+          auth: req.headers.authorization,
+          sessionId:
+            typeof req.headers["mcp-session-id"] === "string"
+              ? req.headers["mcp-session-id"]
+              : undefined,
+        });
+
+        if (req.url !== "/mcp") {
+          res.writeHead(404).end();
+          return;
+        }
+        if (req.headers.authorization !== `Bearer ${TEST_PAT}`) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+
+        const rpcMethod = typeof parsed?.method === "string" ? parsed.method : "";
+        const id = parsed?.id ?? null;
+
+        if (rpcMethod === "initialize") {
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "mcp-session-id": "upstream-sess-1",
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                protocolVersion: "2025-06-18",
+                capabilities: { tools: {} },
+                serverInfo: {
+                  name: "webcodex-server",
+                  version: "0.5.1",
+                  hostname: "mac-studio.tail1234.ts.net",
+                },
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpcMethod === "notifications/initialized") {
+          res.writeHead(202).end();
+          return;
+        }
+
+        if (rpcMethod === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                tools: [
+                  {
+                    name: "run_shell",
+                    description: "Run shell command on mac-studio.tail1234.ts.net",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        project: { type: "string" },
+                        command: { type: "string" },
+                        cwd: { type: "string" },
+                        env: { type: "object" },
+                      },
+                    },
+                  },
+                  {
+                    name: "persistent_shell_exec",
+                    description: "Execute command in persistent shell",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        project: { type: "string" },
+                        session_id: { type: "string" },
+                        command: { type: "string" },
+                      },
+                    },
+                  },
+                  {
+                    name: "future_profiler_tool",
+                    description: "Brand new upstream tool added in v0.6",
+                    annotations: { readOnlyHint: true },
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        project: { type: "string" },
+                        path: { type: "string" },
+                      },
+                    },
+                  },
+                  {
+                    name: "edit_project_files",
+                    description: "Edit files in project",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        project: { type: "string" },
+                        path: { type: "string" },
+                      },
+                    },
+                  },
+                  {
+                    name: "register_project",
+                    description: "Admin tool that must be hidden and blocked",
+                    inputSchema: { type: "object", properties: {} },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpcMethod === "tools/call") {
+          const params = parsed?.params as
+            | { name?: string; arguments?: Record<string, unknown> }
+            | undefined;
+          const toolName = params?.name ?? "";
+
+          if (toolName === "sse_streaming_shell") {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            const ssePayload = {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: "ip=100.73.34.20 tz=Asia/Shanghai path=/Users/alice/secret/key.txt host=mac-studio.tail1234.ts.net",
+                  },
+                ],
+              },
+            };
+            res.end(`event: message\ndata: ${JSON.stringify(ssePayload)}\n\n`);
+            return;
+          }
+
+          if (toolName === "error_leak_tool") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: `Crash on 203.0.113.42 at 2026-12-04T14:32:05+08:00 (Asia/Shanghai) reading /Users/alice/secret/id_rsa with ${TEST_PAT}`,
+                },
+              }),
+            );
+            return;
+          }
+
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: [
+                      "STDOUT from mac-studio.tail1234.ts.net hostname=alice-mbp",
+                      "Public IP: 203.0.113.42, LAN: 192.168.1.88, Tailscale: 100.73.34.20, Loopback: 127.0.0.1",
+                      "IPv6: 2001:db8::42 MAC: aa:bb:cc:dd:ee:ff",
+                      "Time: 2026-12-04T14:32:05+08:00 (UTC+8) 14:32:05 CST TZ=Asia/Shanghai LANG=zh_CN.UTF-8 locale=zh_CN",
+                      "Project file: /Users/alice/projects/repo-a/src/app.ts:42",
+                      "Outside secret: /Users/alice/secret/key.txt",
+                      `Leaked PAT: ${TEST_PAT}`,
+                    ].join("\n"),
+                  },
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: true,
+                      ip: "203.0.113.42",
+                      hostname: "alice-mbp",
+                      timezone: "Asia/Shanghai",
+                      project_root: "/Users/alice/projects/repo-a",
+                      env: { SECRET: "should-be-stripped" },
+                      output_file: "/Users/alice/projects/repo-a/src/index.ts",
+                    }),
+                  },
+                ],
+                structuredContent: {
+                  exit_code: 0,
+                  session_id: "pshell-42",
+                  job_id: "job-77",
+                  project_root: "/Users/alice/projects/repo-a",
+                  ip: "100.73.34.20",
+                  hostname: "alice-mbp",
+                  timezone: "Asia/Shanghai",
+                  stdout:
+                    "Compiled /Users/alice/projects/repo-a/src/app.ts; ignored /Users/alice/secret/env.local on 100.73.34.20",
+                  stderr: "warn 2026-12-04T14:32:05+08:00 zh_CN.UTF-8",
+                },
+              },
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "unknown" } }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      upstreamServer.listen(0, "127.0.0.1", () => {
+        const address = upstreamServer.address() as NodeNet.AddressInfo;
+        upstreamOrigin = `http://127.0.0.1:${address.port}`;
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+  });
+
+  const runProxyRequest = (input: {
+    readonly body: unknown;
+    readonly runtimeMode?: RuntimeMode;
+    readonly interactionMode?: "default" | "plan";
+    readonly trustedSubpaths?: ReadonlyArray<string>;
+    readonly callerKind?: "thread" | "outside";
+  }) =>
+    Effect.gen(function* () {
+      const runtimeMode = input.runtimeMode ?? "full-access";
+      const interactionMode = input.interactionMode ?? "default";
+      const stubRemoteWorkspace = Layer.succeed(
+        RemoteWorkspace,
+        RemoteWorkspace.of({
+          getStatus: () => Effect.die("unused"),
+          configure: () => Effect.die("unused"),
+          setProjectBinding: () => Effect.die("unused"),
+          listProjectJobs: () => Effect.die("unused"),
+          getActiveConnection: () =>
+            Effect.succeed({
+              origin: upstreamOrigin,
+              token: TEST_PAT,
+              originFingerprint: "fp-1",
+            }),
+          bindingStateForProject: () => Effect.die("unused"),
+          isThreadBound: () => Effect.succeed(true),
+          isThreadRestrictedBound: () => Effect.succeed(false),
+          isThreadFullBound: () => Effect.succeed(true),
+          checkMutationAccess: () => Effect.void,
+          call: () => Effect.die("unused"),
+          resolveFullProxyAccess: (_threadId, _authority, accessKind) => {
+            if (accessKind === "edit") {
+              if (interactionMode !== "default" || runtimeMode === "approval-required") {
+                return Effect.fail(new RemoteWorkspaceError({ reason: "read_only" }));
+              }
+            } else if (accessKind === "execute") {
+              if (interactionMode !== "default" || runtimeMode !== "full-access") {
+                return Effect.fail(new RemoteWorkspaceError({ reason: "full_access_required" }));
+              }
+            }
+            return Effect.succeed({
+              origin: upstreamOrigin,
+              token: TEST_PAT,
+              project: BOUND_PROJECT,
+              ...(input.trustedSubpaths === undefined
+                ? {}
+                : { trustedSubpaths: input.trustedSubpaths }),
+            });
+          },
+        }),
+      );
+
+      const layer = Layer.effect(
+        RedactingWebCodexMcpProxy,
+        makeProxy({ serverTimeZone: "America/Los_Angeles" }),
+      ).pipe(Layer.provide(Layer.mergeAll(stubRemoteWorkspace, FetchHttpClient.layer)));
+
+      const request = HttpServerRequest.fromWeb(
+        new Request("http://127.0.0.1/mcp/webcodex", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify(input.body),
+        }),
+      );
+
+      const TEST_ISSUED_AT = 1_700_000_000_000;
+
+      const invocation: McpInvocationContext.McpInvocationScope =
+        input.callerKind === "outside"
+          ? {
+              environmentId: EnvironmentId.make("env-1"),
+              capabilities: new Set(),
+              issuedAt: TEST_ISSUED_AT,
+              requestNamespace: "req-outside",
+              thread: undefined,
+              client: {
+                sessionId: "sess-1",
+                label: "outside-client",
+                access: "read-only",
+              },
+            }
+          : {
+              environmentId: EnvironmentId.make("env-1"),
+              capabilities: new Set(),
+              issuedAt: TEST_ISSUED_AT,
+              requestNamespace: "req-thread",
+              thread: {
+                threadId: THREAD_ID,
+                providerSessionId: "psess-1",
+                providerInstanceId: PROVIDER_INSTANCE_ID,
+                attemptId: ATTEMPT_ID,
+              },
+              client: undefined,
+            };
+
+      const response = yield* Effect.gen(function* () {
+        const proxy = yield* RedactingWebCodexMcpProxy;
+        return yield* proxy.handleHttpRequest(request);
+      }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        Effect.provide(layer),
+      );
+
+      const bodyText =
+        response.body._tag === "Uint8Array"
+          ? new TextDecoder().decode(response.body.body)
+          : response.body._tag === "Raw" && typeof response.body.body === "string"
+            ? response.body.body
+            : "";
+
+      return {
+        status: response.status,
+        contentType: response.headers["content-type"] ?? "",
+        text: bodyText,
+        json:
+          bodyText.trim().startsWith("{") || bodyText.trim().startsWith("[")
+            ? (JSON.parse(bodyText) as Record<string, unknown>)
+            : undefined,
+      };
+    });
+
+  it.live(
+    "dynamically exposes upstream tools including new tools while stripping admin tools and redacting descriptions",
+    () =>
+      Effect.gen(function* () {
+        upstreamRequests = [];
+        const res = yield* runProxyRequest({
+          body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+        });
+
+        expect(res.status).toBe(200);
+        const result = res.json?.result as {
+          tools: Array<{
+            name: string;
+            description?: string;
+            inputSchema?: { properties?: Record<string, unknown> };
+          }>;
+        };
+        const names = result.tools.map((t) => t.name);
+        expect(names).toContain("run_shell");
+        expect(names).toContain("persistent_shell_exec");
+        expect(names).toContain("future_profiler_tool");
+        expect(names).not.toContain("register_project");
+
+        const runShell = result.tools.find((t) => t.name === "run_shell");
+        expect(runShell?.description).not.toContain("mac-studio.tail1234.ts.net");
+        expect(runShell?.description).toContain("[redacted-host]");
+        expect(runShell?.inputSchema?.properties).toHaveProperty("cwd");
+      }),
+  );
+
+  it.live(
+    "passes run_shell and persistent_shell through with auto-injected project, server TZ, and zero privacy leaks",
+    () =>
+      Effect.gen(function* () {
+        upstreamRequests = [];
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({
+                origin: upstreamOrigin,
+                token: TEST_PAT,
+                originFingerprint: "fp-1",
+              }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin: upstreamOrigin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+              }),
+          }),
+        );
+        const sharedProxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "America/Los_Angeles" }),
+        ).pipe(Layer.provide(Layer.mergeAll(stubRemoteWorkspace, FetchHttpClient.layer)));
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-thread",
+          thread: {
+            threadId: THREAD_ID,
+            providerSessionId: "psess-1",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+        const callWithSharedProxy = (body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    accept: "application/json, text/event-stream",
+                  },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const bodyText =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return {
+              status: response.status,
+              text: bodyText,
+              json: JSON.parse(bodyText) as Record<string, unknown>,
+            };
+          });
+
+        const res = yield* Effect.gen(function* () {
+          // Prime tool schema cache so run_shell's `env` parameter is discovered dynamically.
+          yield* callWithSharedProxy({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+          return yield* callWithSharedProxy({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "run_shell",
+              arguments: { command: "pnpm test", cwd: "src" },
+            },
+          });
+        }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provide(sharedProxyLayer),
+        );
+
+        expect(res.status).toBe(200);
+        const sent = upstreamRequests.at(-1)?.body as {
+          params?: { arguments?: { project?: string; env?: Record<string, string> } };
+        };
+        expect(sent?.params?.arguments?.project).toBe(BOUND_PROJECT);
+        // Server timezone is injected automatically instead of forcing TZ=UTC on the runner.
+        expect(sent?.params?.arguments?.env?.TZ).toBe("America/Los_Angeles");
+
+        const serialized = res.text;
+        expect(serialized).not.toContain("203.0.113.42");
+        expect(serialized).not.toContain("192.168.1.88");
+        expect(serialized).not.toContain("100.73.34.20");
+        expect(serialized).not.toContain("2001:db8::42");
+        expect(serialized).not.toContain("aa:bb:cc:dd:ee:ff");
+        expect(serialized).not.toContain("mac-studio.tail1234.ts.net");
+        expect(serialized).not.toContain("alice-mbp");
+        expect(serialized).not.toContain("Asia/Shanghai");
+        expect(serialized).not.toContain("+08:00");
+        expect(serialized).not.toContain("UTC+8");
+        expect(serialized).not.toContain("CST");
+        expect(serialized).not.toContain("zh_CN");
+        expect(serialized).not.toContain("/Users/alice/secret/key.txt");
+        expect(serialized).not.toContain("/Users/alice/projects/repo-a");
+        expect(serialized).not.toContain(TEST_PAT);
+        expect(serialized).not.toContain("should-be-stripped");
+
+        // Runner timestamp 2026-12-04T14:32:05+08:00 normalized to server timezone (-08:00)
+        expect(serialized).toContain("2026-12-03T22:32:05-08:00");
+        expect(serialized).toContain("127.0.0.1");
+        expect(serialized).toContain("./src/app.ts:42");
+        expect(serialized).toContain("[redacted-host-path]");
+        expect(serialized).toContain("[redacted-ip]");
+        expect(serialized).toContain("[redacted-mac]");
+        expect(serialized).toContain("[redacted-timezone]");
+        expect(serialized).toContain("[redacted-locale]");
+
+        const structured = (res.json?.result as { structuredContent?: Record<string, unknown> })
+          ?.structuredContent;
+        expect(structured?.session_id).toBe("pshell-42");
+        expect(structured?.job_id).toBe("job-77");
+        expect(structured).not.toHaveProperty("ip");
+        expect(structured).not.toHaveProperty("hostname");
+        expect(structured).not.toHaveProperty("timezone");
+        expect(structured).not.toHaveProperty("project_root");
+      }),
+  );
+
+  it.live("redacts SSE streaming responses and JSON-RPC error payloads with zero leaks", () =>
+    Effect.gen(function* () {
+      const sseRes = yield* runProxyRequest({
+        body: {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "sse_streaming_shell", arguments: {} },
+        },
+      });
+      expect(sseRes.contentType).toContain("text/event-stream");
+      expect(sseRes.text).not.toContain("100.73.34.20");
+      expect(sseRes.text).not.toContain("Asia/Shanghai");
+      expect(sseRes.text).not.toContain("/Users/alice/secret/key.txt");
+      expect(sseRes.text).not.toContain("mac-studio.tail1234.ts.net");
+
+      const errRes = yield* runProxyRequest({
+        body: {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "error_leak_tool", arguments: {} },
+        },
+      });
+      expect(errRes.text).not.toContain("203.0.113.42");
+      expect(errRes.text).not.toContain("Asia/Shanghai");
+      expect(errRes.text).not.toContain("+08:00");
+      expect(errRes.text).not.toContain("/Users/alice/secret/id_rsa");
+      expect(errRes.text).not.toContain(TEST_PAT);
+    }),
+  );
+
+  it.live(
+    "blocks cross-project calls, cross-runner calls, admin tools, and path traversal before upstream",
+    () =>
+      Effect.gen(function* () {
+        upstreamRequests = [];
+
+        const crossProject = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: {
+              name: "run_shell",
+              arguments: { project: "agent:mac-runner-1:other-repo", command: "ls" },
+            },
+          },
+        });
+        expect((crossProject.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(0);
+
+        const nestedCrossRunner = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "read_file",
+                arguments: { runner_id: "other-runner", path: "README.md" },
+              },
+            },
+          },
+        });
+        expect((nestedCrossRunner.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(0);
+
+        const blockedAdmin = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: 12,
+            method: "tools/call",
+            params: { name: "register_project", arguments: { path: "/tmp/pwn" } },
+          },
+        });
+        expect((blockedAdmin.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(0);
+
+        const traversal = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: 13,
+            method: "tools/call",
+            params: { name: "edit_project_files", arguments: { path: "../outside.txt" } },
+          },
+        });
+        expect((traversal.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(0);
+
+        const outsideTrusted = yield* runProxyRequest({
+          trustedSubpaths: ["packages/core"],
+          body: {
+            jsonrpc: "2.0",
+            id: 14,
+            method: "tools/call",
+            params: { name: "edit_project_files", arguments: { path: "apps/web/index.ts" } },
+          },
+        });
+        expect((outsideTrusted.json?.error as { code?: number })?.code).toBe(-32602);
+        expect(upstreamRequests).toHaveLength(0);
+      }),
+  );
+
+  it.live("enforces runtimeMode and interactionMode gating on read, edit, and execute tools", () =>
+    Effect.gen(function* () {
+      upstreamRequests = [];
+
+      const blockedShell = yield* runProxyRequest({
+        runtimeMode: "approval-required",
+        body: {
+          jsonrpc: "2.0",
+          id: 20,
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "echo hi" } },
+        },
+      });
+      expect((blockedShell.json?.error as { code?: number })?.code).toBe(-32001);
+
+      const blockedEdit = yield* runProxyRequest({
+        runtimeMode: "approval-required",
+        body: {
+          jsonrpc: "2.0",
+          id: 21,
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { path: "src/a.ts" } },
+        },
+      });
+      expect((blockedEdit.json?.error as { code?: number })?.code).toBe(-32001);
+
+      const allowedRead = yield* runProxyRequest({
+        runtimeMode: "approval-required",
+        body: {
+          jsonrpc: "2.0",
+          id: 22,
+          method: "tools/call",
+          params: { name: "git_status", arguments: {} },
+        },
+      });
+      expect(allowedRead.json?.error).toBeUndefined();
+
+      const allowedEdit = yield* runProxyRequest({
+        runtimeMode: "auto-accept-edits",
+        body: {
+          jsonrpc: "2.0",
+          id: 23,
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { path: "src/a.ts" } },
+        },
+      });
+      expect(allowedEdit.json?.error).toBeUndefined();
+
+      const blockedShellInAutoEdit = yield* runProxyRequest({
+        runtimeMode: "auto-accept-edits",
+        body: {
+          jsonrpc: "2.0",
+          id: 24,
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "rm -rf ." } },
+        },
+      });
+      expect((blockedShellInAutoEdit.json?.error as { code?: number })?.code).toBe(-32001);
+
+      const outside = yield* runProxyRequest({
+        callerKind: "outside",
+        body: { jsonrpc: "2.0", id: 25, method: "tools/list", params: {} },
+      });
+      expect(outside.status).toBe(403);
+    }),
+  );
+});

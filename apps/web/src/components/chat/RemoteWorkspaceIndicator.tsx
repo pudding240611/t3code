@@ -8,7 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { formatRemoteWorkspaceTarget } from "@t3tools/client-runtime/state/remote-workspace";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type RemoteWorkspaceMode } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { CloudIcon } from "lucide-react";
 
@@ -32,11 +32,19 @@ function ProjectWorkspaceTarget({ project }: { project: EnvironmentProject }) {
     remoteWorkspaceEnvironment.projectTarget(scopeProjectRef(project.environmentId, project.id)),
   );
   return target?.kind === "webcodex" ? (
-    <RemoteWorkspaceLink project={project} target={target.target} />
+    <RemoteWorkspaceLink project={project} target={target.target} mode={target.mode} />
   ) : null;
 }
 
-function RemoteWorkspaceLink({ project, target }: { project: EnvironmentProject; target: string }) {
+function RemoteWorkspaceLink({
+  project,
+  target,
+  mode,
+}: {
+  project: EnvironmentProject;
+  target: string;
+  mode: RemoteWorkspaceMode;
+}) {
   const gt = useGT();
   const projects = useProjects();
   const settings = useClientSettings(selectProjectGroupingSettings);
@@ -50,9 +58,13 @@ function RemoteWorkspaceLink({ project, target }: { project: EnvironmentProject;
     environmentId: project.environmentId,
     physicalProjectKey,
   });
+  const tooltipLabel =
+    mode === "full"
+      ? gt("{target} · Full proxy (privacy redaction active)", { target })
+      : gt("{target} · Restricted (8 tools)", { target });
   return (
     <SharedTooltipTrigger
-      label={target}
+      label={tooltipLabel}
       render={
         <Badge
           variant="outline"

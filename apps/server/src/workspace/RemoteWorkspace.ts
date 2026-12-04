@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import {
   canonicalizeTrustedSubpaths,
   ProjectId,
+  RemoteWorkspaceMode,
   RemoteWorkspaceRpcError,
   RemoteWorkspaceTarget,
   RemoteWorkspaceTrustedSubpath,
@@ -38,6 +39,12 @@ import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import {
+  isPrivateEnvironmentKey,
+  normalizedKey,
+  redactSecretAndOrigin,
+  redactWebCodexText,
+} from "./WebCodexRedaction.ts";
 
 const Config = Schema.Struct({
   url: Schema.String,
@@ -45,6 +52,7 @@ const Config = Schema.Struct({
   trustedSubpaths: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
   ),
+  modes: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceMode)),
 });
 const ToolResult = Schema.Struct({
   success: Schema.Boolean,
@@ -173,7 +181,18 @@ export class RemoteWorkspaceError extends Schema.TaggedError<
   }
 }
 
-export const instructions = (target: string, trustedSubpaths?: ReadonlyArray<string>) => {
+export const instructions = (
+  target: string,
+  trustedSubpaths?: ReadonlyArray<string>,
+  mode: RemoteWorkspaceMode = "restricted",
+) => {
+  if (mode === "full") {
+    const scopeNote =
+      trustedSubpaths !== undefined && trustedSubpaths.length > 0
+        ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, hostname, timezone, locale, and paths outside the project are redacted.`
+        : "Access is restricted to the bound project directory; remote host IP, hostname, timezone, locale, and outside paths are redacted.";
+    return `This thread's WebCodex target is "${target}" (full proxy mode). Use the "webcodex" MCP server tools directly for project reads, searches, edits, diffs, shell/process execution (run_shell, run_process, persistent shell), Git operations, and background jobs. The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
+  }
   const scopeNote =
     trustedSubpaths !== undefined && trustedSubpaths.length > 0
       ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, timezone, and paths outside them are isolated.`
@@ -187,6 +206,7 @@ type ProjectBindingState =
       readonly target: {
         readonly project: string;
         readonly originFingerprint: string;
+        readonly mode?: RemoteWorkspaceMode;
         readonly trustedSubpaths?: ReadonlyArray<string>;
       };
     }
@@ -210,8 +230,24 @@ export class RemoteWorkspace extends Context.Service<
     readonly listProjectJobs: (
       input: RemoteWorkspaceListProjectJobsInput,
     ) => Effect.Effect<RemoteWorkspaceProjectJobs, RemoteWorkspaceRpcError>;
+    readonly getActiveConnection: () => Effect.Effect<
+      | {
+          readonly origin: string;
+          readonly token: string;
+          readonly originFingerprint: string;
+        }
+      | undefined
+    >;
     readonly bindingStateForProject: (projectId: ProjectId) => Effect.Effect<ProjectBindingState>;
     readonly isThreadBound: (
+      threadId: ThreadId,
+      providerInstanceId?: ProviderInstanceId,
+    ) => Effect.Effect<boolean>;
+    readonly isThreadRestrictedBound: (
+      threadId: ThreadId,
+      providerInstanceId?: ProviderInstanceId,
+    ) => Effect.Effect<boolean>;
+    readonly isThreadFullBound: (
       threadId: ThreadId,
       providerInstanceId?: ProviderInstanceId,
     ) => Effect.Effect<boolean>;
@@ -220,6 +256,19 @@ export class RemoteWorkspace extends Context.Service<
       tool: MutationTool,
       authority: Authority,
     ) => Effect.Effect<void, RemoteWorkspaceError>;
+    readonly resolveFullProxyAccess: (
+      threadId: ThreadId,
+      authority: Authority,
+      accessKind: "read" | "edit" | "execute",
+    ) => Effect.Effect<
+      {
+        readonly origin: string;
+        readonly token: string;
+        readonly project: string;
+        readonly trustedSubpaths?: ReadonlyArray<string>;
+      },
+      RemoteWorkspaceError
+    >;
     readonly call: (
       threadId: ThreadId,
       tool: Tool,
@@ -248,91 +297,19 @@ const validationJobs = (entries: ReadonlyArray<Schema.Json>, project: string) =>
       : [];
   });
 
-const privateOutputFields = new Set([
-  "project",
-  "job_project",
-  "job_id",
-  "session_id",
-  "job_session_id",
-  "request_session_id",
-  "candidates",
-  "candidate_count",
-  "candidates_truncated",
-  "ip",
-  "ips",
-  "ip_address",
-  "public_ip",
-  "local_ip",
-  "private_ip",
-  "remote_ip",
-  "remote_addr",
-  "client_ip",
-  "host",
-  "hostname",
-  "fqdn",
-  "runner",
-  "runner_id",
-  "runner_name",
-  "runner_host",
-  "agent_id",
-  "origin",
-  "endpoint",
-  "server_url",
-  "runner_url",
-  "mac",
-  "mac_address",
-  "network",
-  "network_interfaces",
-  "timezone",
-  "time_zone",
-  "tz",
-  "tz_name",
-  "tz_offset",
-  "utc_offset",
-  "timezone_offset",
-  "local_time",
-  "runner_time",
-  "server_time",
-  "locale",
-  "lang",
-  "env",
-  "environment",
-  "os",
-  "os_release",
-  "kernel",
-  "platform",
-  "arch",
-  "user",
-  "username",
-  "uid",
-  "gid",
-  "home",
-  "homedir",
-  "cwd",
-  "working_directory",
-  "workdir",
-  "root",
-  "root_dir",
-  "project_root",
-  "workspace_root",
-  "repo_root",
-  "log_path",
-  "abs_path",
-  "absolute_path",
-  "realpath",
-  "resolved_path",
-  "temp_dir",
-  "tmpdir",
-]);
-
-const normalizedKey = (key: string) => key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
-
-const PRIVATE_SUFFIX_PATTERN =
-  /(?:^|_)(?:ip|ips|ip_address|timezone|time_zone|hostname|fqdn|mac_address|log_path|abs_path|absolute_path|homedir)$/;
-
-const isPrivateEnvironmentKey = (key: string) => {
-  const normalized = normalizedKey(key);
-  return privateOutputFields.has(normalized) || PRIVATE_SUFFIX_PATTERN.test(normalized);
+const normalizeModesMap = (
+  projects: RemoteWorkspaceStatus["bindings"],
+  raw: Record<string, RemoteWorkspaceMode> | undefined,
+): Record<ProjectId, RemoteWorkspaceMode> => {
+  const result: Record<ProjectId, RemoteWorkspaceMode> = {};
+  if (raw === undefined) return result;
+  for (const [projectId, mode] of Object.entries(raw)) {
+    if (!Object.hasOwn(projects, projectId)) continue;
+    if (mode === "full" || mode === "restricted") {
+      result[ProjectId.make(projectId)] = mode;
+    }
+  }
+  return result;
 };
 
 const CONTROL_OR_SCHEME_OR_SLASH = /[\p{Cc}\\:]/u;
@@ -683,31 +660,8 @@ const diagnosticTextKeys = new Set([
   "notes",
 ]);
 
-const redactTokenText = (text: string, token: string) =>
-  text.replaceAll(token, token === "redacted" ? "…" : "⟦redacted⟧");
-
-const redactSecretAndOrigin = (text: string, token: string, origin: string) =>
-  redactTokenText(text, token)
-    .replaceAll(redactTokenText(origin, token), "[WebCodex origin]")
-    .replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/g, "[remote project]");
-
-const IPV4_LITERAL =
-  /(?<![\dv.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g;
-const IPV6_COMPRESSED_OR_FULL =
-  /(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:)*:(?::?[0-9a-fA-F]{1,4})+)(?![A-Za-z0-9:])/g;
-const TIMEZONE_ASSIGNMENT = /\b(?:TZ|timezone|time_zone)\s*[:=]\s*[^\s,;)"']+/gi;
-const IANA_TIMEZONE =
-  /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
-const HOST_PATH_LITERAL =
-  /(?:\/home\/[^/\s:"')]+|\/Users\/[^/\s:"')]+|\/private\/(?:var|tmp|etc)\/[^\s:"')]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf)|[A-Za-z]:\\Users\\[^\\\s:"')]+)(?:[\\/][^\s:"')]*)?/g;
-
 const redactDiagnosticEnvironmentText = (text: string, token: string, origin: string) =>
-  redactSecretAndOrigin(text, token, origin)
-    .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
-    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
-    .replace(TIMEZONE_ASSIGNMENT, "[redacted-timezone]")
-    .replace(IANA_TIMEZONE, "[redacted-timezone]")
-    .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+  redactWebCodexText(text, { token, origin, mode: "diagnostic" });
 
 const hasTrustedObjectPath = (
   obj: JsonObject,
@@ -915,7 +869,8 @@ const make = Effect.gen(function* () {
     const config = yield* decodeConfig(contents).pipe(Effect.mapError(() => bindingError));
     const origin = typeof config.url === "string" ? parseOrigin(config.url) : undefined;
     const trustedSubpaths = normalizeTrustedSubpathsMap(config.projects, config.trustedSubpaths);
-    return { origin, projects: config.projects, trustedSubpaths };
+    const modes = normalizeModesMap(config.projects, config.modes);
+    return { origin, projects: config.projects, trustedSubpaths, modes };
   });
   const loadPat = Effect.fn("RemoteWorkspace.loadPat")(function* (stamp: string | undefined) {
     const contents = yield* readPrivateFile(patFile, patError, stamp);
@@ -976,6 +931,7 @@ const make = Effect.gen(function* () {
           : null;
     let active;
     const trustedSubpaths = saved?.trustedSubpaths ?? {};
+    const modes = saved?.modes ?? {};
     if (stamp === undefined) {
       configIssue ??= "The WebCodex configuration changed or could not be verified while reading.";
     } else if (saved?.origin !== undefined && secret !== undefined) {
@@ -991,6 +947,7 @@ const make = Effect.gen(function* () {
             token: secret.token,
             projects: saved.projects,
             trustedSubpaths,
+            modes,
           };
         } else {
           configIssue = "The WebCodex job signing key is unavailable.";
@@ -1004,6 +961,7 @@ const make = Effect.gen(function* () {
       configIssue,
       bindings: saved?.projects ?? {},
       ...(Object.keys(trustedSubpaths).length === 0 ? {} : { trustedSubpaths }),
+      ...(Object.keys(modes).length === 0 ? {} : { modes }),
     };
     return { binding, bindingVerified, active, status, stamp };
   });
@@ -1058,14 +1016,17 @@ const make = Effect.gen(function* () {
       origin: string,
       projects: RemoteWorkspaceStatus["bindings"],
       trustedSubpaths?: RemoteWorkspaceStatus["trustedSubpaths"],
+      modes?: RemoteWorkspaceStatus["modes"],
     ) {
       const normalizedSubpaths = normalizeTrustedSubpathsMap(projects, trustedSubpaths);
+      const normalizedModes = normalizeModesMap(projects, modes);
       const contents = yield* encodeConfig({
         url: origin,
         projects,
         ...(Object.keys(normalizedSubpaths).length === 0
           ? {}
           : { trustedSubpaths: normalizedSubpaths }),
+        ...(Object.keys(normalizedModes).length === 0 ? {} : { modes: normalizedModes }),
       });
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -1132,7 +1093,7 @@ const make = Effect.gen(function* () {
     const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
     if (token === null || changeOrigin) yield* removePat;
     if (endpoint !== undefined)
-      yield* writeBinding(endpoint, status.bindings, status.trustedSubpaths);
+      yield* writeBinding(endpoint, status.bindings, status.trustedSubpaths, status.modes);
     if (typeof token === "string" && origin !== null) {
       const contents = yield* encodeBoundPat({ origin, token }).pipe(
         Effect.mapError(() => patError),
@@ -1149,6 +1110,7 @@ const make = Effect.gen(function* () {
     target,
     expectedOrigin,
     trustedSubpaths,
+    mode,
   }: RemoteWorkspaceSetProjectBindingInput) {
     if (target !== null && !isTarget(target)) {
       return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
@@ -1185,7 +1147,15 @@ const make = Effect.gen(function* () {
     } else if (normalizedProjectSubpaths != null) {
       nextSubpaths[projectId] = normalizedProjectSubpaths;
     }
-    yield* writeBinding(origin, updated, nextSubpaths);
+    const nextModes: Record<ProjectId, RemoteWorkspaceMode> = {
+      ...status.modes,
+    };
+    if (target === null) {
+      delete nextModes[projectId];
+    } else if (mode !== undefined) {
+      nextModes[projectId] = mode;
+    }
+    yield* writeBinding(origin, updated, nextSubpaths, nextModes);
   }, mutate);
 
   type ActiveConfig = NonNullable<typeof state.active>;
@@ -1200,6 +1170,13 @@ const make = Effect.gen(function* () {
     config === undefined || !Object.hasOwn(config.trustedSubpaths, projectId)
       ? undefined
       : config.trustedSubpaths[projectId];
+  const projectMode = (
+    config: ActiveConfig | undefined,
+    projectId: ProjectId,
+  ): RemoteWorkspaceMode =>
+    config !== undefined && Object.hasOwn(config.modes, projectId)
+      ? (config.modes[projectId] ?? "restricted")
+      : "restricted";
 
   const requestTool = Effect.fn("RemoteWorkspace.requestTool")(function* (
     config: ActiveConfig,
@@ -1300,12 +1277,14 @@ const make = Effect.gen(function* () {
       thread?.deletedAt === null ? projectTarget(config, thread.projectId) : undefined;
     const trustedSubpaths =
       thread?.deletedAt === null ? projectTrustedSubpaths(config, thread.projectId) : undefined;
+    const mode = thread?.deletedAt === null ? projectMode(config, thread.projectId) : "restricted";
     if (
       !isMutation(tool) &&
       turn?.attemptId !== undefined &&
       (pin != null || project !== undefined) &&
       (pin?.project !== project ||
         pin?.originFingerprint !== config?.originFingerprint ||
+        (pin?.mode ?? "restricted") !== mode ||
         !trustedSubpathsEqual(pin?.trustedSubpaths, trustedSubpaths))
     ) {
       return yield* new RemoteWorkspaceError({ reason: "target_changed" });
@@ -1563,11 +1542,99 @@ const make = Effect.gen(function* () {
     return { jobs, truncated: payload.truncated === true };
   });
 
+  const resolveFullProxyAccess = Effect.fn("RemoteWorkspace.resolveFullProxyAccess")(function* (
+    threadId: ThreadId,
+    authority: Authority,
+    accessKind: "read" | "edit" | "execute",
+  ) {
+    const unbound = new RemoteWorkspaceError({ reason: "unbound" });
+    const { active: config } = yield* current;
+    const isMutating = accessKind !== "read";
+    const turn = yield* projections
+      .getActiveTurnAuthority(
+        threadId,
+        authority.providerInstanceId,
+        isMutating ? authority.attemptId : undefined,
+      )
+      .pipe(Effect.mapError(() => unbound));
+    const thread = turn.thread;
+    const pin = turn.authorizedRemoteWorkspace;
+    if (pin === "local-only") return yield* new RemoteWorkspaceError({ reason: "local_only" });
+    const project =
+      thread?.deletedAt === null ? projectTarget(config, thread.projectId) : undefined;
+    const trustedSubpaths =
+      thread?.deletedAt === null ? projectTrustedSubpaths(config, thread.projectId) : undefined;
+    const mode = thread?.deletedAt === null ? projectMode(config, thread.projectId) : "restricted";
+    if (
+      !isMutating &&
+      turn.attemptId !== undefined &&
+      (pin != null || project !== undefined) &&
+      (pin?.project !== project ||
+        pin?.originFingerprint !== config?.originFingerprint ||
+        (pin?.mode ?? "restricted") !== mode ||
+        !trustedSubpathsEqual(pin?.trustedSubpaths, trustedSubpaths))
+    ) {
+      return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+    }
+    if (
+      thread === null ||
+      config === undefined ||
+      project === undefined ||
+      mode !== "full" ||
+      thread.providerInstanceId !== authority.providerInstanceId
+    ) {
+      return yield* unbound;
+    }
+    if (isMutating) {
+      const modes = [
+        turn.startedModes?.runtimeMode,
+        thread.runtimeMode,
+        authority.ceiling ?? "full-access",
+      ];
+      const edit = accessKind === "edit";
+      if (
+        authority.attemptId === undefined ||
+        turn.attemptId !== authority.attemptId ||
+        turn.startedModes?.interactionMode !== "default" ||
+        thread.interactionMode !== "default" ||
+        (edit ? modes.includes("approval-required") : modes.some((m) => m !== "full-access"))
+      ) {
+        return yield* new RemoteWorkspaceError({
+          reason: edit ? "read_only" : "full_access_required",
+        });
+      }
+      if (
+        pin?.project !== project ||
+        pin.originFingerprint !== config.originFingerprint ||
+        (pin.mode ?? "restricted") !== "full" ||
+        !trustedSubpathsEqual(pin.trustedSubpaths, trustedSubpaths)
+      ) {
+        return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+      }
+    }
+    return {
+      origin: config.origin,
+      token: config.token,
+      project,
+      ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+    };
+  });
+
   return RemoteWorkspace.of({
     getStatus,
     configure,
     setProjectBinding,
     listProjectJobs,
+    getActiveConnection: Effect.fn("RemoteWorkspace.getActiveConnection")(function* () {
+      const { active } = yield* current;
+      return active === undefined
+        ? undefined
+        : {
+            origin: active.origin,
+            token: active.token,
+            originFingerprint: active.originFingerprint,
+          };
+    }),
     bindingStateForProject: Effect.fn("RemoteWorkspace.bindingStateForProject")(
       function* (projectId): Effect.fn.Return<ProjectBindingState> {
         const { active, bindingVerified, status } = yield* current;
@@ -1588,11 +1655,13 @@ const make = Effect.gen(function* () {
         const subpaths = Object.hasOwn(status.trustedSubpaths ?? {}, projectId)
           ? status.trustedSubpaths?.[projectId]
           : undefined;
+        const mode = projectMode(active, projectId);
         return {
           status: "active",
           target: {
             project,
             originFingerprint: active.originFingerprint,
+            mode,
             ...(subpaths && subpaths.length > 0 ? { trustedSubpaths: subpaths } : {}),
           },
         };
@@ -1605,9 +1674,34 @@ const make = Effect.gen(function* () {
         providerInstanceId === undefined ? undefined : { providerInstanceId },
       ).pipe(Effect.isSuccess),
     ),
+    isThreadRestrictedBound: Effect.fn("RemoteWorkspace.isThreadRestrictedBound")(
+      (threadId, providerInstanceId) =>
+        resolveAccess(
+          threadId,
+          "read_files",
+          providerInstanceId === undefined ? undefined : { providerInstanceId },
+        ).pipe(
+          Effect.map(
+            ({ config, thread }) => projectMode(config, thread.projectId) === "restricted",
+          ),
+          Effect.orElseSucceed(() => false),
+        ),
+    ),
+    isThreadFullBound: Effect.fn("RemoteWorkspace.isThreadFullBound")(
+      (threadId, providerInstanceId) =>
+        resolveAccess(
+          threadId,
+          "read_files",
+          providerInstanceId === undefined ? undefined : { providerInstanceId },
+        ).pipe(
+          Effect.map(({ config, thread }) => projectMode(config, thread.projectId) === "full"),
+          Effect.orElseSucceed(() => false),
+        ),
+    ),
     checkMutationAccess: Effect.fn("RemoteWorkspace.checkMutationAccess")(
       (threadId, tool, authority) => resolveAccess(threadId, tool, authority).pipe(Effect.asVoid),
     ),
+    resolveFullProxyAccess,
     call,
   });
 });

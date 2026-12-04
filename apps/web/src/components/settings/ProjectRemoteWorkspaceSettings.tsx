@@ -12,7 +12,9 @@ import {
   trustedSubpathsEqual,
   type EnvironmentId,
   type RemoteWorkspaceConfigureInput,
+  type RemoteWorkspaceMode,
   type RemoteWorkspaceStatus,
+  type WebCodexRunnerProjectInfo,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
@@ -35,10 +37,12 @@ import {
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { ProjectRemoteWorkspaceJobs } from "./ProjectRemoteWorkspaceJobs";
 import { SecretInput } from "./SecretInput";
 import { remoteWorkspaceConfigUpdate } from "./ProjectRemoteWorkspaceSettings.logic";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { WebCodexHubSettings } from "./WebCodexHubSettings";
 
 const isRemoteWorkspaceRpcError = Schema.is(RemoteWorkspaceRpcError);
 
@@ -85,6 +89,21 @@ function RemoteWorkspaceEnvironmentSettings({
   const statusQuery = useEnvironmentQuery(
     canRead ? remoteWorkspaceEnvironment.status(environmentId) : null,
   );
+  const hubStatusQuery = useEnvironmentQuery(
+    canRead && typeof remoteWorkspaceEnvironment.hubStatus === "function"
+      ? remoteWorkspaceEnvironment.hubStatus(environmentId)
+      : null,
+  );
+  const hubStatus = hubStatusQuery.data;
+  const runnersQuery = useEnvironmentQuery(
+    canRead &&
+      typeof remoteWorkspaceEnvironment.hubRunnersAndProjects === "function" &&
+      (hubStatus?.state === "running" || hubStatus?.useManagedHub === false)
+      ? remoteWorkspaceEnvironment.hubRunnersAndProjects(environmentId)
+      : null,
+  );
+  const availableProjects: ReadonlyArray<WebCodexRunnerProjectInfo> =
+    runnersQuery.data?.projects ?? [];
   const [configurationFailure, setConfigurationFailure] = useState<string | null>(null);
   const status = statusQuery.data;
   return (
@@ -120,12 +139,20 @@ function RemoteWorkspaceEnvironmentSettings({
             const trustedSubpaths = Object.hasOwn(status.trustedSubpaths ?? {}, member.id)
               ? status.trustedSubpaths?.[member.id]
               : undefined;
+            const savedMode: RemoteWorkspaceMode =
+              target === null
+                ? "full"
+                : Object.hasOwn(status.modes ?? {}, member.id)
+                  ? (status.modes?.[member.id] ?? "restricted")
+                  : "restricted";
             return (
               <WorkspaceBinding
                 key={JSON.stringify([member.physicalProjectKey, status.endpoint])}
                 member={member}
                 target={target}
+                savedMode={savedMode}
                 trustedSubpaths={trustedSubpaths}
+                availableProjects={availableProjects}
                 configured={status.configured}
                 endpoint={status.endpoint}
                 refreshing={statusQuery.isPending}
@@ -133,13 +160,23 @@ function RemoteWorkspaceEnvironmentSettings({
               />
             );
           })}
-          <WorkspaceConfiguration
-            key={status.endpoint ?? ""}
-            environmentId={environmentId}
-            status={status}
-            refreshing={statusQuery.isPending}
-            onFailure={setConfigurationFailure}
-          />
+          {hubStatus !== null ? (
+            <WebCodexHubSettings
+              environmentId={environmentId}
+              hubStatus={hubStatus}
+              refreshing={hubStatusQuery.isPending}
+              onHubStatusRefresh={hubStatusQuery.refresh}
+            />
+          ) : null}
+          {hubStatus === null || !hubStatus.useManagedHub ? (
+            <WorkspaceConfiguration
+              key={status.endpoint ?? ""}
+              environmentId={environmentId}
+              status={status}
+              refreshing={statusQuery.isPending}
+              onFailure={setConfigurationFailure}
+            />
+          ) : null}
           {configurationFailure === null ? null : (
             <p role="alert" className="text-sm text-destructive-foreground">
               {configurationFailure}
@@ -154,7 +191,9 @@ function RemoteWorkspaceEnvironmentSettings({
 function WorkspaceBinding({
   member,
   target,
+  savedMode,
   trustedSubpaths,
+  availableProjects,
   configured,
   endpoint,
   refreshing,
@@ -162,7 +201,9 @@ function WorkspaceBinding({
 }: {
   member: SidebarProjectGroupMember;
   target: string | null;
+  savedMode: RemoteWorkspaceMode;
   trustedSubpaths: ReadonlyArray<string> | undefined;
+  availableProjects: ReadonlyArray<WebCodexRunnerProjectInfo>;
   configured: boolean;
   endpoint: string | null;
   refreshing: boolean;
@@ -178,12 +219,16 @@ function WorkspaceBinding({
     reportDefect: false,
   });
   const targetId = useId();
+  const modeId = useId();
   const subpathsId = useId();
   const [draft, setDraft] = useState<string | null>(null);
+  const [modeDraft, setModeDraft] = useState<RemoteWorkspaceMode | null>(null);
   const [subpathsDraft, setSubpathsDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const input = (draft ?? target ?? "").trim();
+  const currentMode = modeDraft ?? savedMode;
+  const modeChanged = target !== null && currentMode !== savedMode;
   const savedSubpathsText = formatTrustedSubpathsInput(trustedSubpaths);
   const parsedSubpaths = parseTrustedSubpathsInput(subpathsDraft ?? savedSubpathsText);
   const subpathsChanged =
@@ -194,16 +239,24 @@ function WorkspaceBinding({
     canRun &&
     endpoint !== null &&
     parsedSubpaths !== null &&
-    (input !== target || subpathsChanged) &&
+    (input !== target || subpathsChanged || modeChanged) &&
     parseRemoteWorkspaceTarget(input) !== null;
 
   async function save(next: string | null) {
     if (!canRun) return;
     if (next !== null && parsedSubpaths === null) return;
     const bindingInput =
-      next !== null && parsedSubpaths !== null && subpathsChanged
-        ? { projectId, target: next, expectedOrigin: endpoint, trustedSubpaths: parsedSubpaths }
-        : { projectId, target: next, expectedOrigin: endpoint };
+      next === null
+        ? { projectId, target: null, expectedOrigin: endpoint }
+        : {
+            projectId,
+            target: next,
+            expectedOrigin: endpoint,
+            ...(target === null || modeChanged ? { mode: currentMode } : {}),
+            ...(parsedSubpaths !== null && subpathsChanged
+              ? { trustedSubpaths: parsedSubpaths }
+              : {}),
+          };
     setBusy(true);
     setFailure(null);
     const result = await bind({
@@ -213,6 +266,7 @@ function WorkspaceBinding({
     setBusy(false);
     if (result._tag === "Success") {
       setDraft(null);
+      setModeDraft(null);
       setSubpathsDraft(null);
     } else {
       const error = squashAtomCommandFailure(result);
@@ -233,6 +287,11 @@ function WorkspaceBinding({
         <Badge variant={active ? "info" : "secondary"} size="sm">
           {active ? gt("WebCodex workspace") : gt("Local directory")}
         </Badge>
+        {active ? (
+          <Badge variant={savedMode === "full" ? "success" : "outline"} size="sm">
+            {savedMode === "full" ? gt("Full proxy + redaction") : gt("Restricted (8 tools)")}
+          </Badge>
+        ) : null}
         {!active && !showCheckout ? (
           <code className="break-all text-xs text-muted-foreground">{member.workspaceRoot}</code>
         ) : null}
@@ -249,6 +308,14 @@ function WorkspaceBinding({
           <p className="break-all">{formatRemoteWorkspaceTarget(target)}</p>
           <code className="break-all">{target}</code>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
+            <dt>
+              <T>Proxy mode</T>
+            </dt>
+            <dd>
+              {savedMode === "full"
+                ? gt("Full transparent MCP proxy (auto-redacts IP, host, timezone & outside paths)")
+                : gt("Restricted (legacy 8 remote_* tools)")}
+            </dd>
             <dt>
               <T>Trusted subdirectories</T>
             </dt>
@@ -271,6 +338,33 @@ function WorkspaceBinding({
           <label htmlFor={targetId} className="block text-sm font-medium">
             <T>WebCodex target</T>
           </label>
+          {availableProjects.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="min-w-48 flex-1">
+                <Select
+                  value={availableProjects.some((p) => p.target === input) ? input : ""}
+                  disabled={!canRun || endpoint === null}
+                  onValueChange={(value) => {
+                    if (typeof value === "string" && value.length > 0) {
+                      setDraft(value);
+                    }
+                  }}
+                >
+                  <SelectTrigger size="sm">
+                    <SelectValue placeholder={gt("Pick from online runner projects…")} />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {availableProjects.map((proj) => (
+                      <SelectItem key={proj.target} value={proj.target}>
+                        {proj.target}
+                        {proj.online ? "" : ` (${gt("offline")})`}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <div className="min-w-40 flex-1">
               <Input
@@ -298,6 +392,44 @@ function WorkspaceBinding({
                 <T>Unbind target</T>
               </Button>
             ) : null}
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={modeId} className="block text-xs font-medium">
+              <T>Access mode</T>
+            </label>
+            <Select
+              value={currentMode}
+              disabled={!canRun || endpoint === null}
+              onValueChange={(value) => {
+                if (value === "full" || value === "restricted") {
+                  setModeDraft(value);
+                }
+              }}
+            >
+              <SelectTrigger id={modeId} size="sm">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="full">
+                  {gt("Full: Transparent Redacting Proxy (Recommended)")}
+                </SelectItem>
+                <SelectItem value="restricted">
+                  {gt("Restricted: Legacy 8 remote_* tools")}
+                </SelectItem>
+              </SelectPopup>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              {currentMode === "full" ? (
+                <T>
+                  Exposes all native WebCodex tools (files, shell, persistent shell, Git, jobs)
+                  through a transparent privacy-redacting proxy pinned to this project.
+                </T>
+              ) : (
+                <T>
+                  Limits the agent to the 8 curated remote_* tools without arbitrary shell access.
+                </T>
+              )}
+            </p>
           </div>
           <div className="space-y-1">
             <label htmlFor={subpathsId} className="block text-xs font-medium">

@@ -9,11 +9,16 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationReadScope,
   RemoteWorkspaceRpcError,
+  WebCodexHubRpcError,
   trustedSubpathsEqual,
   type EnvironmentId,
   type ProjectId,
   type RemoteWorkspaceConfigureInput,
+  type RemoteWorkspaceMode,
   type RemoteWorkspaceStatus,
+  type WebCodexHubStatus,
+  type WebCodexPairingResult,
+  type WebCodexRunnerProjectInfo,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react-native";
@@ -37,6 +42,7 @@ import type { SettingsTarget } from "../settings-environment-filter";
 import { SettingsSection } from "./SettingsSection";
 
 const isRemoteWorkspaceRpcError = Schema.is(RemoteWorkspaceRpcError);
+const isWebCodexHubRpcError = Schema.is(WebCodexHubRpcError);
 
 export function RemoteWorkspaceSection(props: {
   readonly environment: SettingsTarget;
@@ -50,11 +56,41 @@ export function RemoteWorkspaceSection(props: {
   const status = useEnvironmentQuery(
     canRead ? remoteWorkspaceEnvironment.status(environmentId) : null,
   );
+  const hubStatusQuery = useEnvironmentQuery(
+    canRead ? remoteWorkspaceEnvironment.hubStatus(environmentId) : null,
+  );
+  const hubStatus = hubStatusQuery.error === null && canRead ? hubStatusQuery.data : null;
+  const runnersQuery = useEnvironmentQuery(
+    canRead && (hubStatus?.state === "running" || hubStatus?.useManagedHub === false)
+      ? remoteWorkspaceEnvironment.hubRunnersAndProjects(environmentId)
+      : null,
+  );
+  const availableProjects: readonly WebCodexRunnerProjectInfo[] = runnersQuery.data?.projects ?? [];
   const configure = useAtomCommand(remoteWorkspaceEnvironment.configure, {
     reportFailure: false,
     reportDefect: false,
   });
   const setBinding = useAtomCommand(remoteWorkspaceEnvironment.setProjectBinding, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const hubConfigure = useAtomCommand(remoteWorkspaceEnvironment.hubConfigure, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const hubStart = useAtomCommand(remoteWorkspaceEnvironment.hubStart, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const hubStop = useAtomCommand(remoteWorkspaceEnvironment.hubStop, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const hubInstall = useAtomCommand(remoteWorkspaceEnvironment.hubInstallOrUpgrade, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const hubCreatePairing = useAtomCommand(remoteWorkspaceEnvironment.hubCreatePairingCode, {
     reportFailure: false,
     reportDefect: false,
   });
@@ -65,10 +101,11 @@ export function RemoteWorkspaceSection(props: {
     remoteWorkspaceEnvironment.setProjectBinding.permissionAtom(environmentId),
   );
   const [writing, setWriting] = useState(false);
+  const [pairing, setPairing] = useState<WebCodexPairingResult | null>(null);
   const inFlight = useRef(false);
   const state = status.error === null && canRead ? status.data : null;
-  const runWrite = async (run: () => ReturnType<typeof configure>) => {
-    if (inFlight.current) return false;
+  const runWrite = async <T,>(run: () => Promise<T>): Promise<T | null> => {
+    if (inFlight.current) return null;
     inFlight.current = true;
     setWriting(true);
     const result = await run().then(
@@ -79,15 +116,18 @@ export function RemoteWorkspaceSection(props: {
     setWriting(false);
     if (result === null) {
       Dialog.alert(gt("Could not save WebCodex settings"), gt("The request failed."));
-      return false;
+      return null;
     }
-    if (result._tag === "Success") return true;
-    const failure = squashAtomCommandFailure(result);
+    const tagged = result as { readonly _tag?: string };
+    if (tagged._tag === "Success") return result;
+    const failure = squashAtomCommandFailure(result as never);
     Dialog.alert(
       gt("Could not save WebCodex settings"),
-      isRemoteWorkspaceRpcError(failure) ? failure.message : gt("The request failed."),
+      isRemoteWorkspaceRpcError(failure) || isWebCodexHubRpcError(failure)
+        ? failure.message
+        : gt("The request failed."),
     );
-    return false;
+    return null;
   };
 
   return (
@@ -107,13 +147,45 @@ export function RemoteWorkspaceSection(props: {
         </View>
       ) : (
         <>
-          <RemoteWorkspaceConfig
-            key={state.endpoint ?? ""}
-            status={state}
-            canEdit={canConfigure}
-            busy={writing}
-            onConfigure={(input) => runWrite(() => configure({ environmentId, input }))}
-          />
+          {hubStatus !== null ? (
+            <MobileWebCodexHubControls
+              hubStatus={hubStatus}
+              pairing={pairing}
+              canEdit={canConfigure}
+              busy={writing}
+              onToggleManaged={async (useManagedHub) => {
+                await runWrite(() => hubConfigure({ environmentId, input: { useManagedHub } }));
+              }}
+              onInstall={async () => {
+                await runWrite(() => hubInstall({ environmentId, input: {} }));
+              }}
+              onStart={async () => {
+                await runWrite(() => hubStart({ environmentId, input: {} }));
+              }}
+              onStop={async () => {
+                await runWrite(() => hubStop({ environmentId, input: {} }));
+              }}
+              onGeneratePairing={async () => {
+                const res = await runWrite(() =>
+                  hubCreatePairing({ environmentId, input: { ttlSecs: 300 } }),
+                );
+                if (res && res._tag === "Success") {
+                  setPairing(res.value);
+                }
+              }}
+            />
+          ) : null}
+          {hubStatus === null || !hubStatus.useManagedHub ? (
+            <RemoteWorkspaceConfig
+              key={state.endpoint ?? ""}
+              status={state}
+              canEdit={canConfigure}
+              busy={writing}
+              onConfigure={async (input) =>
+                (await runWrite(() => configure({ environmentId, input }))) !== null
+              }
+            />
+          ) : null}
           {props.showProjectHint ? (
             <Text className="px-4 pb-4 text-foreground-muted" textRole="footnote">
               {gt(
@@ -126,23 +198,25 @@ export function RemoteWorkspaceSection(props: {
               key={JSON.stringify([project.id, state.endpoint])}
               project={project}
               status={state}
+              availableProjects={availableProjects}
               canEdit={canBind}
               busy={writing}
-              onBind={(target, trustedSubpaths) =>
-                runWrite(() =>
+              onBind={async (target, mode, trustedSubpaths) =>
+                (await runWrite(() =>
                   setBinding({
                     environmentId,
                     input:
-                      trustedSubpaths === undefined
-                        ? { projectId: project.id, target, expectedOrigin: state.endpoint }
+                      target === null
+                        ? { projectId: project.id, target: null, expectedOrigin: state.endpoint }
                         : {
                             projectId: project.id,
                             target,
                             expectedOrigin: state.endpoint,
-                            trustedSubpaths,
+                            mode,
+                            ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
                           },
                   }),
-                )
+                )) !== null
               }
             />
           ))}
@@ -280,21 +354,122 @@ function RemoteWorkspaceConfig(props: {
   );
 }
 
+function MobileWebCodexHubControls(props: {
+  readonly hubStatus: WebCodexHubStatus;
+  readonly pairing: WebCodexPairingResult | null;
+  readonly canEdit: boolean;
+  readonly busy: boolean;
+  readonly onToggleManaged: (useManagedHub: boolean) => Promise<void>;
+  readonly onInstall: () => Promise<void>;
+  readonly onStart: () => Promise<void>;
+  readonly onStop: () => Promise<void>;
+  readonly onGeneratePairing: () => Promise<void>;
+}) {
+  const gt = useGT();
+  const { hubStatus, pairing } = props;
+  return (
+    <View className="gap-3 border-b border-input-border p-4">
+      <View className="gap-1">
+        <Text className="font-t3-medium">
+          {gt("Managed WebCodex Hub · {state}", { state: hubStatus.state })}
+        </Text>
+        <Text className="text-foreground-muted" textRole="footnote">
+          {hubStatus.installedVersion
+            ? gt("Installed v{version}", { version: hubStatus.installedVersion })
+            : gt("Not installed")}
+        </Text>
+        {hubStatus.lastError ? (
+          <Text className="text-danger-foreground" textRole="footnote">
+            {hubStatus.lastError}
+          </Text>
+        ) : null}
+      </View>
+      {props.canEdit ? (
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            label={
+              hubStatus.useManagedHub ? gt("Switch to external server") : gt("Use built-in Hub")
+            }
+            disabled={props.busy}
+            onPress={() => void props.onToggleManaged(!hubStatus.useManagedHub)}
+          />
+          {hubStatus.useManagedHub ? (
+            <>
+              <Button
+                label={
+                  hubStatus.installedVersion === null
+                    ? gt("Install WebCodex")
+                    : gt("Check / Upgrade")
+                }
+                disabled={props.busy}
+                onPress={() => void props.onInstall()}
+              />
+              {hubStatus.state === "running" ? (
+                <>
+                  <Button
+                    label={gt("Stop Hub")}
+                    disabled={props.busy}
+                    onPress={() => void props.onStop()}
+                  />
+                  <Button
+                    label={gt("Generate pairing code")}
+                    tone="primary"
+                    disabled={props.busy}
+                    onPress={() => void props.onGeneratePairing()}
+                  />
+                </>
+              ) : (
+                <Button
+                  label={gt("Start Hub")}
+                  tone="primary"
+                  disabled={props.busy || hubStatus.installedVersion === null}
+                  onPress={() => void props.onStart()}
+                />
+              )}
+            </>
+          ) : null}
+        </View>
+      ) : null}
+      {pairing ? (
+        <View className="gap-1 rounded-md border border-input-border p-2.5">
+          <Text selectable className="font-t3-medium">
+            {gt("Pairing code · {code}", { code: pairing.pairingCode })}
+          </Text>
+          <Text selectable className="text-foreground-muted" textRole="footnote">
+            {pairing.macCommand}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function RemoteWorkspaceProject(props: {
   readonly project: EnvironmentProject;
   readonly status: RemoteWorkspaceStatus;
+  readonly availableProjects: readonly WebCodexRunnerProjectInfo[];
   readonly canEdit: boolean;
   readonly busy: boolean;
   readonly onBind: (
     target: string | null,
+    mode: RemoteWorkspaceMode,
     trustedSubpaths?: ReadonlyArray<string>,
   ) => Promise<boolean>;
 }) {
   const gt = useGT();
   const [targetDraft, setTargetDraft] = useState<string>();
+  const [modeDraft, setModeDraft] = useState<RemoteWorkspaceMode>();
   const [subpathsDraft, setSubpathsDraft] = useState<string>();
   const binding = remoteWorkspaceBinding(props.status, props.project.id);
   const saved = binding?.target ?? null;
+  const savedMode: RemoteWorkspaceMode =
+    saved === null
+      ? "full"
+      : Object.hasOwn(props.status.modes ?? {}, props.project.id)
+        ? (props.status.modes?.[props.project.id] ?? "restricted")
+        : "restricted";
+  const currentMode = modeDraft ?? savedMode;
+  const modeChanged = saved !== null && currentMode !== savedMode;
   const savedSubpaths = binding?.trustedSubpaths;
   const savedSubpathsText = formatTrustedSubpathsInput(savedSubpaths);
   const target = (targetDraft ?? saved ?? "").trim();
@@ -306,13 +481,14 @@ function RemoteWorkspaceProject(props: {
   const canSave =
     !props.busy &&
     parsedSubpaths !== null &&
-    (target !== saved || subpathsChanged) &&
+    (target !== saved || subpathsChanged || modeChanged) &&
     parseRemoteWorkspaceTarget(target) !== null;
   const submit = async (value: string | null) => {
     const nextSubpaths =
       value !== null && parsedSubpaths !== null && subpathsChanged ? parsedSubpaths : undefined;
-    if (await props.onBind(value, nextSubpaths)) {
+    if (await props.onBind(value, currentMode, nextSubpaths)) {
       setTargetDraft(undefined);
+      setModeDraft(undefined);
       setSubpathsDraft(undefined);
     }
   };
@@ -330,15 +506,35 @@ function RemoteWorkspaceProject(props: {
             : gt("WebCodex target · {target}", { target: saved })}
         </Text>
         {saved === null ? null : (
-          <Text selectable className="text-foreground-muted">
-            {savedSubpaths?.length
-              ? gt("Trusted subdirectories · {paths}", { paths: savedSubpaths.join(", ") })
-              : gt("Entire bound project root")}
-          </Text>
+          <>
+            <Text className="text-foreground-muted">
+              {savedMode === "full"
+                ? gt("Mode · Full proxy (privacy redaction active)")
+                : gt("Mode · Restricted (8 tools)")}
+            </Text>
+            <Text selectable className="text-foreground-muted">
+              {savedSubpaths?.length
+                ? gt("Trusted subdirectories · {paths}", { paths: savedSubpaths.join(", ") })
+                : gt("Entire bound project root")}
+            </Text>
+          </>
         )}
       </View>
       {props.canEdit && props.status.endpoint !== null ? (
         <>
+          {props.availableProjects.length > 0 ? (
+            <View className="flex-row flex-wrap gap-2">
+              {props.availableProjects.map((proj) => (
+                <Button
+                  key={proj.target}
+                  label={proj.target}
+                  tone={target === proj.target ? "primary" : undefined}
+                  disabled={props.busy}
+                  onPress={() => setTargetDraft(proj.target)}
+                />
+              ))}
+            </View>
+          ) : null}
           <AppTextInput
             accessibilityLabel={targetLabel}
             placeholder="agent:<runner>:<project>"
@@ -348,6 +544,20 @@ function RemoteWorkspaceProject(props: {
             autoCorrect={false}
             editable={!props.busy}
           />
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              label={gt("Full proxy (Recommended)")}
+              tone={currentMode === "full" ? "primary" : undefined}
+              disabled={props.busy}
+              onPress={() => setModeDraft("full")}
+            />
+            <Button
+              label={gt("Restricted (8 tools)")}
+              tone={currentMode === "restricted" ? "primary" : undefined}
+              disabled={props.busy}
+              onPress={() => setModeDraft("restricted")}
+            />
+          </View>
           <AppTextInput
             accessibilityLabel={subpathsLabel}
             placeholder="packages/app, services/api"

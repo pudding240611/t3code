@@ -940,6 +940,7 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
         project: TrimmedNonEmptyString,
         originFingerprint: TrimmedNonEmptyString,
         trustedSubpaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+        mode: Schema.optionalKey(Schema.Literals(["full", "restricted"])),
       }),
     ]),
   ),
@@ -949,6 +950,8 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   remoteWorkspaceOriginFingerprint: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Trusted subdirectories associated with this attempt's WebCodex workspace guidance. */
   remoteWorkspaceTrustedSubpaths: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** Access mode associated with this attempt's WebCodex workspace guidance. */
+  remoteWorkspaceMode: Schema.optional(Schema.Literals(["full", "restricted"])),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

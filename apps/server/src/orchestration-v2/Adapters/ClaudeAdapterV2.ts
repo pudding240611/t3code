@@ -2931,7 +2931,10 @@ export function claudeMcpQueryOverrides(input: {
   }
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
-    : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+    : [
+        CLAUDE_T3_MCP_TOOL_WILDCARD,
+        ...(session.webcodexEndpoint === undefined ? [] : ["mcp__webcodex__*"]),
+      ];
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
@@ -2943,6 +2946,18 @@ export function claudeMcpQueryOverrides(input: {
         },
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
+      ...(session.webcodexEndpoint === undefined
+        ? {}
+        : {
+            webcodex: {
+              type: "http" as const,
+              url: session.webcodexEndpoint,
+              headers: {
+                Authorization: session.authorizationHeader,
+              },
+              timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
+            },
+          }),
     },
   };
 }

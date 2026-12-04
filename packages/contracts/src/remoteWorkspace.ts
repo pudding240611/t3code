@@ -59,6 +59,9 @@ export const RemoteWorkspaceTarget = Schema.String.check(
   Schema.isPattern(/^agent:[\w.-]+:[\w.-]+$/),
 );
 
+export const RemoteWorkspaceMode = Schema.Literals(["full", "restricted"]);
+export type RemoteWorkspaceMode = typeof RemoteWorkspaceMode.Type;
+
 export const RemoteWorkspaceStatus = Schema.Struct({
   configured: Schema.Boolean,
   endpoint: Schema.NullOr(Schema.String),
@@ -68,6 +71,7 @@ export const RemoteWorkspaceStatus = Schema.Struct({
   trustedSubpaths: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
   ),
+  modes: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceMode)),
 });
 export type RemoteWorkspaceStatus = typeof RemoteWorkspaceStatus.Type;
 
@@ -87,6 +91,7 @@ export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
   target: Schema.NullOr(RemoteWorkspaceTarget),
   expectedOrigin: Schema.optionalKey(Schema.NullOr(Schema.String)),
   trustedSubpaths: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+  mode: Schema.optionalKey(RemoteWorkspaceMode),
 });
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;
@@ -151,6 +156,154 @@ export class RemoteWorkspaceRpcError extends Schema.TaggedError<
         return "This project has no active WebCodex binding.";
       case "jobs_unavailable":
         return "WebCodex could not list validation jobs for this project.";
+    }
+  }
+}
+
+export const WebCodexHubState = Schema.Literals([
+  "not_installed",
+  "stopped",
+  "starting",
+  "running",
+  "stopping",
+  "error",
+]);
+export type WebCodexHubState = typeof WebCodexHubState.Type;
+
+export const WebCodexHubStatus = Schema.Struct({
+  state: WebCodexHubState,
+  enabled: Schema.Boolean,
+  useManagedHub: Schema.Boolean,
+  installed: Schema.Boolean,
+  installedVersion: Schema.NullOr(Schema.String),
+  latestVersion: Schema.NullOr(Schema.String),
+  binaryPath: Schema.NullOr(Schema.String),
+  listenHost: Schema.String,
+  port: Schema.Int,
+  listenAddress: Schema.String,
+  loopbackEndpoint: Schema.String,
+  runnerEndpoint: Schema.String,
+  runnerAdvertiseUrl: Schema.NullOr(Schema.String),
+  username: Schema.String,
+  pid: Schema.NullOr(Schema.Int),
+  startedAt: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+  recentLogs: Schema.Array(Schema.String),
+  patProvisioned: Schema.Boolean,
+});
+export type WebCodexHubStatus = typeof WebCodexHubStatus.Type;
+
+export const WebCodexHubConfigureInput = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  useManagedHub: Schema.optionalKey(Schema.Boolean),
+  listenHost: Schema.optionalKey(Schema.String),
+  port: Schema.optionalKey(Schema.Int),
+  runnerAdvertiseUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  username: Schema.optionalKey(Schema.String),
+});
+export type WebCodexHubConfigureInput = typeof WebCodexHubConfigureInput.Type;
+
+export const WebCodexHubInstallInput = Schema.Struct({
+  version: Schema.optionalKey(Schema.String),
+});
+export type WebCodexHubInstallInput = typeof WebCodexHubInstallInput.Type;
+
+export const WebCodexHubCreatePairingCodeInput = Schema.Struct({
+  username: Schema.optionalKey(Schema.String),
+  ttlSecs: Schema.optionalKey(Schema.Int),
+});
+export type WebCodexHubCreatePairingCodeInput = typeof WebCodexHubCreatePairingCodeInput.Type;
+
+export const WebCodexPairingResult = Schema.Struct({
+  pairingCode: Schema.String,
+  expiresAt: Schema.NullOr(Schema.String),
+  ttlSecs: Schema.Int,
+  username: Schema.String,
+  runnerEndpoint: Schema.String,
+  macCommand: Schema.String,
+  linuxCommand: Schema.String,
+});
+export type WebCodexPairingResult = typeof WebCodexPairingResult.Type;
+
+export const WebCodexRunnerProjectInfo = Schema.Struct({
+  target: RemoteWorkspaceTarget,
+  runnerId: Schema.String,
+  projectId: Schema.String,
+  name: Schema.String,
+  online: Schema.Boolean,
+});
+export type WebCodexRunnerProjectInfo = typeof WebCodexRunnerProjectInfo.Type;
+
+export const WebCodexRunnerInfo = Schema.Struct({
+  runnerId: Schema.String,
+  online: Schema.Boolean,
+  version: Schema.NullOr(Schema.String),
+  platform: Schema.NullOr(Schema.String),
+  lastSeenAt: Schema.NullOr(Schema.String),
+  projects: Schema.Array(WebCodexRunnerProjectInfo),
+});
+export type WebCodexRunnerInfo = typeof WebCodexRunnerInfo.Type;
+
+export const WebCodexRunnersAndProjects = Schema.Struct({
+  runners: Schema.Array(WebCodexRunnerInfo),
+  projects: Schema.Array(WebCodexRunnerProjectInfo),
+});
+export type WebCodexRunnersAndProjects = typeof WebCodexRunnersAndProjects.Type;
+
+export const WebCodexHubRevokeRunnerInput = Schema.Struct({
+  runnerId: Schema.String,
+});
+export type WebCodexHubRevokeRunnerInput = typeof WebCodexHubRevokeRunnerInput.Type;
+
+export const WebCodexHubRevokeRunnerResult = Schema.Struct({
+  revokedCount: Schema.Int,
+});
+export type WebCodexHubRevokeRunnerResult = typeof WebCodexHubRevokeRunnerResult.Type;
+
+export class WebCodexHubRpcError extends Schema.TaggedError<
+  WebCodexHubRpcError,
+  { readonly brand: unique symbol }
+>()("WebCodexHubRpcError", {
+  reason: Schema.Literals([
+    "not_installed",
+    "install_failed",
+    "init_failed",
+    "start_failed",
+    "not_running",
+    "pairing_failed",
+    "ops_failed",
+    "revoke_failed",
+    "invalid_config",
+    "pat_provision_failed",
+    "unsupported_platform",
+  ]),
+  detail: Schema.optionalKey(Schema.String),
+}) {
+  override get message(): string {
+    const suffix = this.detail ? `: ${this.detail}` : "";
+    switch (this.reason) {
+      case "not_installed":
+        return `WebCodex binaries are not installed yet${suffix}`;
+      case "install_failed":
+        return `Failed to install or upgrade WebCodex${suffix}`;
+      case "init_failed":
+        return `Failed to initialize WebCodex Server${suffix}`;
+      case "start_failed":
+        return `Failed to start WebCodex Server${suffix}`;
+      case "not_running":
+        return `WebCodex Server is not running${suffix}`;
+      case "pairing_failed":
+        return `Failed to create WebCodex pairing code${suffix}`;
+      case "ops_failed":
+        return `Failed to query WebCodex runners and projects${suffix}`;
+      case "revoke_failed":
+        return `Failed to revoke WebCodex runner${suffix}`;
+      case "invalid_config":
+        return `Invalid WebCodex Hub configuration${suffix}`;
+      case "pat_provision_failed":
+        return `Failed to provision internal WebCodex access token${suffix}`;
+      case "unsupported_platform":
+        return `This platform is not supported by upstream WebCodex releases${suffix}`;
     }
   }
 }

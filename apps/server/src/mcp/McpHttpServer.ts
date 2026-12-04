@@ -42,6 +42,7 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as RedactingWebCodexMcpProxy from "../workspace/RedactingWebCodexMcpProxy.ts";
 import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -127,7 +128,7 @@ import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
-import { MCP_HTTP_PATH } from "../httpCors.ts";
+import { MCP_HTTP_PATH, WEBCODEX_MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -181,7 +182,7 @@ export class McpClientAuthenticator extends Context.Service<
 type AuthenticatedHttpEffect = Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   Types.unhandled,
-  McpInvocationContext.McpInvocationContext
+  McpInvocationContext.McpInvocationContext | HttpServerRequest.HttpServerRequest
 >;
 
 type McpAuthMiddleware = (
@@ -412,14 +413,16 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               Effect.orElseSucceed(() => null),
             ),
           );
+    const isWebCodexProxyPath = request.url.split("?", 1)[0] === WEBCODEX_MCP_HTTP_PATH;
     const attemptId =
       Option.isSome(privateMemory) ||
       (workspace !== undefined &&
         request.method === "POST" &&
-        (method === undefined || method === "tools/call") &&
-        (toolName === undefined ||
-          toolName === McpToolExposure.TOOL_CALL ||
-          RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined))
+        (isWebCodexProxyPath ||
+          ((method === undefined || method === "tools/call") &&
+            (toolName === undefined ||
+              toolName === McpToolExposure.TOOL_CALL ||
+              RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined))))
         ? ((yield* activeAttempt) ?? undefined)
         : undefined;
     const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
@@ -433,7 +436,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const remoteWorkspaceBound =
       limited.thread !== undefined && Option.isSome(remoteWorkspace)
         ? yield* Effect.cached(
-            remoteWorkspace.value.isThreadBound(
+            remoteWorkspace.value.isThreadRestrictedBound(
               limited.thread.threadId,
               limited.thread.providerInstanceId,
             ),
@@ -2011,6 +2014,36 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents),
+const layerWebCodexProxyRoutes = HttpRouter.use(
+  Effect.fn("McpHttpServer.registerWebCodexProxyRoutes")(function* (router) {
+    const authMiddleware = yield* makeMcpAuthMiddleware;
+    const proxy = yield* Effect.serviceOption(RedactingWebCodexMcpProxy.RedactingWebCodexMcpProxy);
+    const handler = authMiddleware(
+      Effect.gen(function* () {
+        if (Option.isNone(proxy)) {
+          return HttpServerResponse.jsonUnsafe(
+            {
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32001,
+                message: "WebCodex MCP proxy is not enabled on this server.",
+              },
+            },
+            { status: 404, headers: { "cache-control": "no-store" } },
+          );
+        }
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        return yield* proxy.value.handleHttpRequest(request);
+      }) as AuthenticatedHttpEffect,
+    ).pipe(Effect.orDie);
+    yield* router.add("POST", WEBCODEX_MCP_HTTP_PATH, handler);
+    yield* router.add("GET", WEBCODEX_MCP_HTTP_PATH, handler);
+    yield* router.add("DELETE", WEBCODEX_MCP_HTTP_PATH, handler);
+  }),
+);
+
+export const layer = Layer.merge(
+  layerMcpTransport(Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents)),
+  layerWebCodexProxyRoutes,
 );

@@ -1781,6 +1781,15 @@ function codexThreadRuntimeParams(input: {
               enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
               omit_tools_from: ["code_mode", "deferred"],
             },
+            ...(mcpSession?.webcodexEndpoint === undefined
+              ? {}
+              : {
+                  "mcp_servers.webcodex": {
+                    url: mcpSession.webcodexEndpoint,
+                    tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
+                    http_headers: { Authorization: mcpSession.authorizationHeader },
+                  },
+                }),
           }),
     },
   };

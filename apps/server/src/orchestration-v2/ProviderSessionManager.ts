@@ -57,6 +57,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
@@ -479,6 +480,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -659,12 +661,18 @@ export const layerWithOptions = (
                         ),
                       ),
                     );
+                  const webcodexFullMode = Option.isSome(remoteWorkspace)
+                    ? yield* remoteWorkspace.value
+                        .isThreadFullBound(threadId, providerInstanceId)
+                        .pipe(Effect.orElseSucceed(() => false))
+                    : false;
                   if (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
+                    (existing.webcodexEndpoint !== undefined) === webcodexFullMode &&
                     // A failed capability read cannot tell that the live credential is wrong.
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
@@ -675,6 +683,11 @@ export const layerWithOptions = (
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
                 }
+                const webcodexFullMode = Option.isSome(remoteWorkspace)
+                  ? yield* remoteWorkspace.value
+                      .isThreadFullBound(threadId, providerInstanceId)
+                      .pipe(Effect.orElseSucceed(() => false))
+                  : false;
                 yield* mcpSessionRegistry.revokeThread(threadId);
                 const credential = yield* mcpSessionRegistry.issue({
                   threadId,
@@ -685,6 +698,9 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
+                  ...(webcodexFullMode
+                    ? { webcodexEndpoint: `${credential.config.endpoint}/webcodex` }
+                    : {}),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(

@@ -40,6 +40,7 @@ import {
   ProviderDriverKind,
   type ScheduledTaskListResult,
   WorkflowRequestError,
+  WebCodexHubRpcError,
   AuthSessionId,
   ClientConnectionMethod,
   ClientDeviceType,
@@ -280,6 +281,7 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
+import * as WebCodexHub from "./workspace/WebCodexHub.ts";
 import * as PrivateMemoryThreads from "./memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
@@ -1598,6 +1600,22 @@ export const layerWsRpc = (
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
       const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+      const webCodexHub = Option.getOrUndefined(
+        yield* Effect.serviceOption(WebCodexHub.WebCodexHub),
+      );
+      const requireWebCodexHub = <A>(
+        run: (
+          hub: Context.Service.Shape<typeof WebCodexHub.WebCodexHub>,
+        ) => Effect.Effect<A, WebCodexHubRpcError>,
+      ): Effect.Effect<A, WebCodexHubRpcError> =>
+        webCodexHub === undefined
+          ? Effect.fail(
+              new WebCodexHubRpcError({
+                reason: "not_running",
+                detail: "Managed WebCodex Hub is unavailable on this server.",
+              }),
+            )
+          : run(webCodexHub);
       const memory = yield* CrossProjectMemory.CrossProjectMemory;
       const proposals = yield* OptimizationProposals.OptimizationProposals;
       const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
@@ -2189,6 +2207,43 @@ export const layerWsRpc = (
           remoteWorkspace.setProjectBinding(input),
         [WS_METHODS.remoteWorkspaceListProjectJobs]: (input) =>
           remoteWorkspace.listProjectJobs(input),
+        [WS_METHODS.remoteWorkspaceHubStatus]: () =>
+          webCodexHub === undefined
+            ? Effect.succeed({
+                state: "not_installed" as const,
+                enabled: false,
+                useManagedHub: false,
+                installed: false,
+                installedVersion: null,
+                latestVersion: null,
+                binaryPath: null,
+                listenHost: "127.0.0.1",
+                port: 3200,
+                listenAddress: "127.0.0.1:3200",
+                loopbackEndpoint: "http://127.0.0.1:3200",
+                runnerEndpoint: "http://127.0.0.1:3200",
+                runnerAdvertiseUrl: null,
+                username: "t3code",
+                pid: null,
+                startedAt: null,
+                lastError: "Managed WebCodex Hub is unavailable on this server.",
+                recentLogs: [],
+                patProvisioned: false,
+              })
+            : webCodexHub.getStatus(),
+        [WS_METHODS.remoteWorkspaceHubConfigure]: (input) =>
+          requireWebCodexHub((hub) => hub.configure(input)),
+        [WS_METHODS.remoteWorkspaceHubStart]: () => requireWebCodexHub((hub) => hub.start()),
+        [WS_METHODS.remoteWorkspaceHubStop]: () => requireWebCodexHub((hub) => hub.stop()),
+        [WS_METHODS.remoteWorkspaceHubRestart]: () => requireWebCodexHub((hub) => hub.restart()),
+        [WS_METHODS.remoteWorkspaceHubInstallOrUpgrade]: (input) =>
+          requireWebCodexHub((hub) => hub.installOrUpgrade(input)),
+        [WS_METHODS.remoteWorkspaceHubCreatePairingCode]: (input) =>
+          requireWebCodexHub((hub) => hub.createPairingCode(input)),
+        [WS_METHODS.remoteWorkspaceHubListRunnersAndProjects]: () =>
+          requireWebCodexHub((hub) => hub.listRunnersAndProjects()),
+        [WS_METHODS.remoteWorkspaceHubRevokeRunner]: (input) =>
+          requireWebCodexHub((hub) => hub.revokeRunner(input)),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
@@ -4047,6 +4102,7 @@ export const layer = Layer.unwrap(
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
+    const webCodexHub = Option.getOrUndefined(yield* Effect.serviceOption(WebCodexHub.WebCodexHub));
     const memory = yield* CrossProjectMemory.CrossProjectMemory;
     const proposals = yield* OptimizationProposals.OptimizationProposals;
     const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
@@ -4250,9 +4306,12 @@ export const layer = Layer.unwrap(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
               Layer.provide(
-                Layer.merge(
+                Layer.mergeAll(
                   Layer.succeed(CrossProjectMemory.CrossProjectMemory, memory),
                   Layer.succeed(RemoteWorkspace.RemoteWorkspace, remoteWorkspace),
+                  webCodexHub === undefined
+                    ? Layer.empty
+                    : Layer.succeed(WebCodexHub.WebCodexHub, webCodexHub),
                 ),
               ),
               Layer.provide(
