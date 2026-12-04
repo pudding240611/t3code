@@ -116,6 +116,16 @@ const InstalledMetadata = Schema.Struct({
 });
 type InstalledMetadata = typeof InstalledMetadata.Type;
 
+const HubPidRecord = Schema.Struct({
+  pid: Schema.Int,
+  cwd: Schema.String,
+  exe: Schema.String,
+  startedAt: Schema.String,
+  procStartTime: Schema.optional(Schema.String),
+});
+const decodeHubPidRecord = Schema.decodeUnknownEffect(Schema.fromJsonString(HubPidRecord));
+const encodeHubPidRecord = Schema.encodeEffect(Schema.fromJsonString(HubPidRecord));
+
 const decodeHubConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(PersistedHubConfig));
 const encodeHubConfig = Schema.encodeEffect(Schema.fromJsonString(PersistedHubConfig));
 const decodeInstalledMeta = Schema.decodeUnknownEffect(Schema.fromJsonString(InstalledMetadata));
@@ -618,6 +628,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   const dataDir = path.join(hubRootDir, "data");
   const envFilePath = path.join(hubRootDir, "webcodex.env");
   const configFilePath = path.join(hubRootDir, "hub-config.json");
+  const pidFilePath = path.join(hubRootDir, "hub.pid");
 
   const releasesApiBase = (
     options.releasesApiBaseUrl ?? `https://api.github.com/repos/${WEBCODEX_GITHUB_REPO}/releases`
@@ -767,16 +778,16 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   );
 
   const probeHealthy = Effect.fn("WebCodexHub.probeHealthy")(function* (endpoint: string) {
-    const envRaw = yield* fs.readFileString(envFilePath).pipe(Effect.orElseSucceed(() => ""));
-    const adminToken = parseEnvValue(envRaw, "WEBCODEX_TOKEN");
+    // Credential-free health probe with redirects disabled so an unknown listener on the port
+    // never receives our admin WEBCODEX_TOKEN.
     for (const route of ["/healthz", "/health"]) {
       const req = HttpClientRequest.get(`${endpoint}${route}`);
-      const authedReq = adminToken ? HttpClientRequest.bearerToken(req, adminToken) : req;
       const ok = yield* Effect.scoped(
         httpClient
-          .execute(authedReq)
+          .execute(req)
           .pipe(Effect.map((response) => response.status >= 200 && response.status < 300)),
       ).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeoutOption("2 seconds"),
         Effect.map((opt) => Option.getOrElse(opt, () => false)),
         Effect.orElseSucceed(() => false),
@@ -784,6 +795,175 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       if (ok) return true;
     }
     return false;
+  });
+
+  const removePidFile = fs.remove(pidFilePath).pipe(Effect.ignore);
+
+  const isProcessAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const readLinuxProcStartTime = async (pid: number): Promise<string | undefined> => {
+    try {
+      const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen < 0) return undefined;
+      const fields = stat.slice(closeParen + 2).split(" ");
+      // Field 22 (starttime in clock ticks since boot) is index 19 after comm + space.
+      const startTicks = fields[19]?.trim();
+      return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const isLinuxPidListeningOnPort = async (pid: number, port: number): Promise<boolean> => {
+    try {
+      const listeningInodes = new Set<string>();
+      for (const procNetFile of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+        const content = await NodeFSP.readFile(procNetFile, "utf8").catch(() => "");
+        if (content.length === 0) continue;
+        for (const line of content.split("\n").slice(1)) {
+          const cols = line.trim().split(/\s+/);
+          if (cols.length < 10) continue;
+          const localAddr = cols[1];
+          const state = cols[3];
+          const inode = cols[9];
+          if (state !== "0A" || localAddr === undefined || inode === undefined) continue;
+          const colonIdx = localAddr.lastIndexOf(":");
+          if (colonIdx < 0) continue;
+          const localPort = Number.parseInt(localAddr.slice(colonIdx + 1), 16);
+          if (localPort === port) {
+            listeningInodes.add(inode);
+          }
+        }
+      }
+      if (listeningInodes.size === 0) return false;
+      const fds = await NodeFSP.readdir(`/proc/${pid}/fd`);
+      for (const fd of fds) {
+        const target = await NodeFSP.readlink(`/proc/${pid}/fd/${fd}`).catch(() => "");
+        if (!target.startsWith("socket:[") || !target.endsWith("]")) continue;
+        const inode = target.slice("socket:[".length, -1);
+        if (listeningInodes.has(inode)) return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const verifyRecordedHubProcess = Effect.fn("WebCodexHub.verifyRecordedHubProcess")(function* (
+    record: typeof HubPidRecord.Type,
+    options?: { readonly requireListeningPort?: number },
+  ) {
+    if (record.pid <= 1 || record.pid === process.pid || !isProcessAlive(record.pid)) {
+      return false;
+    }
+    if (record.cwd !== hubRootDir) return false;
+    // Fail closed on non-Linux hosts where /proc verification is unavailable so a recycled PID
+    // from a stale hub.pid is never signalled.
+    if (platform !== "linux") {
+      return false;
+    }
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const [
+          procCwd,
+          procExe,
+          procCmdline,
+          procStartTime,
+          expectedCwd,
+          expectedVersionsDir,
+          expectedExe,
+        ] = await Promise.all([
+          NodeFSP.readlink(`/proc/${record.pid}/cwd`),
+          NodeFSP.readlink(`/proc/${record.pid}/exe`),
+          NodeFSP.readFile(`/proc/${record.pid}/cmdline`, "utf8").catch(() => ""),
+          readLinuxProcStartTime(record.pid),
+          NodeFSP.realpath(hubRootDir).catch(() => hubRootDir),
+          NodeFSP.realpath(versionsDir).catch(() => versionsDir),
+          NodeFSP.realpath(record.exe).catch(() => record.exe),
+        ]);
+        if (procCwd !== expectedCwd) return false;
+        if (record.procStartTime !== undefined && procStartTime !== record.procStartTime) {
+          return false;
+        }
+        const cleanExe = procExe.replace(/ \(deleted\)$/, "");
+        const exeMatches =
+          cleanExe === expectedExe || cleanExe.startsWith(`${expectedVersionsDir}/`);
+        const cmdArgs = procCmdline.split("\0").filter((entry) => entry.length > 0);
+        const scriptArg = cmdArgs[1];
+        const scriptMatches =
+          scriptArg !== undefined &&
+          (scriptArg === record.exe ||
+            scriptArg === expectedExe ||
+            scriptArg.startsWith(`${versionsDir}/`) ||
+            scriptArg.startsWith(`${expectedVersionsDir}/`));
+        if (!exeMatches && !scriptMatches) return false;
+        if (options?.requireListeningPort !== undefined) {
+          return await isLinuxPidListeningOnPort(record.pid, options.requireListeningPort);
+        }
+        return true;
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false));
+  });
+
+  const reclaimStaleRecordedHub = Effect.fn("WebCodexHub.reclaimStaleRecordedHub")(function* (
+    endpoint: string,
+  ) {
+    const raw = yield* fs.readFileString(pidFilePath).pipe(Effect.option);
+    if (Option.isNone(raw)) return false;
+    const decoded = yield* decodeHubPidRecord(raw.value).pipe(Effect.option);
+    if (Option.isNone(decoded)) {
+      yield* removePidFile;
+      return false;
+    }
+    const record = decoded.value;
+    const verified = yield* verifyRecordedHubProcess(record, {
+      requireListeningPort: hubConfig.port,
+    });
+    if (!verified) {
+      if (!isProcessAlive(record.pid)) {
+        yield* removePidFile;
+      }
+      return false;
+    }
+    appendLog("hub", `reclaiming previous managed webcodex-server (pid ${record.pid})`);
+    yield* Effect.sync(() => {
+      try {
+        process.kill(record.pid, "SIGTERM");
+      } catch {
+        // ignore if already exited
+      }
+    });
+    const waitDeadline = (yield* Clock.currentTimeMillis) + stopGraceMs;
+    while ((yield* Clock.currentTimeMillis) < waitDeadline) {
+      if (!isProcessAlive(record.pid) && !(yield* probeHealthy(endpoint))) {
+        yield* removePidFile;
+        return true;
+      }
+      yield* Effect.sleep(Duration.millis(100));
+    }
+    // Re-verify process identity (cwd, exe, procStartTime) before escalating to SIGKILL
+    // so a recycled PID is never terminated.
+    if (yield* verifyRecordedHubProcess(record)) {
+      yield* Effect.sync(() => {
+        try {
+          process.kill(record.pid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      });
+      yield* Effect.sleep(Duration.millis(150));
+    }
+    yield* removePidFile;
+    return !(yield* probeHealthy(endpoint));
   });
 
   const adminCommandEnv = Effect.fn("WebCodexHub.adminCommandEnv")(function* () {
@@ -1025,35 +1205,38 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   const terminateChild = Effect.fn("WebCodexHub.terminateChild")(function* () {
     const child = childProcess;
     childProcess = null;
-    if (child === null || child.exitCode !== null || child.killed) return;
-    const waitExit = Effect.callback<void>((resume) => {
-      if (child.exitCode !== null) {
-        resume(Effect.void);
-        return;
-      }
-      const onExit = () => resume(Effect.void);
-      child.once("exit", onExit);
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        child.off("exit", onExit);
-        resume(Effect.void);
-        return;
-      }
-      return Effect.sync(() => {
-        child.off("exit", onExit);
-      });
-    });
-    const exited = yield* waitExit.pipe(Effect.timeoutOption(Duration.millis(stopGraceMs)));
-    if (Option.isNone(exited) && child.exitCode === null) {
-      yield* Effect.sync(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
+    if (child === null) return;
+    if (child.exitCode === null && !child.killed) {
+      const waitExit = Effect.callback<void>((resume) => {
+        if (child.exitCode !== null) {
+          resume(Effect.void);
+          return;
         }
+        const onExit = () => resume(Effect.void);
+        child.once("exit", onExit);
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          child.off("exit", onExit);
+          resume(Effect.void);
+          return;
+        }
+        return Effect.sync(() => {
+          child.off("exit", onExit);
+        });
       });
+      const exited = yield* waitExit.pipe(Effect.timeoutOption(Duration.millis(stopGraceMs)));
+      if (Option.isNone(exited) && child.exitCode === null) {
+        yield* Effect.sync(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        });
+      }
     }
+    yield* removePidFile;
   });
 
   const scheduleCrashRestart = (reason: string) => {
@@ -1079,6 +1262,19 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
 
     yield* ensureEnvInitialized(bins.cliBin);
 
+    const endpoint = loopbackEndpointOf();
+    if (yield* probeHealthy(endpoint)) {
+      const reclaimed = yield* reclaimStaleRecordedHub(endpoint);
+      if (!reclaimed && (yield* probeHealthy(endpoint))) {
+        desiredRunning = false;
+        hubState = "error";
+        const detail = `Port ${hubConfig.port} is already in use by another process at ${endpoint}. Stop that process or configure a different WebCodex Hub port.`;
+        lastError = detail;
+        appendLog("hub", `start failed: ${detail}`);
+        return yield* new WebCodexHubRpcError({ reason: "start_failed", detail });
+      }
+    }
+
     const envRaw = yield* fs.readFileString(envFilePath).pipe(Effect.orElseSucceed(() => ""));
     const spawnEnv: NodeJS.ProcessEnv = {
       ...cleanLoopbackEnv(hostEnv),
@@ -1095,6 +1291,8 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     let spawnExitCode: number | null = null;
     let spawnSignal: NodeJS.Signals | null = null;
     let spawnFailure: string | null = null;
+    const launchedAtMs = yield* Clock.currentTimeMillis;
+    const launchedAtIso = DateTime.formatIso(yield* DateTime.now);
     const child = NodeChildProcess.spawn(command, args, {
       cwd: hubRootDir,
       env: spawnEnv,
@@ -1102,7 +1300,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       windowsHide: true,
     });
     childProcess = child;
-    const launchedAtMs = yield* Clock.currentTimeMillis;
+    // Attach listeners synchronously before any async yields so fast exits are never missed.
     child.stdout?.on("data", (chunk: Buffer) => appendLog("stdout", chunk.toString("utf8")));
     child.stderr?.on("data", (chunk: Buffer) => appendLog("stderr", chunk.toString("utf8")));
     child.once("error", (err) => {
@@ -1125,16 +1323,38 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       }
     });
 
-    const endpoint = loopbackEndpointOf();
     const deadline = (yield* Clock.currentTimeMillis) + readyTimeoutMs;
     let ready = false;
     while ((yield* Clock.currentTimeMillis) < deadline) {
       if (spawnFailure !== null || spawnExitCode !== null || spawnSignal !== null) {
         break;
       }
-      if (yield* probeHealthy(endpoint)) {
-        ready = true;
-        break;
+      const childOwnsPort =
+        platform !== "linux" ||
+        (typeof child.pid === "number" &&
+          (yield* Effect.tryPromise({
+            try: () => isLinuxPidListeningOnPort(child.pid!, hubConfig.port),
+            catch: () => false,
+          }).pipe(Effect.orElseSucceed(() => false))));
+      if (childOwnsPort && (yield* probeHealthy(endpoint))) {
+        if (platform === "linux") {
+          if (spawnFailure === null && spawnExitCode === null && spawnSignal === null) {
+            ready = true;
+          }
+          break;
+        }
+        // On non-Linux hosts where socket-to-PID verification is unavailable, confirm the child
+        // stays alive across a second poll before marking ready so EADDRINUSE exits are caught.
+        yield* Effect.sleep(Duration.millis(50));
+        if (
+          spawnFailure === null &&
+          spawnExitCode === null &&
+          spawnSignal === null &&
+          (yield* probeHealthy(endpoint))
+        ) {
+          ready = true;
+          break;
+        }
       }
       yield* Effect.sleep(Duration.millis(readyPollMs));
     }
@@ -1146,6 +1366,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       const earlySignal = spawnSignal;
       desiredRunning = false;
       yield* terminateChild();
+      yield* removePidFile;
       hubState = "error";
       const detail =
         earlySpawnFailure ??
@@ -1157,6 +1378,27 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       lastError = detail;
       appendLog("hub", `start failed: ${detail}`);
       return yield* new WebCodexHubRpcError({ reason: "start_failed", detail });
+    }
+
+    // Persist hub.pid only after our spawned child is verified listening and healthy.
+    if (typeof child.pid === "number" && child.pid > 0) {
+      const procStartTime =
+        platform === "linux"
+          ? yield* Effect.tryPromise({
+              try: () => readLinuxProcStartTime(child.pid!),
+              catch: () => undefined,
+            }).pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
+      const encodedPid = yield* encodeHubPidRecord({
+        pid: child.pid,
+        cwd: hubRootDir,
+        exe: command,
+        startedAt: launchedAtIso,
+        ...(procStartTime === undefined ? {} : { procStartTime }),
+      }).pipe(Effect.option);
+      if (Option.isSome(encodedPid)) {
+        yield* writePrivateFile(pidFilePath, encodedPid.value).pipe(Effect.ignore);
+      }
     }
 
     hubState = "running";

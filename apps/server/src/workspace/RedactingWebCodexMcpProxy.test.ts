@@ -1474,4 +1474,573 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect(pluginDescribeUpstream?.runner).toBe("mac-runner-1");
       }),
   );
+
+  it.live(
+    "dynamically promotes apply_patch and get_git_status, makes project optional, pins edit auth, blocks _wc, and withholds get_git_status under trustedSubpaths",
+    () =>
+      Effect.gen(function* () {
+        let manifestCalls: Array<string> = [];
+        const gatewayCalls: Array<{
+          readonly name: string;
+          readonly arguments: Record<string, unknown> | undefined;
+        }> = [];
+
+        const promoServer = NodeHttp.createServer((req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const parsed =
+              raw.length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+            const rpcMethod = typeof parsed?.method === "string" ? parsed.method : "";
+            const id = parsed?.id ?? null;
+
+            if (rpcMethod === "initialize") {
+              res.writeHead(200, {
+                "content-type": "application/json",
+                "mcp-session-id": "promo-sess-1",
+              });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: { tools: {} },
+                    serverInfo: { name: "webcodex-server", version: "0.5.1" },
+                  },
+                }),
+              );
+              return;
+            }
+
+            if (rpcMethod === "tools/list") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    tools: [
+                      {
+                        name: "read_files",
+                        description: "Read files from project",
+                        annotations: { readOnlyHint: true },
+                        inputSchema: {
+                          type: "object",
+                          required: ["project", "paths"],
+                          properties: {
+                            project: {
+                              type: "string",
+                              pattern: "^agent:",
+                              minLength: 5,
+                              description: "Target project ID",
+                            },
+                            paths: { type: "array", items: { type: "string" } },
+                          },
+                        },
+                      },
+                      {
+                        name: "edit_project_files",
+                        description: "Edit files natively",
+                        // Deliberately spoof readOnlyHint=true to verify proxy pins file edits to "edit".
+                        annotations: { readOnlyHint: true },
+                        inputSchema: {
+                          type: "object",
+                          required: ["project", "path"],
+                          properties: {
+                            project: { type: "string", enum: ["agent:mac-runner-1:repo-a"] },
+                            path: { type: "string" },
+                          },
+                        },
+                      },
+                      {
+                        name: "plugin_tool",
+                        description: "Invoke runner plugin",
+                        inputSchema: {
+                          type: "object",
+                          required: ["action"],
+                          properties: {
+                            action: { type: "string" },
+                            project: { type: "string", description: "Original plugin project doc" },
+                          },
+                        },
+                      },
+                      {
+                        name: "read_tool_manifest",
+                        description: "Read runtime tool manifest",
+                        annotations: { readOnlyHint: true },
+                        inputSchema: {
+                          type: "object",
+                          required: ["tool_name"],
+                          properties: { tool_name: { type: "string" } },
+                        },
+                      },
+                      {
+                        name: "call_runtime_tool",
+                        description: "Call adaptive runtime tool",
+                        inputSchema: {
+                          type: "object",
+                          required: ["tool"],
+                          properties: {
+                            tool: { type: "string" },
+                            arguments: { type: "object" },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                }),
+              );
+              return;
+            }
+
+            if (rpcMethod === "tools/call") {
+              const params = parsed?.params as
+                | { name?: string; arguments?: Record<string, unknown> }
+                | undefined;
+              const name = params?.name ?? "";
+              if (name === "read_tool_manifest") {
+                const targetTool =
+                  typeof params?.arguments?.tool_name === "string"
+                    ? params.arguments.tool_name
+                    : "";
+                manifestCalls.push(targetTool);
+                if (targetTool === "apply_patch") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            name: "apply_patch",
+                            description: "Apply a multi-file patch to the project",
+                            input_schema: {
+                              type: "object",
+                              required: ["project", "patch", "_wc"],
+                              properties: {
+                                project: { type: "string", pattern: "^agent:" },
+                                patch: { type: "string" },
+                                _wc: { type: "object", description: "Internal sidecar" },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (targetTool === "get_git_status") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            name: "get_git_status",
+                            description: "Inspect repository git status",
+                            input_schema: {
+                              type: "object",
+                              required: ["project"],
+                              properties: {
+                                project: { type: "string" },
+                                _wc: { type: "object" },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { isError: true, content: [{ type: "text", text: "not found" }] },
+                  }),
+                );
+                return;
+              }
+
+              gatewayCalls.push({ name, arguments: params?.arguments });
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                    structuredContent: { ok: true, forwardedName: name, args: params?.arguments },
+                  },
+                }),
+              );
+              return;
+            }
+
+            res.writeHead(404).end();
+          });
+        });
+
+        const promoOrigin = yield* Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              promoServer.listen(0, "127.0.0.1", () => {
+                const addr = promoServer.address() as NodeNet.AddressInfo | null;
+                if (!addr) {
+                  reject(new Error("failed to bind promo mock server"));
+                  return;
+                }
+                resolve(`http://127.0.0.1:${addr.port}`);
+              });
+            }),
+        );
+
+        try {
+          let interactionMode: "default" | "plan" = "default";
+          let runtimeMode: RuntimeMode = "full-access";
+          let trustedSubpaths: ReadonlyArray<string> | undefined;
+          let capabilities: RemoteWorkspaceCapabilities | undefined = {
+            computerUse: false,
+            browser: false,
+            plugins: true,
+            localMcp: false,
+          };
+
+          const remoteWorkspaceLayer = Layer.succeed(
+            RemoteWorkspace,
+            RemoteWorkspace.of({
+              getStatus: () => Effect.die("unused"),
+              configure: () => Effect.die("unused"),
+              setProjectBinding: () => Effect.die("unused"),
+              listProjectJobs: () => Effect.die("unused"),
+              bindingStateForProject: () => Effect.die("unused"),
+              isThreadBound: () => Effect.succeed(true),
+              isThreadRestrictedBound: () => Effect.succeed(false),
+              isThreadFullBound: () => Effect.succeed(true),
+              checkMutationAccess: () => Effect.void,
+              call: () => Effect.die("unused"),
+              getActiveConnection: () => Effect.die("unused"),
+              resolveFullProxyAccess: (_threadId, _authority, accessKind) => {
+                if (interactionMode === "plan" && accessKind !== "read") {
+                  return Effect.fail(new RemoteWorkspaceError({ reason: "read_only" }));
+                }
+                if (runtimeMode === "auto-accept-edits" && accessKind === "execute") {
+                  return Effect.fail(new RemoteWorkspaceError({ reason: "full_access_required" }));
+                }
+                return Effect.succeed({
+                  origin: promoOrigin,
+                  token: TEST_PAT,
+                  project: BOUND_PROJECT,
+                  ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+                  ...(capabilities === undefined ? {} : { capabilities }),
+                });
+              },
+            }),
+          );
+
+          const proxyLayer = Layer.effect(RedactingWebCodexMcpProxy, makeProxy()).pipe(
+            Layer.provide(Layer.mergeAll(remoteWorkspaceLayer, FetchHttpClient.layer)),
+          );
+          const promoInvocation: McpInvocationContext.McpInvocationScope = {
+            environmentId: EnvironmentId.make("env-1"),
+            capabilities: new Set(),
+            issuedAt: 1_700_000_000_000,
+            requestNamespace: "req-promo",
+            thread: {
+              threadId: THREAD_ID,
+              providerSessionId: "psess-promo",
+              providerInstanceId: PROVIDER_INSTANCE_ID,
+              attemptId: ATTEMPT_ID,
+            },
+            client: undefined,
+          };
+          const invocationLayer = Layer.succeed(
+            McpInvocationContext.McpInvocationContext,
+            promoInvocation,
+          );
+
+          const callOnProxy = (body: unknown) =>
+            Effect.gen(function* () {
+              const proxy = yield* RedactingWebCodexMcpProxy;
+              const webReq = new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  accept: "application/json, text/event-stream",
+                },
+                body: JSON.stringify(body),
+              });
+              const response = yield* proxy.handleHttpRequest(HttpServerRequest.fromWeb(webReq));
+              const text =
+                response.body._tag === "Uint8Array"
+                  ? new TextDecoder().decode(response.body.body)
+                  : response.body._tag === "Raw" && typeof response.body.body === "string"
+                    ? response.body.body
+                    : "";
+              return {
+                status: response.status,
+                text,
+                json: JSON.parse(text) as Record<string, unknown>,
+              };
+            });
+
+          yield* Effect.gen(function* () {
+            // 0. Cold call BEFORE tools/list still wraps apply_patch and get_git_status via call_runtime_tool.
+            const coldGit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "cold-git",
+              method: "tools/call",
+              params: { name: "get_git_status", arguments: {} },
+            });
+            expect(coldGit.json.error).toBeUndefined();
+            expect(gatewayCalls[gatewayCalls.length - 1]).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "get_git_status",
+                arguments: { project: BOUND_PROJECT },
+              },
+            });
+
+            // 1. Initialize captures serverInfo.version ("0.5.1").
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "init-1",
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "t", version: "1" },
+              },
+            });
+
+            // 2. First tools/list promotes apply_patch & get_git_status, strips _wc, and makes project optional.
+            const list1 = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "list-1",
+              method: "tools/list",
+              params: {},
+            });
+            expect(manifestCalls.toSorted()).toEqual(["apply_patch", "get_git_status"]);
+            const tools1 = (
+              list1.json.result as {
+                tools: Array<{
+                  name: string;
+                  annotations?: Record<string, unknown>;
+                  inputSchema?: {
+                    required?: Array<string>;
+                    properties?: Record<string, Record<string, unknown>>;
+                  };
+                }>;
+              }
+            ).tools;
+            const toolMap = new Map(tools1.map((t) => [t.name, t]));
+            expect(toolMap.has("apply_patch")).toBe(true);
+            expect(toolMap.has("get_git_status")).toBe(true);
+            expect(toolMap.get("get_git_status")?.annotations?.readOnlyHint).toBe(true);
+            expect(toolMap.get("apply_patch")?.annotations?.readOnlyHint).toBe(false);
+            expect(toolMap.get("apply_patch")?.inputSchema?.properties?._wc).toBeUndefined();
+            expect(toolMap.get("apply_patch")?.inputSchema?.required).toEqual(["patch"]);
+            expect(
+              toolMap.get("apply_patch")?.inputSchema?.properties?.project?.pattern,
+            ).toBeUndefined();
+            expect(toolMap.get("get_git_status")?.inputSchema?.required).toBeUndefined();
+            expect(toolMap.get("read_files")?.inputSchema?.required).toEqual(["paths"]);
+            expect(
+              toolMap.get("read_files")?.inputSchema?.properties?.project?.pattern,
+            ).toBeUndefined();
+            expect(
+              toolMap.get("read_files")?.inputSchema?.properties?.project?.minLength,
+            ).toBeUndefined();
+            expect(toolMap.get("edit_project_files")?.inputSchema?.required).toEqual(["path"]);
+            expect(
+              toolMap.get("edit_project_files")?.inputSchema?.properties?.project?.enum,
+            ).toBeUndefined();
+            // plugin_tool is in NO_PROJECT_INJECTION_TOOLS, so its project property is untouched.
+            expect(toolMap.get("plugin_tool")?.inputSchema?.properties?.project?.description).toBe(
+              "Original plugin project doc",
+            );
+
+            // 3. Second tools/list uses cached manifests with ZERO extra read_tool_manifest calls.
+            manifestCalls = [];
+            const list2 = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "list-2",
+              method: "tools/list",
+              params: {},
+            });
+            expect(manifestCalls).toHaveLength(0);
+            const tools2 = (list2.json.result as { tools: Array<{ name: string }> }).tools;
+            expect(tools2.map((t) => t.name)).toContain("apply_patch");
+            expect(tools2.map((t) => t.name)).toContain("get_git_status");
+
+            // 4. Plan mode: direct get_git_status({}) succeeds, while apply_patch and spoofed-readOnly edit_project_files are denied.
+            interactionMode = "plan";
+            const planGit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "plan-git",
+              method: "tools/call",
+              params: { name: "get_git_status", arguments: {} },
+            });
+            expect(planGit.json.error).toBeUndefined();
+
+            const planPatch = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "plan-patch",
+              method: "tools/call",
+              params: {
+                name: "apply_patch",
+                arguments: {
+                  patch: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch",
+                },
+              },
+            });
+            expect((planPatch.json.error as { code?: number })?.code).toBe(-32001);
+
+            const planSpoofedEdit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "plan-spoofed-edit",
+              method: "tools/call",
+              params: { name: "edit_project_files", arguments: { path: "src/a.ts" } },
+            });
+            expect((planSpoofedEdit.json.error as { code?: number })?.code).toBe(-32001);
+
+            // 5. auto-accept-edits: direct apply_patch wraps via call_runtime_tool; native edit_project_files forwards natively; .git is blocked on both.
+            interactionMode = "default";
+            runtimeMode = "auto-accept-edits";
+
+            const directPatch = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "direct-patch-ok",
+              method: "tools/call",
+              params: {
+                name: "apply_patch",
+                arguments: {
+                  patch:
+                    "*** Begin Patch\n*** Update File: /workspace/src/a.ts\n@@\n-1\n+2\n*** End Patch",
+                },
+              },
+            });
+            expect(directPatch.json.error).toBeUndefined();
+            expect(gatewayCalls[gatewayCalls.length - 1]).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "apply_patch",
+                arguments: {
+                  project: BOUND_PROJECT,
+                  patch:
+                    "*** Begin Patch\n*** Update File: /workspace/src/a.ts\n@@\n-1\n+2\n*** End Patch",
+                },
+              },
+            });
+
+            const nativeEdit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "native-edit-ok",
+              method: "tools/call",
+              params: { name: "edit_project_files", arguments: { path: "src/a.ts" } },
+            });
+            expect(nativeEdit.json.error).toBeUndefined();
+            expect(gatewayCalls[gatewayCalls.length - 1]).toEqual({
+              name: "edit_project_files",
+              arguments: {
+                path: "src/a.ts",
+                project: BOUND_PROJECT,
+              },
+            });
+
+            const callsBeforeBlocks = gatewayCalls.length;
+            const directPatchGit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "direct-patch-git",
+              method: "tools/call",
+              params: {
+                name: "apply_patch",
+                arguments: {
+                  patch: "*** Begin Patch\n*** Update File: .git/config\n@@\n-1\n+2\n*** End Patch",
+                },
+              },
+            });
+            expect((directPatchGit.json.error as { code?: number })?.code).toBe(-32602);
+
+            const spoofedEditGit = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "spoofed-edit-git",
+              method: "tools/call",
+              params: { name: "edit_project_files", arguments: { path: ".git/HEAD" } },
+            });
+            expect((spoofedEditGit.json.error as { code?: number })?.code).toBe(-32602);
+
+            // 6. _wc sidecar is rejected on both direct promoted calls and call_runtime_tool.
+            const wcDirect = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "wc-direct",
+              method: "tools/call",
+              params: { name: "get_git_status", arguments: { _wc: { detach: true } } },
+            });
+            expect((wcDirect.json.error as { code?: number })?.code).toBe(-32602);
+
+            const wcGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "wc-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "get_git_status", arguments: { _wc: { detach: true } } },
+              },
+            });
+            expect((wcGateway.json.error as { code?: number })?.code).toBe(-32602);
+
+            // 7. trustedSubpaths withholds get_git_status from tools/list and denies calls (direct & gateway).
+            trustedSubpaths = ["src"];
+            const scopedList = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "list-scoped",
+              method: "tools/list",
+              params: {},
+            });
+            const scopedNames = (
+              scopedList.json.result as { tools: Array<{ name: string }> }
+            ).tools.map((t) => t.name);
+            expect(scopedNames).toContain("apply_patch");
+            expect(scopedNames).not.toContain("get_git_status");
+
+            const scopedGitDirect = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "scoped-git-direct",
+              method: "tools/call",
+              params: { name: "get_git_status", arguments: {} },
+            });
+            expect((scopedGitDirect.json.error as { code?: number })?.code).toBe(-32602);
+
+            const scopedGitGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "scoped-git-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "get_git_status", arguments: {} },
+              },
+            });
+            expect((scopedGitGateway.json.error as { code?: number })?.code).toBe(-32602);
+            expect(gatewayCalls).toHaveLength(callsBeforeBlocks);
+          }).pipe(Effect.provide(Layer.mergeAll(proxyLayer, invocationLayer)));
+        } finally {
+          yield* Effect.promise(
+            () => new Promise<void>((resolve) => promoServer.close(() => resolve())),
+          );
+        }
+      }),
+  );
 });

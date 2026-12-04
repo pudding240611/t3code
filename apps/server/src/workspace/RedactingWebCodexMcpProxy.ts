@@ -7,7 +7,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -30,7 +33,27 @@ import {
 
 const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const PROXY_TIMEOUT = "140 seconds";
+const MANIFEST_FETCH_TIMEOUT = "4 seconds";
+const TRANSIENT_MANIFEST_NEGATIVE_TTL_MS = 30_000;
 const CONTROL_OR_SCHEME_OR_BACKSLASH = /[\p{Cc}\\:]/u;
+
+const PROMOTED_CODING_TOOLS = ["edit_project_files", "apply_patch", "get_git_status"] as const;
+type PromotedCodingToolName = (typeof PROMOTED_CODING_TOOLS)[number];
+const PROMOTED_CODING_TOOL_SET = new Set<string>(PROMOTED_CODING_TOOLS);
+const GATEWAY_FALLBACK_TOOLS = new Set<string>(["apply_patch", "get_git_status"]);
+const REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS = new Set<string>(["get_git_status"]);
+
+const PROJECT_PARAM_SCHEMA_CONSTRAINTS = [
+  "pattern",
+  "enum",
+  "const",
+  "minLength",
+  "maxLength",
+  "format",
+] as const;
+
+const OPTIONAL_PROJECT_PARAM_DESCRIPTION =
+  'Optional; automatically bound to this thread\'s workspace (omit or pass "workspace").';
 
 const BLOCKED_ADMIN_TOOL_PATTERN =
   /^(?:register_project|unregister_project|remove_project|delete_project|create_project|update_project|list_projects|list_runners|ops_.*|admin_.*|pairing_.*|create_pairing.*|revoke_.*|create_token|delete_token|list_tokens|create_user|delete_user|manage_users|runner_tokens.*)$/i;
@@ -532,9 +555,11 @@ const classifyToolAccess = (
   toolName: string,
   meta: CachedToolMeta | undefined,
 ): ProxyAccessKind => {
+  // Keep file-edit tools pinned to "edit" regardless of upstream readOnlyHint metadata
+  // so .git protection and apply_patch path checks always run.
+  if (FILE_EDIT_TOOL_PATTERN.test(toolName)) return "edit";
   if (meta?.readOnlyHint === true) return "read";
   if (READ_ONLY_TOOL_PATTERN.test(toolName)) return "read";
-  if (FILE_EDIT_TOOL_PATTERN.test(toolName)) return "edit";
   return "execute";
 };
 
@@ -554,22 +579,210 @@ const jsonRpcErrorResponse = (id: unknown, code: number, message: string, status
     headers: { "cache-control": "no-store" },
   });
 
+const makeProjectOptionalInInputSchema = (
+  rawSchema: Record<string, unknown>,
+): Record<string, unknown> => {
+  const cloned = structuredClone(rawSchema);
+  if (!isRecord(cloned.properties)) return cloned;
+  const props = cloned.properties;
+  const hasProject = Object.hasOwn(props, "project");
+  const hasProjectId = Object.hasOwn(props, "project_id");
+  if (!hasProject && !hasProjectId) return cloned;
+
+  if (Array.isArray(cloned.required)) {
+    const filteredRequired = cloned.required.filter(
+      (field) => field !== "project" && field !== "project_id",
+    );
+    if (filteredRequired.length === 0) {
+      delete cloned.required;
+    } else {
+      cloned.required = filteredRequired;
+    }
+  }
+
+  for (const key of ["project", "project_id"] as const) {
+    const fieldSchema = props[key];
+    if (!isRecord(fieldSchema)) continue;
+    for (const constraint of PROJECT_PARAM_SCHEMA_CONSTRAINTS) {
+      delete fieldSchema[constraint];
+    }
+    fieldSchema.description = OPTIONAL_PROJECT_PARAM_DESCRIPTION;
+  }
+  return cloned;
+};
+
+const normalizePromotedToolFromManifest = (
+  toolName: PromotedCodingToolName,
+  manifest: Record<string, unknown>,
+): Record<string, unknown> | null => {
+  const rawSchema = isRecord(manifest.input_schema)
+    ? manifest.input_schema
+    : isRecord(manifest.inputSchema)
+      ? manifest.inputSchema
+      : undefined;
+  if (rawSchema === undefined) return null;
+
+  const inputSchema = structuredClone(rawSchema);
+  if (typeof inputSchema.type !== "string") {
+    inputSchema.type = "object";
+  }
+  const props = isRecord(inputSchema.properties) ? inputSchema.properties : {};
+  inputSchema.properties = props;
+  delete props._wc;
+  if (Array.isArray(inputSchema.required)) {
+    const nextRequired = inputSchema.required.filter((entry) => entry !== "_wc");
+    if (nextRequired.length === 0) {
+      delete inputSchema.required;
+    } else {
+      inputSchema.required = nextRequired;
+    }
+  }
+
+  const description =
+    typeof manifest.description === "string" && manifest.description.trim().length > 0
+      ? manifest.description.trim()
+      : `Invoke WebCodex ${toolName} tool.`;
+
+  const annotations =
+    toolName === "get_git_status"
+      ? { readOnlyHint: true }
+      : { readOnlyHint: false, destructiveHint: true };
+
+  return {
+    name: toolName,
+    description,
+    inputSchema,
+    annotations,
+  };
+};
+
+const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Array<unknown> => {
+  const payloads: Array<unknown> = [];
+  if (contentType.includes("text/event-stream")) {
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const rawData = line.slice(5).trim();
+      if (rawData.length === 0 || rawData === "[DONE]") continue;
+      try {
+        payloads.push(JSON.parse(rawData));
+      } catch {
+        // Ignore malformed SSE event line.
+      }
+    }
+    return payloads;
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawText);
+    if (Array.isArray(parsed)) {
+      payloads.push(...parsed);
+    } else {
+      payloads.push(parsed);
+    }
+  } catch {
+    // Ignore non-JSON body.
+  }
+  return payloads;
+};
+
+const extractServerVersionFromPayload = (payload: unknown): string | undefined => {
+  if (!isRecord(payload) || !isRecord(payload.result)) return undefined;
+  const serverInfo = isRecord(payload.result.serverInfo) ? payload.result.serverInfo : undefined;
+  const version = typeof serverInfo?.version === "string" ? serverInfo.version.trim() : "";
+  return version.length > 0 ? version : undefined;
+};
+
+const extractManifestObjectFromToolResult = (
+  payload: unknown,
+): Record<string, unknown> | undefined => {
+  if (!isRecord(payload) || payload.error !== undefined || !isRecord(payload.result)) {
+    return undefined;
+  }
+  if (payload.result.isError === true) return undefined;
+
+  const structured = isRecord(payload.result.structuredContent)
+    ? payload.result.structuredContent
+    : undefined;
+  if (structured !== undefined) {
+    if (structured.success === false) return undefined;
+    if (isRecord(structured.output)) return structured.output;
+    if (isRecord(structured.input_schema) || isRecord(structured.inputSchema)) return structured;
+  }
+
+  if (Array.isArray(payload.result.content)) {
+    for (const block of payload.result.content) {
+      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+      try {
+        const parsed: unknown = JSON.parse(block.text);
+        if (!isRecord(parsed)) continue;
+        if (parsed.success === false) return undefined;
+        if (isRecord(parsed.output)) return parsed.output;
+        if (isRecord(parsed.input_schema) || isRecord(parsed.inputSchema)) return parsed;
+      } catch {
+        // Ignore non-JSON text blocks.
+      }
+    }
+  }
+  return undefined;
+};
+
+const collectMissingPromotedToolsFromPayload = (
+  payload: unknown,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): Array<PromotedCodingToolName> => {
+  if (!isRecord(payload) || !isRecord(payload.result) || !Array.isArray(payload.result.tools)) {
+    return [];
+  }
+  const nativeNames = new Set<string>();
+  for (const entry of payload.result.tools) {
+    if (isRecord(entry) && typeof entry.name === "string") {
+      nativeNames.add(entry.name);
+    }
+  }
+  if (!nativeNames.has("call_runtime_tool") || !nativeNames.has("read_tool_manifest")) {
+    return [];
+  }
+  const hasTrustedSubpaths = trustedSubpaths !== undefined && trustedSubpaths.length > 0;
+  return PROMOTED_CODING_TOOLS.filter((name) => {
+    if (nativeNames.has(name)) return false;
+    if (hasTrustedSubpaths && REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(name)) {
+      return false;
+    }
+    return true;
+  });
+};
+
 const extractToolMetaFromListPayload = (
   payload: unknown,
   origin: string,
   cache: Map<string, CachedToolMeta>,
   capabilities?: RemoteWorkspaceCapabilities,
+  options?: {
+    readonly nativeToolsByOrigin?: Map<string, Set<string>>;
+    readonly trustedSubpaths?: ReadonlyArray<string>;
+    readonly promotedTools?: ReadonlyArray<Record<string, unknown>>;
+  },
 ): unknown => {
   if (!isRecord(payload) || !isRecord(payload.result) || !Array.isArray(payload.result.tools)) {
     return payload;
   }
   const normalizedCaps = normalizeRemoteWorkspaceCapabilities(capabilities);
-  const filteredTools: unknown[] = [];
+  const hasTrustedSubpaths =
+    options?.trustedSubpaths !== undefined && options.trustedSubpaths.length > 0;
+
+  // Record raw upstream native tools before admin/capability filtering so call forwarding
+  // accurately distinguishes native top-level tools from promoted runtime-gateway tools.
+  const nativeNames = new Set<string>();
   for (const entry of payload.result.tools) {
-    if (!isRecord(entry) || typeof entry.name !== "string") continue;
-    if (isBlockedAdminTool(entry.name)) continue;
-    const requiredCap = requiredExtendedCapabilityForTool(entry.name);
-    if (requiredCap !== undefined && !normalizedCaps[requiredCap]) continue;
+    if (isRecord(entry) && typeof entry.name === "string") {
+      nativeNames.add(entry.name);
+    }
+  }
+  options?.nativeToolsByOrigin?.set(origin, nativeNames);
+
+  const filteredTools: unknown[] = [];
+  const emittedNames = new Set<string>();
+
+  const processToolEntry = (entry: Record<string, unknown>, name: string): void => {
     const annotations = isRecord(entry.annotations) ? entry.annotations : undefined;
     const inputSchema = isRecord(entry.inputSchema) ? entry.inputSchema : undefined;
     const properties = isRecord(inputSchema?.properties) ? inputSchema.properties : undefined;
@@ -577,15 +790,57 @@ const extractToolMetaFromListPayload = (
       properties !== undefined && isRecord(properties.env) ? properties.env : undefined;
     const hasEnvParam =
       envSchema !== undefined && (envSchema.type === undefined || envSchema.type === "object");
-    cache.set(`${origin}::${entry.name}`, {
+    const hasProjectParam = properties !== undefined && Object.hasOwn(properties, "project");
+    const hasProjectIdParam = properties !== undefined && Object.hasOwn(properties, "project_id");
+    cache.set(`${origin}::${name}`, {
       readOnlyHint: annotations?.readOnlyHint === true,
-      hasProjectParam: properties !== undefined && Object.hasOwn(properties, "project"),
-      hasProjectIdParam: properties !== undefined && Object.hasOwn(properties, "project_id"),
+      hasProjectParam,
+      hasProjectIdParam,
       hasEnvParam,
       additionalPropertiesFalse: inputSchema?.additionalProperties === false,
     });
-    filteredTools.push(entry);
+    const exposedEntry =
+      !NO_PROJECT_INJECTION_TOOLS.has(name) &&
+      inputSchema !== undefined &&
+      (hasProjectParam || hasProjectIdParam)
+        ? {
+            ...entry,
+            inputSchema: makeProjectOptionalInInputSchema(inputSchema),
+          }
+        : entry;
+    emittedNames.add(name);
+    filteredTools.push(exposedEntry);
+  };
+
+  for (const entry of payload.result.tools) {
+    if (!isRecord(entry) || typeof entry.name !== "string") continue;
+    if (isBlockedAdminTool(entry.name)) continue;
+    const requiredCap = requiredExtendedCapabilityForTool(entry.name);
+    if (requiredCap !== undefined && !normalizedCaps[requiredCap]) continue;
+    if (
+      hasTrustedSubpaths &&
+      REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(entry.name.toLowerCase())
+    ) {
+      continue;
+    }
+    processToolEntry(entry, entry.name);
   }
+
+  if (options?.promotedTools !== undefined) {
+    for (const promoted of options.promotedTools) {
+      if (!isRecord(promoted) || typeof promoted.name !== "string") continue;
+      if (nativeNames.has(promoted.name) || emittedNames.has(promoted.name)) continue;
+      if (isBlockedAdminTool(promoted.name)) continue;
+      if (
+        hasTrustedSubpaths &&
+        REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(promoted.name.toLowerCase())
+      ) {
+        continue;
+      }
+      processToolEntry(promoted, promoted.name);
+    }
+  }
+
   return {
     ...payload,
     result: {
@@ -690,6 +945,12 @@ const sanitizeSseBody = (
   toolMetaCache: Map<string, CachedToolMeta>,
   scopeMemory?: ScopeRedactionMemory,
   capabilities?: RemoteWorkspaceCapabilities,
+  listOptions?: {
+    readonly nativeToolsByOrigin?: Map<string, Set<string>>;
+    readonly trustedSubpaths?: ReadonlyArray<string>;
+    readonly promotedTools?: ReadonlyArray<Record<string, unknown>>;
+    readonly upstreamVersionByOrigin?: Map<string, string>;
+  },
 ): string => {
   const lines = rawSse.split(/\r?\n/);
   const output: string[] = [];
@@ -705,6 +966,10 @@ const sanitizeSseBody = (
     }
     try {
       let parsed: unknown = JSON.parse(rawData);
+      const serverVersion = extractServerVersionFromPayload(parsed);
+      if (serverVersion !== undefined) {
+        listOptions?.upstreamVersionByOrigin?.set(origin, serverVersion);
+      }
       if (scopeMemory !== undefined) {
         const harvested = collectPayloadRedactionHints(parsed);
         for (const root of harvested.projectRoots) scopeMemory.projectRoots.add(root);
@@ -721,7 +986,13 @@ const sanitizeSseBody = (
               knownUsernames: [...(context.knownUsernames ?? []), ...scopeMemory.usernames],
             };
       if (isToolsList) {
-        parsed = extractToolMetaFromListPayload(parsed, origin, toolMetaCache, capabilities);
+        parsed = extractToolMetaFromListPayload(
+          parsed,
+          origin,
+          toolMetaCache,
+          capabilities,
+          listOptions,
+        );
       }
       const redacted = ensureTextContentForStructuredResult(
         redactMcpResponsePayload(parsed, enrichedContext, { isToolsList }),
@@ -775,6 +1046,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
   const sessionIds = new Map<string, string>();
   const toolMetaCache = new Map<string, CachedToolMeta>();
+  const nativeUpstreamToolsByOrigin = new Map<string, Set<string>>();
+  const upstreamVersionByOrigin = new Map<string, string>();
+  const promotedManifestCache = new Map<
+    string,
+    { readonly tool: Record<string, unknown> | null; readonly expiresAt?: number | undefined }
+  >();
+  const promotedManifestInFlight = new Map<
+    string,
+    Deferred.Deferred<Record<string, unknown> | null>
+  >();
   const scopeRedactionMemory = new Map<string, ScopeRedactionMemory>();
 
   const getScopeMemory = (origin: string, project: string): ScopeRedactionMemory => {
@@ -834,6 +1115,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     readonly body?: unknown;
     readonly sessionId?: string | undefined;
     readonly protocolVersion?: string | undefined;
+    readonly timeout?: Duration.Input | undefined;
   }) {
     const endpoint = new URL("/mcp", input.origin).href;
     let req =
@@ -876,10 +1158,136 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
       Effect.withTracerEnabled(false),
       Effect.timeoutOrElse({
-        duration: PROXY_TIMEOUT,
+        duration: input.timeout ?? PROXY_TIMEOUT,
         orElse: () => Effect.fail("upstream_timeout" as const),
       }),
     );
+  });
+
+  const recordServerVersionFromPayloads = (
+    origin: string,
+    payloads: ReadonlyArray<unknown>,
+  ): void => {
+    for (const payload of payloads) {
+      const version = extractServerVersionFromPayload(payload);
+      if (version !== undefined) {
+        upstreamVersionByOrigin.set(origin, version);
+      }
+    }
+  };
+
+  const fetchSinglePromotedToolManifest = Effect.fn(
+    "RedactingWebCodexMcpProxy.fetchSinglePromotedToolManifest",
+  )(function* (input: {
+    readonly origin: string;
+    readonly token: string;
+    readonly toolName: PromotedCodingToolName;
+    readonly sessionId: string | undefined;
+    readonly protocolVersion: string | undefined;
+  }) {
+    const version = upstreamVersionByOrigin.get(input.origin) ?? "unknown";
+    const cacheKey = `${input.origin}::${version}::${input.toolName}`;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const cached = promotedManifestCache.get(cacheKey);
+    if (cached !== undefined && (cached.expiresAt === undefined || cached.expiresAt > nowMs)) {
+      return cached.tool;
+    }
+
+    const existingInFlight = promotedManifestInFlight.get(cacheKey);
+    if (existingInFlight !== undefined) {
+      return yield* Deferred.await(existingInFlight);
+    }
+
+    const deferred = yield* Deferred.make<Record<string, unknown> | null>();
+    promotedManifestInFlight.set(cacheKey, deferred);
+
+    return yield* Effect.gen(function* () {
+      const response = yield* forwardUpstream({
+        origin: input.origin,
+        token: input.token,
+        method: "POST",
+        sessionId: input.sessionId,
+        protocolVersion: input.protocolVersion,
+        timeout: MANIFEST_FETCH_TIMEOUT,
+        body: {
+          jsonrpc: "2.0",
+          id: `t3-proxy-manifest-${input.toolName}`,
+          method: "tools/call",
+          params: {
+            name: "read_tool_manifest",
+            arguments: { tool_name: input.toolName },
+          },
+        },
+      }).pipe(Effect.result);
+
+      let normalizedTool: Record<string, unknown> | null = null;
+
+      if (response._tag === "Success" && response.success.status < 400) {
+        const payloads = parseJsonRpcPayloadsFromText(
+          response.success.text,
+          response.success.contentType,
+        );
+        for (const payload of payloads) {
+          const manifest = extractManifestObjectFromToolResult(payload);
+          if (manifest !== undefined) {
+            normalizedTool = normalizePromotedToolFromManifest(input.toolName, manifest);
+            break;
+          }
+        }
+      }
+
+      const completedAtMs = yield* Clock.currentTimeMillis;
+      promotedManifestCache.set(cacheKey, {
+        tool: normalizedTool,
+        // Always bound negative cache entries so transient 401/404/429/JSON-RPC failures never
+        // permanently suppress tool promotion for the lifetime of the proxy process.
+        expiresAt:
+          normalizedTool === null ? completedAtMs + TRANSIENT_MANIFEST_NEGATIVE_TTL_MS : undefined,
+      });
+      yield* Deferred.succeed(deferred, normalizedTool);
+      return normalizedTool;
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          promotedManifestInFlight.delete(cacheKey);
+          yield* Deferred.succeed(deferred, null);
+        }),
+      ),
+    );
+  });
+
+  const resolvePromotedToolsForPayloads = Effect.fn(
+    "RedactingWebCodexMcpProxy.resolvePromotedToolsForPayloads",
+  )(function* (input: {
+    readonly payloads: ReadonlyArray<unknown>;
+    readonly origin: string;
+    readonly token: string;
+    readonly trustedSubpaths: ReadonlyArray<string> | undefined;
+    readonly sessionId: string | undefined;
+    readonly protocolVersion: string | undefined;
+  }) {
+    const missingSet = new Set<PromotedCodingToolName>();
+    for (const payload of input.payloads) {
+      for (const name of collectMissingPromotedToolsFromPayload(payload, input.trustedSubpaths)) {
+        missingSet.add(name);
+      }
+    }
+    if (missingSet.size === 0) {
+      return [] as ReadonlyArray<Record<string, unknown>>;
+    }
+    const fetched = yield* Effect.forEach(
+      [...missingSet],
+      (toolName) =>
+        fetchSinglePromotedToolManifest({
+          origin: input.origin,
+          token: input.token,
+          toolName,
+          sessionId: input.sessionId,
+          protocolVersion: input.protocolVersion,
+        }),
+      { concurrency: "unbounded" },
+    );
+    return fetched.filter((entry): entry is Record<string, unknown> => entry !== null);
   });
 
   const initializeUpstreamSession = Effect.fn(
@@ -909,6 +1317,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     if (initResult._tag === "Failure" || initResult.success.status >= 400) {
       return undefined;
     }
+    recordServerVersionFromPayloads(
+      origin,
+      parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
+    );
     const nextSessionId = initResult.success.upstreamSessionId;
     if (nextSessionId !== undefined) {
       sessionIds.set(sessionKey(threadId, origin), nextSessionId);
@@ -1025,6 +1437,22 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         };
       }
 
+      const hasDisallowedSidecar =
+        Object.hasOwn(rawArgs, "_wc") ||
+        (toolName === "call_runtime_tool" &&
+          isRecord(rawArgs.arguments) &&
+          Object.hasOwn(rawArgs.arguments, "_wc"));
+      if (hasDisallowedSidecar) {
+        return {
+          ok: false as const,
+          errorPayload: jsonRpcErrorObject(
+            id,
+            -32602,
+            'The "_wc" control sidecar is not supported through the remote workspace proxy.',
+          ),
+        };
+      }
+
       // First resolve read access to get the pinned origin so we can inspect cached tool annotations.
       const baseAccess = yield* remoteWorkspace
         .resolveFullProxyAccess(input.threadId, input.authority, "read")
@@ -1033,6 +1461,22 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return {
           ok: false as const,
           errorPayload: jsonRpcErrorObject(id, -32001, baseAccess.failure.message),
+        };
+      }
+
+      if (
+        baseAccess.success.trustedSubpaths !== undefined &&
+        baseAccess.success.trustedSubpaths.length > 0 &&
+        (REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(toolName.toLowerCase()) ||
+          REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(effectiveToolName.toLowerCase()))
+      ) {
+        return {
+          ok: false as const,
+          errorPayload: jsonRpcErrorObject(
+            id,
+            -32602,
+            `Tool "${effectiveToolName}" is not available when trusted subpaths are configured.`,
+          ),
         };
       }
 
@@ -1101,14 +1545,27 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (rawArgs.action === "describe" && !hasProjectAlready) {
           rawArgs.project = access.project;
         }
-      } else if (
-        toolName === "call_runtime_tool" &&
-        effectiveToolName === "plugin_tool" &&
-        isRecord(rawArgs.arguments) &&
-        rawArgs.arguments.action === "describe" &&
-        typeof rawArgs.arguments.project !== "string"
-      ) {
-        rawArgs.arguments.project = access.project;
+      } else if (toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)) {
+        const innerArgs = rawArgs.arguments;
+        const innerHasProject =
+          typeof innerArgs.project === "string" || typeof innerArgs.project_id === "string";
+        if (effectiveToolName === "plugin_tool") {
+          if (innerArgs.action === "describe" && !innerHasProject) {
+            innerArgs.project = access.project;
+          }
+        } else if (
+          !innerHasProject &&
+          !NO_PROJECT_INJECTION_TOOLS.has(effectiveToolName) &&
+          (effectiveCachedMeta?.hasProjectParam ||
+            effectiveCachedMeta?.hasProjectIdParam ||
+            PROMOTED_CODING_TOOL_SET.has(effectiveToolName))
+        ) {
+          if (effectiveCachedMeta?.hasProjectIdParam && !effectiveCachedMeta.hasProjectParam) {
+            innerArgs.project_id = access.project;
+          } else {
+            innerArgs.project = access.project;
+          }
+        }
       } else if (!hasProjectAlready && !NO_PROJECT_INJECTION_TOOLS.has(toolName)) {
         if (cachedMeta?.hasProjectIdParam && !cachedMeta.hasProjectParam) {
           rawArgs.project_id = access.project;
@@ -1132,6 +1589,31 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
       }
 
+      // Wrap direct calls to promoted non-native tools through WebCodex's call_runtime_tool gateway
+      // after all authorization, path/patch checks, and project injection have completed.
+      const nativeTools = nativeUpstreamToolsByOrigin.get(access.origin);
+      const shouldWrapViaRuntimeGateway =
+        toolName !== "call_runtime_tool" &&
+        PROMOTED_CODING_TOOL_SET.has(toolName) &&
+        (nativeTools !== undefined
+          ? !nativeTools.has(toolName)
+          : GATEWAY_FALLBACK_TOOLS.has(toolName));
+
+      const upstreamParams = shouldWrapViaRuntimeGateway
+        ? {
+            ...params,
+            name: "call_runtime_tool",
+            arguments: {
+              tool: toolName,
+              arguments: rawArgs,
+            },
+          }
+        : {
+            ...params,
+            name: toolName,
+            arguments: rawArgs,
+          };
+
       return {
         ok: true as const,
         access,
@@ -1139,11 +1621,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         toolName: effectiveToolName,
         preparedMessage: {
           ...input.message,
-          params: {
-            ...params,
-            name: toolName,
-            arguments: rawArgs,
-          },
+          params: upstreamParams,
         },
       };
     },
@@ -1403,6 +1881,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     if (upstream.success.upstreamSessionId !== undefined) {
       sessionIds.set(key, upstream.success.upstreamSessionId);
     }
+    const activeUpstreamSession = upstream.success.upstreamSessionId ?? upstreamSession;
 
     const responseHeaders: Record<string, string> = {
       "cache-control": "no-store",
@@ -1457,6 +1936,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     });
 
     if (upstream.success.contentType.includes("text/event-stream")) {
+      const ssePayloads = parseJsonRpcPayloadsFromText(
+        upstream.success.text,
+        upstream.success.contentType,
+      );
+      recordServerVersionFromPayloads(resolvedAccess.origin, ssePayloads);
+      const promotedTools = isToolsList
+        ? yield* resolvePromotedToolsForPayloads({
+            payloads: ssePayloads,
+            origin: resolvedAccess.origin,
+            token: resolvedAccess.token,
+            trustedSubpaths: resolvedAccess.trustedSubpaths,
+            sessionId: activeUpstreamSession,
+            protocolVersion,
+          })
+        : [];
       const sanitizedSse = sanitizeSseBody(
         upstream.success.text,
         buildRedactionContext(),
@@ -1465,6 +1959,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         toolMetaCache,
         scopeMemory,
         resolvedAccess.capabilities,
+        {
+          nativeToolsByOrigin: nativeUpstreamToolsByOrigin,
+          ...(resolvedAccess.trustedSubpaths === undefined
+            ? {}
+            : { trustedSubpaths: resolvedAccess.trustedSubpaths }),
+          promotedTools,
+          upstreamVersionByOrigin,
+        },
       );
       return HttpServerResponse.text(sanitizedSse, {
         status: upstream.success.status >= 400 ? 200 : upstream.success.status,
@@ -1517,6 +2019,24 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     const redactionContext = buildRedactionContext();
 
     if (Array.isArray(parsed)) {
+      recordServerVersionFromPayloads(resolvedAccess.origin, parsed);
+      const promotedTools = isToolsList
+        ? yield* resolvePromotedToolsForPayloads({
+            payloads: parsed,
+            origin: resolvedAccess.origin,
+            token: resolvedAccess.token,
+            trustedSubpaths: resolvedAccess.trustedSubpaths,
+            sessionId: activeUpstreamSession,
+            protocolVersion,
+          })
+        : [];
+      const listOptions = {
+        nativeToolsByOrigin: nativeUpstreamToolsByOrigin,
+        ...(resolvedAccess.trustedSubpaths === undefined
+          ? {}
+          : { trustedSubpaths: resolvedAccess.trustedSubpaths }),
+        promotedTools,
+      };
       const sanitizedList = parsed.map((item) => {
         const itemId =
           isRecord(item) && (typeof item.id === "string" || typeof item.id === "number")
@@ -1531,6 +2051,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               resolvedAccess.origin,
               toolMetaCache,
               resolvedAccess.capabilities,
+              listOptions,
             )
           : item;
         return ensureTextContentForStructuredResult(
@@ -1545,12 +2066,28 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       });
     }
 
+    recordServerVersionFromPayloads(resolvedAccess.origin, [parsed]);
     if (isToolsList) {
+      const promotedTools = yield* resolvePromotedToolsForPayloads({
+        payloads: [parsed],
+        origin: resolvedAccess.origin,
+        token: resolvedAccess.token,
+        trustedSubpaths: resolvedAccess.trustedSubpaths,
+        sessionId: activeUpstreamSession,
+        protocolVersion,
+      });
       parsed = extractToolMetaFromListPayload(
         parsed,
         resolvedAccess.origin,
         toolMetaCache,
         resolvedAccess.capabilities,
+        {
+          nativeToolsByOrigin: nativeUpstreamToolsByOrigin,
+          ...(resolvedAccess.trustedSubpaths === undefined
+            ? {}
+            : { trustedSubpaths: resolvedAccess.trustedSubpaths }),
+          promotedTools,
+        },
       );
     }
     const redacted = ensureTextContentForStructuredResult(

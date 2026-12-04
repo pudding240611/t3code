@@ -219,7 +219,16 @@ export const instructions = (
       trustedSubpaths !== undefined && trustedSubpaths.length > 0
         ? `Project file and shell operations are restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); ${extendedScopeNote} Remote host IP, hostname, username, timezone, locale, and paths outside the project are redacted on return.`
         : `Project file and shell operations are scoped to the bound project directory (mapped as /workspace); ${extendedScopeNote} Remote host IP, hostname, username, timezone, locale, and paths outside /workspace are redacted on return.`;
-    return `This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, shell/process/script execution, diffs, and jobs${enabledExtended.length > 0 ? `, plus ${enabledExtended.join(", ")}` : ""} (use read_tool_manifest + call_runtime_tool for adaptive runtime tools such as ${enabledToolHints.join(", ")} when not listed directly). Whenever a WebCodex tool requires a "project" parameter, pass "workspace" (or "~p1"; the proxy binds it to the project automatically). The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
+    const extendedToolClause =
+      enabledExtended.length > 0 ? `, plus ${enabledExtended.join(", ")}` : "";
+    return [
+      'This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, edits (edit_project_files and apply_patch when listed), Git status/diffs (get_git_status when listed, review_changes), shell/process/script execution, and jobs' +
+        extendedToolClause +
+        ` (use read_tool_manifest + call_runtime_tool for any additional runtime tools such as ${enabledToolHints.join(", ")} when not listed directly).`,
+      'You may omit "project" or pass "workspace"; the proxy binds it to this project automatically.',
+      "The local working directory is a placeholder; do not run local filesystem or shell commands for project work.",
+      scopeNote,
+    ].join(" ");
   }
   const scopeNote =
     trustedSubpaths !== undefined && trustedSubpaths.length > 0

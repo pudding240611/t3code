@@ -443,18 +443,279 @@ describe("WebCodexHub", () => {
             const revoked = yield* hub.revokeRunner({ runnerId: "vps-eu" });
             expect(revoked.revokedCount).toBe(1);
 
-            // Verify restart produces a new live PID.
+            // Verify restart produces a new live PID and updates hub.pid.
+            const pidFilePath = NodePath.join(serverCfg.stateDir, "webcodex", "hub.pid");
+            const pidBeforeRestart = JSON.parse(NodeFS.readFileSync(pidFilePath, "utf8")) as {
+              pid: number;
+            };
+            expect(pidBeforeRestart.pid).toBe(spawnedPid);
+
             const restarted = yield* hub.restart();
             expect(restarted.state).toBe("running");
             expect(restarted.pid).not.toBeNull();
             expect(restarted.pid).not.toBe(spawnedPid);
             spawnedPid = restarted.pid;
+            const pidAfterRestart = JSON.parse(NodeFS.readFileSync(pidFilePath, "utf8")) as {
+              pid: number;
+            };
+            expect(pidAfterRestart.pid).toBe(spawnedPid);
           }).pipe(Effect.provide(Layer.mergeAll(hubLayer, testConfigLayer))),
         );
 
-        // Scope finalizer must have cleanly terminated the webcodex-server child (no orphan).
+        // Scope finalizer must have cleanly terminated the webcodex-server child (no orphan)
+        // and removed hub.pid.
         expect(spawnedPid).not.toBeNull();
         expect(isPidAlive(spawnedPid!)).toBe(false);
+        const stateDirEntries = NodeFS.readdirSync(tempDir);
+        const stateSubdir = stateDirEntries.find((name) => name.startsWith("webcodex-hub-"));
+        if (stateSubdir !== undefined) {
+          expect(
+            NodeFS.existsSync(NodePath.join(tempDir, stateSubdir, "webcodex", "hub.pid")),
+          ).toBe(false);
+        }
+      }),
+  );
+
+  it.live(
+    "fails closed without sending credentials when port is occupied by another process, and reclaims verified stale hub.pid",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const arch = yield* HostProcess.Architecture;
+        const tempDir = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), "t3-webcodex-port-test-"),
+        );
+        cleanups.push(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }));
+
+        const pkgDir = NodePath.join(tempDir, "pkg");
+        makeMockWebCodexScripts(pkgDir);
+
+        const platformKey = WebCodexHub.webCodexPlatformKey(platform, arch);
+        expect(platformKey).toBeDefined();
+        const archiveName = `webcodex-v0.5.1-${platformKey}.tar.gz`;
+        const archivePath = NodePath.join(tempDir, archiveName);
+        NodeChildProcess.execFileSync("tar", [
+          "-czf",
+          archivePath,
+          "-C",
+          pkgDir,
+          "webcodex",
+          "webcodex-server",
+        ]);
+        const archiveBytes = NodeFS.readFileSync(archivePath);
+        const sha256 = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
+        const sumsText = `${sha256}  ${archiveName}\n`;
+
+        const releasePort = yield* Effect.promise(() => allocateFreePort());
+        const releaseServer = NodeHttp.createServer((req, res) => {
+          if (req.url === "/releases/latest") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                tag_name: "v0.5.1",
+                assets: [
+                  {
+                    name: archiveName,
+                    browser_download_url: `http://127.0.0.1:${releasePort}/assets/${archiveName}`,
+                  },
+                  {
+                    name: "SHA256SUMS",
+                    browser_download_url: `http://127.0.0.1:${releasePort}/assets/SHA256SUMS`,
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          if (req.url === `/assets/${archiveName}`) {
+            res.writeHead(200, { "content-type": "application/gzip" });
+            res.end(archiveBytes);
+            return;
+          }
+          if (req.url === "/assets/SHA256SUMS") {
+            res.writeHead(200, { "content-type": "text/plain" });
+            res.end(sumsText);
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve) => releaseServer.listen(releasePort, "127.0.0.1", resolve)),
+        );
+        cleanups.push(() => new Promise<void>((resolve) => releaseServer.close(() => resolve())));
+
+        // 1. Start an unrelated listener on a port responding 200 on /healthz and capture Authorization headers.
+        const observedAuthHeaders: Array<string | undefined> = [];
+        const foreignPort = yield* Effect.promise(() => allocateFreePort());
+        const foreignServer = NodeHttp.createServer((req, res) => {
+          observedAuthHeaders.push(req.headers.authorization);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve) => foreignServer.listen(foreignPort, "127.0.0.1", resolve)),
+        );
+        cleanups.push(() => new Promise<void>((resolve) => foreignServer.close(() => resolve())));
+
+        const mockRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace.RemoteWorkspace,
+          RemoteWorkspace.RemoteWorkspace.of({
+            getStatus: () =>
+              Effect.succeed({
+                configured: false,
+                endpoint: null,
+                patConfigured: false,
+                configIssue: null,
+                bindings: {},
+              }),
+            configure: () =>
+              Effect.succeed({
+                configured: true,
+                endpoint: `http://127.0.0.1:${foreignPort}`,
+                patConfigured: true,
+                configIssue: null,
+                bindings: {},
+              }),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            bindingStateForProject: () => Effect.succeed({ status: "unbound" }),
+            isThreadBound: () => Effect.succeed(false),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(false),
+            checkMutationAccess: () => Effect.void,
+            resolveFullProxyAccess: () => Effect.die("unused"),
+            call: () => Effect.die("unused"),
+            getActiveConnection: () => Effect.undefined,
+          }),
+        );
+
+        const stateDir = NodePath.join(tempDir, "state");
+        const testConfigLayer = ServerConfig.layerTest(tempDir, stateDir).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+        const makeHubLayer = () =>
+          Layer.effect(
+            WebCodexHub.WebCodexHub,
+            WebCodexHub.make({
+              releasesApiBaseUrl: `http://127.0.0.1:${releasePort}/releases`,
+              readyTimeoutMs: 10_000,
+              readyPollMs: 50,
+              stopGraceMs: 2_000,
+              autoStartOnBoot: false,
+            }),
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                testConfigLayer,
+                mockRemoteWorkspace,
+                FetchHttpClient.layer,
+                NodeServices.layer,
+                EffectNodeCrypto.layer,
+              ),
+            ),
+          );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const hub = yield* WebCodexHub.WebCodexHub;
+            const serverCfg = yield* ServerConfig;
+            yield* hub.installOrUpgrade();
+
+            // Must fail loudly when foreign listener owns the port, and never send Authorization header.
+            const collisionResult = yield* hub
+              .configure({
+                enabled: true,
+                useManagedHub: true,
+                listenHost: "127.0.0.1",
+                port: foreignPort,
+              })
+              .pipe(Effect.result);
+            expect(collisionResult._tag).toBe("Failure");
+            if (collisionResult._tag === "Failure") {
+              expect(collisionResult.failure.detail).toContain("already in use by another process");
+            }
+            expect(observedAuthHeaders.length).toBeGreaterThan(0);
+            expect(observedAuthHeaders.every((header) => header === undefined)).toBe(true);
+
+            // 2. On Linux, simulate an orphaned previous managed Hub with a matching hub.pid on a
+            //    free port and verify WebCodexHub reclaims it (verified by /proc cwd, exe, and
+            //    listening socket inode) and starts a fresh managed child.
+            if (platform === "linux") {
+              const stalePort = yield* Effect.promise(() => allocateFreePort());
+              const hubRootDir = NodePath.join(serverCfg.stateDir, "webcodex");
+              const serverBin = NodePath.join(
+                serverCfg.baseDir,
+                "tools",
+                "webcodex",
+                "versions",
+                "0.5.1",
+                "webcodex-server",
+              );
+              const orphanChild = NodeChildProcess.spawn(serverBin, [], {
+                cwd: hubRootDir,
+                env: {
+                  ...process.env,
+                  WEBCODEX_ADDR: `127.0.0.1:${stalePort}`,
+                  WEBCODEX_DATA: NodePath.join(hubRootDir, "data"),
+                },
+                stdio: ["ignore", "pipe", "ignore"],
+              });
+              cleanups.push(() => {
+                if (orphanChild.pid && isPidAlive(orphanChild.pid)) {
+                  try {
+                    process.kill(orphanChild.pid, "SIGKILL");
+                  } catch {
+                    // ignore
+                  }
+                }
+              });
+              // Await the mock server's ready banner on stdout instead of polling.
+              yield* Effect.promise(
+                () =>
+                  new Promise<void>((resolve, reject) => {
+                    let output = "";
+                    orphanChild.stdout?.on("data", (chunk: Buffer) => {
+                      output += chunk.toString("utf8");
+                      if (output.includes("listening")) {
+                        resolve();
+                      }
+                    });
+                    orphanChild.once("error", reject);
+                    orphanChild.once("exit", (code) => {
+                      if (!output.includes("listening")) {
+                        reject(new Error(`orphan mock server exited early (${code ?? "signal"})`));
+                      }
+                    });
+                  }),
+              );
+
+              NodeFS.writeFileSync(
+                NodePath.join(hubRootDir, "hub.pid"),
+                JSON.stringify({
+                  pid: orphanChild.pid,
+                  cwd: hubRootDir,
+                  exe: serverBin,
+                  startedAt: "2026-12-04T00:00:00.000Z",
+                }),
+                { mode: 0o600 },
+              );
+
+              const started = yield* hub.configure({
+                enabled: true,
+                useManagedHub: true,
+                listenHost: "127.0.0.1",
+                port: stalePort,
+              });
+              expect(started.state).toBe("running");
+              expect(started.pid).not.toBeNull();
+              expect(started.pid).not.toBe(orphanChild.pid);
+              expect(isPidAlive(orphanChild.pid!)).toBe(false);
+            }
+          }).pipe(Effect.provide(Layer.mergeAll(makeHubLayer(), testConfigLayer))),
+        );
       }),
   );
 });
