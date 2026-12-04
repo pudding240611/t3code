@@ -111,12 +111,17 @@ jobs:
         working-directory: apps/mobile/ios
         run: |
           workspace=$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)
-          if [ -z "$workspace" ]; then
-            echo "::error::No .xcworkspace generated under apps/mobile/ios"
+          project=$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)
+          if [ -z "$workspace" ] || [ -z "$project" ]; then
+            echo "::error::Missing .xcworkspace or .xcodeproj under apps/mobile/ios"
             exit 1
           fi
-          scheme=$(xcodebuild -list -json -workspace "$workspace" | jq -r '.workspace.schemes[0]')
-          echo "Archiving workspace=$workspace scheme=$scheme"
+          scheme=$(xcodebuild -list -json -project "$project" | jq -r '.project.schemes[0]')
+          if [ -z "$scheme" ] || [ "$scheme" = "null" ]; then
+            echo "::error::No scheme found in $project"
+            exit 1
+          fi
+          echo "Archiving workspace=$workspace project=$project scheme=$scheme"
           xcodebuild archive \
             -workspace "$workspace" \
             -scheme "$scheme" \
