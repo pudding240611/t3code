@@ -1,17 +1,18 @@
 /** Stops a dev server whose process tree outgrows a memory limit, so a leak cannot fill RAM and swap. */
 
-import * as NodeOS from "node:os";
-
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
+import { detectHostResourceBudget } from "./host-resource-budget.ts";
+
 const GiB = 1024 ** 3;
 
-/** Half of RAM, at most 16 GiB. A fresh bundled-dev server uses about 7 GiB. */
-export const defaultDevMemoryLimitBytes = (totalBytes = NodeOS.totalmem()) =>
-  Math.min(16 * GiB, Math.floor(totalBytes / 2));
+/** Half of effective cgroup/host memory ceiling, at most 16 GiB. */
+export const defaultDevMemoryLimitBytes = (
+  totalBytes = detectHostResourceBudget().memoryCeilingBytes,
+) => Math.min(16 * GiB, Math.floor(totalBytes / 2));
 
 export class DevRunnerMemoryLimitError extends Schema.TaggedError<DevRunnerMemoryLimitError>()(
   "DevRunnerMemoryLimitError",

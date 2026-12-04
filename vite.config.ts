@@ -3,6 +3,10 @@ import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
+import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts";
+
+const hostBudget = detectHostResourceBudget();
+const STAGED_KNIP_PATTERN = /(?:^|[/\\])(?:package\.json|knip\.jsonc)$|\.[cm]?[jt]sx?$/i;
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -102,11 +106,19 @@ export default defineConfig({
     cache: taskCacheConfig,
     tasks: {
       ...cachedTestTasks(process.env.T3_CACHED_TESTS),
-      // The two knip passes read the same files and write nothing, so they run side by side.
-      // The `knip:check` script runs this task, so `vp run knip:check` and `pnpm run knip:check` both use it.
-      "knip:check:all": {
-        command: 'node -e ""',
-        dependsOn: ["knip:check:files", "knip:check:exports"],
+      // Run the two knip passes side by side only when cgroup/host headroom can hold both TS graphs.
+      "knip:check:all": hostBudget.knipParallel
+        ? {
+            command: 'node -e ""',
+            dependsOn: ["knip:check:files", "knip:check:exports"],
+            cache: false,
+          }
+        : {
+            command: "vp run knip:check:files && vp run knip:check:exports",
+            cache: false,
+          },
+      "typecheck:all": {
+        command: `vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
     },
@@ -118,6 +130,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    maxWorkers: hostBudget.vitestMaxWorkers,
     // Fixture subprocesses must not inherit the outer task runner’s cache policy.
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,
@@ -170,13 +183,23 @@ export default defineConfig({
         }
       : {}),
   },
-  staged: {
-    // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
-    "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
-    // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
-    // a file, export, or dependency unused.
-    "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
-  },
+  staged: hostBudget.stagedSerial
+    ? {
+        // Under tight cgroup limits, run fmt -> lint -> knip sequentially so heavy TS compilers never contend for RAM.
+        "*": [
+          "vp fmt --no-error-on-unmatched-pattern",
+          "vp lint --no-error-on-unmatched-pattern",
+          (files) =>
+            files.some((file) => STAGED_KNIP_PATTERN.test(file)) ? "vp run knip:check" : [],
+        ],
+      }
+    : {
+        // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
+        "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
+        // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
+        // a file, export, or dependency unused.
+        "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
+      },
   fmt: {
     ignorePatterns: [
       ".repos/**",

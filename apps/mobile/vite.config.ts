@@ -3,6 +3,8 @@ import * as NodeURL from "node:url";
 import { defineConfig, normalizePath } from "vite-plus";
 import "vite-plus/test/config";
 
+import { detectHostResourceBudget } from "../../scripts/lib/host-resource-budget.ts";
+
 const reactTests = [
   "src/features/browser/LocalPreviewRouteScreen.test.tsx",
   "src/features/threads/LinkedThreadSheet.test.tsx",
@@ -123,6 +125,7 @@ export default defineConfig({
     },
   ],
   test: {
+    maxWorkers: detectHostResourceBudget().vitestMaxWorkers,
     hookTimeout: 60_000,
     testTimeout: 60_000,
     projects: [

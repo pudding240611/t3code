@@ -1,28 +1,38 @@
 ---
 name: parallel-vp-verify
-description: Run targeted vp verification (fmt, lint, unit/browser tests, typecheck, i18n:check) via background subagents in parallel lanes so slow checks never block the primary agent. Use whenever verifying code changes in this repository.
+description: Run targeted vp verification (fmt, lint, unit/browser tests, typecheck, i18n:check) via background subagents adapted to host/cgroup resource limits so slow checks never block the primary agent or trigger OOM kills. Use whenever verifying code changes in this repository.
 ---
 
-# Parallel Background `vp` Verification
+# Resource-Adaptive Background `vp` Verification
 
-Do not block the primary agent turn waiting synchronously on slow `vp test` or `vp run typecheck` loops. Split verification into a fast inline lane and at most two concurrent background subagent lanes so the primary agent can keep coding, reviewing, or preparing commits while checks run.
+Do not block the primary agent turn waiting synchronously on slow `vp test`, `vp run typecheck`, or `vp run knip:check` loops, and never oversubscribe a memory- or CPU-constrained cgroup.
 
-## Split into lanes
+## 1. Fast inline lane (~2-5s)
 
-1. **Fast inline lane (~2-5s)** — run in the primary agent right after edits:
-   - `vp fmt --write <touched files>`
-   - `vp lint <touched ts/tsx files>`
-2. **Background Subagent A — Targeted Tests** — launch via `invoke_subagent` (no polling; wait for reactive wakeup only when ready to commit/ship):
-   - `vp test run --maxWorkers 1 <affected test files>`
-   - For web component edits, include `apps/web/src/reactCompilerCoverage.test.ts` in this lane.
-3. **Background Subagent B — Typecheck & i18n** — launch in parallel with Subagent A:
-   - `vp run --filter <affected package> typecheck` (one filter per affected workspace package, serially inside this lane)
-   - `vp run i18n:check` (whenever user-facing UI copy or translations changed)
+Run directly in the primary agent right after edits:
 
-## Host resource guardrails
+- `vp fmt --write <touched files>`
+- `vp lint <touched ts/tsx files>`
 
-- Never run repo-wide checks (`vp check`, `vp run -r test`, `vp run -r typecheck`).
-- Avoid running `vp run check:changed` synchronously on wide diffs where the test step spans dozens of files; fan out targeted test files per package instead.
-- Keep at most **2 concurrent heavy verification subagents** (1 test runner with `--maxWorkers 1` + 1 `effect-tsgo` typecheck) to avoid CPU throttling or OOM on 3-4 core hosts.
-- Subagents must never edit source files (except explicit `vp fmt --write` when requested), never launch dev servers, never touch `~/.t3/userdata`, and never kill processes by pattern.
-- Each verifier returns a concise pass/fail summary with exact commands, exit codes, test counts, and verbatim error lines if anything fails.
+## 2. Background subagent verification (adapt to `<resource_budget>`)
+
+Offload slow checks to background subagent(s) via `invoke_subagent` so the primary agent can keep working and only synchronize via reactive wakeup before committing or handing back:
+
+- **Constrained host/cgroup** (`MemoryMax <= 16 GiB`, `MemoryHigh <= 12 GiB`, or `Effective CPU <= 4`, such as Linux agent scopes):
+  - Launch **1 background verifier subagent** that runs heavy checks **serially** inside that single worker:
+    1. `vp test run --maxWorkers 1 <affected test files>` (include `apps/web/src/reactCompilerCoverage.test.ts` when web components changed)
+    2. `vp run --filter <affected package> typecheck` (one package at a time)
+    3. `vp run i18n:check` (when UI copy or translations changed)
+    4. `vp run knip:check` (once before commit; automatically runs its two passes serially under tight cgroups)
+  - Never spawn two concurrent heavy TypeScript compilers (`tsrs`, `knip`, `vp lint`, or multi-worker Vitest) on a constrained host.
+- **Unconstrained host** (`MemoryMax > 16 GiB` and `Effective CPU >= 6`):
+  - Launch up to **2 parallel background verifier subagents**:
+    - Subagent A: targeted `vp test run <affected test files>`
+    - Subagent B: `vp run --filter <affected package> typecheck` + `vp run i18n:check`
+
+## 3. Guardrails
+
+- Never run repo-wide checks (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless explicitly asked.
+- On wide diffs where `vp run check:changed` would span dozens of test files, prefer targeted test files per affected package.
+- Verifier subagents must never edit source files (except explicit `vp fmt --write` when asked), never launch dev servers, never touch `~/.t3/userdata`, and never kill processes by pattern.
+- Each verifier returns a concise pass/fail summary with exact commands, exit codes, test counts, and verbatim errors if anything fails.

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - hashes inputs with node:crypto and sizes the budget with node:os.
+// @effect-diagnostics nodeBuiltinImport:off - hashes inputs with node:crypto.
 // Runs CI's fast checks for this branch's changes: format and lint of the
 // changed files, knip, generated GraphQL operations, typecheck of the affected
 // packages and their dependents, the test files beside the changed files, and
@@ -19,7 +19,6 @@
 // TIMEOUT. A rerun on exactly the files of the last passing run prints that
 // run's summary.
 import * as NodeCrypto from "node:crypto";
-import * as NodeOS from "node:os";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -44,6 +43,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
+import { detectHostResourceBudget } from "./lib/host-resource-budget.ts";
 
 const GiB = 1024 ** 3;
 
@@ -232,17 +232,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const root = yield* path.fromFileUrl(new URL("..", import.meta.url));
   const inRoot = (file: string) => path.join(root, file);
 
-  // macOS counts its file cache as used, so available memory there would
-  // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
+  // Reads Linux cgroup v2 memory.max/memory.high/memory.current and cpu.max (not just host totals).
   const platform = yield* HostProcess.Platform;
+  const hostBudget = detectHostResourceBudget(platform);
   const concurrency = Option.getOrElse(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
-    () =>
-      defaultConcurrency(
-        NodeOS.availableParallelism(),
-        platform === "darwin" ? NodeOS.totalmem() : process.availableMemory(),
-      ),
+    () => defaultConcurrency(hostBudget.effectiveCpuCores, hostBudget.memoryHeadroomBytes),
   );
+  const vitestWorkers = Math.max(1, Math.min(concurrency, hostBudget.vitestMaxWorkers));
   const timeoutSeconds = Option.getOrElse(
     yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT"),
     () => 900,
@@ -514,6 +511,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             ...command(`test (${vitestTests.length} files)`, [
               "test",
               "run",
+              "--maxWorkers",
+              String(vitestWorkers),
               "--passWithNoTests",
               ...vitestTests,
             ]),
@@ -537,6 +536,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             ...command(`react compiler (${compilerFiles} files)`, [
               "test",
               "run",
+              "--maxWorkers",
+              String(vitestWorkers),
               ...compilerApps.map((app) => app.test),
               "-t",
               compilerApps.flatMap((app) => app.pattern).join("|"),
