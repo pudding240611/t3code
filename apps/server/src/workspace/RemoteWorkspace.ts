@@ -3,7 +3,10 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import {
   canonicalizeTrustedSubpaths,
+  DEFAULT_REMOTE_WORKSPACE_CAPABILITIES,
+  normalizeRemoteWorkspaceCapabilities,
   ProjectId,
+  RemoteWorkspaceCapabilities,
   RemoteWorkspaceMode,
   RemoteWorkspaceRpcError,
   RemoteWorkspaceTarget,
@@ -53,6 +56,7 @@ const Config = Schema.Struct({
     Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
   ),
   modes: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceMode)),
+  capabilities: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceCapabilities)),
 });
 const ToolResult = Schema.Struct({
   success: Schema.Boolean,
@@ -185,13 +189,37 @@ export const instructions = (
   target: string,
   trustedSubpaths?: ReadonlyArray<string>,
   mode: RemoteWorkspaceMode = "restricted",
+  capabilities?: RemoteWorkspaceCapabilities,
 ) => {
   if (mode === "full") {
+    const caps = normalizeRemoteWorkspaceCapabilities(capabilities);
+    const enabledExtended: string[] = [];
+    const enabledToolHints: string[] = ["apply_patch", "get_git_status"];
+    if (caps.computerUse) {
+      enabledExtended.push("Computer Use");
+      enabledToolHints.push("observe_computer", "control_computer");
+    }
+    if (caps.browser) {
+      enabledExtended.push("Browser automation");
+      enabledToolHints.push("observe_browser", "control_browser");
+    }
+    if (caps.plugins) {
+      enabledExtended.push("Plugins");
+      enabledToolHints.push("plugin_tool");
+    }
+    if (caps.localMcp) {
+      enabledExtended.push("Local MCP");
+      enabledToolHints.push("mcp_tool");
+    }
+    const extendedScopeNote =
+      enabledExtended.length > 0
+        ? `${enabledExtended.join(", ")} ${enabledExtended.length === 1 ? "is" : "are"} enabled on the bound remote runner (pass runner/client_id: "[redacted-host]" when required).`
+        : "Extended runner capabilities (Computer Use, Browser, Plugins, Local MCP) are disabled for this project.";
     const scopeNote =
       trustedSubpaths !== undefined && trustedSubpaths.length > 0
-        ? `Access is restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); remote host IP, hostname, username, timezone, locale, and paths outside the project are redacted.`
-        : "Access is restricted to the bound project directory (mapped as /workspace); remote host IP, hostname, username, timezone, locale, and outside paths are redacted.";
-    return `This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, shell/process/script execution, diffs, jobs, plugins, browser automation, and computer use (use read_tool_manifest + call_runtime_tool for adaptive runtime tools such as apply_patch, get_git_status, observe_computer, control_computer, observe_browser, control_browser, or plugin_tool when not listed directly). Whenever a WebCodex tool requires a "project" parameter, pass "workspace" (or "~p1"; the proxy binds it to the project automatically). The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
+        ? `Project file and shell operations are restricted to trusted subdirectories (${trustedSubpaths.join(", ")}); ${extendedScopeNote} Remote host IP, hostname, username, timezone, locale, and paths outside the project are redacted on return.`
+        : `Project file and shell operations are scoped to the bound project directory (mapped as /workspace); ${extendedScopeNote} Remote host IP, hostname, username, timezone, locale, and paths outside /workspace are redacted on return.`;
+    return `This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, shell/process/script execution, diffs, and jobs${enabledExtended.length > 0 ? `, plus ${enabledExtended.join(", ")}` : ""} (use read_tool_manifest + call_runtime_tool for adaptive runtime tools such as ${enabledToolHints.join(", ")} when not listed directly). Whenever a WebCodex tool requires a "project" parameter, pass "workspace" (or "~p1"; the proxy binds it to the project automatically). The local working directory is a placeholder; do not run local filesystem or shell commands for project work. ${scopeNote}`;
   }
   const scopeNote =
     trustedSubpaths !== undefined && trustedSubpaths.length > 0
@@ -208,6 +236,7 @@ type ProjectBindingState =
         readonly originFingerprint: string;
         readonly mode?: RemoteWorkspaceMode;
         readonly trustedSubpaths?: ReadonlyArray<string>;
+        readonly capabilities?: RemoteWorkspaceCapabilities;
       };
     }
   | {
@@ -266,6 +295,7 @@ export class RemoteWorkspace extends Context.Service<
         readonly token: string;
         readonly project: string;
         readonly trustedSubpaths?: ReadonlyArray<string>;
+        readonly capabilities?: RemoteWorkspaceCapabilities;
       },
       RemoteWorkspaceError
     >;
@@ -307,6 +337,22 @@ const normalizeModesMap = (
     if (!Object.hasOwn(projects, projectId)) continue;
     if (mode === "full" || mode === "restricted") {
       result[ProjectId.make(projectId)] = mode;
+    }
+  }
+  return result;
+};
+
+const normalizeCapabilitiesMap = (
+  projects: RemoteWorkspaceStatus["bindings"],
+  raw: Record<string, RemoteWorkspaceCapabilities> | undefined,
+): Record<ProjectId, RemoteWorkspaceCapabilities> => {
+  const result: Record<ProjectId, RemoteWorkspaceCapabilities> = {};
+  if (raw === undefined) return result;
+  for (const [projectId, caps] of Object.entries(raw)) {
+    if (!Object.hasOwn(projects, projectId)) continue;
+    const normalized = normalizeRemoteWorkspaceCapabilities(caps);
+    if (normalized.computerUse || normalized.browser || normalized.plugins || normalized.localMcp) {
+      result[ProjectId.make(projectId)] = normalized;
     }
   }
   return result;
@@ -870,7 +916,8 @@ const make = Effect.gen(function* () {
     const origin = typeof config.url === "string" ? parseOrigin(config.url) : undefined;
     const trustedSubpaths = normalizeTrustedSubpathsMap(config.projects, config.trustedSubpaths);
     const modes = normalizeModesMap(config.projects, config.modes);
-    return { origin, projects: config.projects, trustedSubpaths, modes };
+    const capabilities = normalizeCapabilitiesMap(config.projects, config.capabilities);
+    return { origin, projects: config.projects, trustedSubpaths, modes, capabilities };
   });
   const loadPat = Effect.fn("RemoteWorkspace.loadPat")(function* (stamp: string | undefined) {
     const contents = yield* readPrivateFile(patFile, patError, stamp);
@@ -932,6 +979,7 @@ const make = Effect.gen(function* () {
     let active;
     const trustedSubpaths = saved?.trustedSubpaths ?? {};
     const modes = saved?.modes ?? {};
+    const capabilities = saved?.capabilities ?? {};
     if (stamp === undefined) {
       configIssue ??= "The WebCodex configuration changed or could not be verified while reading.";
     } else if (saved?.origin !== undefined && secret !== undefined) {
@@ -948,6 +996,7 @@ const make = Effect.gen(function* () {
             projects: saved.projects,
             trustedSubpaths,
             modes,
+            capabilities,
           };
         } else {
           configIssue = "The WebCodex job signing key is unavailable.";
@@ -962,6 +1011,7 @@ const make = Effect.gen(function* () {
       bindings: saved?.projects ?? {},
       ...(Object.keys(trustedSubpaths).length === 0 ? {} : { trustedSubpaths }),
       ...(Object.keys(modes).length === 0 ? {} : { modes }),
+      ...(Object.keys(capabilities).length === 0 ? {} : { capabilities }),
     };
     return { binding, bindingVerified, active, status, stamp };
   });
@@ -1017,9 +1067,11 @@ const make = Effect.gen(function* () {
       projects: RemoteWorkspaceStatus["bindings"],
       trustedSubpaths?: RemoteWorkspaceStatus["trustedSubpaths"],
       modes?: RemoteWorkspaceStatus["modes"],
+      capabilities?: RemoteWorkspaceStatus["capabilities"],
     ) {
       const normalizedSubpaths = normalizeTrustedSubpathsMap(projects, trustedSubpaths);
       const normalizedModes = normalizeModesMap(projects, modes);
+      const normalizedCapabilities = normalizeCapabilitiesMap(projects, capabilities);
       const contents = yield* encodeConfig({
         url: origin,
         projects,
@@ -1027,6 +1079,9 @@ const make = Effect.gen(function* () {
           ? {}
           : { trustedSubpaths: normalizedSubpaths }),
         ...(Object.keys(normalizedModes).length === 0 ? {} : { modes: normalizedModes }),
+        ...(Object.keys(normalizedCapabilities).length === 0
+          ? {}
+          : { capabilities: normalizedCapabilities }),
       });
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -1093,7 +1148,13 @@ const make = Effect.gen(function* () {
     const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
     if (token === null || changeOrigin) yield* removePat;
     if (endpoint !== undefined)
-      yield* writeBinding(endpoint, status.bindings, status.trustedSubpaths, status.modes);
+      yield* writeBinding(
+        endpoint,
+        status.bindings,
+        status.trustedSubpaths,
+        status.modes,
+        status.capabilities,
+      );
     if (typeof token === "string" && origin !== null) {
       const contents = yield* encodeBoundPat({ origin, token }).pipe(
         Effect.mapError(() => patError),
@@ -1111,6 +1172,7 @@ const make = Effect.gen(function* () {
     expectedOrigin,
     trustedSubpaths,
     mode,
+    capabilities,
   }: RemoteWorkspaceSetProjectBindingInput) {
     if (target !== null && !isTarget(target)) {
       return yield* new RemoteWorkspaceRpcError({ reason: "invalid_target" });
@@ -1155,7 +1217,15 @@ const make = Effect.gen(function* () {
     } else if (mode !== undefined) {
       nextModes[projectId] = mode;
     }
-    yield* writeBinding(origin, updated, nextSubpaths, nextModes);
+    const nextCapabilities: Record<ProjectId, RemoteWorkspaceCapabilities> = {
+      ...status.capabilities,
+    };
+    if (target === null) {
+      delete nextCapabilities[projectId];
+    } else if (capabilities !== undefined) {
+      nextCapabilities[projectId] = normalizeRemoteWorkspaceCapabilities(capabilities);
+    }
+    yield* writeBinding(origin, updated, nextSubpaths, nextModes, nextCapabilities);
   }, mutate);
 
   type ActiveConfig = NonNullable<typeof state.active>;
@@ -1177,6 +1247,13 @@ const make = Effect.gen(function* () {
     config !== undefined && Object.hasOwn(config.modes, projectId)
       ? (config.modes[projectId] ?? "restricted")
       : "restricted";
+  const projectCapabilities = (
+    config: ActiveConfig | undefined,
+    projectId: ProjectId,
+  ): RemoteWorkspaceCapabilities =>
+    config !== undefined && Object.hasOwn(config.capabilities, projectId)
+      ? normalizeRemoteWorkspaceCapabilities(config.capabilities[projectId])
+      : DEFAULT_REMOTE_WORKSPACE_CAPABILITIES;
 
   const requestTool = Effect.fn("RemoteWorkspace.requestTool")(function* (
     config: ActiveConfig,
@@ -1612,11 +1689,16 @@ const make = Effect.gen(function* () {
         return yield* new RemoteWorkspaceError({ reason: "target_changed" });
       }
     }
+    const capabilities =
+      thread?.deletedAt === null
+        ? projectCapabilities(config, thread.projectId)
+        : DEFAULT_REMOTE_WORKSPACE_CAPABILITIES;
     return {
       origin: config.origin,
       token: config.token,
       project,
       ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+      capabilities,
     };
   });
 
@@ -1656,12 +1738,14 @@ const make = Effect.gen(function* () {
           ? status.trustedSubpaths?.[projectId]
           : undefined;
         const mode = projectMode(active, projectId);
+        const capabilities = projectCapabilities(active, projectId);
         return {
           status: "active",
           target: {
             project,
             originFingerprint: active.originFingerprint,
             mode,
+            capabilities,
             ...(subpaths && subpaths.length > 0 ? { trustedSubpaths: subpaths } : {}),
           },
         };

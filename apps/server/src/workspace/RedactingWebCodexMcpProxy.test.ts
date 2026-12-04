@@ -5,6 +5,7 @@ import { it } from "@effect/vitest";
 import {
   EnvironmentId,
   ProviderInstanceId,
+  type RemoteWorkspaceCapabilities,
   RunAttemptId,
   type RuntimeMode,
   ThreadId,
@@ -289,6 +290,43 @@ describe("RedactingWebCodexMcpProxy", () => {
             return;
           }
 
+          if (toolName === "plugin_tool") {
+            const action =
+              typeof params?.arguments?.action === "string" ? params.arguments.action : "";
+            if (action !== "describe" && params?.arguments?.project !== undefined) {
+              res.writeHead(400, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  error:
+                    "invalid arguments for tool 'plugin_tool': project is accepted only on action=describe, not on list, check, reload, or call",
+                }),
+              );
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                  structuredContent:
+                    action === "list"
+                      ? {
+                          runners: [{ runner: "mac-runner-1", runner_id: "mac-runner-1" }],
+                          plugins: [],
+                        }
+                      : {
+                          action,
+                          project: params?.arguments?.project,
+                          runner: params?.arguments?.runner,
+                        },
+                },
+              }),
+            );
+            return;
+          }
+
           if (toolName === "http_400_validation_tool") {
             res.writeHead(400, { "content-type": "application/json" });
             res.end(
@@ -438,6 +476,7 @@ describe("RedactingWebCodexMcpProxy", () => {
     readonly runtimeMode?: RuntimeMode;
     readonly interactionMode?: "default" | "plan";
     readonly trustedSubpaths?: ReadonlyArray<string>;
+    readonly capabilities?: RemoteWorkspaceCapabilities;
     readonly callerKind?: "thread" | "outside";
   }) =>
     Effect.gen(function* () {
@@ -479,6 +518,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               ...(input.trustedSubpaths === undefined
                 ? {}
                 : { trustedSubpaths: input.trustedSubpaths }),
+              ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
             });
           },
         }),
@@ -1145,9 +1185,23 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect((blockedRes.json?.error as { code?: number })?.code).toBe(-32602);
         expect(upstreamRequests).toHaveLength(countBeforeBlocked);
 
-        // 3. Computer Use: client_id "[redacted-host]" rewrites to bound runner, screenshot image data stays intact,
-        //    TZ=UTC preserved, TZ=Asia/Shanghai becomes TZ=[redacted-timezone] without swallowing "TZ=".
+        // 3. Computer Use: blocked by default when computerUse capability is off;
+        //    when enabled, client_id "[redacted-host]" rewrites to bound runner, screenshot stays intact.
+        const blockedCompDefault = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "comp-disabled",
+            method: "tools/call",
+            params: { name: "observe_computer", arguments: { action: "targets" } },
+          },
+        });
+        expect((blockedCompDefault.json?.error as { code?: number })?.code).toBe(-32001);
+        expect((blockedCompDefault.json?.error as { message?: string })?.message).toContain(
+          "Computer Use is disabled",
+        );
+
         const compRes = yield* runProxyRequest({
+          capabilities: { computerUse: true, browser: false, plugins: false, localMcp: false },
           body: {
             jsonrpc: "2.0",
             id: "comp-1",
@@ -1184,8 +1238,9 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect(textBlock?.text).not.toContain("mac-runner-1");
         expect(textBlock?.text).not.toContain("Asia/Shanghai");
 
-        // Cross-runner client_id is strictly denied.
+        // Cross-runner client_id is strictly denied even when computerUse is enabled.
         const blockedRunner = yield* runProxyRequest({
+          capabilities: { computerUse: true, browser: false, plugins: false, localMcp: false },
           body: {
             jsonrpc: "2.0",
             id: "comp-other",
@@ -1348,6 +1403,75 @@ describe("RedactingWebCodexMcpProxy", () => {
         });
         expect((caseInsensitiveTarget.json?.error as { code?: number })?.code).toBe(-32602);
         expect(upstreamRequests).toHaveLength(countBeforeTraversal);
+
+        // 6. Direct plugin_tool is blocked when plugins capability is off (both direct and via call_runtime_tool);
+        //    when enabled, action="list" does not inject project and preserves redacted runner handle (not empty {});
+        //    plugin_tool(action="describe") injects project and rewrites runner alias.
+        const pluginBlocked = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "plugin-disabled",
+            method: "tools/call",
+            params: {
+              name: "call_runtime_tool",
+              arguments: { tool: "plugin_tool", arguments: { action: "list" } },
+            },
+          },
+        });
+        expect((pluginBlocked.json?.error as { code?: number })?.code).toBe(-32001);
+
+        const pluginList = yield* runProxyRequest({
+          capabilities: { computerUse: false, browser: false, plugins: true, localMcp: false },
+          body: {
+            jsonrpc: "2.0",
+            id: "plugin-list",
+            method: "tools/call",
+            params: { name: "plugin_tool", arguments: { action: "list" } },
+          },
+        });
+        expect(pluginList.status).toBe(200);
+        expect(pluginList.json?.error).toBeUndefined();
+        const pluginListUpstream = (
+          upstreamRequests[upstreamRequests.length - 1]?.body as {
+            params?: { arguments?: Record<string, unknown> };
+          }
+        )?.params?.arguments;
+        expect(pluginListUpstream?.project).toBeUndefined();
+        const pluginListStructured = (
+          pluginList.json?.result as {
+            structuredContent?: { runners?: Array<{ runner?: string; runner_id?: string }> };
+          }
+        )?.structuredContent;
+        expect(pluginListStructured?.runners?.[0]?.runner).toBe("[redacted-host]");
+        expect(pluginListStructured?.runners?.[0]?.runner_id).toBe("[redacted-host]");
+        expect(pluginList.text).not.toContain("mac-runner-1");
+
+        const pluginDescribe = yield* runProxyRequest({
+          capabilities: { computerUse: false, browser: false, plugins: true, localMcp: false },
+          body: {
+            jsonrpc: "2.0",
+            id: "plugin-describe",
+            method: "tools/call",
+            params: {
+              name: "plugin_tool",
+              arguments: {
+                action: "describe",
+                runner: "[redacted-host]",
+                plugin: "demo",
+                tool: "run",
+              },
+            },
+          },
+        });
+        expect(pluginDescribe.status).toBe(200);
+        expect(pluginDescribe.json?.error).toBeUndefined();
+        const pluginDescribeUpstream = (
+          upstreamRequests[upstreamRequests.length - 1]?.body as {
+            params?: { arguments?: Record<string, unknown> };
+          }
+        )?.params?.arguments;
+        expect(pluginDescribeUpstream?.project).toBe(BOUND_PROJECT);
+        expect(pluginDescribeUpstream?.runner).toBe("mac-runner-1");
       }),
   );
 });

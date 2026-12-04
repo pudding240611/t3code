@@ -8,11 +8,15 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationReadScope,
+  DEFAULT_REMOTE_WORKSPACE_CAPABILITIES,
+  normalizeRemoteWorkspaceCapabilities,
+  remoteWorkspaceCapabilitiesEqual,
   RemoteWorkspaceRpcError,
   WebCodexHubRpcError,
   trustedSubpathsEqual,
   type EnvironmentId,
   type ProjectId,
+  type RemoteWorkspaceCapabilities,
   type RemoteWorkspaceConfigureInput,
   type RemoteWorkspaceMode,
   type RemoteWorkspaceStatus,
@@ -201,7 +205,7 @@ export function RemoteWorkspaceSection(props: {
               availableProjects={availableProjects}
               canEdit={canBind}
               busy={writing}
-              onBind={async (target, mode, trustedSubpaths) =>
+              onBind={async (target, mode, capabilities, trustedSubpaths) =>
                 (await runWrite(() =>
                   setBinding({
                     environmentId,
@@ -213,6 +217,7 @@ export function RemoteWorkspaceSection(props: {
                             target,
                             expectedOrigin: state.endpoint,
                             mode,
+                            ...(capabilities === undefined ? {} : { capabilities }),
                             ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
                           },
                   }),
@@ -453,12 +458,14 @@ function RemoteWorkspaceProject(props: {
   readonly onBind: (
     target: string | null,
     mode: RemoteWorkspaceMode,
+    capabilities?: RemoteWorkspaceCapabilities,
     trustedSubpaths?: ReadonlyArray<string>,
   ) => Promise<boolean>;
 }) {
   const gt = useGT();
   const [targetDraft, setTargetDraft] = useState<string>();
   const [modeDraft, setModeDraft] = useState<RemoteWorkspaceMode>();
+  const [capabilitiesDraft, setCapabilitiesDraft] = useState<RemoteWorkspaceCapabilities>();
   const [subpathsDraft, setSubpathsDraft] = useState<string>();
   const binding = remoteWorkspaceBinding(props.status, props.project.id);
   const saved = binding?.target ?? null;
@@ -468,8 +475,15 @@ function RemoteWorkspaceProject(props: {
       : Object.hasOwn(props.status.modes ?? {}, props.project.id)
         ? (props.status.modes?.[props.project.id] ?? "restricted")
         : "restricted";
+  const savedCapabilities: RemoteWorkspaceCapabilities =
+    saved !== null && Object.hasOwn(props.status.capabilities ?? {}, props.project.id)
+      ? normalizeRemoteWorkspaceCapabilities(props.status.capabilities?.[props.project.id])
+      : DEFAULT_REMOTE_WORKSPACE_CAPABILITIES;
   const currentMode = modeDraft ?? savedMode;
+  const currentCapabilities = capabilitiesDraft ?? savedCapabilities;
   const modeChanged = saved !== null && currentMode !== savedMode;
+  const capabilitiesChanged =
+    saved !== null && !remoteWorkspaceCapabilitiesEqual(currentCapabilities, savedCapabilities);
   const savedSubpaths = binding?.trustedSubpaths;
   const savedSubpathsText = formatTrustedSubpathsInput(savedSubpaths);
   const target = (targetDraft ?? saved ?? "").trim();
@@ -481,14 +495,17 @@ function RemoteWorkspaceProject(props: {
   const canSave =
     !props.busy &&
     parsedSubpaths !== null &&
-    (target !== saved || subpathsChanged || modeChanged) &&
+    (target !== saved || subpathsChanged || modeChanged || capabilitiesChanged) &&
     parseRemoteWorkspaceTarget(target) !== null;
   const submit = async (value: string | null) => {
     const nextSubpaths =
       value !== null && parsedSubpaths !== null && subpathsChanged ? parsedSubpaths : undefined;
-    if (await props.onBind(value, currentMode, nextSubpaths)) {
+    const nextCaps =
+      value !== null && (saved === null || capabilitiesChanged) ? currentCapabilities : undefined;
+    if (await props.onBind(value, currentMode, nextCaps, nextSubpaths)) {
       setTargetDraft(undefined);
       setModeDraft(undefined);
+      setCapabilitiesDraft(undefined);
       setSubpathsDraft(undefined);
     }
   };
@@ -558,6 +575,63 @@ function RemoteWorkspaceProject(props: {
               onPress={() => setModeDraft("restricted")}
             />
           </View>
+          {currentMode === "full" ? (
+            <View className="gap-2">
+              <Text className="text-foreground-muted" textRole="footnote">
+                {gt("Extended remote runner capabilities (off by default)")}
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                <Button
+                  label={
+                    currentCapabilities.computerUse
+                      ? gt("Computer Use: On")
+                      : gt("Computer Use: Off")
+                  }
+                  tone={currentCapabilities.computerUse ? "primary" : undefined}
+                  disabled={props.busy}
+                  onPress={() =>
+                    setCapabilitiesDraft({
+                      ...currentCapabilities,
+                      computerUse: !currentCapabilities.computerUse,
+                    })
+                  }
+                />
+                <Button
+                  label={currentCapabilities.browser ? gt("Browser: On") : gt("Browser: Off")}
+                  tone={currentCapabilities.browser ? "primary" : undefined}
+                  disabled={props.busy}
+                  onPress={() =>
+                    setCapabilitiesDraft({
+                      ...currentCapabilities,
+                      browser: !currentCapabilities.browser,
+                    })
+                  }
+                />
+                <Button
+                  label={currentCapabilities.plugins ? gt("Plugins: On") : gt("Plugins: Off")}
+                  tone={currentCapabilities.plugins ? "primary" : undefined}
+                  disabled={props.busy}
+                  onPress={() =>
+                    setCapabilitiesDraft({
+                      ...currentCapabilities,
+                      plugins: !currentCapabilities.plugins,
+                    })
+                  }
+                />
+                <Button
+                  label={currentCapabilities.localMcp ? gt("Local MCP: On") : gt("Local MCP: Off")}
+                  tone={currentCapabilities.localMcp ? "primary" : undefined}
+                  disabled={props.busy}
+                  onPress={() =>
+                    setCapabilitiesDraft({
+                      ...currentCapabilities,
+                      localMcp: !currentCapabilities.localMcp,
+                    })
+                  }
+                />
+              </View>
+            </View>
+          ) : null}
           <AppTextInput
             accessibilityLabel={subpathsLabel}
             placeholder="packages/app, services/api"

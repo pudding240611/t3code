@@ -34,8 +34,6 @@ const PRIVACY_ENVIRONMENT_FIELDS = new Set([
   "host",
   "hostname",
   "fqdn",
-  "runner",
-  "runner_id",
   "runner_instance_id",
   "runner_name",
   "runner_host",
@@ -120,6 +118,7 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 ]);
 
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
+const RUNNER_PLACEHOLDER_KEYS = new Set(["runner", "runner_id"]);
 const USERNAME_HINT_KEYS = new Set(["user", "username"]);
 
 // Generic Unix/system user names that should not be globally replaced as personal PII.
@@ -613,6 +612,10 @@ const redactContentItems = (
       if (isPrivateEnvironmentKey(key, context.stripScopeMetadata ?? false)) {
         continue;
       }
+      if (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) && typeof child === "string") {
+        next[key] = "[redacted-host]";
+        continue;
+      }
       if (
         (obj.type === "image" || obj.type === "audio") &&
         key === "data" &&
@@ -747,6 +750,14 @@ const redactValueRecursive = (
       continue;
     }
     if (!insidePropertiesMap && isPrivateEnvironmentKey(key, includeScopeMetadata)) {
+      continue;
+    }
+    if (
+      !insidePropertiesMap &&
+      RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) &&
+      typeof child === "string"
+    ) {
+      next[key] = "[redacted-host]";
       continue;
     }
     // Preserve binary media blobs (e.g. resources/read contents[].blob or image/audio data blocks).

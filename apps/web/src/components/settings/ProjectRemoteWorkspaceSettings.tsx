@@ -8,9 +8,13 @@ import {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationReadScope,
+  DEFAULT_REMOTE_WORKSPACE_CAPABILITIES,
+  normalizeRemoteWorkspaceCapabilities,
+  remoteWorkspaceCapabilitiesEqual,
   RemoteWorkspaceRpcError,
   trustedSubpathsEqual,
   type EnvironmentId,
+  type RemoteWorkspaceCapabilities,
   type RemoteWorkspaceConfigureInput,
   type RemoteWorkspaceMode,
   type RemoteWorkspaceStatus,
@@ -38,6 +42,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import { ProjectRemoteWorkspaceJobs } from "./ProjectRemoteWorkspaceJobs";
 import { SecretInput } from "./SecretInput";
 import { remoteWorkspaceConfigUpdate } from "./ProjectRemoteWorkspaceSettings.logic";
@@ -145,12 +150,17 @@ function RemoteWorkspaceEnvironmentSettings({
                 : Object.hasOwn(status.modes ?? {}, member.id)
                   ? (status.modes?.[member.id] ?? "restricted")
                   : "restricted";
+            const savedCapabilities: RemoteWorkspaceCapabilities =
+              target !== null && Object.hasOwn(status.capabilities ?? {}, member.id)
+                ? normalizeRemoteWorkspaceCapabilities(status.capabilities?.[member.id])
+                : DEFAULT_REMOTE_WORKSPACE_CAPABILITIES;
             return (
               <WorkspaceBinding
                 key={JSON.stringify([member.physicalProjectKey, status.endpoint])}
                 member={member}
                 target={target}
                 savedMode={savedMode}
+                savedCapabilities={savedCapabilities}
                 trustedSubpaths={trustedSubpaths}
                 availableProjects={availableProjects}
                 configured={status.configured}
@@ -192,6 +202,7 @@ function WorkspaceBinding({
   member,
   target,
   savedMode,
+  savedCapabilities,
   trustedSubpaths,
   availableProjects,
   configured,
@@ -202,6 +213,7 @@ function WorkspaceBinding({
   member: SidebarProjectGroupMember;
   target: string | null;
   savedMode: RemoteWorkspaceMode;
+  savedCapabilities: RemoteWorkspaceCapabilities;
   trustedSubpaths: ReadonlyArray<string> | undefined;
   availableProjects: ReadonlyArray<WebCodexRunnerProjectInfo>;
   configured: boolean;
@@ -223,12 +235,18 @@ function WorkspaceBinding({
   const subpathsId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [modeDraft, setModeDraft] = useState<RemoteWorkspaceMode | null>(null);
+  const [capabilitiesDraft, setCapabilitiesDraft] = useState<RemoteWorkspaceCapabilities | null>(
+    null,
+  );
   const [subpathsDraft, setSubpathsDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const input = (draft ?? target ?? "").trim();
   const currentMode = modeDraft ?? savedMode;
+  const currentCapabilities = capabilitiesDraft ?? savedCapabilities;
   const modeChanged = target !== null && currentMode !== savedMode;
+  const capabilitiesChanged =
+    target !== null && !remoteWorkspaceCapabilitiesEqual(currentCapabilities, savedCapabilities);
   const savedSubpathsText = formatTrustedSubpathsInput(trustedSubpaths);
   const parsedSubpaths = parseTrustedSubpathsInput(subpathsDraft ?? savedSubpathsText);
   const subpathsChanged =
@@ -239,8 +257,17 @@ function WorkspaceBinding({
     canRun &&
     endpoint !== null &&
     parsedSubpaths !== null &&
-    (input !== target || subpathsChanged || modeChanged) &&
+    (input !== target || subpathsChanged || modeChanged || capabilitiesChanged) &&
     parseRemoteWorkspaceTarget(input) !== null;
+
+  const formatCapabilitiesSummary = (caps: RemoteWorkspaceCapabilities): string => {
+    const enabled: string[] = [];
+    if (caps.computerUse) enabled.push(gt("Computer Use"));
+    if (caps.browser) enabled.push(gt("Browser"));
+    if (caps.plugins) enabled.push(gt("Plugins"));
+    if (caps.localMcp) enabled.push(gt("Local MCP"));
+    return enabled.length > 0 ? enabled.join(", ") : gt("None (project directory only)");
+  };
 
   async function save(next: string | null) {
     if (!canRun) return;
@@ -253,6 +280,9 @@ function WorkspaceBinding({
             target: next,
             expectedOrigin: endpoint,
             ...(target === null || modeChanged ? { mode: currentMode } : {}),
+            ...(target === null || capabilitiesChanged
+              ? { capabilities: currentCapabilities }
+              : {}),
             ...(parsedSubpaths !== null && subpathsChanged
               ? { trustedSubpaths: parsedSubpaths }
               : {}),
@@ -267,6 +297,7 @@ function WorkspaceBinding({
     if (result._tag === "Success") {
       setDraft(null);
       setModeDraft(null);
+      setCapabilitiesDraft(null);
       setSubpathsDraft(null);
     } else {
       const error = squashAtomCommandFailure(result);
@@ -324,6 +355,14 @@ function WorkspaceBinding({
                 ? trustedSubpaths.join(", ")
                 : gt("Entire bound project root")}
             </dd>
+            {savedMode === "full" ? (
+              <>
+                <dt>
+                  <T>Extended capabilities</T>
+                </dt>
+                <dd>{formatCapabilitiesSummary(savedCapabilities)}</dd>
+              </>
+            ) : null}
           </dl>
         </div>
       ) : null}
@@ -431,6 +470,98 @@ function WorkspaceBinding({
               )}
             </p>
           </div>
+          {currentMode === "full" ? (
+            <div className="space-y-2 rounded-lg border border-border/70 p-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-medium">
+                  <T>Extended remote runner capabilities</T>
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    Off by default to keep the agent inside /workspace. Enabling these lets the
+                    agent operate the remote runner desktop, browser, or plugins while redacting
+                    returned text and metadata.
+                  </T>
+                </p>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium">
+                      <T>Computer Use</T>
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <T>
+                        Allow remote desktop observation, screenshots, clipboard, and input control.
+                      </T>
+                    </p>
+                  </div>
+                  <Switch
+                    checked={currentCapabilities.computerUse}
+                    disabled={!canRun || endpoint === null}
+                    onCheckedChange={(checked) =>
+                      setCapabilitiesDraft({ ...currentCapabilities, computerUse: checked })
+                    }
+                    aria-label={gt("Computer Use")}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium">
+                      <T>Browser automation</T>
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <T>Allow observing and controlling remote browser tabs on the runner.</T>
+                    </p>
+                  </div>
+                  <Switch
+                    checked={currentCapabilities.browser}
+                    disabled={!canRun || endpoint === null}
+                    onCheckedChange={(checked) =>
+                      setCapabilitiesDraft({ ...currentCapabilities, browser: checked })
+                    }
+                    aria-label={gt("Browser automation")}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium">
+                      <T>Plugins</T>
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <T>Allow invoking native WebCodex plugins installed on the runner.</T>
+                    </p>
+                  </div>
+                  <Switch
+                    checked={currentCapabilities.plugins}
+                    disabled={!canRun || endpoint === null}
+                    onCheckedChange={(checked) =>
+                      setCapabilitiesDraft({ ...currentCapabilities, plugins: checked })
+                    }
+                    aria-label={gt("Plugins")}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium">
+                      <T>Local MCP</T>
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <T>Allow calling runner-local MCP servers through the WebCodex gateway.</T>
+                    </p>
+                  </div>
+                  <Switch
+                    checked={currentCapabilities.localMcp}
+                    disabled={!canRun || endpoint === null}
+                    onCheckedChange={(checked) =>
+                      setCapabilitiesDraft({ ...currentCapabilities, localMcp: checked })
+                    }
+                    aria-label={gt("Local MCP")}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
           <div className="space-y-1">
             <label htmlFor={subpathsId} className="block text-xs font-medium">
               <T>Trusted subdirectories (optional)</T>

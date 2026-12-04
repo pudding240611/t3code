@@ -1,4 +1,11 @@
-import type { ProviderInstanceId, RunAttemptId, RuntimeMode, ThreadId } from "@t3tools/contracts";
+import {
+  normalizeRemoteWorkspaceCapabilities,
+  type ProviderInstanceId,
+  type RemoteWorkspaceCapabilities,
+  type RunAttemptId,
+  type RuntimeMode,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -45,6 +52,7 @@ const NO_PROJECT_INJECTION_TOOLS = new Set([
   "read_tool_manifest",
   "list_tools",
   "mcp_tool",
+  "plugin_tool",
 ]);
 
 const FILE_EDIT_TOOL_PATTERN =
@@ -96,6 +104,35 @@ interface CachedToolMeta {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const COMPUTER_TOOL_PATTERN = /^(?:observe_computer|control_computer|save_computer_snapshot)$/i;
+const BROWSER_TOOL_PATTERN = /^(?:observe_browser|control_browser)$/i;
+const PLUGIN_TOOL_PATTERN = /^plugin_tool$/i;
+const LOCAL_MCP_TOOL_PATTERN = /^mcp_tool$/i;
+
+type ExtendedCapabilityKey = keyof RemoteWorkspaceCapabilities;
+
+const requiredExtendedCapabilityForTool = (toolName: string): ExtendedCapabilityKey | undefined => {
+  const trimmed = toolName.trim();
+  if (COMPUTER_TOOL_PATTERN.test(trimmed)) return "computerUse";
+  if (BROWSER_TOOL_PATTERN.test(trimmed)) return "browser";
+  if (PLUGIN_TOOL_PATTERN.test(trimmed)) return "plugins";
+  if (LOCAL_MCP_TOOL_PATTERN.test(trimmed)) return "localMcp";
+  return undefined;
+};
+
+const disabledCapabilityMessage = (capability: ExtendedCapabilityKey): string => {
+  switch (capability) {
+    case "computerUse":
+      return 'Computer Use is disabled for this WebCodex project. Enable "Computer Use" in Project Settings → WebCodex remote workspace.';
+    case "browser":
+      return 'Browser automation is disabled for this WebCodex project. Enable "Browser automation" in Project Settings → WebCodex remote workspace.';
+    case "plugins":
+      return 'WebCodex Plugins are disabled for this project. Enable "Plugins" in Project Settings → WebCodex remote workspace.';
+    case "localMcp":
+      return 'Runner Local MCP is disabled for this project. Enable "Local MCP" in Project Settings → WebCodex remote workspace.';
+  }
+};
 
 const isBlockedAdminTool = (toolName: string): boolean =>
   BLOCKED_ADMIN_TOOL_PATTERN.test(toolName.trim());
@@ -521,14 +558,18 @@ const extractToolMetaFromListPayload = (
   payload: unknown,
   origin: string,
   cache: Map<string, CachedToolMeta>,
+  capabilities?: RemoteWorkspaceCapabilities,
 ): unknown => {
   if (!isRecord(payload) || !isRecord(payload.result) || !Array.isArray(payload.result.tools)) {
     return payload;
   }
+  const normalizedCaps = normalizeRemoteWorkspaceCapabilities(capabilities);
   const filteredTools: unknown[] = [];
   for (const entry of payload.result.tools) {
     if (!isRecord(entry) || typeof entry.name !== "string") continue;
     if (isBlockedAdminTool(entry.name)) continue;
+    const requiredCap = requiredExtendedCapabilityForTool(entry.name);
+    if (requiredCap !== undefined && !normalizedCaps[requiredCap]) continue;
     const annotations = isRecord(entry.annotations) ? entry.annotations : undefined;
     const inputSchema = isRecord(entry.inputSchema) ? entry.inputSchema : undefined;
     const properties = isRecord(inputSchema?.properties) ? inputSchema.properties : undefined;
@@ -648,6 +689,7 @@ const sanitizeSseBody = (
   origin: string,
   toolMetaCache: Map<string, CachedToolMeta>,
   scopeMemory?: ScopeRedactionMemory,
+  capabilities?: RemoteWorkspaceCapabilities,
 ): string => {
   const lines = rawSse.split(/\r?\n/);
   const output: string[] = [];
@@ -679,7 +721,7 @@ const sanitizeSseBody = (
               knownUsernames: [...(context.knownUsernames ?? []), ...scopeMemory.usernames],
             };
       if (isToolsList) {
-        parsed = extractToolMetaFromListPayload(parsed, origin, toolMetaCache);
+        parsed = extractToolMetaFromListPayload(parsed, origin, toolMetaCache, capabilities);
       }
       const redacted = ensureTextContentForStructuredResult(
         redactMcpResponsePayload(parsed, enrichedContext, { isToolsList }),
@@ -994,6 +1036,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         };
       }
 
+      // Enforce per-project extended capability toggles (Computer Use, Browser, Plugins, Local MCP)
+      // for both direct calls and call_runtime_tool invocations before reaching upstream.
+      const requiredCap =
+        requiredExtendedCapabilityForTool(toolName) ??
+        requiredExtendedCapabilityForTool(effectiveToolName);
+      if (requiredCap !== undefined) {
+        const enabledCaps = normalizeRemoteWorkspaceCapabilities(baseAccess.success.capabilities);
+        if (!enabledCaps[requiredCap]) {
+          return {
+            ok: false as const,
+            errorPayload: jsonRpcErrorObject(id, -32001, disabledCapabilityMessage(requiredCap)),
+          };
+        }
+      }
+
       const cachedMeta = toolMetaCache.get(`${baseAccess.success.origin}::${toolName}`);
       const effectiveCachedMeta =
         effectiveToolName === toolName
@@ -1039,7 +1096,20 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       // Inject pinned project target unless already set or explicitly disallowed by schema.
       const hasProjectAlready =
         typeof rawArgs.project === "string" || typeof rawArgs.project_id === "string";
-      if (!hasProjectAlready && !NO_PROJECT_INJECTION_TOOLS.has(toolName)) {
+      if (toolName === "plugin_tool") {
+        // WebCodex plugin_tool only accepts `project` on action="describe" (rejects it on list/check/reload/call).
+        if (rawArgs.action === "describe" && !hasProjectAlready) {
+          rawArgs.project = access.project;
+        }
+      } else if (
+        toolName === "call_runtime_tool" &&
+        effectiveToolName === "plugin_tool" &&
+        isRecord(rawArgs.arguments) &&
+        rawArgs.arguments.action === "describe" &&
+        typeof rawArgs.arguments.project !== "string"
+      ) {
+        rawArgs.arguments.project = access.project;
+      } else if (!hasProjectAlready && !NO_PROJECT_INJECTION_TOOLS.has(toolName)) {
         if (cachedMeta?.hasProjectIdParam && !cachedMeta.hasProjectParam) {
           rawArgs.project_id = access.project;
         } else if (
@@ -1207,6 +1277,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           readonly token: string;
           readonly project: string;
           readonly trustedSubpaths?: ReadonlyArray<string>;
+          readonly capabilities?: RemoteWorkspaceCapabilities;
         }
       | undefined;
     let isToolsList = false;
@@ -1393,6 +1464,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         resolvedAccess.origin,
         toolMetaCache,
         scopeMemory,
+        resolvedAccess.capabilities,
       );
       return HttpServerResponse.text(sanitizedSse, {
         status: upstream.success.status >= 400 ? 200 : upstream.success.status,
@@ -1454,7 +1526,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           itemId !== undefined ? (requestModeById.get(itemId) ?? "strict") : "strict";
         const itemIsToolsList = itemMode === "schema";
         const filtered = itemIsToolsList
-          ? extractToolMetaFromListPayload(item, resolvedAccess.origin, toolMetaCache)
+          ? extractToolMetaFromListPayload(
+              item,
+              resolvedAccess.origin,
+              toolMetaCache,
+              resolvedAccess.capabilities,
+            )
           : item;
         return ensureTextContentForStructuredResult(
           redactMcpResponsePayload(filtered, buildRedactionContext(itemMode), {
@@ -1469,7 +1546,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     if (isToolsList) {
-      parsed = extractToolMetaFromListPayload(parsed, resolvedAccess.origin, toolMetaCache);
+      parsed = extractToolMetaFromListPayload(
+        parsed,
+        resolvedAccess.origin,
+        toolMetaCache,
+        resolvedAccess.capabilities,
+      );
     }
     const redacted = ensureTextContentForStructuredResult(
       redactMcpResponsePayload(parsed, redactionContext, { isToolsList }),

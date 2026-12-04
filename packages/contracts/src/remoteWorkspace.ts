@@ -62,6 +62,46 @@ export const RemoteWorkspaceTarget = Schema.String.check(
 export const RemoteWorkspaceMode = Schema.Literals(["full", "restricted"]);
 export type RemoteWorkspaceMode = typeof RemoteWorkspaceMode.Type;
 
+export const RemoteWorkspaceCapabilities = Schema.Struct({
+  computerUse: Schema.Boolean,
+  browser: Schema.Boolean,
+  plugins: Schema.Boolean,
+  localMcp: Schema.Boolean,
+});
+export type RemoteWorkspaceCapabilities = typeof RemoteWorkspaceCapabilities.Type;
+
+export const DEFAULT_REMOTE_WORKSPACE_CAPABILITIES: RemoteWorkspaceCapabilities = {
+  computerUse: false,
+  browser: false,
+  plugins: false,
+  localMcp: false,
+};
+
+export function normalizeRemoteWorkspaceCapabilities(
+  value?: Partial<RemoteWorkspaceCapabilities> | null,
+): RemoteWorkspaceCapabilities {
+  return {
+    computerUse: value?.computerUse === true,
+    browser: value?.browser === true,
+    plugins: value?.plugins === true,
+    localMcp: value?.localMcp === true,
+  };
+}
+
+export function remoteWorkspaceCapabilitiesEqual(
+  left: RemoteWorkspaceCapabilities | undefined,
+  right: RemoteWorkspaceCapabilities | undefined,
+): boolean {
+  const a = normalizeRemoteWorkspaceCapabilities(left);
+  const b = normalizeRemoteWorkspaceCapabilities(right);
+  return (
+    a.computerUse === b.computerUse &&
+    a.browser === b.browser &&
+    a.plugins === b.plugins &&
+    a.localMcp === b.localMcp
+  );
+}
+
 export const RemoteWorkspaceStatus = Schema.Struct({
   configured: Schema.Boolean,
   endpoint: Schema.NullOr(Schema.String),
@@ -72,6 +112,7 @@ export const RemoteWorkspaceStatus = Schema.Struct({
     Schema.Record(ProjectId, Schema.Array(RemoteWorkspaceTrustedSubpath)),
   ),
   modes: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceMode)),
+  capabilities: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceCapabilities)),
 });
 export type RemoteWorkspaceStatus = typeof RemoteWorkspaceStatus.Type;
 
@@ -92,6 +133,7 @@ export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
   expectedOrigin: Schema.optionalKey(Schema.NullOr(Schema.String)),
   trustedSubpaths: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
   mode: Schema.optionalKey(RemoteWorkspaceMode),
+  capabilities: Schema.optionalKey(RemoteWorkspaceCapabilities),
 });
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;

@@ -1216,6 +1216,7 @@ export const layer: Layer.Layer<
             remoteTarget.project,
             remoteTarget.trustedSubpaths,
             remoteTarget.mode,
+            remoteTarget.capabilities,
           ),
           workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with zxcz Code's MCP server connected.`,
         };
