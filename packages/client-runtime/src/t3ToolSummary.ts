@@ -1322,6 +1322,39 @@ export function summarizeT3ToolCalls(
       }
       break;
     }
+    case "thread-watch": {
+      const count = countEntities(threadIds);
+      label = done
+        ? resolve(
+            msg("{count, plural, one {Watched {count} thread} other {Watched {count} threads}}", {
+              count,
+            }),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to watch {count} thread} other {Tried to watch {count} threads}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "thread-unwatch": {
+      const count = countEntities(threadIds);
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Unwatched {count} thread} other {Unwatched {count} threads}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to unwatch {count} thread} other {Tried to unwatch {count} threads}}",
+              { count },
+            ),
+          );
+      break;
+    }
     case "thread-send": {
       const messages = countEntities(selected.map((call) => id(call.output?.messageId)));
       const threads = new Set(threadIds).size;

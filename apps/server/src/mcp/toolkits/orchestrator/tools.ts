@@ -32,8 +32,11 @@ import {
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
+  OrchestratorMcpThreadUnwatchInput,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpThreadWatchInput,
+  OrchestratorMcpThreadWatchResult,
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
   TrimmedNonEmptyString,
@@ -308,6 +311,33 @@ const ThreadWaitTool = Tool.make("t3_thread_wait", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const ThreadWatchTool = Tool.make("t3_thread_watch", {
+  description:
+    "Subscribe this thread to wake automatically when another top-level thread finishes a run or asks for user input/approval. Use `mode:'once'` (default) for one completion or `'continuous'` until `t3_thread_unwatch`. After calling with `watching:true`, end your turn without polling.",
+  parameters: OrchestratorMcpThreadWatchInput,
+  success: OrchestratorMcpThreadWatchResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Watch a zxcz Code thread")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ThreadUnwatchTool = Tool.make("t3_thread_unwatch", {
+  description: "Stop watching another zxcz Code thread from this thread.",
+  parameters: OrchestratorMcpThreadUnwatchInput,
+  success: OrchestratorMcpThreadWatchResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Stop watching a zxcz Code thread")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   description:
     "Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`.",
@@ -379,6 +409,8 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadUpdateTool,
   ThreadSendTool,
   ThreadWaitTool,
+  ThreadWatchTool,
+  ThreadUnwatchTool,
   ThreadInterruptTool,
   EnvironmentLinksTool,
   EnvironmentLinkTool,

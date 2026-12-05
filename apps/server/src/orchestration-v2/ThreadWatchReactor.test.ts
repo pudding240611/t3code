@@ -1,0 +1,356 @@
+import { it } from "@effect/vitest";
+import {
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2ServerCommand,
+  type ThreadWatchEntry,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+import { describe, expect } from "vite-plus/test";
+
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ThreadWatchReactor from "./ThreadWatchReactor.ts";
+
+const PROJECT_ID = ProjectId.make("project-1");
+const WATCHER_THREAD_ID = ThreadId.make("thread-watcher");
+const TARGET_THREAD_ID = ThreadId.make("thread-target");
+const PROVIDER_ID = ProviderInstanceId.make("antigravity");
+const NOW = DateTime.makeUnsafe("2026-12-05T06:00:00.000Z");
+
+const makeRun = (
+  id: string,
+  status: OrchestrationV2Run["status"],
+  ordinal = 1,
+  restartContinuationOfRunId?: RunId,
+): OrchestrationV2Run => ({
+  id: RunId.make(id),
+  threadId: TARGET_THREAD_ID,
+  ordinal,
+  providerInstanceId: PROVIDER_ID,
+  modelSelection: { instanceId: PROVIDER_ID, model: "gemini-3.1-pro" },
+  providerThreadId: null,
+  rootNodeId: NodeId.make(`node:${id}`),
+  userMessageId: MessageId.make(`msg:${id}`),
+  checkpointId: null,
+  contextHandoffId: null,
+  ...(restartContinuationOfRunId === undefined ? {} : { restartContinuationOfRunId }),
+  status,
+  requestedAt: NOW,
+  startedAt: NOW,
+  completedAt: NOW,
+  activeAttemptId: null,
+});
+
+describe("ThreadWatchReactor", () => {
+  it.effect("wakes watchers on terminal runs with latest excerpt and guards archive cleanup", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+      const archivedRef = yield* Ref.make<DateTime.Utc | null>(null);
+      const watches: ReadonlyArray<ThreadWatchEntry> = [
+        {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Seattle Remote Build",
+          mode: "once",
+          runId: RunId.make("run-2"),
+          createdAt: "2026-12-05T06:00:00.000Z",
+        },
+      ];
+
+      const reactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+        Effect.provide(
+          ThreadWatchReactor.layer.pipe(
+            Layer.provide(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.empty,
+                restartContinuationPending: () => Effect.succeed(false),
+                awaitRestartContinuation: () => Effect.void,
+                dispatch: (command) =>
+                  Ref.update(dispatched, (items) => [...items, command]).pipe(
+                    Effect.as({
+                      sequence: 1,
+                      events: [],
+                    } as never),
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadsWithThreadWatches: (targetThreadId) =>
+                  Effect.succeed(
+                    targetThreadId === undefined || targetThreadId === TARGET_THREAD_ID
+                      ? [{ id: WATCHER_THREAD_ID, projectId: PROJECT_ID, threadWatches: watches }]
+                      : [],
+                  ),
+                getThread: () =>
+                  Ref.get(archivedRef).pipe(
+                    Effect.map(
+                      (archivedAt) =>
+                        ({
+                          id: TARGET_THREAD_ID,
+                          title: "Seattle Remote Build",
+                          archivedAt,
+                          deletedAt: null,
+                        }) as OrchestrationV2AppThread,
+                    ),
+                  ),
+                getThreadRecords: (_threadId, fields) => {
+                  const requested: ReadonlyArray<string> = fields;
+                  if (requested.includes("runs")) {
+                    return Effect.succeed({
+                      runs: [makeRun("run-2", "queued", 2)],
+                      runtimeRequests: [],
+                    } as never);
+                  }
+                  return Effect.succeed({
+                    messages: [
+                      {
+                        id: MessageId.make("msg-assistant-2"),
+                        threadId: TARGET_THREAD_ID,
+                        runId: RunId.make("run-2"),
+                        role: "assistant",
+                        text: "Phase 2 build and 22 Vitest tests passed.",
+                        createdAt: NOW,
+                        updatedAt: NOW,
+                        attachments: [],
+                      },
+                    ],
+                    turnItems: [],
+                  } as never);
+                },
+              }),
+            ),
+          ),
+        ),
+      );
+
+      // 1. Non-terminal run update is ignored.
+      yield* reactor.handle({
+        id: EventId.make("evt-1"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "run.updated",
+        payload: makeRun("run-2", "running", 2),
+      } satisfies OrchestrationV2DomainEvent);
+      expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+      // 2. Earlier run finishing while watched run-2 is still queued does not wake prematurely.
+      yield* reactor.handle({
+        id: EventId.make("evt-1b"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "run.updated",
+        payload: makeRun("run-1", "completed", 1),
+      } satisfies OrchestrationV2DomainEvent);
+      expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+      // 3. Terminal watched run dispatches thread.watch.wake with assistant excerpt and watch identity guards.
+      yield* reactor.handle({
+        id: EventId.make("evt-2"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "run.updated",
+        payload: makeRun("run-2", "completed", 2),
+      } satisfies OrchestrationV2DomainEvent);
+      const afterRun = yield* Ref.get(dispatched);
+      expect(afterRun).toHaveLength(1);
+      expect(afterRun[0]).toMatchObject({
+        type: "thread.watch.wake",
+        threadId: WATCHER_THREAD_ID,
+        targetThreadId: TARGET_THREAD_ID,
+        expectedWatchCreatedAt: "2026-12-05T06:00:00.000Z",
+        expectedRunId: RunId.make("run-2"),
+        terminalRunId: RunId.make("run-2"),
+        notification: {
+          source: { kind: "thread_watch", targetThreadId: TARGET_THREAD_ID },
+          outcome: "completed",
+        },
+      });
+      if (afterRun[0]?.type === "thread.watch.wake") {
+        expect(afterRun[0].text).toContain("Phase 2 build and 22 Vitest tests passed.");
+      }
+
+      // 4. Pending live user_input runtime request wakes watcher without clearing watch.
+      const pendingRequest = {
+        id: RuntimeRequestId.make("req-1"),
+        runId: RunId.make("run-2"),
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "live" },
+      } as unknown as OrchestrationV2RuntimeRequest;
+      yield* reactor.handle({
+        id: EventId.make("evt-3"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "runtime-request.updated",
+        payload: pendingRequest,
+      } satisfies OrchestrationV2DomainEvent);
+      expect(yield* Ref.get(dispatched)).toHaveLength(2);
+
+      // 5. Delayed archive event after target was already unarchived is ignored.
+      yield* reactor.handle({
+        id: EventId.make("evt-stale-archive"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "thread.archived",
+        payload: { id: TARGET_THREAD_ID } as OrchestrationV2AppThread,
+      } satisfies OrchestrationV2DomainEvent);
+      expect(yield* Ref.get(dispatched)).toHaveLength(2);
+
+      // 6. Live archive clears watch with generation guard and event-scoped commandId.
+      yield* Ref.set(archivedRef, NOW);
+      yield* reactor.handle({
+        id: EventId.make("evt-4"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "thread.archived",
+        payload: { id: TARGET_THREAD_ID } as OrchestrationV2AppThread,
+      } satisfies OrchestrationV2DomainEvent);
+      yield* reactor.handle({
+        id: EventId.make("evt-5"),
+        threadId: TARGET_THREAD_ID,
+        occurredAt: NOW,
+        type: "thread.archived",
+        payload: { id: TARGET_THREAD_ID } as OrchestrationV2AppThread,
+      } satisfies OrchestrationV2DomainEvent);
+      const afterArchive = yield* Ref.get(dispatched);
+      expect(afterArchive).toHaveLength(4);
+      expect(afterArchive[2]).toMatchObject({
+        type: "thread.watch",
+        watching: false,
+        expectedWatchCreatedAt: "2026-12-05T06:00:00.000Z",
+      });
+      expect(afterArchive[2]?.commandId).not.toBe(afterArchive[3]?.commandId);
+    }),
+  );
+
+  it.effect(
+    "follows restartContinuationOfRunId for one-shot watches and recovers all missed continuous runs",
+    () =>
+      Effect.gen(function* () {
+        const dispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const onceWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Continuation Target",
+          mode: "once",
+          runId: RunId.make("run-1"),
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const continuousWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Continuous Target",
+          mode: "continuous",
+          runId: RunId.make("run-1"),
+          lastNotifiedRunId: RunId.make("run-1"),
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const runsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([
+          makeRun("run-1", "interrupted", 1),
+          makeRun("run-2", "running", 2, RunId.make("run-1")),
+        ]);
+
+        const reactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  streamDomainEvents: Stream.empty,
+                  restartContinuationPending: () => Effect.succeed(false),
+                  awaitRestartContinuation: () => Effect.void,
+                  dispatch: (command) =>
+                    Ref.update(dispatched, (items) => [...items, command]).pipe(
+                      Effect.as({ sequence: 1, events: [] } as never),
+                    ),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [continuousWatch],
+                      },
+                    ]),
+                  getThread: () =>
+                    Effect.succeed({
+                      id: TARGET_THREAD_ID,
+                      title: "Continuation Target",
+                      archivedAt: null,
+                      deletedAt: null,
+                    } as OrchestrationV2AppThread),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(runsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        // One-shot watch must NOT wake on interrupted run-1 while its continuation run-2 is still running.
+        yield* reactor.handle({
+          id: EventId.make("evt-watch-reg"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [onceWatch],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+        // Once continuation run-2 finishes, reconcile wakes with run-2 (not run-1).
+        yield* Ref.set(runsRef, [
+          makeRun("run-1", "interrupted", 1),
+          makeRun("run-2", "completed", 2, RunId.make("run-1")),
+          makeRun("run-3", "completed", 3),
+        ]);
+        yield* reactor.handle({
+          id: EventId.make("evt-watch-reg-2"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [onceWatch],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        const afterOnce = yield* Ref.get(dispatched);
+        expect(afterOnce).toHaveLength(1);
+        expect(afterOnce[0]).toMatchObject({
+          type: "thread.watch.wake",
+          terminalRunId: RunId.make("run-2"),
+        });
+
+        // Continuous watch startup recovery recovers BOTH missed terminal runs (run-2 and run-3) in order.
+        yield* reactor.reconcileAll();
+        const afterContinuous = yield* Ref.get(dispatched);
+        expect(afterContinuous).toHaveLength(3);
+        expect(afterContinuous[1]).toMatchObject({ terminalRunId: RunId.make("run-2") });
+        expect(afterContinuous[2]).toMatchObject({ terminalRunId: RunId.make("run-3") });
+      }),
+  );
+});

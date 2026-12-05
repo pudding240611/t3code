@@ -80,6 +80,7 @@ export function RightPanelSurfaceContent(props: {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => void;
+  readonly onStartCrossModelAudit?: (scopeDescription: string) => void;
   readonly onCloseSurface: (surface: RightPanelSurface) => void;
   readonly terminal: RightPanelTerminalProps;
   readonly pullRequest: RightPanelPullRequestProps;
@@ -122,6 +123,9 @@ export function RightPanelSurfaceContent(props: {
             composerDraftTarget={props.composerDraftTarget}
             workspaceMutationId={props.workspaceRevision}
             visible={visible}
+            {...(props.onStartCrossModelAudit
+              ? { onStartCrossModelAudit: props.onStartCrossModelAudit }
+              : {})}
           />
         </Suspense>
       );

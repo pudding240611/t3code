@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { msg, useGT, useMessages } from "gt-react";
+import { XIcon } from "lucide-react";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import {
@@ -16,6 +17,7 @@ import { useEnvironmentProviders, useEnvironments } from "../../state/environmen
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -162,6 +164,52 @@ export function ModelOrchestrationSettingsSection() {
       primary: next,
     };
     updateOrchestration({ roleBindingPatches: { [role]: binding } });
+  };
+
+  const auditReviewers = orchestration.auditReviewers ?? [];
+  const updateAuditReviewers = (nextReviewers: ReadonlyArray<ModelSelection>) => {
+    updateOrchestration({ auditReviewers: [...nextReviewers] });
+  };
+
+  const validateAuditReviewer = (candidate: ModelSelection): boolean => {
+    const reason = modelDisabledReason(candidate.instanceId, candidate.model);
+    if (!reason) return true;
+    toastManager.add({
+      type: "error",
+      title: gt("Audit reviewer not saved"),
+      description: reason,
+    });
+    return false;
+  };
+
+  const addAuditReviewer = (instanceId: ModelSelection["instanceId"], model: string) => {
+    const nextSelection = pickModelSelection(null, instanceId, model);
+    if (!validateAuditReviewer(nextSelection)) return;
+    if (
+      auditReviewers.some(
+        (existing) =>
+          existing.instanceId === nextSelection.instanceId &&
+          existing.model === nextSelection.model,
+      )
+    ) {
+      return;
+    }
+    updateAuditReviewers([...auditReviewers, nextSelection]);
+  };
+
+  const replaceAuditReviewer = (index: number, next: ModelSelection) => {
+    if (!validateAuditReviewer(next)) return;
+    const duplicate = auditReviewers.some(
+      (entry, idx) =>
+        idx !== index && entry.instanceId === next.instanceId && entry.model === next.model,
+    );
+    if (duplicate) return;
+    const nextList = auditReviewers.map((entry, idx) => (idx === index ? next : entry));
+    updateAuditReviewers(nextList);
+  };
+
+  const removeAuditReviewer = (index: number) => {
+    updateAuditReviewers(auditReviewers.filter((_, idx) => idx !== index));
   };
 
   return (
@@ -372,6 +420,112 @@ export function ModelOrchestrationSettingsSection() {
             );
           })}
         </>
+      ) : null}
+
+      {singleEnvironmentScope && !mixedOrchestration ? (
+        <SettingsRow
+          serverScoped
+          settingKeys={["modelOrchestration"]}
+          {...setting("model-orchestration-audit-reviewers")}
+          description={gt(
+            "Models launched in parallel by /audit and the diff audit button. Leave empty to auto-discover other ready providers.",
+          )}
+          resetAction={
+            auditReviewers.length > 0 ? (
+              <SettingResetButton
+                ariaLabel={gt("Reset cross-model audit reviewers to automatic")}
+                onClick={() => updateAuditReviewers([])}
+              />
+            ) : null
+          }
+          control={
+            auditReviewers.length > 0 || primaryAnchor ? (
+              <div className="flex min-w-0 flex-col items-end gap-2">
+                {auditReviewers.map((reviewer, index) => {
+                  const reviewerEntry = entries.find(
+                    (entry) => entry.instanceId === reviewer.instanceId,
+                  );
+                  const reviewerModelOptions = getCustomModelOptionsByInstance(
+                    settings,
+                    providers,
+                    reviewer.instanceId,
+                    reviewer.model,
+                  );
+                  return (
+                    <div
+                      key={`${reviewer.instanceId}:${reviewer.model}`}
+                      className="flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+                    >
+                      <ProviderModelPicker
+                        environmentId={representative?.environmentId ?? null}
+                        activeInstanceId={reviewer.instanceId}
+                        model={reviewer.model}
+                        lockedProvider={null}
+                        instanceEntries={entries}
+                        modelOptionsByInstance={reviewerModelOptions}
+                        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                        triggerAriaLabel={gt("Cross-model audit reviewer {index}", {
+                          index: index + 1,
+                        })}
+                        getModelDisabledReason={modelDisabledReason}
+                        onInstanceModelChange={(instanceId, model) =>
+                          replaceAuditReviewer(
+                            index,
+                            pickModelSelection(reviewer, instanceId, model),
+                          )
+                        }
+                      />
+                      {reviewerEntry ? (
+                        <TraitsPicker
+                          provider={reviewerEntry.driverKind}
+                          models={reviewerEntry.models}
+                          model={reviewer.model}
+                          modelOptions={reviewer.options ?? []}
+                          allowPromptInjectedEffort={false}
+                          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                          onModelOptionsChange={(options) =>
+                            replaceAuditReviewer(
+                              index,
+                              createModelSelection(reviewer.instanceId, reviewer.model, options),
+                            )
+                          }
+                        />
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={gt("Remove audit reviewer")}
+                        onClick={() => removeAuditReviewer(index)}
+                      >
+                        <XIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                  );
+                })}
+                {primaryAnchor && auditReviewers.length < 4 ? (
+                  <ProviderModelPicker
+                    environmentId={representative?.environmentId ?? null}
+                    activeInstanceId={primaryAnchor.instanceId}
+                    model={primaryAnchor.model}
+                    lockedProvider={null}
+                    instanceEntries={entries}
+                    modelOptionsByInstance={primaryModelOptions}
+                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                    triggerAriaLabel={gt("Add cross-model audit reviewer")}
+                    triggerLabel={
+                      auditReviewers.length === 0 ? gt("Auto · Add reviewer") : gt("Add reviewer")
+                    }
+                    getModelDisabledReason={modelDisabledReason}
+                    onInstanceModelChange={addAuditReviewer}
+                  />
+                ) : null}
+              </div>
+            ) : (
+              <span className="text-sm text-muted-foreground">{gt("No models available")}</span>
+            )
+          }
+        />
       ) : null}
     </SettingsSection>
   );

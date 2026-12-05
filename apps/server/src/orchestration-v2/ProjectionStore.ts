@@ -710,6 +710,16 @@ export interface ProjectionStoreV2Shape {
     threadId?: ThreadId,
     options?: { readonly includeArchived?: boolean },
   ) => Effect.Effect<ReadonlyArray<ProjectionThreadPullRequests>, ProjectionStoreV2Error>;
+  readonly getThreadsWithThreadWatches: (targetThreadId?: ThreadId) => Effect.Effect<
+    ReadonlyArray<{
+      readonly id: ThreadId;
+      readonly projectId: ProjectId;
+      readonly threadWatches: ReadonlyArray<
+        NonNullable<OrchestrationV2AppThread["threadWatches"]>[number]
+      >;
+    }>,
+    ProjectionStoreV2Error
+  >;
   /** Titles of the given threads that exist, archived ones included. */
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -1125,6 +1135,7 @@ export function applyToProjection(
     case "thread.active-reordered":
     case "thread.tags-updated":
     case "thread.pull-request-synced":
+    case "thread.watch-updated":
     case "thread.issue-synced":
       return {
         ...base,
@@ -1987,6 +1998,7 @@ export function threadShellFromProjection(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs,
     pullRequests: projection.thread.pullRequests,
+    threadWatches: projection.thread.threadWatches,
   });
   return {
     createdBy: projection.thread.createdBy,
@@ -2007,6 +2019,10 @@ export function threadShellFromProjection(
     ...(projection.thread.branchPullRequest === undefined
       ? {}
       : { branchPullRequest: projection.thread.branchPullRequest }),
+    ...(projection.thread.threadWatches === undefined ||
+    projection.thread.threadWatches.length === 0
+      ? {}
+      : { threadWatches: projection.thread.threadWatches }),
     ...(projection.thread.issues === undefined ? {} : { issues: projection.thread.issues }),
     ...(projection.thread.activeOrderKey === undefined
       ? {}
@@ -2595,6 +2611,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             case "thread.marked-unread":
             case "thread.metadata-updated":
             case "thread.pull-request-synced":
+            case "thread.watch-updated":
             case "thread.issue-synced":
             case "thread.runtime-mode-updated":
             case "thread.interaction-mode-updated":
@@ -3470,6 +3487,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&
+            event.type !== "thread.watch-updated" &&
             event.type !== "thread.issue-synced" &&
             event.type !== "thread.pull-request-link-updated" &&
             event.type !== "thread.runtime-mode-updated" &&
@@ -9289,6 +9307,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     activeProviderThreadId: thread.activeProviderThreadId,
                     hasActiveRun: false,
                     pullRequests: thread.pullRequests,
+                    threadWatches: thread.threadWatches,
                   }),
                 } satisfies ProjectionSettlementCandidate;
               }),
@@ -9346,6 +9365,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               })),
             ),
           );
+        },
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    const getThreadsWithThreadWatches: ProjectionStoreV2Shape["getThreadsWithThreadWatches"] =
+      Effect.fn("ProjectionStore.getThreadsWithThreadWatches")(
+        function* (targetThreadId) {
+          const rows = yield* sql<PayloadRow>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL
+              AND json_extract(payload_json, '$.archivedAt') IS NULL
+              AND json_array_length(payload_json, '$.threadWatches') > 0
+            ORDER BY updated_at ASC, thread_id ASC
+          `;
+          const decoded = yield* Effect.forEach(rows, (row) =>
+            decodeThreadPayload(row.payload_json),
+          );
+          return decoded
+            .filter(
+              (thread) =>
+                targetThreadId === undefined ||
+                (thread.threadWatches ?? []).some(
+                  (watch) => watch.targetThreadId === targetThreadId,
+                ),
+            )
+            .map((thread) => ({
+              id: thread.id,
+              projectId: thread.projectId,
+              threadWatches: thread.threadWatches ?? [],
+            }));
         },
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
@@ -9501,6 +9551,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             activeProviderThreadId: thread.activeProviderThreadId,
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
+            threadWatches: thread.threadWatches,
           }),
         ];
         return {
@@ -10215,6 +10266,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
+      getThreadsWithThreadWatches: readOnReader(getThreadsWithThreadWatches),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),

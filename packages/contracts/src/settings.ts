@@ -1433,6 +1433,8 @@ export const ModelOrchestrationSettings = Schema.Struct({
   autoAdaptEffort: Schema.Boolean,
   primaryOrchestrator: Schema.NullOr(ModelSelection),
   roleBindings: Schema.Record(Schema.String, ModelOrchestrationRoleBinding),
+  /** Optional pool of distinct models for cross-model code/diff auditing (`/audit` and Diff panel). */
+  auditReviewers: Schema.optionalKey(Schema.Array(ModelSelection)),
 });
 export type ModelOrchestrationSettings = typeof ModelOrchestrationSettings.Type;
 
@@ -1444,6 +1446,7 @@ export const ModelOrchestrationSettingsPatch = Schema.Struct({
   roleBindingPatches: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.NullOr(ModelOrchestrationRoleBinding)),
   ),
+  auditReviewers: Schema.optionalKey(Schema.Array(ModelSelection)),
 });
 export type ModelOrchestrationSettingsPatch = typeof ModelOrchestrationSettingsPatch.Type;
 

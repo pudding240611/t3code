@@ -131,6 +131,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
@@ -685,6 +686,8 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pull-request-link.sync":
     case "thread.issue.link":
     case "thread.issue.unlink":
+    case "thread.watch":
+    case "thread.watch.wake":
     case "thread.pull-request.watch":
     case "thread.pull-request-watch.sync":
     case "thread.pull-request-watch.checks-reopen":
@@ -1700,6 +1703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const watchGraphLock = yield* Semaphore.make(1);
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -4303,6 +4307,100 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
+  // Atomically verifies the watch is still active, deduplicates notifications, clears one-shot watches,
+  // and queues a wake message on the watcher thread under its lock.
+  const dispatchThreadWatchWake = Effect.fn("orchestrationV2.dispatch.threadWatchWake")(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.watch.wake" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(command.threadId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    const inactive =
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      thread.settledOverride === "settled" ||
+      thread.settledAt !== null ||
+      isProviderNativeSubagentThread(thread);
+    if (inactive) return;
+    const watches = thread.threadWatches ?? [];
+    const currentWatch = watches.find((entry) => entry.targetThreadId === command.targetThreadId);
+    if (currentWatch === undefined) return;
+    if (
+      command.expectedWatchCreatedAt !== undefined &&
+      currentWatch.createdAt !== command.expectedWatchCreatedAt
+    ) {
+      return;
+    }
+    if (command.expectedRunId !== undefined && currentWatch.runId !== command.expectedRunId) {
+      return;
+    }
+    if (
+      command.terminalRunId !== undefined &&
+      currentWatch.lastNotifiedRunId === command.terminalRunId
+    ) {
+      return;
+    }
+    if (
+      command.requestId !== undefined &&
+      currentWatch.lastNotifiedRequestId === command.requestId
+    ) {
+      return;
+    }
+    const nextWatches =
+      command.terminalRunId !== undefined && currentWatch.mode === "once"
+        ? watches.filter((entry) => entry.targetThreadId !== command.targetThreadId)
+        : watches.map((entry) =>
+            entry.targetThreadId === command.targetThreadId
+              ? {
+                  ...entry,
+                  ...(command.terminalRunId !== undefined
+                    ? { lastNotifiedRunId: command.terminalRunId }
+                    : {}),
+                  ...(command.requestId !== undefined
+                    ? { lastNotifiedRequestId: command.requestId }
+                    : {}),
+                }
+              : entry,
+          );
+    const updatedThread: OrchestrationV2AppThread = {
+      ...thread,
+      threadWatches: nextWatches,
+    };
+    const now = yield* DateTime.now;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.watch-updated",
+      threadId: command.threadId,
+      providerInstanceId: updatedThread.providerInstanceId,
+      occurredAt: now,
+      payload: updatedThread,
+    });
+    yield* dispatchMessage(
+      {
+        type: "message.dispatch",
+        commandId: command.commandId,
+        threadId: command.threadId,
+        messageId: command.messageId,
+        text: command.text,
+        notification: command.notification,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      },
+      events,
+      effects,
+    );
+  });
+
   // Recheck under the lock after reading the host. Record the watch first so wake events carry it.
   const dispatchPullRequestWatchSync = Effect.fn("orchestrationV2.dispatch.pullRequestWatchSync")(
     function* (
@@ -4523,6 +4621,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.pull-request-link.sync"
           | "thread.issue.link"
           | "thread.issue.unlink"
+          | "thread.watch"
           | "thread.pull-request.watch"
           | "thread.pull-request-watch.sync"
           | "thread.pull-request-watch.checks-reopen"
@@ -4554,7 +4653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (
-      command.type === "thread.pull-request.watch" &&
+      (command.type === "thread.pull-request.watch" || command.type === "thread.watch") &&
       command.watching &&
       isProviderNativeSubagentThread(thread)
     ) {
@@ -4564,7 +4663,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (
-      command.type === "thread.pull-request.watch" &&
+      (command.type === "thread.pull-request.watch" || command.type === "thread.watch") &&
       command.watching &&
       (thread.settledOverride === "settled" ||
         thread.settledAt !== null ||
@@ -4573,20 +4672,91 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `Thread ${command.threadId} is settled or archived and cannot watch pull requests.`,
+        cause:
+          command.type === "thread.watch"
+            ? `Thread ${command.threadId} is settled or archived and cannot watch threads.`
+            : `Thread ${command.threadId} is settled or archived and cannot watch pull requests.`,
       });
     }
-    // Child tasks report to their parent, which owns PR monitoring; child watches would cause unrelated wakes.
+    // Child tasks report to their parent, which owns monitoring; child watches would cause unrelated wakes.
     if (
-      command.type === "thread.pull-request.watch" &&
+      (command.type === "thread.pull-request.watch" || command.type === "thread.watch") &&
       command.watching &&
       thread.lineage.relationshipToParent === "subagent"
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `Thread ${command.threadId} is a subagent; its parent thread watches pull requests.`,
+        cause:
+          command.type === "thread.watch"
+            ? `Thread ${command.threadId} is a subagent; its parent thread watches other threads.`
+            : `Thread ${command.threadId} is a subagent; its parent thread watches pull requests.`,
       });
+    }
+    if (command.type === "thread.watch" && command.watching) {
+      if (command.threadId === command.targetThreadId) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "A thread cannot watch itself.",
+        });
+      }
+      const targetThread = yield* projectionStore
+        .getThread(command.targetThreadId)
+        .pipe(Effect.option);
+      if (
+        targetThread._tag === "None" ||
+        targetThread.value.deletedAt !== null ||
+        targetThread.value.archivedAt !== null
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Target thread ${command.targetThreadId} is not active and cannot be watched.`,
+        });
+      }
+      const allWatchers = yield* projectionStore
+        .getThreadsWithThreadWatches()
+        .pipe(mapDispatchError(command));
+      const adjacency = new Map<ThreadId, ReadonlyArray<ThreadId>>(
+        allWatchers.map((entry) => [
+          entry.id,
+          entry.threadWatches.map((watch) => watch.targetThreadId),
+        ]),
+      );
+      const visited = new Set<ThreadId>();
+      const queue: Array<ThreadId> = [command.targetThreadId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current === command.threadId) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Cannot create a circular thread watch.",
+          });
+        }
+        if (visited.has(current)) continue;
+        visited.add(current);
+        for (const next of adjacency.get(current) ?? []) {
+          if (!visited.has(next)) queue.push(next);
+        }
+      }
+    }
+    if (
+      command.type === "thread.watch" &&
+      !command.watching &&
+      command.expectedWatchCreatedAt !== undefined
+    ) {
+      const targetThread = yield* projectionStore
+        .getThread(command.targetThreadId)
+        .pipe(Effect.option);
+      if (
+        targetThread._tag === "Some" &&
+        targetThread.value.deletedAt === null &&
+        targetThread.value.archivedAt === null
+      ) {
+        return;
+      }
     }
     // Agent watches use the latest executed run to catch calls racing Stop; users can still watch.
     if (
@@ -5104,6 +5274,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
+            threadWatches: [],
             updatedAt: now,
           };
         case "thread.unarchive":
@@ -5121,6 +5292,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? { ...thread.limitRecovery, autoResume: false, snooze: false }
               : thread.limitRecovery,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
+            threadWatches: [],
             unsettledAt: null,
             pinnedAt: null,
             pinOrderKey: null,
@@ -5492,6 +5664,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           };
         }
+        case "thread.watch": {
+          const existing = thread.threadWatches ?? [];
+          if (!command.watching) {
+            const nextWatches = existing.filter((entry) => {
+              if (entry.targetThreadId !== command.targetThreadId) return true;
+              if (
+                command.expectedWatchCreatedAt !== undefined &&
+                entry.createdAt !== command.expectedWatchCreatedAt
+              ) {
+                return true;
+              }
+              return false;
+            });
+            return nextWatches.length === existing.length
+              ? thread
+              : { ...thread, threadWatches: nextWatches };
+          }
+          const previous = existing.find(
+            (entry) => entry.targetThreadId === command.targetThreadId,
+          );
+          const nowMs = DateTime.toEpochMillis(now);
+          const previousMs =
+            previous?.createdAt !== undefined
+              ? DateTime.toEpochMillis(DateTime.makeUnsafe(previous.createdAt))
+              : null;
+          const createdAt = DateTime.formatIso(
+            previousMs !== null && nowMs <= previousMs ? DateTime.makeUnsafe(previousMs + 1) : now,
+          );
+          const runChanged =
+            command.runId !== undefined &&
+            previous?.runId !== undefined &&
+            command.runId !== previous.runId;
+          const nextEntry = {
+            targetThreadId: command.targetThreadId,
+            ...(command.targetTitle !== undefined
+              ? { targetTitle: command.targetTitle }
+              : previous?.targetTitle !== undefined
+                ? { targetTitle: previous.targetTitle }
+                : {}),
+            mode: command.mode ?? previous?.mode ?? ("once" as const),
+            ...(command.runId !== undefined
+              ? { runId: command.runId }
+              : previous?.runId !== undefined
+                ? { runId: previous.runId }
+                : {}),
+            createdAt,
+            ...(!runChanged && previous?.lastNotifiedRunId !== undefined
+              ? { lastNotifiedRunId: previous.lastNotifiedRunId }
+              : {}),
+            ...(!runChanged && previous?.lastNotifiedRequestId !== undefined
+              ? { lastNotifiedRequestId: previous.lastNotifiedRequestId }
+              : {}),
+          };
+          const nextWatches = [
+            ...existing.filter((entry) => entry.targetThreadId !== command.targetThreadId),
+            nextEntry,
+          ];
+          return { ...thread, threadWatches: nextWatches };
+        }
         case "thread.pull-request.watch":
         case "thread.pull-request-watch.sync": {
           const key = normalizeThreadPullRequestKey(command);
@@ -5731,6 +5962,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.pull-request.watch":
         case "thread.pull-request.sync":
           return "thread.pull-request-synced" as const;
+        case "thread.watch":
+          return "thread.watch-updated" as const;
         case "thread.issue.link":
         case "thread.issue.unlink":
           return "thread.issue-synced" as const;
@@ -13831,17 +14064,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: true },
       });
     }
-    const pullRequests = thread.pullRequests ?? [];
+    let stoppedThread = thread;
+    const pullRequests = stoppedThread.pullRequests ?? [];
     if (pullRequests.some((link) => link.watch !== undefined)) {
+      stoppedThread = {
+        ...stoppedThread,
+        pullRequests: pullRequests.map((link) => withPullRequestWatch(link, undefined)),
+      };
       yield* emitEvent({
         type: "thread.pull-request-synced",
         threadId: thread.id,
         providerInstanceId: thread.providerInstanceId,
         occurredAt: input.now,
-        payload: {
-          ...thread,
-          pullRequests: pullRequests.map((link) => withPullRequestWatch(link, undefined)),
-        },
+        payload: stoppedThread,
+      });
+    }
+    const threadWatches = stoppedThread.threadWatches ?? [];
+    if (threadWatches.length > 0) {
+      stoppedThread = {
+        ...stoppedThread,
+        threadWatches: [],
+      };
+      yield* emitEvent({
+        type: "thread.watch-updated",
+        threadId: thread.id,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: input.now,
+        payload: stoppedThread,
       });
     }
     const cohortRunIds = new Set(input.cohortRunIds);
@@ -16367,6 +16616,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.pull-request-link.sync":
       case "thread.issue.link":
       case "thread.issue.unlink":
+      case "thread.watch":
       case "thread.pull-request.watch":
       case "thread.pull-request.sync":
       case "thread.title.regeneration.complete":
@@ -16391,6 +16641,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.pull-request-watch.sync":
         yield* dispatchPullRequestWatchSync(command, events, effects);
+        break;
+      case "thread.watch.wake":
+        yield* dispatchThreadWatchWake(command, events, effects);
         break;
       case "thread.guest-share.open":
       case "thread.guest-share.redeem":
@@ -16759,6 +17012,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (yield* privateMemory.isPrivate(target)) ||
           (command.type === "thread.created.record" &&
             (yield* privateMemory.isPrivate(command.targetThreadId)))
+        ) {
+          return yield* denied();
+        }
+        return;
+      case "thread.watch":
+        if (
+          command.watching &&
+          ((yield* privateMemory.isPrivate(target)) ||
+            (yield* privateMemory.isPrivate(command.targetThreadId)))
+        ) {
+          return yield* denied();
+        }
+        return;
+      case "thread.watch.wake":
+        if (
+          (yield* privateMemory.isPrivate(target)) ||
+          (yield* privateMemory.isPrivate(command.targetThreadId))
         ) {
           return yield* denied();
         }
@@ -17234,6 +17504,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? withSubagentParentLock(message.threadId, dispatch)
           : dispatch,
       );
+    if (command.type === "thread.watch" && command.watching) {
+      return yield* watchGraphLock.withPermits(1)(dispatch);
+    }
     // Answering a message-mode question can also start a follow-up.
     return yield* command.type === "runtime-request.respond"
       ? withSubagentParentLock(command.threadId, dispatch)

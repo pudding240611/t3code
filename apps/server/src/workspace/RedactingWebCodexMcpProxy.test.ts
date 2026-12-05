@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect } from "vite-plus/test";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RedactingWebCodexMcpProxy, make as makeProxy } from "./RedactingWebCodexMcpProxy.ts";
 import { RemoteWorkspace, RemoteWorkspaceError } from "./RemoteWorkspace.ts";
+import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
 const TEST_PAT = "wc_pat_test_secret_token_99887766";
 const BOUND_PROJECT = "agent:mac-runner-1:repo-a";
@@ -1982,6 +1983,111 @@ describe("RedactingWebCodexMcpProxy", () => {
             });
             expect((spoofedEditGit.json.error as { code?: number })?.code).toBe(-32602);
 
+            // 5b. call_runtime_tool auto-injects bound project for uncached runtime tools (even when arguments is omitted)
+            //     and never injects top-level project into observe_jobs.
+            const overviewViaGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "overview-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "read_project_overview" },
+              },
+            });
+            expect(overviewViaGateway.status).toBe(200);
+            expect(gatewayCalls.at(-1)).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "read_project_overview",
+                arguments: { project: BOUND_PROJECT },
+              },
+            });
+
+            runtimeMode = "full-access";
+            const validateViaGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "validate-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "project_validate", arguments: { action: "check" } },
+              },
+            });
+            runtimeMode = "auto-accept-edits";
+            expect(validateViaGateway.status).toBe(200);
+            expect(validateViaGateway.json.error).toBeUndefined();
+            expect(gatewayCalls.at(-1)).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "project_validate",
+                arguments: { action: "check", project: BOUND_PROJECT },
+              },
+            });
+
+            const observeViaGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "observe-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: {
+                  tool: "observe_jobs",
+                  arguments: {
+                    items: [
+                      { job_id: "job-1", after_observation_token: "wj3_7it2rJOePcMMNFk2.4.0.0" },
+                    ],
+                  },
+                },
+              },
+            });
+            expect(observeViaGateway.status).toBe(200);
+            expect(gatewayCalls.at(-1)).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "observe_jobs",
+                arguments: {
+                  items: [
+                    { job_id: "job-1", after_observation_token: "wj3_7it2rJOePcMMNFk2.4.0.0" },
+                  ],
+                },
+              },
+            });
+
+            const waitTerminalViaGateway = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "wait-terminal-gateway",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: {
+                  tool: "wait_for_job_terminal",
+                  arguments: { job_id: "job-1" },
+                },
+              },
+            });
+            expect(waitTerminalViaGateway.status).toBe(200);
+            expect(gatewayCalls.at(-1)).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "wait_for_job_terminal",
+                arguments: { job_id: "job-1" },
+              },
+            });
+
+            // Non-object arguments must return -32602 even on execute tools under auto-accept-edits.
+            const malformedGatewayArgs = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "malformed-gateway-args",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "project_validate", arguments: ["not-an-object"] },
+              },
+            });
+            expect(malformedGatewayArgs.json.error as { code?: number }).toMatchObject({
+              code: -32602,
+            });
+
             // 6. _wc sidecar is rejected on both direct promoted calls and call_runtime_tool.
             const wcDirect = yield* callOnProxy({
               jsonrpc: "2.0",
@@ -2033,8 +2139,44 @@ describe("RedactingWebCodexMcpProxy", () => {
                 arguments: { tool: "get_git_status", arguments: {} },
               },
             });
-            expect((scopedGitGateway.json.error as { code?: number })?.code).toBe(-32602);
-            expect(gatewayCalls).toHaveLength(callsBeforeBlocks);
+            expect(scopedGitGateway.json.error as { code?: number }).toMatchObject({
+              code: -32602,
+            });
+
+            // Single trustedSubpath auto-scopes root-defaulting tools (e.g. read_project_overview).
+            const scopedOverviewSingle = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "scoped-overview-single",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "read_project_overview" },
+              },
+            });
+            expect(scopedOverviewSingle.status).toBe(200);
+            expect(gatewayCalls.at(-1)).toEqual({
+              name: "call_runtime_tool",
+              arguments: {
+                tool: "read_project_overview",
+                arguments: { project: BOUND_PROJECT, path: "src" },
+              },
+            });
+
+            // Multiple trustedSubpaths reject omitted path on read_project_overview.
+            trustedSubpaths = ["src", "docs"];
+            const scopedOverviewMulti = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "scoped-overview-multi",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: { tool: "read_project_overview" },
+              },
+            });
+            expect(scopedOverviewMulti.json.error as { code?: number }).toMatchObject({
+              code: -32602,
+            });
+            expect(gatewayCalls).toHaveLength(callsBeforeBlocks + 5);
           }).pipe(Effect.provide(Layer.mergeAll(proxyLayer, invocationLayer)));
         } finally {
           yield* Effect.promise(
@@ -2043,4 +2185,110 @@ describe("RedactingWebCodexMcpProxy", () => {
         }
       }),
   );
+
+  it("preserves observation tokens, compact JSON numbers, WebCodex messages, and code host literals", () => {
+    // 1. Opaque after_observation_token with IPv4-like trailing digits stays intact while real IPv4 is redacted.
+    const asyncJobPayload = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                continuation: {
+                  tool: "observe_jobs",
+                  arguments: {
+                    items: [
+                      {
+                        job_id: "job-1",
+                        after_observation_token: "wj3_7it2rJOePcMMNFk2.4.0.0",
+                      },
+                      {
+                        job_id: "job-2",
+                        after_observation_token: "192.168.1.50 /home/alice/secret",
+                      },
+                      {
+                        job_id: "job-3",
+                        observation_token: "node_192.168.1.50",
+                      },
+                    ],
+                  },
+                },
+                log: "range 192.168.1.10-192.168.1.20 node_192.168.1.50_backup https://dev.local/status 127.0.0.1:3000.",
+                compact: '{"id":1,"status":200,"count":42}',
+                ipv6: "Peer 2001:db8::42. _fe80::1_ fd00:: ::ffff:c000:0280 ::ffff:192.0.2.128 ::1",
+                status: "WebCodex tool completed successfully.",
+                project_root: "/home/webcodex/seattle-dev",
+              }),
+            },
+          ],
+        },
+      },
+      {
+        token: TEST_PAT,
+        origin: "http://127.0.0.1:18420",
+        boundProject: BOUND_PROJECT,
+        projectLeaf: "seattle-dev",
+        knownHostnames: ["192.0.2.128"],
+        mode: "strict",
+      },
+    ) as { result: { content: Array<{ text: string }> } };
+
+    const parsed = JSON.parse(asyncJobPayload.result.content[0]!.text) as {
+      continuation: {
+        arguments: {
+          items: Array<{ after_observation_token?: string; observation_token?: string }>;
+        };
+      };
+      log: string;
+      compact: string;
+      ipv6: string;
+      status: string;
+    };
+    expect(parsed.continuation.arguments.items[0]?.after_observation_token).toBe(
+      "wj3_7it2rJOePcMMNFk2.4.0.0",
+    );
+    expect(parsed.continuation.arguments.items[1]?.after_observation_token).toBe(
+      "[redacted-ip] [redacted-host-path]",
+    );
+    expect(parsed.continuation.arguments.items[2]?.observation_token).toBe("node_[redacted-ip]");
+    expect(parsed.log).toBe(
+      "range [redacted-ip]-[redacted-ip] node_[redacted-ip]_backup https://[redacted-host]/status 127.0.0.1:3000.",
+    );
+    expect(parsed.compact).toBe('{"id":1,"status":200,"count":42}');
+    expect(parsed.ipv6).toBe(
+      "Peer [redacted-ip]. _[redacted-ip]_ [redacted-ip] [redacted-ip] [redacted-ip] ::1",
+    );
+    expect(parsed.status).toBe("WebCodex tool completed successfully.");
+
+    // 2. Code mode preserves short hostnames in headings and `.env.local` filenames so apply_patch matches disk,
+    //    while redacting known FQDNs (even with trailing period), endpoint positions (`://host`, `@host`, `host:port`, including 1-2 char hosts), private FQDNs, paths, and tokens.
+    const codeText = redactWebCodexText(
+      `# seattle-dev\nload .env.local\nhttps://seattle-dev:8443/api ssh dev@seattle-dev seattle-dev:9\nhttps://db/status dev@db db:9\nSee ops.example.net. and seattle.tail1234.ts.net and /home/webcodex/secret.key and ${TEST_PAT}`,
+      {
+        token: TEST_PAT,
+        origin: "http://127.0.0.1:18420",
+        boundProject: BOUND_PROJECT,
+        projectRoots: ["/home/webcodex/seattle-dev"],
+        projectLeaf: "seattle-dev",
+        knownHostnames: ["seattle-dev", "db", "ops.example.net", "seattle.tail1234.ts.net"],
+        mode: "code",
+      },
+    );
+    expect(codeText).toContain("# seattle-dev");
+    expect(codeText).toContain("load .env.local");
+    expect(codeText).toContain(
+      "https://[redacted-host]:8443/api ssh dev@[redacted-host] [redacted-host]:9",
+    );
+    expect(codeText).toContain(
+      "https://[redacted-host]/status dev@[redacted-host] [redacted-host]:9",
+    );
+    expect(codeText).toContain("See [redacted-host].");
+    expect(codeText).not.toContain("ops.example.net");
+    expect(codeText).not.toContain("seattle.tail1234.ts.net");
+    expect(codeText).toContain("[redacted-host-path]");
+    expect(codeText).not.toContain(TEST_PAT);
+  });
 });

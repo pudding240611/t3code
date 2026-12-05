@@ -23,6 +23,7 @@ import {
   FolderTreeIcon,
   PilcrowIcon,
   Rows3Icon,
+  ShieldCheckIcon,
   TextWrapIcon,
   ChevronRightIcon,
   ChevronsDownUpIcon,
@@ -229,6 +230,7 @@ interface DiffPanelProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   workspaceMutationId: string | null;
   visible: boolean;
+  onStartCrossModelAudit?: (scopeDescription: string) => void;
 }
 
 export default function DiffPanel({
@@ -236,6 +238,7 @@ export default function DiffPanel({
   composerDraftTarget,
   workspaceMutationId,
   visible,
+  onStartCrossModelAudit,
 }: DiffPanelProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -1414,6 +1417,30 @@ export default function DiffPanel({
             />
           </span>
         ) : null}
+        {onStartCrossModelAudit && diffFileKeys.length > 0 && (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                aria-label={gt("Run cross-model audit")}
+                onClick={() => {
+                  const scopeParts = [selectedScopeLabel];
+                  if (canSelectBranchBase && comparisonBaseRef) {
+                    scopeParts.push(`(${comparisonHeadRef} vs ${comparisonBaseRef})`);
+                  } else if (headerCommitSha) {
+                    scopeParts.push(`(${headerCommitSha.slice(0, 7)})`);
+                  }
+                  onStartCrossModelAudit(scopeParts.join(" "));
+                }}
+              />
+            }
+            label={gt("Cross-model audit")}
+          >
+            <ShieldCheckIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+        )}
         {canRefreshGitDiff && (
           <SharedTooltipTrigger
             render={

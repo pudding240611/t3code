@@ -1,6 +1,7 @@
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { SettingsRow } from "./components/SettingsRow";
+import * as Dialog from "../../components/ui/Dialog";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -466,6 +467,50 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                               }
                             />
                           </View>
+                          {(() => {
+                            const reviewers =
+                              reference?.settings.modelOrchestration.auditReviewers ?? [];
+                            const reviewersUniform =
+                              reference !== null &&
+                              displayTargets.every(
+                                (entry) =>
+                                  JSON.stringify(
+                                    entry.settings.modelOrchestration.auditReviewers ?? [],
+                                  ) === JSON.stringify(reviewers),
+                              );
+                            const summaryValue = !reviewersUniform
+                              ? gt("Mixed")
+                              : reviewers.length === 0
+                                ? gt("Automatic")
+                                : reviewers.map((entry) => entry.model).join(", ");
+                            return (
+                              <View className="border-t border-border-subtle">
+                                <SettingsRow
+                                  icon="checkmark.circle"
+                                  label={gt("Cross-model audit reviewers")}
+                                  value={summaryValue}
+                                  valuePosition="below"
+                                  disabled={
+                                    disabledFor("modelOrchestration") ||
+                                    !reviewersUniform ||
+                                    reviewers.length === 0
+                                  }
+                                  onPress={() => {
+                                    Dialog.confirm({
+                                      title: gt("Reset cross-model audit reviewers?"),
+                                      message: gt(
+                                        "Clears the custom audit pool so /audit automatically picks other ready providers.",
+                                      ),
+                                      confirmText: gt("Reset"),
+                                      destructive: true,
+                                      onConfirm: () =>
+                                        write({ modelOrchestration: { auditReviewers: [] } }),
+                                    });
+                                  }}
+                                />
+                              </View>
+                            );
+                          })()}
                         </>
                       );
                     })()}

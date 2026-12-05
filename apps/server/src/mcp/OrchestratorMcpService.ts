@@ -50,8 +50,11 @@ import {
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
+  type OrchestratorMcpThreadUnwatchInput,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type OrchestratorMcpThreadWatchInput,
+  type OrchestratorMcpThreadWatchResult,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -91,6 +94,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -241,6 +245,14 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadWaitInput,
   ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
+  readonly watchThread: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpThreadWatchInput,
+  ) => Effect.Effect<OrchestratorMcpThreadWatchResult, OrchestratorMcpFailure>;
+  readonly unwatchThread: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpThreadUnwatchInput,
+  ) => Effect.Effect<OrchestratorMcpThreadWatchResult, OrchestratorMcpFailure>;
   readonly interruptThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadInterruptInput,
@@ -1360,6 +1372,7 @@ function timelineItemsWithinBudget(
 }
 
 const make = Effect.gen(function* () {
+  const threadSendWatchLock = yield* Semaphore.make(1);
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -3927,63 +3940,266 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadReadResult;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
-      const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
-      yield* assertLiveCallerForOtherThread(scope, parent, target);
-      yield* assertTargetWithinLimits(limits, target.thread);
+      const executeSend = Effect.gen(function* () {
+        const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+        yield* assertLiveCallerForOtherThread(scope, parent, target);
+        yield* assertTargetWithinLimits(limits, target.thread);
+        if (input.watch !== undefined) {
+          if (parent === undefined) {
+            return yield* failure(
+              "invalid_request",
+              "Thread watching is only supported for local threads from an active thread session.",
+            );
+          }
+          if (parent.thread.id === target.thread.id) {
+            return yield* failure("invalid_request", "A thread cannot watch itself.");
+          }
+          if (parent.thread.lineage.relationshipToParent === "subagent") {
+            return yield* failure(
+              "invalid_request",
+              "Subagent threads cannot watch other threads; their parent thread owns monitoring.",
+            );
+          }
+          if (
+            parent.thread.archivedAt !== null ||
+            parent.thread.settledAt !== null ||
+            parent.thread.settledOverride === "settled"
+          ) {
+            return yield* failure(
+              "invalid_request",
+              `Thread ${parent.thread.id} is settled or archived and cannot watch threads.`,
+            );
+          }
+          if (target.thread.archivedAt !== null) {
+            return yield* failure(
+              "invalid_request",
+              `Thread ${target.thread.id} is archived and cannot be watched.`,
+            );
+          }
+          const visited = new Set<ThreadId>();
+          const queue: Array<ThreadId> = [target.thread.id];
+          while (queue.length > 0) {
+            const currentId = queue.shift()!;
+            if (currentId === parent.thread.id) {
+              return yield* failure("invalid_request", "Cannot create a circular thread watch.");
+            }
+            if (visited.has(currentId)) continue;
+            visited.add(currentId);
+            const currentShell =
+              currentId === target.thread.id
+                ? target.thread
+                : yield* threadManagement
+                    .getThreadShell(currentId)
+                    .pipe(Effect.orElseSucceed(() => null));
+            for (const entry of currentShell?.threadWatches ?? []) {
+              if (!visited.has(entry.targetThreadId)) queue.push(entry.targetThreadId);
+            }
+          }
+        }
 
-      const mode = input.mode ?? "auto";
-      const key = yield* requestKey(input.clientRequestId);
-      const messageId = stableOperationMessageId({
-        scope,
-        requestKey: key,
-        operation: "thread-send",
+        const mode = input.mode ?? "auto";
+        const key = yield* requestKey(input.clientRequestId);
+        const messageId = stableOperationMessageId({
+          scope,
+          requestKey: key,
+          operation: "thread-send",
+        });
+        const result = yield* threadManagement
+          .sendToThread({
+            projectId: target.thread.projectId,
+            commandId: stableCommandId({
+              scope,
+              requestKey: key,
+              operation: "thread-send",
+            }),
+            threadId: input.threadId,
+            ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
+            // A linked environment's agent has no thread here; the link names it.
+            ...(parent === undefined && scope.client?.senderThread !== undefined
+              ? { linkedSender: scope.client.senderThread }
+              : {}),
+            messageId,
+            text: input.message,
+            attachments: [],
+            mode,
+            ...(input.freshContext ? { freshContext: true } : {}),
+            ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+            ...(scope.client?.linked === true && input.workflowOwner !== undefined
+              ? { workflowOwner: input.workflowOwner }
+              : {}),
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              isThreadManagementError(error)
+                ? threadManagementFailure(error)
+                : failure(
+                    "orchestration_error",
+                    `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
+            ),
+          );
+        let watching: boolean | undefined;
+        let watchMode: OrchestratorMcpThreadSendInput["watch"] | undefined;
+        if (input.watch !== undefined && parent !== undefined) {
+          yield* threadManagement
+            .dispatch({
+              type: "thread.watch",
+              commandId: stableCommandId({
+                scope,
+                requestKey: key,
+                operation: "thread-send-watch",
+              }),
+              threadId: parent.thread.id,
+              targetThreadId: target.thread.id,
+              watching: true,
+              mode: input.watch,
+              runId: result.run.id,
+              targetTitle: target.thread.title,
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                failure(
+                  "orchestration_error",
+                  `Sent message, but failed to register thread watch on ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                ),
+              ),
+            );
+          watching = true;
+          watchMode = input.watch;
+        }
+        return {
+          threadId: input.threadId,
+          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          messageId,
+          runId: result.run.id,
+          ...(result.run.workflowOwner === undefined ? {} : { workflowOwned: true }),
+          ...(result.run.delegatedTaskId === undefined
+            ? {}
+            : { taskId: result.run.delegatedTaskId }),
+          status: result.run.status,
+          delivery: result.delivery,
+          ...(watching === true
+            ? { watching: true, watchMode, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT }
+            : {}),
+        } satisfies OrchestratorMcpThreadSendResult;
       });
-      const result = yield* threadManagement
-        .sendToThread({
-          projectId: target.thread.projectId,
+      return input.watch !== undefined
+        ? yield* threadSendWatchLock.withPermits(1)(executeSend)
+        : yield* executeSend;
+    }),
+    watchThread: Effect.fn("OrchestratorMcpService.watchThread")(function* (scope, input) {
+      const { parent, target } = yield* loadReadableThread(scope, input.threadId, 20);
+      if (parent === undefined) {
+        return yield* failure(
+          "thread_credential_required",
+          "Watching a thread requires an active thread session.",
+        );
+      }
+      if (parent.thread.id === target.thread.id) {
+        return yield* failure("invalid_request", "A thread cannot watch itself.");
+      }
+      if (target.thread.archivedAt !== null) {
+        return yield* failure(
+          "invalid_request",
+          `Thread ${input.threadId} is archived and cannot be watched.`,
+        );
+      }
+      const mode = input.mode ?? "once";
+      const targetRun =
+        input.runId !== undefined
+          ? target.runs.find((candidate) => candidate.id === input.runId)
+          : target.runs.at(-1);
+      const status = targetRun === undefined ? "idle" : runOutcome(targetRun);
+      const targetIsLive =
+        targetRun !== undefined &&
+        (targetRun.status === "preparing" ||
+          targetRun.status === "starting" ||
+          targetRun.status === "running" ||
+          targetRun.status === "queued" ||
+          targetRun.status === "waiting");
+      if (mode === "once" && !targetIsLive) {
+        return {
+          threadId: input.threadId,
+          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          watching: false,
+          mode,
+          runId: targetRun?.id ?? null,
+          status,
+        } satisfies OrchestratorMcpThreadWatchResult;
+      }
+      const key = yield* requestKey(undefined);
+      yield* threadManagement
+        .dispatch({
+          type: "thread.watch",
           commandId: stableCommandId({
             scope,
             requestKey: key,
-            operation: "thread-send",
+            operation: "thread-watch",
           }),
-          threadId: input.threadId,
-          ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
-          // A linked environment's agent has no thread here; the link names it.
-          ...(parent === undefined && scope.client?.senderThread !== undefined
-            ? { linkedSender: scope.client.senderThread }
-            : {}),
-          messageId,
-          text: input.message,
-          attachments: [],
+          threadId: parent.thread.id,
+          targetThreadId: target.thread.id,
+          watching: true,
           mode,
-          ...(input.freshContext ? { freshContext: true } : {}),
-          ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-          ...(scope.client?.linked === true && input.workflowOwner !== undefined
-            ? { workflowOwner: input.workflowOwner }
-            : {}),
-          createdBy: "agent",
-          creationSource: "mcp",
+          ...(targetRun === undefined ? {} : { runId: targetRun.id }),
+          targetTitle: target.thread.title,
         })
         .pipe(
           Effect.mapError((error) =>
-            isThreadManagementError(error)
-              ? threadManagementFailure(error)
-              : failure(
-                  "orchestration_error",
-                  `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                ),
+            failure(
+              "invalid_request",
+              userFacingDispatchErrorMessage(error) ?? errorMessage(error),
+            ),
           ),
         );
       return {
         threadId: input.threadId,
         link: threadLinkFor(scope, input.threadId, target.thread.title),
-        messageId,
-        runId: result.run.id,
-        ...(result.run.workflowOwner === undefined ? {} : { workflowOwned: true }),
-        ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
-        status: result.run.status,
-        delivery: result.delivery,
-      } satisfies OrchestratorMcpThreadSendResult;
+        watching: true,
+        mode,
+        runId: targetRun?.id ?? null,
+        status,
+        next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+      } satisfies OrchestratorMcpThreadWatchResult;
+    }),
+    unwatchThread: Effect.fn("OrchestratorMcpService.unwatchThread")(function* (scope, input) {
+      const { parent } = yield* loadCaller(scope, []);
+      if (parent === undefined) {
+        return yield* failure(
+          "thread_credential_required",
+          "Unwatching a thread requires an active thread session.",
+        );
+      }
+      const targetShell = yield* threadManagement
+        .getThreadShell(input.threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      const key = yield* requestKey(undefined);
+      yield* threadManagement
+        .dispatch({
+          type: "thread.watch",
+          commandId: stableCommandId({
+            scope,
+            requestKey: key,
+            operation: "thread-unwatch",
+          }),
+          threadId: parent.thread.id,
+          targetThreadId: input.threadId,
+          watching: false,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            failure(
+              "orchestration_error",
+              userFacingDispatchErrorMessage(error) ?? errorMessage(error),
+            ),
+          ),
+        );
+      return {
+        threadId: input.threadId,
+        link: threadLinkFor(scope, input.threadId, targetShell?.title ?? input.threadId),
+        watching: false,
+      } satisfies OrchestratorMcpThreadWatchResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);

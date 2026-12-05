@@ -1,6 +1,13 @@
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  CommandId,
+  MessageId,
+  type EnvironmentId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { buildCrossModelAuditPrompt } from "@t3tools/shared/crossModelAudit";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
@@ -30,7 +37,11 @@ import { PaneListItem } from "../../components/ui/PaneListItem";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { SheetPane } from "../../components/ui/SheetPane";
 import { useEnvironmentPresentation } from "../../state/presentation";
+import { readEnvironmentScope } from "../../state/session";
+import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
+import { useThreadSelection } from "../../state/use-thread-selection";
 import { useThreadDraftForThread } from "../../state/use-thread-composer-state";
+import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
 import { EnvironmentConnectionNotice } from "../connection/EnvironmentConnectionNotice";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -67,6 +78,7 @@ function ReviewHeader(
     readonly showSectionToolbar: boolean;
     readonly showChangedFilesToggle: boolean;
     readonly selectedRepositoryKey: string | null;
+    readonly displayedFilePaths: ReadonlyArray<string>;
     readonly onSelectRepository: (key: string | null) => void;
     readonly fileFilter: ReturnType<typeof usePullRequestFileFilter>;
     readonly onSelectSection: (sectionId: string) => void;
@@ -76,6 +88,8 @@ function ReviewHeader(
   const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
   const { panes } = useWorkspacePaneState();
   const presentation = useReviewHeaderPresentation(props);
+  const environmentPresentation = useEnvironmentPresentation(props.environmentId);
+  const { selectedThread } = useThreadSelection();
   const gt = useGT();
   const sectionAction = (section: ReviewSectionItem | null, title: string): AppBarMenuItem => ({
     id: section ? `section:${section.id}` : `unavailable:${title}`,
@@ -140,6 +154,75 @@ function ReviewHeader(
                         icon: "line.3.horizontal.decrease",
                         selected: props.fileFilter.hideTestFiles,
                         onPress: props.fileFilter.toggle,
+                      },
+                      {
+                        id: "cross-model-audit",
+                        title: gt("Cross-model audit"),
+                        icon: "checkmark.circle",
+                        onPress: () => {
+                          if (
+                            !readEnvironmentScope(
+                              props.environmentId,
+                              AuthOrchestrationOperateScope,
+                            )
+                          ) {
+                            return;
+                          }
+                          const section = props.selectedSection;
+                          const selectedRepo = section?.repositoryGroups?.find(
+                            (group) => group.key === props.selectedRepositoryKey,
+                          );
+                          const scopeParts: Array<string> = [];
+                          if (section) {
+                            scopeParts.push(
+                              section.subtitle
+                                ? `${section.title} (${section.subtitle})`
+                                : section.title,
+                            );
+                            if (section.kind === "turn") {
+                              scopeParts.push(`[section id: ${section.id}]`);
+                            }
+                          }
+                          if (selectedRepo) {
+                            scopeParts.push(
+                              selectedRepo.relativePath
+                                ? `repository ${selectedRepo.name} (${selectedRepo.relativePath})`
+                                : `repository ${selectedRepo.name}`,
+                            );
+                          }
+                          const changedFiles = (
+                            props.displayedFilePaths.length > 0
+                              ? props.displayedFilePaths
+                              : (section?.files ?? []).map((file) => file.path)
+                          ).slice(0, 20);
+                          if (changedFiles.length > 0) {
+                            scopeParts.push(`files: ${changedFiles.join(", ")}`);
+                          }
+                          const currentModel =
+                            selectedThread && String(selectedThread.id) === String(props.threadId)
+                              ? selectedThread.modelSelection
+                              : undefined;
+                          const auditPrompt = buildCrossModelAuditPrompt({
+                            scopeDescription:
+                              scopeParts.length > 0 ? scopeParts.join(" · ") : undefined,
+                            currentModel,
+                            configuredReviewers:
+                              environmentPresentation.presentation?.serverConfig?.settings
+                                .modelOrchestration.auditReviewers,
+                          });
+                          const metadata = makeQueuedMessageMetadata();
+                          void enqueueThreadOutboxMessage({
+                            environmentId: props.environmentId,
+                            threadId: props.threadId,
+                            messageId: MessageId.make(metadata.messageId),
+                            commandId: CommandId.make(metadata.commandId),
+                            text: auditPrompt,
+                            attachments: [],
+                            dispatchMode: "queue",
+                            createdAt: metadata.createdAt,
+                          });
+                          props.onReturnToThread();
+                        },
                       },
                     ],
                   },
@@ -719,6 +802,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
         showSectionToolbar={showSectionToolbar}
         showChangedFilesToggle={showChangedFilesToggle}
         selectedRepositoryKey={selectedRepository?.key ?? null}
+        displayedFilePaths={nativeReviewDiffData.files.map((file) => file.path)}
         onSelectRepository={handleSelectRepository}
         fileFilter={fileFilter}
         onRefresh={handlePullToRefresh}

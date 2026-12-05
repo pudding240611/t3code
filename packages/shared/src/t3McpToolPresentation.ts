@@ -20,6 +20,8 @@ export type T3McpToolSummaryAction =
   | "thread-read"
   | "thread-send"
   | "thread-wait"
+  | "thread-watch"
+  | "thread-unwatch"
   | "thread-interrupt"
   | "workflow-stop"
   | "background-wait"
@@ -232,6 +234,11 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_thread_read: tool(["Read", "Reading", "Read", "a zxcz Code thread"], "thread-read"),
   t3_thread_send: tool(["Send", "Sending", "Sent", "to a zxcz Code thread"], "thread-send"),
   t3_thread_wait: tool(["Wait", "Waiting", "Waited", "for a zxcz Code thread"], "thread-wait"),
+  t3_thread_watch: tool(["Watch", "Watching", "Watching", "a zxcz Code thread"], "thread-watch"),
+  t3_thread_unwatch: tool(
+    ["Stop watching", "Unwatching", "Stopped watching", "a zxcz Code thread"],
+    "thread-unwatch",
+  ),
   t3_workflow_stop: tool(
     ["Stop", "Stopping", "Requested a stop for", "a workflow"],
     "workflow-stop",

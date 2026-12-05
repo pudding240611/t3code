@@ -518,6 +518,10 @@ export function applyServerSettingsPatch(
         }
       }
     }
+    const auditReviewers =
+      modelOrchestration.auditReviewers !== undefined
+        ? [...modelOrchestration.auditReviewers]
+        : current.modelOrchestration.auditReviewers;
     return {
       enabled: modelOrchestration.enabled ?? current.modelOrchestration.enabled,
       autoAdaptEffort:
@@ -527,6 +531,7 @@ export function applyServerSettingsPatch(
           ? modelOrchestration.primaryOrchestrator
           : current.modelOrchestration.primaryOrchestrator,
       roleBindings: baseRoleBindings,
+      ...(auditReviewers !== undefined ? { auditReviewers } : {}),
     };
   })();
   const next = deepMerge(current, patchForMerge);

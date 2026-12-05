@@ -291,6 +291,13 @@ export function useComposerMenuItems({
               },
             ] as const)
           : []),
+        {
+          id: "slash:audit",
+          type: "slash-command",
+          command: "audit",
+          label: "/audit",
+          description: gt("Run a parallel cross-model code audit on current changes"),
+        },
       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;
       const slashMenuSkills = getProviderSkillsForSlashMenu(
         selectedProviderSkills,

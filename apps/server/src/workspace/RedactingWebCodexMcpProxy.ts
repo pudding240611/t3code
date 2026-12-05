@@ -41,7 +41,21 @@ const PROMOTED_CODING_TOOLS = ["edit_project_files", "apply_patch", "get_git_sta
 type PromotedCodingToolName = (typeof PROMOTED_CODING_TOOLS)[number];
 const PROMOTED_CODING_TOOL_SET = new Set<string>(PROMOTED_CODING_TOOLS);
 const GATEWAY_FALLBACK_TOOLS = new Set<string>(["apply_patch", "get_git_status"]);
-const REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS = new Set<string>(["get_git_status"]);
+const REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS = new Set<string>([
+  "get_git_status",
+  "work_on_project",
+]);
+// Tools whose optional path/cwd defaults to the repo root when omitted; under trustedSubpaths they
+// must be scoped to a trusted subpath (auto-defaulted when only one exists, or explicitly required).
+const TRUSTED_SUBPATH_DEFAULT_FIELD_BY_TOOL = new Map<string, "path" | "cwd">([
+  ["read_project_overview", "path"],
+  ["list_project_files", "path"],
+  ["project_validate", "cwd"],
+  ["project_build", "cwd"],
+  ["run_process", "cwd"],
+  ["run_shell", "cwd"],
+  ["persistent_shell", "cwd"],
+]);
 
 const PROJECT_PARAM_SCHEMA_CONSTRAINTS = [
   "pattern",
@@ -59,13 +73,15 @@ const BLOCKED_ADMIN_TOOL_PATTERN =
   /^(?:register_project|unregister_project|remove_project|delete_project|create_project|update_project|list_projects|list_runners|ops_.*|admin_.*|pairing_.*|create_pairing.*|revoke_.*|create_token|delete_token|list_tokens|create_user|delete_user|manage_users|runner_tokens.*)$/i;
 
 const READ_ONLY_TOOL_PATTERN =
-  /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_|job_status|project_info|list_files|file_tree|tree$|load_skill)/i;
+  /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_|wait_for_job_terminal$|job_status|project_info|list_files|file_tree|tree$|load_skill)/i;
 
 const RUNNER_CLIENT_ID_TOOL_PATTERN =
   /^(?:observe_computer|control_computer|save_computer_snapshot|observe_browser|control_browser|plugin_tool)$/i;
 
 const NO_PROJECT_INJECTION_TOOLS = new Set([
   "call_runtime_tool",
+  "observe_jobs",
+  "wait_for_job_terminal",
   "observe_computer",
   "control_computer",
   "save_computer_snapshot",
@@ -85,6 +101,8 @@ const CODE_CONTENT_TOOL_NAMES = new Set([
   "read_files",
   "read_file",
   "get_file",
+  "read_file_outline",
+  "read_symbol",
   "search_project_texts",
   "review_changes",
 ]);
@@ -1437,6 +1455,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         };
       }
 
+      if (
+        toolName === "call_runtime_tool" &&
+        rawArgs.arguments !== undefined &&
+        !isRecord(rawArgs.arguments)
+      ) {
+        return {
+          ok: false as const,
+          errorPayload: jsonRpcErrorObject(
+            id,
+            -32602,
+            'call_runtime_tool "arguments" must be a JSON object.',
+          ),
+        };
+      }
+
       const hasDisallowedSidecar =
         Object.hasOwn(rawArgs, "_wc") ||
         (toolName === "call_runtime_tool" &&
@@ -1545,8 +1578,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (rawArgs.action === "describe" && !hasProjectAlready) {
           rawArgs.project = access.project;
         }
-      } else if (toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)) {
-        const innerArgs = rawArgs.arguments;
+      } else if (toolName === "call_runtime_tool") {
+        const innerArgs = isRecord(rawArgs.arguments) ? rawArgs.arguments : {};
+        if (rawArgs.arguments === undefined) {
+          rawArgs.arguments = innerArgs;
+        }
         const innerHasProject =
           typeof innerArgs.project === "string" || typeof innerArgs.project_id === "string";
         if (effectiveToolName === "plugin_tool") {
@@ -1554,15 +1590,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             innerArgs.project = access.project;
           }
         } else if (
+          effectiveToolName.length > 0 &&
           !innerHasProject &&
-          !NO_PROJECT_INJECTION_TOOLS.has(effectiveToolName) &&
-          (effectiveCachedMeta?.hasProjectParam ||
-            effectiveCachedMeta?.hasProjectIdParam ||
-            PROMOTED_CODING_TOOL_SET.has(effectiveToolName))
+          !NO_PROJECT_INJECTION_TOOLS.has(effectiveToolName)
         ) {
           if (effectiveCachedMeta?.hasProjectIdParam && !effectiveCachedMeta.hasProjectParam) {
             innerArgs.project_id = access.project;
-          } else {
+          } else if (
+            effectiveCachedMeta === undefined ||
+            effectiveCachedMeta.hasProjectParam ||
+            !effectiveCachedMeta.additionalPropertiesFalse ||
+            PROMOTED_CODING_TOOL_SET.has(effectiveToolName)
+          ) {
             innerArgs.project = access.project;
           }
         }
@@ -1575,6 +1614,35 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           !cachedMeta.additionalPropertiesFalse
         ) {
           rawArgs.project = access.project;
+        }
+      }
+
+      // Enforce trustedSubpaths on root-defaulting tools (both direct calls and call_runtime_tool).
+      const requiredSubpathField =
+        access.trustedSubpaths !== undefined && access.trustedSubpaths.length > 0
+          ? TRUSTED_SUBPATH_DEFAULT_FIELD_BY_TOOL.get(effectiveToolName.toLowerCase())
+          : undefined;
+      if (requiredSubpathField !== undefined && access.trustedSubpaths !== undefined) {
+        const targetArgs =
+          toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
+            ? rawArgs.arguments
+            : rawArgs;
+        const currentFieldValue = targetArgs[requiredSubpathField];
+        const hasExplicitValue =
+          typeof currentFieldValue === "string" && currentFieldValue.trim().length > 0;
+        if (!hasExplicitValue) {
+          if (access.trustedSubpaths.length === 1) {
+            targetArgs[requiredSubpathField] = access.trustedSubpaths[0];
+          } else {
+            return {
+              ok: false as const,
+              errorPayload: jsonRpcErrorObject(
+                id,
+                -32602,
+                `Tool "${effectiveToolName}" requires an explicit "${requiredSubpathField}" within trusted subpaths.`,
+              ),
+            };
+          }
         }
       }
 

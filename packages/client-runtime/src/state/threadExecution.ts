@@ -504,6 +504,7 @@ export function deriveThreadStructureRuntime(
       activeProviderThreadId: projection.thread.activeProviderThreadId,
       runs: projection.runs,
       pullRequests: projection.thread.pullRequests,
+      threadWatches: projection.thread.threadWatches,
     }),
   );
   // A pull request watch can hold a thread that never ran.
@@ -932,6 +933,8 @@ export function notificationChildThreadId(
     case "subagent":
     case "delegated_task":
       return source.childThreadId;
+    case "thread_watch":
+      return source.targetThreadId;
     case "command":
     case "monitor":
     case "background_task":

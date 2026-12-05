@@ -2142,6 +2142,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (applied) setComposerHighlightedItemId(null);
         return;
       }
+      if (item.command === "audit") {
+        const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "/audit ", {
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        });
+        if (applied) setComposerHighlightedItemId(null);
+        return;
+      }
       return;
     }
     if (item.type === "provider-slash-command") {

@@ -516,6 +516,20 @@ const OrchestrationV2LastTitleRegeneration = Schema.Struct({
   completedAt: Schema.DateTimeUtc,
 });
 
+export const ThreadWatchMode = Schema.Literals(["once", "continuous"]);
+export type ThreadWatchMode = typeof ThreadWatchMode.Type;
+
+export const ThreadWatchEntry = Schema.Struct({
+  targetThreadId: ThreadId,
+  targetTitle: Schema.optional(TrimmedNonEmptyString),
+  mode: ThreadWatchMode,
+  runId: Schema.optional(RunId),
+  createdAt: IsoDateTime,
+  lastNotifiedRunId: Schema.optional(RunId),
+  lastNotifiedRequestId: Schema.optional(TrimmedNonEmptyString),
+});
+export type ThreadWatchEntry = typeof ThreadWatchEntry.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -531,6 +545,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
+  /** Active top-level thread watches held by this thread; optional so older records decode cleanly. */
+  threadWatches: Schema.optional(Schema.Array(ThreadWatchEntry)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
@@ -1555,6 +1571,10 @@ export const OrchestrationV2NotificationSource = kindUnionWithFallback(
       /** The other pull requests one wake covers; outdated ones leave it before it starts. */
       otherPullRequests: Schema.optional(Schema.Array(MonitorPullRequestStamp)),
     }),
+    Schema.Struct({
+      kind: Schema.Literal("thread_watch"),
+      targetThreadId: ThreadId,
+    }),
     Schema.Struct({ kind: Schema.Literal("background_task") }),
     Schema.Struct({ kind: Schema.Literal("system") }),
   ],
@@ -2266,6 +2286,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.marked-unread",
       "thread.metadata-updated",
       "thread.pull-request-synced",
+      "thread.watch-updated",
       "thread.issue-synced",
       "thread.runtime-mode-updated",
       "thread.interaction-mode-updated",
@@ -2475,6 +2496,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
+  threadWatches: Schema.optional(Schema.Array(ThreadWatchEntry)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
   lineage: OrchestrationV2AppThreadLineage,
@@ -3226,6 +3248,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.visited",
       "thread.marked-unread",
       "thread.pull-request-synced",
+      "thread.watch-updated",
       "thread.issue-synced",
       "thread.metadata-updated",
       "thread.runtime-mode-updated",
@@ -3593,6 +3616,17 @@ export const OrchestrationV2Command = Schema.Union([
     ...ThreadIssueKey.fields,
   }),
   Schema.Struct({
+    type: Schema.Literal("thread.watch"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    targetThreadId: ThreadId,
+    watching: Schema.Boolean,
+    expectedWatchCreatedAt: Schema.optional(IsoDateTime),
+    mode: Schema.optional(ThreadWatchMode),
+    runId: Schema.optional(RunId),
+    targetTitle: Schema.optional(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread.pull-request.watch"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -3947,6 +3981,19 @@ const OrchestrationV2InternalCommand = Schema.Union([
    * After a push, the thread's watches forget whether their checks were running, since the push
    * can start new ones. Applied to the watches as they are then, so no earlier read overwrites them.
    */
+  Schema.Struct({
+    type: Schema.Literal("thread.watch.wake"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    targetThreadId: ThreadId,
+    expectedWatchCreatedAt: Schema.optional(IsoDateTime),
+    expectedRunId: Schema.optional(RunId),
+    terminalRunId: Schema.optional(RunId),
+    requestId: Schema.optional(TrimmedNonEmptyString),
+    messageId: MessageId,
+    text: Schema.String,
+    notification: OrchestrationV2Notification,
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request-watch.checks-reopen"),
     commandId: CommandId,

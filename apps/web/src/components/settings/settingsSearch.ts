@@ -524,6 +524,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("adaptive effort reasoning quota burn pacing 5h weekly")],
   },
   {
+    id: "model-orchestration-audit-reviewers",
+    title: msg("Cross-model audit reviewers"),
+    to: "/settings/threads",
+    scope: "environment",
+    searchTerms: [msg("audit review cross-model parallel reviewers codex claude gemini")],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

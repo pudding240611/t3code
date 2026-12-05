@@ -42,6 +42,7 @@ import {
   OrchestrationV2RunStatus,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2WorkflowOrigin,
+  ThreadWatchMode,
 } from "./orchestrationV2.ts";
 import {
   ModelCapabilities,
@@ -568,6 +569,12 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
     }),
   ),
   workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
+  watch: Schema.optional(
+    ThreadWatchMode.annotate({
+      description:
+        "Also subscribe this thread to wake when the target thread finishes or asks for input ('once' auto-clears after one terminal run; 'continuous' keeps watching until t3_thread_unwatch).",
+    }),
+  ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInput.Type;
@@ -581,8 +588,39 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
   delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+  watching: Schema.optional(Schema.Boolean),
+  watchMode: Schema.optional(ThreadWatchMode),
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpThreadSendResult = typeof OrchestratorMcpThreadSendResult.Type;
+
+export const OrchestratorMcpThreadWatchInput = Schema.Struct({
+  threadId: ThreadId,
+  mode: Schema.optional(
+    ThreadWatchMode.annotate({
+      description:
+        "'once' (default) wakes this thread when the target's run settles and then unwatches; 'continuous' wakes on every terminal run or pending user request until t3_thread_unwatch.",
+    }),
+  ),
+  runId: Schema.optional(RunId),
+});
+export type OrchestratorMcpThreadWatchInput = typeof OrchestratorMcpThreadWatchInput.Type;
+
+export const OrchestratorMcpThreadUnwatchInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestratorMcpThreadUnwatchInput = typeof OrchestratorMcpThreadUnwatchInput.Type;
+
+export const OrchestratorMcpThreadWatchResult = Schema.Struct({
+  threadId: ThreadId,
+  link: Schema.optional(Schema.String),
+  watching: Schema.Boolean,
+  mode: Schema.optional(ThreadWatchMode),
+  runId: Schema.optional(Schema.NullOr(RunId)),
+  status: Schema.optional(OrchestratorMcpThreadStatus),
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
+});
+export type OrchestratorMcpThreadWatchResult = typeof OrchestratorMcpThreadWatchResult.Type;
 
 export const OrchestratorMcpThreadWaitInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

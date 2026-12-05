@@ -89,12 +89,15 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  ShieldCheckIcon,
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import { parseAuditCommand } from "@t3tools/shared/crossModelAudit";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1508,6 +1511,32 @@ function OpenCommandPaletteDialog(props: {
   const plainPromptLink = promptLinkInput
     ? composerPromptLink({ ...promptLinkInput, withContext: false })
     : null;
+
+  if (promptLinkTarget !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:cross-model-audit",
+      title: gt("Run cross-model audit"),
+      searchTerms: ["audit", "review", "cross-model", "codex", "claude", "gemini", "diff"],
+      icon: <ShieldCheckIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        const existingPrompt =
+          useComposerDraftStore.getState().getComposerDraft(promptLinkTarget)?.prompt ?? "";
+        if (existingPrompt.trim().length > 0) {
+          if (parseAuditCommand(existingPrompt) !== null) {
+            return;
+          }
+          toastManager.add({
+            type: "info",
+            title: gt("Current draft kept"),
+            description: gt("Send or clear your draft first, or type /audit in an empty composer."),
+          });
+          return;
+        }
+        useComposerDraftStore.getState().setPrompt(promptLinkTarget, "/audit ");
+      },
+    });
+  }
   if (promptLinkInput !== null && plainPromptLink !== null) {
     actionItems.push({
       kind: "action",

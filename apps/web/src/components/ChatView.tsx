@@ -3322,6 +3322,30 @@ export default function ChatView(props: ChatViewProps) {
     void onSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
+  const startCrossModelAudit = (scopeDescription: string) => {
+    const sendContext = composerRef.current?.getSendContext();
+    if (!sendContext) return;
+    void onSend(undefined, "auto", "foreground", undefined, {
+      prompt: "/audit",
+      preserveDraft: true,
+      auditScopeDescription: scopeDescription,
+      sendContext: {
+        ...sendContext,
+        prompt: "/audit",
+        answeringPendingUserInput: false,
+        shownPendingApprovalIds: [],
+        multipleModelSelections: null,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        threadContexts: [],
+        environmentContexts: [],
+      },
+    });
+  };
+  const startCrossModelAuditStable = useStableCallback(startCrossModelAudit);
   const onComposerResumeStable = useStableCallback(onResume);
   const onComposerCompactContextStable = useStableCallback(onCompactContext);
   // Read from the projection the footer renders, so the scroll below sees the new message.
@@ -3555,6 +3579,7 @@ export default function ChatView(props: ChatViewProps) {
       workspaceRevision={workspaceRevision.revision}
       getShortcutContext={getShortcutContextStable}
       onSendAnnotation={sendPreviewAnnotationStable}
+      onStartCrossModelAudit={startCrossModelAuditStable}
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
       terminal={{

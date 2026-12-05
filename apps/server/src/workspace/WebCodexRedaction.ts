@@ -120,6 +120,12 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
 const RUNNER_PLACEHOLDER_KEYS = new Set(["runner", "runner_id"]);
 const USERNAME_HINT_KEYS = new Set(["user", "username"]);
+// Opaque protocol cursors whose validated cursor format must never be mutated by IP/host/tz regexes.
+const OPAQUE_PROTOCOL_TOKEN_KEYS = new Set(["after_observation_token", "observation_token"]);
+// Matches WebCodex job observation cursors (e.g. `wj3_7it2rJOePcMMNFk2.4.0.0`): non-IP alphanumeric/underscore
+// prefix containing at least one letter or underscore followed by 1..4 integer counters, or a plain opaque token.
+const SAFE_OBSERVATION_CURSOR_LITERAL =
+  /^(?=[A-Za-z0-9_-]*[A-Za-z_])[A-Za-z0-9_-]{3,128}(?:\.\d+){1,4}$/;
 
 // Generic Unix/system user names that should not be globally replaced as personal PII.
 const GENERIC_USERNAMES = new Set([
@@ -146,6 +152,9 @@ const GENERIC_USERNAMES = new Set([
   "workspace",
   "project",
   "home",
+  "webcodex",
+  "t3code",
+  "codex",
 ]);
 
 export const normalizedKey = (key: string): string =>
@@ -164,13 +173,26 @@ export const isPrivateEnvironmentKey = (key: string, includeScopeMetadata = true
 
 const WEBCODEX_TOKEN_LITERAL = /\b(?:wc_pat|wc_pair|wc_agent)_[A-Za-z0-9._-]{4,}\b/g;
 const BEARER_HEADER_LITERAL = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi;
-const IPV4_LITERAL =
-  /(?<![\dv.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g;
-const IPV6_COMPRESSED_OR_FULL =
-  /(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:)*:(?::?[0-9a-fA-F]{1,4})+)(?![A-Za-z0-9:])/g;
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
+const IPV4_LITERAL = new RegExp(`(?<![A-Za-z0-9.])${IPV4_CORE}(?![A-Za-z0-9]|\\.\\d)`, "g");
+const IPV4_CONTAINS_CHECK = new RegExp(`(?<![A-Za-z0-9.])${IPV4_CORE}(?![A-Za-z0-9]|\\.\\d)`);
+// Full IPv6, compressed IPv6 (must contain `::`), and IPv4-embedded IPv6 (e.g. `::ffff:192.0.2.128`).
+const IPV6_COMPRESSED_OR_FULL = new RegExp(
+  `(?<![A-Za-z0-9:])(?:` +
+    `(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}` +
+    `|(?:[0-9a-fA-F]{1,4}:){6}${IPV4_CORE}` +
+    `|(?:[0-9a-fA-F]{1,4}:){1,5}:(?:[0-9a-fA-F]{1,4}:){0,4}${IPV4_CORE}` +
+    `|::(?:[0-9a-fA-F]{1,4}:){0,5}${IPV4_CORE}` +
+    `|(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5})?` +
+    `|::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})` +
+    `)(?![A-Za-z0-9:]|\\.\\d)`,
+  "g",
+);
 const MAC_ADDRESS_LITERAL = /\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b/g;
+// Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
 const PRIVATE_FQDN_LITERAL =
-  /\b[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
+  /(?<![A-Za-z0-9_.-])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
 // Only match single `=` assignments (never `==` / `===` or `echo "=== HOSTNAME ==="`).
 const HOSTNAME_ASSIGNMENT =
   /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
@@ -345,8 +367,35 @@ const redactKnownIdentifiers = (
     .filter((v) => v.length >= 3 && v !== "localhost" && v !== "127.0.0.1" && v !== "::1")
     .toSorted((a, b) => b.length - a.length);
   for (const val of sorted) {
-    const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(val)}(?![A-Za-z0-9_.-])`, "gi");
+    const pattern = new RegExp(
+      `(?<![A-Za-z0-9_.-])${escapeRegExp(val)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`,
+      "gi",
+    );
     out = out.replace(pattern, replacement);
+  }
+  return out;
+};
+
+const redactShortHostsInEndpointPositions = (
+  text: string,
+  shortHosts: ReadonlyArray<string>,
+): string => {
+  let out = text;
+  const sorted = [...new Set(shortHosts)]
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 1 && !v.includes(".") && v !== "localhost")
+    .toSorted((a, b) => b.length - a.length);
+  for (const host of sorted) {
+    const escaped = escapeRegExp(host);
+    // Only redact short single-label hostnames in URL authority, SSH target, or host:port positions
+    // so prose/headings like `# seattle-dev` remain exact for apply_patch context.
+    const endpointPattern = new RegExp(
+      `((?::\\/\\/|@))${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])|(?<![A-Za-z0-9_.-])${escaped}(?=:\\d{1,5}\\b)`,
+      "gi",
+    );
+    out = out.replace(endpointPattern, (_full, prefix: string | undefined) =>
+      prefix ? `${prefix}[redacted-host]` : "[redacted-host]",
+    );
   }
   return out;
 };
@@ -401,19 +450,30 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   }
 
   if (mode === "code") {
-    // Source code preservation: fold project roots and strip secrets/private host paths/personal host/user,
-    // without touching arbitrary code literals like `TZ=...`, `language: sh`, or `hostname === "localhost"`.
+    // Source code preservation: fold project roots and strip secrets, FQDNs, endpoint hostnames, and host paths
+    // without rewriting ordinary prose/headings or config filenames like `.env.local`, so apply_patch matches disk.
     out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
-    if (hosts.length > 0) {
-      out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
+    const fqdnHosts = hosts.filter((h) => h.includes("."));
+    const shortHosts = hosts.filter((h) => !h.includes("."));
+    if (fqdnHosts.length > 0) {
+      out = redactKnownIdentifiers(out, fqdnHosts, "[redacted-host]");
     }
-    out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+    if (shortHosts.length > 0) {
+      out = redactShortHostsInEndpointPositions(out, shortHosts);
+    }
+    out = out
+      .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
+      .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
     return out;
   }
 
   if (mode === "schema") {
     // Tool descriptions & JSON schemas: redact only real host/IP/path/token leaks, never keywords like "language: sh".
     out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+    // Run IPv6 before known-host replacement so IPv4-mapped IPv6 (`::ffff:192.0.2.128`) is redacted as one IP.
+    out = out.replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
+      ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
+    );
     if (hosts.length > 0) {
       out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
     }
@@ -424,9 +484,6 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
       .replace(IPV4_LITERAL, (ip) =>
         ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]",
       )
-      .replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
-        ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
-      )
       .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
       .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
       .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
@@ -434,6 +491,10 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
   out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+  // Run IPv6 before known-host replacement so IPv4-mapped IPv6 (`::ffff:192.0.2.128`) is redacted as one IP.
+  out = out.replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
+    ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
+  );
 
   if (hosts.length > 0) {
     out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
@@ -463,7 +524,6 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(ID_COMMAND_OUTPUT, "uid=[redacted-user] gid=[redacted-group]")
     .replace(LS_LONG_LINE, "$1[redacted-user] [redacted-group]$4")
     .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
-    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
     .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
     .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
     .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
@@ -750,6 +810,16 @@ const redactValueRecursive = (
       continue;
     }
     if (!insidePropertiesMap && isPrivateEnvironmentKey(key, includeScopeMetadata)) {
+      continue;
+    }
+    if (
+      !insidePropertiesMap &&
+      OPAQUE_PROTOCOL_TOKEN_KEYS.has(normalizedKey(key)) &&
+      typeof child === "string" &&
+      SAFE_OBSERVATION_CURSOR_LITERAL.test(child) &&
+      !IPV4_CONTAINS_CHECK.test(child)
+    ) {
+      next[key] = redactSecretAndOrigin(child, context.token, context.origin, context.boundProject);
       continue;
     }
     if (

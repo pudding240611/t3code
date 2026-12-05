@@ -159,6 +159,15 @@ export function buildComposerSlashCommandItems(
       description: resolve(msg("Start a fresh session")),
     });
   }
+  if ("audit".includes(query)) {
+    items.push({
+      id: "cmd:audit",
+      type: "slash-command",
+      command: "audit",
+      label: "/audit",
+      description: resolve(msg("Run a parallel cross-model code audit")),
+    });
+  }
   for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
     if (!command.name.toLowerCase().includes(query)) continue;
     if (command.name === "clear" && input.offersFreshSession) continue;

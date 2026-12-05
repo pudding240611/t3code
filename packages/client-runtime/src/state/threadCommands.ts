@@ -61,6 +61,7 @@ import {
   unarchiveThread,
   unlinkThreadPullRequest,
   unlinkThreadIssue,
+  watchThread,
   unpinThread,
   unsettleThread,
   unsnoozeThread,
@@ -367,6 +368,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     watchPullRequest: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:watch-pull-request",
       execute: watchThreadPullRequest,
+      scheduler,
+      concurrency,
+    }),
+    watchThread: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:watch-thread",
+      execute: watchThread,
       scheduler,
       concurrency,
     }),

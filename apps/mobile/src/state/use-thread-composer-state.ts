@@ -106,6 +106,7 @@ import {
   useComposerDraftSettings,
 } from "./use-composer-drafts";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { buildCrossModelAuditPrompt, parseAuditCommand } from "@t3tools/shared/crossModelAudit";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   compactionBlocksSteering,
@@ -893,12 +894,21 @@ export function useThreadComposerState(input: {
     const metadata = makeQueuedMessageMetadata();
     // A fresh session drops the context a compaction would summarize. Only a send the notice
     // announced compacts, since the notice's minute clock can trail the exact deadline.
+    const auditCommand = beforeDispatch === undefined ? parseAuditCommand(text) : null;
+    const outgoingText =
+      auditCommand !== null
+        ? buildCrossModelAuditPrompt({
+            focus: auditCommand.focus,
+            currentModel: modelSelection,
+            configuredReviewers: serverConfig?.settings.modelOrchestration.auditReviewers,
+          })
+        : text;
     const compactBeforeSend =
       compactTokens !== null &&
       !freshContext &&
       followUpDispatchMode === null &&
       appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
-      resumeCompactionTokens(modelSelection, text, metadata.createdAt) !== null;
+      resumeCompactionTokens(modelSelection, outgoingText, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
     onWillEnqueue?.();
     clearThreadComposerError(threadKey);
@@ -907,7 +917,7 @@ export function useThreadComposerState(input: {
       threadId: selectedThreadShell.id,
       messageId,
       commandId: CommandId.make(metadata.commandId),
-      text,
+      text: outgoingText,
       attachments,
       context: draft.context,
       modelSelection,

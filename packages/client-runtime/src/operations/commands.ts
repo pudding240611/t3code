@@ -1041,6 +1041,15 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
           watching: false,
         });
       }
+      for (const watch of projection.thread.threadWatches ?? []) {
+        result = yield* dispatch({
+          type: "thread.watch",
+          commandId: yield* allocateCommandId(result.sequence === 0 ? input : {}),
+          threadId,
+          targetThreadId: watch.targetThreadId,
+          watching: false,
+        });
+      }
       return result;
     }
   }
@@ -1347,6 +1356,20 @@ export const watchThreadPullRequest = Effect.fn("EnvironmentCommands.watchThread
     });
   },
 );
+export type WatchThreadInput = Omit<
+  Extract<OrchestrationV2Command, { type: "thread.watch" }>,
+  "type" | "commandId"
+> &
+  CommandMetadata;
+export const watchThread = Effect.fn("EnvironmentCommands.watchThread")(function* (
+  input: WatchThreadInput,
+) {
+  return yield* dispatch({
+    ...input,
+    type: "thread.watch",
+    commandId: yield* allocateCommandId(input),
+  });
+});
 export const unlinkThreadPullRequest = Effect.fn("EnvironmentCommands.unlinkThreadPullRequest")(
   function* (input: UnlinkThreadPullRequestInput) {
     return yield* dispatch({
