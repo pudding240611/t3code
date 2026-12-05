@@ -10,6 +10,7 @@ export interface WebCodexRedactionContext {
   readonly projectLeaf?: string;
   readonly knownHostnames?: ReadonlyArray<string>;
   readonly knownUsernames?: ReadonlyArray<string>;
+  readonly knownRunnerClientIds?: ReadonlyArray<string>;
   readonly projectRoots?: ReadonlyArray<string>;
   readonly mode?: "code" | "schema" | "diagnostic" | "strict";
   readonly stripScopeMetadata?: boolean;
@@ -19,6 +20,7 @@ export interface HarvestedRedactionHints {
   readonly projectRoots: Array<string>;
   readonly hostnames: Array<string>;
   readonly usernames: Array<string>;
+  readonly runnerClientIds: Array<string>;
 }
 
 const PRIVACY_ENVIRONMENT_FIELDS = new Set([
@@ -119,20 +121,73 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
 const RUNNER_PLACEHOLDER_KEYS = new Set(["runner", "runner_id"]);
+
+interface StructuredRecordPolicy {
+  readonly safeStrings?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly privateFields?: ReadonlySet<string>;
+  readonly hostAliases?: ReadonlySet<string>;
+}
+
+const RUNNER_PATH_FIELDS = new Set(["allowed_roots", "home_path", "home_dir"]);
+const RUNNER_ID_FIELDS = new Set(["client_id", "runner", "runner_id"]);
+const RUNNER_RECORD_POLICY: StructuredRecordPolicy = {
+  safeStrings: new Map([
+    ["status", new Set(["online", "offline", "connected", "disconnected", "stale"])],
+  ]),
+  privateFields: RUNNER_PATH_FIELDS,
+  hostAliases: RUNNER_ID_FIELDS,
+};
 const RUNNER_RECORD_MARKER_KEYS = new Set([
   "allowed_roots",
   "host_context",
-  "connected",
-  "online",
   "last_seen_at",
   "last_heartbeat_at",
   "runner_version",
   "capabilities",
+  "online",
+  "connected",
   "status",
 ]);
-const isRunnerRecord = (obj: JsonObject): boolean =>
-  typeof obj.client_id === "string" &&
-  Object.keys(obj).some((k) => RUNNER_RECORD_MARKER_KEYS.has(normalizedKey(k)));
+const JOB_STATUS = new Set([
+  "pending",
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "stopped",
+  "cancelled",
+  "canceled",
+  "timed_out",
+  "timeout",
+  "exited",
+  "error",
+]);
+const JOB_RECORD_POLICY: StructuredRecordPolicy = {
+  safeStrings: new Map([
+    ["status", JOB_STATUS],
+    ["outcome", JOB_STATUS],
+  ]),
+};
+const HOST_CONTEXT_POLICY: StructuredRecordPolicy = {
+  privateFields: RUNNER_PATH_FIELDS,
+};
+
+const getStructuredRecordPolicy = (
+  obj: JsonObject,
+  parentKey: string | undefined,
+): StructuredRecordPolicy | undefined => {
+  if (parentKey === "host_context") return HOST_CONTEXT_POLICY;
+  const keys = Object.keys(obj);
+  if (
+    (parentKey === "runners" ||
+      keys.some((key) => RUNNER_RECORD_MARKER_KEYS.has(normalizedKey(key)))) &&
+    keys.some((key) => RUNNER_ID_FIELDS.has(normalizedKey(key)) && typeof obj[key] === "string")
+  ) {
+    return RUNNER_RECORD_POLICY;
+  }
+  if (typeof obj.job_id === "string") return JOB_RECORD_POLICY;
+  return undefined;
+};
 const BOUND_PROJECT_ALIAS_KEYS = new Set(["project", "job_project", "project_id"]);
 const USERNAME_HINT_KEYS = new Set(["user", "username"]);
 const ANSI_ESCAPE_SEQUENCE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -474,6 +529,10 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     hosts.push(...context.knownHostnames);
   }
 
+  if ((mode === "strict" || mode === "diagnostic") && context.knownRunnerClientIds?.length) {
+    out = redactKnownIdentifiers(out, context.knownRunnerClientIds, "[redacted-host]");
+  }
+
   if (mode === "code") {
     // Source code preservation: fold project roots and strip secrets, FQDNs, endpoint hostnames, and host paths
     // without rewriting ordinary prose/headings or config filenames like `.env.local`, so apply_patch matches disk.
@@ -605,84 +664,70 @@ const harvestFromString = (text: string, outUsers: Set<string>, outHosts: Set<st
   }
 };
 
-/**
- * Harvests host project root paths, hostnames, and personal usernames from an upstream payload
- * before private metadata fields are stripped, so embedded paths fold to `/workspace/...` and
- * real usernames (like `liujianfei`) are redacted everywhere.
- */
-export const collectPayloadRedactionHints = (
-  value: unknown,
-  outRoots = new Set<string>(),
-  outHosts = new Set<string>(),
-  outUsers = new Set<string>(),
-  depth = 0,
-): HarvestedRedactionHints => {
-  if (depth > 8 || value === null) {
-    return {
-      projectRoots: [...outRoots],
-      hostnames: [...outHosts],
-      usernames: [...outUsers],
-    };
-  }
-  if (typeof value === "string") {
-    harvestFromString(value, outUsers, outHosts);
-    return {
-      projectRoots: [...outRoots],
-      hostnames: [...outHosts],
-      usernames: [...outUsers],
-    };
-  }
-  if (typeof value !== "object") {
-    return {
-      projectRoots: [...outRoots],
-      hostnames: [...outHosts],
-      usernames: [...outUsers],
-    };
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectPayloadRedactionHints(item, outRoots, outHosts, outUsers, depth + 1);
+export const collectPayloadRedactionHints = (value: unknown): HarvestedRedactionHints => {
+  const projectRoots = new Set<string>();
+  const hostnames = new Set<string>();
+  const usernames = new Set<string>();
+  const runnerClientIds = new Set<string>();
+
+  const visit = (node: unknown, parentKey?: string, embeddedDepth = 0): void => {
+    if (typeof node === "string") {
+      const parsed =
+        embeddedDepth < MAX_EMBEDDED_JSON_DEPTH ? tryParseJsonContainer(node) : undefined;
+      if (parsed !== undefined) visit(parsed, parentKey, embeddedDepth + 1);
+      else harvestFromString(node, usernames, hostnames);
+      return;
     }
-    return {
-      projectRoots: [...outRoots],
-      hostnames: [...outHosts],
-      usernames: [...outUsers],
-    };
-  }
-  const obj = asJsonObject(value);
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    const norm = normalizedKey(key);
-    if (typeof child === "string") {
-      if (norm === "client_id" && obj !== undefined && isRunnerRecord(obj)) {
-        continue;
-      }
-      const parsedContainer = tryParseJsonContainer(child);
-      if (parsedContainer !== undefined) {
-        collectPayloadRedactionHints(parsedContainer, outRoots, outHosts, outUsers, depth + 1);
-        continue;
-      }
-      harvestFromString(child, outUsers, outHosts);
-      if (PROJECT_ROOT_HINT_KEYS.has(norm)) {
-        const candidate = normalizeProjectRootCandidate(child);
-        if (candidate !== undefined) outRoots.add(candidate);
-      } else if (HOSTNAME_HINT_KEYS.has(norm)) {
-        const trimmed = child.trim();
-        if (trimmed.length >= 3 && !trimmed.includes(" ")) {
-          outHosts.add(trimmed);
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, parentKey, embeddedDepth);
+      return;
+    }
+    const obj = asJsonObject(node);
+    if (obj === undefined) return;
+    const policy = getStructuredRecordPolicy(obj, parentKey);
+    for (const [key, child] of Object.entries(obj)) {
+      const normalized = normalizedKey(key);
+      if (typeof child === "string") {
+        if (policy?.hostAliases?.has(normalized)) {
+          runnerClientIds.add(child.trim());
+          // Client IDs are only useful for this response. They may resemble a tool name.
+          continue;
         }
-      } else if (USERNAME_HINT_KEYS.has(norm) && isPersonalUsernameCandidate(child)) {
-        outUsers.add(child.trim());
+        if (PROJECT_ROOT_HINT_KEYS.has(normalized)) {
+          const candidate = normalizeProjectRootCandidate(child);
+          if (candidate !== undefined) projectRoots.add(candidate);
+        } else if (HOSTNAME_HINT_KEYS.has(normalized)) {
+          const trimmed = child.trim();
+          if (trimmed.length >= 3 && !trimmed.includes(" ")) hostnames.add(trimmed);
+        } else if (USERNAME_HINT_KEYS.has(normalized) && isPersonalUsernameCandidate(child)) {
+          usernames.add(child.trim());
+        }
       }
-    } else if (child !== null && typeof child === "object") {
-      collectPayloadRedactionHints(child, outRoots, outHosts, outUsers, depth + 1);
+      visit(child, normalized, embeddedDepth);
     }
-  }
+  };
+
+  visit(value);
   return {
-    projectRoots: [...outRoots],
-    hostnames: [...outHosts],
-    usernames: [...outUsers],
+    projectRoots: [...projectRoots],
+    hostnames: [...hostnames],
+    usernames: [...usernames],
+    runnerClientIds: [...runnerClientIds],
   };
 };
+
+const withPayloadRedactionHints = (
+  context: WebCodexRedactionContext,
+  hints: HarvestedRedactionHints,
+): WebCodexRedactionContext => ({
+  ...context,
+  projectRoots: [...(context.projectRoots ?? []), ...hints.projectRoots],
+  knownHostnames: [...(context.knownHostnames ?? []), ...hints.hostnames],
+  knownUsernames: [...(context.knownUsernames ?? []), ...hints.usernames],
+  knownRunnerClientIds: [...(context.knownRunnerClientIds ?? []), ...hints.runnerClientIds],
+});
+
+const MAX_EMBEDDED_JSON_DEPTH = 8;
 
 const tryParseJsonContainer = (text: string): unknown => {
   const trimmed = text.trim();
@@ -699,136 +744,39 @@ const tryParseJsonContainer = (text: string): unknown => {
   return undefined;
 };
 
-const redactContentItems = (
-  items: ReadonlyArray<unknown>,
-  context: WebCodexRedactionContext,
-): Array<Schema.Json> =>
-  items.map((item) => {
-    const obj = asJsonObject(item);
-    if (obj === undefined) {
-      return redactValueRecursive(item, context, false, false);
-    }
-    const next: Record<string, Schema.Json> = {};
-    for (const [key, child] of Object.entries(obj)) {
-      if (context.token !== undefined && context.token.length > 0 && key.includes(context.token)) {
-        continue;
-      }
-      if (isPrivateEnvironmentKey(key, context.stripScopeMetadata ?? false)) {
-        continue;
-      }
-      if (
-        (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) ||
-          (normalizedKey(key) === "client_id" && isRunnerRecord(obj))) &&
-        typeof child === "string"
-      ) {
-        next[key] = "[redacted-host]";
-        continue;
-      }
-      if (
-        (obj.type === "image" || obj.type === "audio") &&
-        key === "data" &&
-        typeof child === "string"
-      ) {
-        // Never run text regex redaction over raw base64 media payloads (screenshots/audio).
-        next[key] = child;
-      } else if (key === "text" && typeof child === "string") {
-        const parsed = tryParseJsonContainer(child);
-        if (parsed !== undefined) {
-          const parsedHints = collectPayloadRedactionHints(parsed);
-          const nestedContext: WebCodexRedactionContext = {
-            ...context,
-            projectRoots: [...(context.projectRoots ?? []), ...parsedHints.projectRoots],
-            knownHostnames: [...(context.knownHostnames ?? []), ...parsedHints.hostnames],
-            knownUsernames: [...(context.knownUsernames ?? []), ...parsedHints.usernames],
-          };
-          const redactedParsed = redactValueRecursive(parsed, nestedContext, false, false);
-          next[key] = JSON.stringify(redactedParsed);
-        } else {
-          next[key] = redactWebCodexText(child, context);
-        }
-      } else {
-        next[key] = redactValueRecursive(child, context, false, false);
-      }
-    }
-    return next;
-  });
-
 export const redactMcpResponsePayload = (
   payload: unknown,
   context: WebCodexRedactionContext,
   options?: { readonly isToolsList?: boolean },
 ): Schema.Json => {
   const isToolsList = options?.isToolsList ?? false;
-  const hints = collectPayloadRedactionHints(payload);
-  const projectRoots = [...(context.projectRoots ?? []), ...hints.projectRoots];
-  const knownHostnames = [...(context.knownHostnames ?? []), ...hints.hostnames];
-  const knownUsernames = [...(context.knownUsernames ?? []), ...hints.usernames];
-  const effectiveMode = isToolsList ? "schema" : (context.mode ?? "strict");
-
+  const enrichedContext = withPayloadRedactionHints(
+    { ...context, mode: isToolsList ? "schema" : (context.mode ?? "strict") },
+    collectPayloadRedactionHints(payload),
+  );
   const root = asJsonObject(payload);
-  if (root === undefined) {
-    return redactValueRecursive(
-      payload,
-      { ...context, mode: effectiveMode, projectRoots, knownHostnames, knownUsernames },
-      false,
-      false,
-    );
-  }
-  const result = asJsonObject(root.result);
-  if (result !== undefined && Array.isArray(result.content)) {
-    for (const item of result.content) {
-      const obj = asJsonObject(item);
-      if (typeof obj?.text === "string") {
-        const parsed = tryParseJsonContainer(obj.text);
-        if (parsed !== undefined) {
-          const itemHints = collectPayloadRedactionHints(parsed);
-          projectRoots.push(...itemHints.projectRoots);
-          knownHostnames.push(...itemHints.hostnames);
-          knownUsernames.push(...itemHints.usernames);
-        }
-      }
-    }
-    const enrichedContext: WebCodexRedactionContext = {
-      ...context,
-      mode: effectiveMode,
-      projectRoots,
-      knownHostnames,
-      knownUsernames,
-    };
+  const result = asJsonObject(root?.result);
+  if (root !== undefined && result !== undefined && Array.isArray(result.content)) {
     const redactedResult: Record<string, Schema.Json> = {};
     for (const [key, child] of Object.entries(result)) {
-      if (
-        enrichedContext.token !== undefined &&
-        enrichedContext.token.length > 0 &&
-        key.includes(enrichedContext.token)
-      ) {
-        continue;
-      }
-      if (isPrivateEnvironmentKey(key, enrichedContext.stripScopeMetadata ?? false)) {
-        continue;
-      }
-      if (key === "content" && Array.isArray(child)) {
-        redactedResult[key] = redactContentItems(child, enrichedContext);
-      } else {
-        redactedResult[key] = redactValueRecursive(child, enrichedContext, isToolsList, false);
-      }
+      if (enrichedContext.token && key.includes(enrichedContext.token)) continue;
+      if (isPrivateEnvironmentKey(key, enrichedContext.stripScopeMetadata ?? false)) continue;
+      redactedResult[key] =
+        key === "content" && Array.isArray(child)
+          ? child.map((item) =>
+              redactValueRecursive(item, enrichedContext, false, false, "mcpContent"),
+            )
+          : redactValueRecursive(child, enrichedContext, isToolsList, false, normalizedKey(key));
     }
-    const nextRoot: Record<string, Schema.Json> = {};
-    for (const [key, child] of Object.entries(root)) {
-      nextRoot[key] =
+    return Object.fromEntries(
+      Object.entries(root).map(([key, child]) => [
+        key,
         key === "result"
           ? redactedResult
-          : redactValueRecursive(child, enrichedContext, false, false);
-    }
-    return nextRoot;
+          : redactValueRecursive(child, enrichedContext, false, false),
+      ]),
+    );
   }
-  const enrichedContext: WebCodexRedactionContext = {
-    ...context,
-    mode: effectiveMode,
-    projectRoots,
-    knownHostnames,
-    knownUsernames,
-  };
   return redactValueRecursive(payload, enrichedContext, isToolsList, false);
 };
 
@@ -837,8 +785,24 @@ const redactValueRecursive = (
   context: WebCodexRedactionContext,
   preserveSchemaPropertyKeys: boolean,
   insidePropertiesMap: boolean,
+  parentKey?: string,
+  embeddedDepth = 0,
 ): Schema.Json => {
   if (typeof value === "string") {
+    const contentText = parentKey === "mcpContentText";
+    if (
+      embeddedDepth < MAX_EMBEDDED_JSON_DEPTH &&
+      (contentText ||
+        ((context.mode === "strict" || context.mode === "diagnostic") && !insidePropertiesMap))
+    ) {
+      const parsed = tryParseJsonContainer(value);
+      if (parsed !== undefined) {
+        const redacted = JSON.stringify(
+          redactValueRecursive(parsed, context, false, false, parentKey, embeddedDepth + 1),
+        );
+        if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
+      }
+    }
     return redactWebCodexText(value, context);
   }
   if (value === null || typeof value === "boolean" || typeof value === "number") {
@@ -846,33 +810,49 @@ const redactValueRecursive = (
   }
   if (Array.isArray(value)) {
     return value.map((item) =>
-      redactValueRecursive(item, context, preserveSchemaPropertyKeys, false),
+      redactValueRecursive(
+        item,
+        context,
+        preserveSchemaPropertyKeys,
+        false,
+        parentKey,
+        embeddedDepth,
+      ),
     );
   }
   const obj = asJsonObject(value);
   if (obj === undefined) return null;
   const includeScopeMetadata = context.stripScopeMetadata ?? false;
+  const policy = insidePropertiesMap ? undefined : getStructuredRecordPolicy(obj, parentKey);
   const next: Record<string, Schema.Json> = {};
   for (const [key, child] of Object.entries(obj)) {
     if (context.token !== undefined && context.token.length > 0 && key.includes(context.token)) {
       continue;
     }
-    if (!insidePropertiesMap && isPrivateEnvironmentKey(key, includeScopeMetadata)) {
+    const normalized = normalizedKey(key);
+    if (
+      !insidePropertiesMap &&
+      (isPrivateEnvironmentKey(key, includeScopeMetadata) || policy?.privateFields?.has(normalized))
+    ) {
       continue;
     }
     if (
       !insidePropertiesMap &&
-      OPAQUE_PROTOCOL_TOKEN_KEYS.has(normalizedKey(key)) &&
+      OPAQUE_PROTOCOL_TOKEN_KEYS.has(normalized) &&
       typeof child === "string" &&
       SAFE_OBSERVATION_CURSOR_LITERAL.test(child) &&
       !IPV4_CONTAINS_CHECK.test(child)
     ) {
-      next[key] = redactSecretAndOrigin(child, context.token, context.origin, context.boundProject);
+      next[key] = redactKnownIdentifiers(
+        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+        context.knownRunnerClientIds ?? [],
+        "[redacted-host]",
+      );
       continue;
     }
     if (
       !insidePropertiesMap &&
-      BOUND_PROJECT_ALIAS_KEYS.has(normalizedKey(key)) &&
+      BOUND_PROJECT_ALIAS_KEYS.has(normalized) &&
       typeof child === "string" &&
       context.boundProject !== undefined &&
       child.trim() === context.boundProject
@@ -882,8 +862,7 @@ const redactValueRecursive = (
     }
     if (
       !insidePropertiesMap &&
-      (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) ||
-        (normalizedKey(key) === "client_id" && isRunnerRecord(obj))) &&
+      (RUNNER_PLACEHOLDER_KEYS.has(normalized) || policy?.hostAliases?.has(normalized)) &&
       typeof child === "string"
     ) {
       next[key] = "[redacted-host]";
@@ -893,6 +872,7 @@ const redactValueRecursive = (
     if (
       typeof child === "string" &&
       ((key === "blob" &&
+        parentKey !== "mcpContent" &&
         typeof obj.mimeType === "string" &&
         (obj.mimeType.startsWith("image/") || obj.mimeType.startsWith("audio/"))) ||
         (key === "data" && (obj.type === "image" || obj.type === "audio")))
@@ -903,7 +883,31 @@ const redactValueRecursive = (
     const nextInsideSchema =
       insidePropertiesMap ||
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
-    next[key] = redactValueRecursive(child, context, preserveSchemaPropertyKeys, nextInsideSchema);
+    if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
+      // Even a protocol status can coincide with a learned identifier or the configured token.
+      next[key] = redactKnownIdentifiers(
+        redactKnownIdentifiers(
+          redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+          [
+            ...(context.knownHostnames ?? []),
+            ...(context.knownRunnerClientIds ?? []),
+            extractNonLoopbackHost(context.origin) ?? "",
+          ],
+          "[redacted-host]",
+        ),
+        context.knownUsernames ?? [],
+        "[redacted-user]",
+      );
+      continue;
+    }
+    next[key] = redactValueRecursive(
+      child,
+      context,
+      preserveSchemaPropertyKeys,
+      nextInsideSchema,
+      parentKey === "mcpContent" && key === "text" ? "mcpContentText" : normalized,
+      embeddedDepth,
+    );
   }
   return next;
 };

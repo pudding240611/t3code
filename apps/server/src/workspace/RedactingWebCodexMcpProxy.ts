@@ -1,5 +1,4 @@
 import {
-  normalizeRemoteWorkspaceCapabilities,
   type ProviderInstanceId,
   type RemoteWorkspaceCapabilities,
   type RunAttemptId,
@@ -21,6 +20,7 @@ import {
   type HttpServerRequest,
   HttpServerResponse,
 } from "effect/http";
+import { isObject } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RemoteWorkspace, type RemoteWorkspaceError } from "./RemoteWorkspace.ts";
@@ -31,575 +31,48 @@ import {
   type WebCodexRedactionContext,
 } from "./WebCodexRedaction.ts";
 
+import {
+  extractProjectLeafFromTarget,
+  extractRunnerIdFromTarget,
+  injectToolArguments,
+  rewriteResourceUri,
+  validateAndRewriteToolArguments,
+} from "./WebCodexArgInjection.ts";
+import {
+  classifyToolAccess,
+  toolBlockedByTrustedSubpaths,
+  toolCapabilityError,
+  validateToolCall,
+} from "./WebCodexToolGating.ts";
+import {
+  collectMissingPromotedToolsFromPayload,
+  extractManifestObjectFromToolResult,
+  shapeToolCatalog,
+  GATEWAY_FALLBACK_TOOLS,
+  normalizePromotedToolFromManifest,
+  PROMOTED_CODING_TOOL_SET,
+  type CachedToolMeta,
+  type PromotedCodingToolName,
+} from "./WebCodexToolCatalog.ts";
+import {
+  acknowledgeTerminalJob,
+  CODE_CONTENT_TOOL_NAMES,
+  ensureTextContentForStructuredResult,
+  extractPendingRunProcessJobId,
+  extractTerminalObservedJobItem,
+  mergeObservedTerminalJobIntoRunProcessPayload,
+  pruneRepeatedJobAttentionInPayload,
+  type SessionJobTracker,
+} from "./WebCodexResponseShaping.ts";
+
+const isRecord: (value: unknown) => value is Record<string, unknown> = isObject;
+
 const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const PROXY_TIMEOUT = "140 seconds";
 const MANIFEST_FETCH_TIMEOUT = "4 seconds";
 const TRANSIENT_MANIFEST_NEGATIVE_TTL_MS = 30_000;
-const CONTROL_OR_SCHEME_OR_BACKSLASH = /[\p{Cc}\\:]/u;
-
-const PROMOTED_CODING_TOOLS = [
-  "edit_project_files",
-  "apply_patch",
-  "get_git_status",
-  "stop_job",
-] as const;
-type PromotedCodingToolName = (typeof PROMOTED_CODING_TOOLS)[number];
-const PROMOTED_CODING_TOOL_SET = new Set<string>(PROMOTED_CODING_TOOLS);
-const GATEWAY_FALLBACK_TOOLS = new Set<string>(["apply_patch", "get_git_status", "stop_job"]);
-const MAX_TRACKED_TERMINAL_JOBS = 200;
 const RUN_PROCESS_AUTO_WAIT_SECS = 20;
 const RUN_PROCESS_AUTO_WAIT_TIMEOUT = "30 seconds";
-const WEBCODEX_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]+$/;
-const TERMINAL_JOB_STATUSES = new Set([
-  "completed",
-  "failed",
-  "stopped",
-  "cancelled",
-  "canceled",
-  "timed_out",
-  "timeout",
-  "exited",
-  "error",
-]);
-const REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS = new Set<string>([
-  "get_git_status",
-  "work_on_project",
-]);
-// Tools whose optional path/cwd defaults to the repo root when omitted; under trustedSubpaths they
-// must be scoped to a trusted subpath (auto-defaulted when only one exists, or explicitly required).
-const TRUSTED_SUBPATH_DEFAULT_FIELD_BY_TOOL = new Map<string, "path" | "cwd">([
-  ["read_project_overview", "path"],
-  ["list_project_files", "path"],
-  ["project_validate", "cwd"],
-  ["project_build", "cwd"],
-  ["run_process", "cwd"],
-  ["run_shell", "cwd"],
-  ["persistent_shell", "cwd"],
-]);
-
-const PROJECT_PARAM_SCHEMA_CONSTRAINTS = [
-  "pattern",
-  "enum",
-  "const",
-  "minLength",
-  "maxLength",
-  "format",
-] as const;
-
-const OPTIONAL_PROJECT_PARAM_DESCRIPTION =
-  'Optional; automatically bound to this thread\'s workspace (omit or pass "workspace").';
-
-const BLOCKED_ADMIN_TOOL_PATTERN =
-  /^(?:register_project|unregister_project|remove_project|delete_project|create_project|update_project|list_projects|list_runners|ops_.*|admin_.*|pairing_.*|create_pairing.*|revoke_.*|create_token|delete_token|list_tokens|create_user|delete_user|manage_users|runner_tokens.*)$/i;
-
-const READ_ONLY_TOOL_PATTERN =
-  /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_|wait_for_job_terminal$|job_status|project_info|list_files|file_tree|tree$|load_skill)/i;
-
-const RUNNER_CLIENT_ID_TOOL_PATTERN =
-  /^(?:observe_computer|control_computer|save_computer_snapshot|observe_browser|control_browser|plugin_tool)$/i;
-
-const NO_PROJECT_INJECTION_TOOLS = new Set([
-  "call_runtime_tool",
-  "observe_jobs",
-  "wait_for_job_terminal",
-  "observe_computer",
-  "control_computer",
-  "save_computer_snapshot",
-  "observe_browser",
-  "control_browser",
-  "get_runtime_status",
-  "read_tool_manifest",
-  "list_tools",
-  "mcp_tool",
-  "plugin_tool",
-]);
-
-const FILE_EDIT_TOOL_PATTERN =
-  /^(?:edit_|write_|create_file|patch_|apply_patch|apply_diff|replace_|rename_|move_|delete_file|mkdir|update_file|insert_|append_file)/i;
-
-const CODE_CONTENT_TOOL_NAMES = new Set([
-  "read_files",
-  "read_file",
-  "get_file",
-  "read_file_outline",
-  "read_symbol",
-  "search_project_texts",
-  "review_changes",
-]);
-
-const PROJECT_SCOPE_KEYS = new Set([
-  "project",
-  "project_id",
-  "project_target",
-  "workspace_project",
-]);
-
-const RUNNER_SCOPE_KEYS = new Set(["runner", "runner_id", "agent_id"]);
-
-const PATH_ARGUMENT_KEYS = new Set([
-  "path",
-  "paths",
-  "to_path",
-  "from_path",
-  "file_path",
-  "file_paths",
-  "target_path",
-  "source_path",
-  "dir",
-  "directory",
-  "cwd",
-  "workdir",
-  "working_directory",
-  "include_globs",
-]);
-
-type ProxyAccessKind = "read" | "edit" | "execute";
-
-interface CachedToolMeta {
-  readonly readOnlyHint: boolean;
-  readonly hasProjectParam: boolean;
-  readonly hasProjectIdParam: boolean;
-  readonly hasEnvParam: boolean;
-  readonly additionalPropertiesFalse: boolean;
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const COMPUTER_TOOL_PATTERN = /^(?:observe_computer|control_computer|save_computer_snapshot)$/i;
-const BROWSER_TOOL_PATTERN = /^(?:observe_browser|control_browser)$/i;
-const PLUGIN_TOOL_PATTERN = /^plugin_tool$/i;
-const LOCAL_MCP_TOOL_PATTERN = /^mcp_tool$/i;
-
-type ExtendedCapabilityKey = keyof RemoteWorkspaceCapabilities;
-
-const requiredExtendedCapabilityForTool = (toolName: string): ExtendedCapabilityKey | undefined => {
-  const trimmed = toolName.trim();
-  if (COMPUTER_TOOL_PATTERN.test(trimmed)) return "computerUse";
-  if (BROWSER_TOOL_PATTERN.test(trimmed)) return "browser";
-  if (PLUGIN_TOOL_PATTERN.test(trimmed)) return "plugins";
-  if (LOCAL_MCP_TOOL_PATTERN.test(trimmed)) return "localMcp";
-  return undefined;
-};
-
-const disabledCapabilityMessage = (capability: ExtendedCapabilityKey): string => {
-  switch (capability) {
-    case "computerUse":
-      return 'Computer Use is disabled for this WebCodex project. Enable "Computer Use" in Project Settings → WebCodex remote workspace.';
-    case "browser":
-      return 'Browser automation is disabled for this WebCodex project. Enable "Browser automation" in Project Settings → WebCodex remote workspace.';
-    case "plugins":
-      return 'WebCodex Plugins are disabled for this project. Enable "Plugins" in Project Settings → WebCodex remote workspace.';
-    case "localMcp":
-      return 'Runner Local MCP is disabled for this project. Enable "Local MCP" in Project Settings → WebCodex remote workspace.';
-  }
-};
-
-const isBlockedAdminTool = (toolName: string): boolean =>
-  BLOCKED_ADMIN_TOOL_PATTERN.test(toolName.trim());
-
-const extractRunnerIdFromTarget = (target: string): string | undefined => {
-  if (!target.startsWith("agent:")) return undefined;
-  const parts = target.split(":");
-  return parts.length >= 3 && parts[1] && parts[1].length > 0 ? parts[1] : undefined;
-};
-
-const extractProjectLeafFromTarget = (target: string): string | undefined => {
-  if (!target.startsWith("agent:")) return undefined;
-  const parts = target.split(":");
-  const leaf = parts.slice(2).join(":");
-  return leaf.length > 0 ? leaf : undefined;
-};
-
-const normalizeProxyRelativePath = (raw: string, allowDot: boolean): string | undefined => {
-  let trimmed = raw.trim();
-  if (trimmed.length > 1 && trimmed.endsWith("/")) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  if (
-    trimmed.length === 0 ||
-    trimmed.length > 1024 ||
-    CONTROL_OR_SCHEME_OR_BACKSLASH.test(trimmed) ||
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("~")
-  ) {
-    return undefined;
-  }
-  if (trimmed === ".") {
-    return allowDot ? "." : undefined;
-  }
-  const segments = trimmed.split("/");
-  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
-    return undefined;
-  }
-  return trimmed;
-};
-
-const isWithinTrusted = (
-  relPath: string,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-  allowDot: boolean,
-): boolean => {
-  if (trustedSubpaths === undefined || trustedSubpaths.length === 0) {
-    return relPath === "." ? allowDot : true;
-  }
-  if (relPath === ".") return false;
-  return trustedSubpaths.some((sub) => relPath === sub || relPath.startsWith(`${sub}/`));
-};
-
-const validatePathValue = (
-  key: string,
-  value: unknown,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-  enforceEditGitProtection: boolean,
-): string | undefined => {
-  const hasTrusted = trustedSubpaths !== undefined && trustedSubpaths.length > 0;
-  const allowDot =
-    !hasTrusted &&
-    (key === "cwd" ||
-      key === "workdir" ||
-      key === "working_directory" ||
-      key === "dir" ||
-      key === "directory" ||
-      key === "path");
-
-  const checkSingle = (entry: unknown): string | undefined => {
-    if (typeof entry !== "string") return undefined;
-    const trimmed = entry.trim();
-    if (trimmed.length === 0) return undefined;
-    if (key === "include_globs") {
-      if (
-        CONTROL_OR_SCHEME_OR_BACKSLASH.test(trimmed) ||
-        trimmed.startsWith("/") ||
-        trimmed.startsWith("~") ||
-        trimmed
-          .split("/")
-          .some((segment) => segment === ".." || /(^|[,{])\.\.(?=$|[,}])/.test(segment))
-      ) {
-        return `Invalid glob outside bound project: "${trimmed}"`;
-      }
-      if (hasTrusted && !isWithinTrusted(trimmed, trustedSubpaths, false)) {
-        const firstSegment = trimmed.split("/")[0] ?? "";
-        if (!/[*?[{]/.test(firstSegment)) {
-          return `Glob "${trimmed}" is outside trusted subpaths.`;
-        }
-      }
-      return undefined;
-    }
-    const normalized = normalizeProxyRelativePath(trimmed, allowDot);
-    if (normalized === undefined) {
-      return `Path "${trimmed}" escapes the bound project root.`;
-    }
-    if (!isWithinTrusted(normalized, trustedSubpaths, allowDot)) {
-      return `Path "${trimmed}" is outside trusted subpaths.`;
-    }
-    if (enforceEditGitProtection && normalized.split("/").includes(".git")) {
-      return `Direct edits to ".git" are not permitted.`;
-    }
-    return undefined;
-  };
-
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const error = checkSingle(item);
-      if (error !== undefined) return error;
-    }
-    return undefined;
-  }
-  return checkSingle(value);
-};
-
-const PROJECT_ALIASES = new Set([
-  "",
-  "workspace",
-  "/workspace",
-  "[remote project]",
-  "~p1",
-  "current",
-  "bound",
-]);
-
-const RUNNER_ALIASES = new Set([
-  "",
-  "workspace",
-  "[remote runner]",
-  "[redacted-host]",
-  "current",
-  "bound",
-]);
-
-const WEBCODEX_RESOURCE_URI_PREFIX = /^webcodex-resource:\/\/(project|file)\/([^/\s]+)([\s\S]*)$/;
-
-const encodeProjectBase64Url = (boundProject: string): string =>
-  Buffer.from(boundProject, "utf8").toString("base64url");
-
-const decodeProjectBase64Segment = (segment: string): string | undefined => {
-  try {
-    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
-    const decoded = Buffer.from(normalized, "base64").toString("utf8");
-    return decoded.length > 0 ? decoded : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-const isAcceptedProjectAlias = (
-  raw: string,
-  boundProject: string,
-  boundLeaf: string | undefined,
-): boolean => {
-  const trimmed = raw.trim();
-  if (trimmed === boundProject) return true;
-  if (PROJECT_ALIASES.has(trimmed.toLowerCase())) return true;
-  if (boundLeaf !== undefined && trimmed === boundLeaf) return true;
-  return false;
-};
-
-const isAcceptedRunnerAlias = (raw: string, boundRunner: string): boolean => {
-  const trimmed = raw.trim();
-  return trimmed === boundRunner || RUNNER_ALIASES.has(trimmed.toLowerCase());
-};
-
-const normalizeWorkspaceVirtualPathEntry = (entry: string): string => {
-  const trimmed = entry.trim();
-  if (trimmed === "/workspace" || trimmed === "/workspace/") {
-    return ".";
-  }
-  if (trimmed.startsWith("/workspace/")) {
-    return trimmed.slice("/workspace/".length);
-  }
-  return entry;
-};
-
-const normalizeWorkspaceVirtualPathValue = (value: unknown): unknown => {
-  if (typeof value === "string") {
-    return normalizeWorkspaceVirtualPathEntry(value);
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) =>
-      typeof item === "string" ? normalizeWorkspaceVirtualPathEntry(item) : item,
-    );
-  }
-  return value;
-};
-
-const extractApplyPatchPaths = (patchText: string): Array<string> => {
-  const paths: Array<string> = [];
-  for (const line of patchText.split(/\r?\n/)) {
-    const match = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/.exec(line);
-    if (match?.[1]) {
-      paths.push(match[1].trim());
-    }
-  }
-  return paths;
-};
-
-const rewriteResourceUri = (
-  rawUri: string,
-  boundProject: string,
-  boundLeaf: string | undefined,
-  trustedSubpaths?: ReadonlyArray<string>,
-): { readonly ok: true; readonly uri: string } | { readonly ok: false; readonly error: string } => {
-  const trimmed = rawUri.trim();
-  const match = WEBCODEX_RESOURCE_URI_PREFIX.exec(trimmed);
-  if (!match) return { ok: true, uri: rawUri };
-  const kind = match[1] ?? "project";
-  const segment = match[2] ?? "";
-  const rest = match[3] ?? "";
-  const encodedBound = encodeProjectBase64Url(boundProject);
-  const projectMatches =
-    segment === encodedBound ||
-    isAcceptedProjectAlias(segment, boundProject, boundLeaf) ||
-    decodeProjectBase64Segment(segment) === boundProject;
-  if (!projectMatches) {
-    return {
-      ok: false,
-      error: "Cross-project access denied: this thread is pinned to its bound WebCodex project.",
-    };
-  }
-  if (rest.length > 0) {
-    const rawPathPart = rest.split(/[?#]/, 1)[0] ?? "";
-    const rawSegments = rawPathPart.split("/").filter((s) => s.length > 0);
-    for (const seg of rawSegments) {
-      let decodedSeg = seg;
-      try {
-        decodedSeg = decodeURIComponent(seg);
-      } catch {
-        return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
-      }
-      if (
-        decodedSeg === ".." ||
-        decodedSeg.includes("..") ||
-        decodedSeg.includes("\\") ||
-        decodedSeg.includes("/")
-      ) {
-        return { ok: false, error: `Resource URI "${rawUri}" escapes the bound project root.` };
-      }
-    }
-    if (trustedSubpaths !== undefined && trustedSubpaths.length > 0 && rawSegments.length > 0) {
-      // Strip optional resource kind prefix (e.g. `files/<relpath>`).
-      const candidateSegments =
-        rawSegments[0] === "files" && rawSegments.length > 1 ? rawSegments.slice(1) : rawSegments;
-      const relPath = candidateSegments.map((seg) => decodeURIComponent(seg)).join("/");
-      if (!isWithinTrusted(relPath, trustedSubpaths, false)) {
-        return {
-          ok: false,
-          error: `Resource URI "${rawUri}" is outside trusted subpaths.`,
-        };
-      }
-    }
-  }
-  return { ok: true, uri: `webcodex-resource://${kind}/${encodedBound}${rest}` };
-};
-
-const rewriteAndValidateArguments = (
-  value: unknown,
-  boundProject: string,
-  boundRunner: string | undefined,
-  boundLeaf: string | undefined,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-  enforceEditGitProtection: boolean,
-  enforceClientIdRunnerScope: boolean,
-  depth = 0,
-): string | undefined => {
-  if (depth > 8 || value === null || typeof value !== "object") {
-    return undefined;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      const item = value[i];
-      if (
-        typeof item === "string" &&
-        (item.includes("webcodex-resource://project/") ||
-          item.includes("webcodex-resource://file/"))
-      ) {
-        const rewritten = rewriteResourceUri(item, boundProject, boundLeaf, trustedSubpaths);
-        if (!rewritten.ok) return rewritten.error;
-        value[i] = rewritten.uri;
-        continue;
-      }
-      const error = rewriteAndValidateArguments(
-        item,
-        boundProject,
-        boundRunner,
-        boundLeaf,
-        trustedSubpaths,
-        enforceEditGitProtection,
-        enforceClientIdRunnerScope,
-        depth + 1,
-      );
-      if (error !== undefined) return error;
-    }
-    return undefined;
-  }
-  const obj = value as Record<string, unknown>;
-  for (const [rawKey, child] of Object.entries(obj)) {
-    const key = rawKey.toLowerCase();
-    if (PROJECT_SCOPE_KEYS.has(key) && typeof child === "string") {
-      // Avoid rewriting empty `project: ""` deep inside free-form plugin/edit payloads.
-      if (child.trim().length === 0 && depth > 1) {
-        continue;
-      }
-      if (isAcceptedProjectAlias(child, boundProject, boundLeaf)) {
-        obj[rawKey] = boundProject;
-      } else {
-        return "Cross-project access denied: this thread is pinned to its bound WebCodex project.";
-      }
-      continue;
-    }
-    if (key === "target" && typeof child === "string") {
-      const trimmed = child.trim();
-      if (/^agent:/i.test(trimmed)) {
-        if (trimmed !== boundProject) {
-          return "Cross-project access denied: this thread is pinned to its bound WebCodex project.";
-        }
-        continue;
-      }
-      if (
-        trimmed === "workspace" ||
-        trimmed === "/workspace" ||
-        trimmed === "[remote project]" ||
-        trimmed === "~p1"
-      ) {
-        obj[rawKey] = boundProject;
-        continue;
-      }
-    }
-    const isRunnerKey =
-      RUNNER_SCOPE_KEYS.has(key) || (enforceClientIdRunnerScope && key === "client_id");
-    if (isRunnerKey && typeof child === "string") {
-      if (boundRunner !== undefined) {
-        if (isAcceptedRunnerAlias(child, boundRunner)) {
-          obj[rawKey] = boundRunner;
-        } else {
-          return "Cross-runner access denied: this thread is pinned to its bound WebCodex runner.";
-        }
-      }
-      continue;
-    }
-    if (
-      typeof child === "string" &&
-      (child.includes("webcodex-resource://project/") ||
-        child.includes("webcodex-resource://file/"))
-    ) {
-      const rewritten = rewriteResourceUri(child, boundProject, boundLeaf, trustedSubpaths);
-      if (!rewritten.ok) return rewritten.error;
-      obj[rawKey] = rewritten.uri;
-      if (!PATH_ARGUMENT_KEYS.has(key)) {
-        continue;
-      }
-    }
-    if (PATH_ARGUMENT_KEYS.has(key)) {
-      const normalizedChild = normalizeWorkspaceVirtualPathValue(obj[rawKey]);
-      obj[rawKey] = normalizedChild;
-      const pathError = validatePathValue(
-        key,
-        normalizedChild,
-        trustedSubpaths,
-        enforceEditGitProtection,
-      );
-      if (pathError !== undefined) return pathError;
-    }
-    if (enforceEditGitProtection && key === "patch" && typeof child === "string") {
-      for (const patchPath of extractApplyPatchPaths(child)) {
-        const normalizedPatchPath = normalizeWorkspaceVirtualPathEntry(patchPath);
-        const patchPathError = validatePathValue(
-          "path",
-          normalizedPatchPath,
-          trustedSubpaths,
-          true,
-        );
-        if (patchPathError !== undefined) return patchPathError;
-      }
-    }
-    if (child !== null && typeof child === "object") {
-      const nestedError = rewriteAndValidateArguments(
-        child,
-        boundProject,
-        boundRunner,
-        boundLeaf,
-        trustedSubpaths,
-        enforceEditGitProtection,
-        enforceClientIdRunnerScope,
-        depth + 1,
-      );
-      if (nestedError !== undefined) return nestedError;
-    }
-  }
-  return undefined;
-};
-
-const classifyToolAccess = (
-  toolName: string,
-  meta: CachedToolMeta | undefined,
-): ProxyAccessKind => {
-  // Keep file-edit tools pinned to "edit" regardless of upstream readOnlyHint metadata
-  // so .git protection and apply_patch path checks always run.
-  if (FILE_EDIT_TOOL_PATTERN.test(toolName)) return "edit";
-  if (meta?.readOnlyHint === true) return "read";
-  if (READ_ONLY_TOOL_PATTERN.test(toolName)) return "read";
-  return "execute";
-};
 
 const jsonRpcErrorObject = (
   id: unknown,
@@ -616,512 +89,6 @@ const jsonRpcErrorResponse = (id: unknown, code: number, message: string, status
     status,
     headers: { "cache-control": "no-store" },
   });
-
-const makeProjectOptionalInInputSchema = (
-  rawSchema: Record<string, unknown>,
-): Record<string, unknown> => {
-  const cloned = structuredClone(rawSchema);
-  if (!isRecord(cloned.properties)) return cloned;
-  const props = cloned.properties;
-  const hasProject = Object.hasOwn(props, "project");
-  const hasProjectId = Object.hasOwn(props, "project_id");
-  if (!hasProject && !hasProjectId) return cloned;
-
-  if (Array.isArray(cloned.required)) {
-    const filteredRequired = cloned.required.filter(
-      (field) => field !== "project" && field !== "project_id",
-    );
-    if (filteredRequired.length === 0) {
-      delete cloned.required;
-    } else {
-      cloned.required = filteredRequired;
-    }
-  }
-
-  for (const key of ["project", "project_id"] as const) {
-    const fieldSchema = props[key];
-    if (!isRecord(fieldSchema)) continue;
-    for (const constraint of PROJECT_PARAM_SCHEMA_CONSTRAINTS) {
-      delete fieldSchema[constraint];
-    }
-    fieldSchema.description = OPTIONAL_PROJECT_PARAM_DESCRIPTION;
-  }
-  return cloned;
-};
-
-const SAFE_INTEGER_SCHEMA_BOUNDS: Record<string, number> = {
-  maximum: Number.MAX_SAFE_INTEGER,
-  minimum: Number.MIN_SAFE_INTEGER,
-};
-
-const isNullJsonSchema = (value: unknown): boolean =>
-  isRecord(value) && value.type === "null" && Object.keys(value).length === 1;
-
-const resolveLocalSchemaRef = (
-  ref: string,
-  defs: Record<string, unknown>,
-  seenRefs: ReadonlySet<string>,
-): unknown => {
-  if (seenRefs.has(ref)) return undefined;
-  const match = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(ref);
-  if (!match?.[1]) return undefined;
-  const key = match[1].replace(/~1/g, "/").replace(/~0/g, "~");
-  return Object.hasOwn(defs, key) ? defs[key] : undefined;
-};
-
-const unionTagValue = (branch: Record<string, unknown>, key: string): string | undefined => {
-  const props = isRecord(branch.properties) ? branch.properties : undefined;
-  const prop = props !== undefined && isRecord(props[key]) ? props[key] : undefined;
-  if (prop === undefined) return undefined;
-  if (typeof prop.const === "string") return prop.const;
-  if (Array.isArray(prop.enum) && prop.enum.length === 1 && typeof prop.enum[0] === "string") {
-    return prop.enum[0];
-  }
-  return undefined;
-};
-
-const hasPatternProperties = (schema: Record<string, unknown>): boolean =>
-  isRecord(schema.patternProperties) && Object.keys(schema.patternProperties).length > 0;
-
-const strictlyForbidsExtraKeys = (schema: Record<string, unknown>): boolean =>
-  schema.additionalProperties === false && !hasPatternProperties(schema);
-
-const mergeSharedUnionPropertySchema = (
-  existing: Record<string, unknown>,
-  incoming: Record<string, unknown>,
-  depth = 0,
-): Record<string, unknown> => {
-  if (JSON.stringify(existing) === JSON.stringify(incoming)) {
-    return existing;
-  }
-  const sharedDescription =
-    typeof existing.description === "string"
-      ? existing.description
-      : typeof incoming.description === "string"
-        ? incoming.description
-        : undefined;
-  const descriptionField =
-    sharedDescription !== undefined ? { description: sharedDescription } : {};
-  if (depth > 8) {
-    // At the recursion cap, drop array/object structure instead of fabricating a mismatched items type.
-    if (
-      typeof existing.type === "string" &&
-      existing.type === incoming.type &&
-      existing.type !== "array"
-    ) {
-      return {
-        type: existing.type,
-        ...descriptionField,
-      };
-    }
-    return descriptionField;
-  }
-  if (
-    existing.type === "string" &&
-    incoming.type === "string" &&
-    Array.isArray(existing.enum) &&
-    Array.isArray(incoming.enum)
-  ) {
-    return {
-      type: "string",
-      enum: [...new Set([...existing.enum, ...incoming.enum])],
-      ...descriptionField,
-    };
-  }
-  if (existing.type === "array" && incoming.type === "array") {
-    let mergedItems: Record<string, unknown>;
-    if (isRecord(existing.items) && isRecord(incoming.items)) {
-      const candidate = mergeSharedUnionPropertySchema(existing.items, incoming.items, depth + 1);
-      mergedItems =
-        typeof candidate.type === "string" || Array.isArray(candidate.anyOf)
-          ? candidate
-          : { anyOf: [existing.items, incoming.items] };
-    } else if (isRecord(existing.items)) {
-      mergedItems = {};
-    } else if (isRecord(incoming.items)) {
-      mergedItems = {};
-    } else {
-      mergedItems = {};
-    }
-    return {
-      type: "array",
-      items: mergedItems,
-      ...descriptionField,
-    };
-  }
-  if (
-    existing.type === "object" &&
-    incoming.type === "object" &&
-    isRecord(existing.properties) &&
-    isRecord(incoming.properties)
-  ) {
-    const mergedObject = mergeObjectUnionBranches([existing, incoming], depth + 1);
-    if (mergedObject !== undefined) {
-      return { ...mergedObject, ...descriptionField };
-    }
-  }
-  if (typeof existing.type === "string" && existing.type === incoming.type) {
-    // Same base type across branches, but different constraints: drop branch-specific
-    // constraints (enum, pattern, min/max) so valid inputs for later branches are not rejected.
-    return {
-      type: existing.type,
-      ...descriptionField,
-    };
-  }
-  // Different types across branches: relax to avoid rejecting valid inputs from later branches.
-  return descriptionField;
-};
-
-const mergeObjectUnionBranches = (
-  branches: ReadonlyArray<unknown>,
-  depth = 0,
-): Record<string, unknown> | undefined => {
-  if (depth > 8) return undefined;
-  if (branches.length < 2) return undefined;
-  const objects = branches.filter(
-    (
-      branch,
-    ): branch is Record<string, unknown> & { readonly properties: Record<string, unknown> } =>
-      isRecord(branch) &&
-      (branch.type === "object" || branch.type === undefined) &&
-      isRecord(branch.properties),
-  );
-  if (objects.length !== branches.length) return undefined;
-
-  const firstKeys = Object.keys(objects[0]!.properties);
-  const tagKey = firstKeys.find((key) => {
-    const values = objects.map((obj) => unionTagValue(obj, key));
-    return (
-      values.every((val): val is string => val !== undefined) &&
-      new Set(values).size === values.length
-    );
-  });
-
-  const mergedProps: Record<string, unknown> = {};
-  if (tagKey !== undefined) {
-    mergedProps[tagKey] = {
-      type: "string",
-      enum: objects.map((obj) => unionTagValue(obj, tagKey)!),
-    };
-  }
-  const allPropNames = new Set<string>();
-  for (const obj of objects) {
-    for (const propName of Object.keys(obj.properties)) {
-      if (propName !== tagKey) allPropNames.add(propName);
-    }
-  }
-  for (const propName of allPropNames) {
-    const declaring: Array<unknown> = [];
-    let allOmittingForbidExtra = true;
-    for (const obj of objects) {
-      if (Object.hasOwn(obj.properties, propName)) {
-        declaring.push(obj.properties[propName]);
-      } else if (!strictlyForbidsExtraKeys(obj)) {
-        allOmittingForbidExtra = false;
-      }
-    }
-    if (!allOmittingForbidExtra) {
-      // A sibling branch omits this key without forbidding extra keys, so it accepts any value.
-      const firstDesc = declaring.find(
-        (entry): entry is Record<string, unknown> =>
-          isRecord(entry) && typeof entry.description === "string",
-      )?.description;
-      mergedProps[propName] = typeof firstDesc === "string" ? { description: firstDesc } : {};
-      continue;
-    }
-    let merged: unknown = declaring[0];
-    for (let i = 1; i < declaring.length; i += 1) {
-      const next = declaring[i];
-      merged =
-        isRecord(merged) && isRecord(next)
-          ? mergeSharedUnionPropertySchema(merged, next, depth + 1)
-          : {};
-    }
-    mergedProps[propName] = merged;
-  }
-
-  const requiredLists = objects.map((obj) =>
-    Array.isArray(obj.required)
-      ? obj.required.filter((entry): entry is string => typeof entry === "string")
-      : [],
-  );
-  const [firstRequired = [], ...otherRequired] = requiredLists;
-  const finalRequired = firstRequired.filter((name) =>
-    otherRequired.every((list) => list.includes(name)),
-  );
-
-  return {
-    type: "object",
-    properties: mergedProps,
-    ...(finalRequired.length > 0 ? { required: finalRequired } : {}),
-  };
-};
-
-// Normalize JSON Schemas (oneOf/anyOf unions, $ref/$defs, const, non-string enums) so strict
-// MCP clients such as Gemini/Antigravity do not silently drop promoted tools like edit_project_files.
-const sanitizeMcpToolInputSchema = (
-  rawSchema: Record<string, unknown>,
-): Record<string, unknown> => {
-  const defs: Record<string, unknown> = {
-    ...(isRecord(rawSchema.definitions) ? rawSchema.definitions : {}),
-    ...(isRecord(rawSchema.$defs) ? rawSchema.$defs : {}),
-  };
-
-  const sanitizeArrayItems = (
-    rawItems: unknown,
-    rawAdditionalItems: unknown,
-    seenRefs: ReadonlySet<string>,
-    depth: number,
-  ): { readonly items: Record<string, unknown>; readonly emptyOnly?: true } => {
-    if (rawItems === false) {
-      return { items: {}, emptyOnly: true };
-    }
-    if (isRecord(rawItems)) {
-      const transformed = transform(rawItems, false, seenRefs, depth + 1);
-      if (transformed === false) {
-        return { items: {}, emptyOnly: true };
-      }
-      if (isRecord(transformed)) {
-        return { items: transformed };
-      }
-      return { items: {} };
-    }
-    if (Array.isArray(rawItems)) {
-      const resolvedAdditional =
-        rawAdditionalItems === undefined
-          ? undefined
-          : transform(rawAdditionalItems, false, seenRefs, depth + 1);
-      // Open tuples (additionalItems omitted or resolving to true) permit arbitrary trailing elements.
-      if (resolvedAdditional === undefined || resolvedAdditional === true) {
-        return { items: {} };
-      }
-      const resolvedEntries = rawItems.map((entry) => transform(entry, false, seenRefs, depth + 1));
-      if (isRecord(resolvedAdditional)) {
-        resolvedEntries.push(resolvedAdditional);
-      }
-      if (resolvedEntries.some((entry) => entry === true)) {
-        return { items: {} };
-      }
-      const transformed = resolvedEntries.filter((entry): entry is Record<string, unknown> =>
-        isRecord(entry),
-      );
-      const deduped: Array<Record<string, unknown>> = [];
-      const seen = new Set<string>();
-      for (const entry of transformed) {
-        const key = JSON.stringify(entry);
-        if (!seen.has(key)) {
-          seen.add(key);
-          deduped.push(entry);
-        }
-      }
-      if (deduped.length === 0) {
-        return resolvedAdditional === false ? { items: {}, emptyOnly: true } : { items: {} };
-      }
-      if (deduped.length === 1) return { items: deduped[0]! };
-      return { items: { anyOf: deduped } };
-    }
-    return { items: {} };
-  };
-
-  const transform = (
-    node: unknown,
-    optional: boolean,
-    seenRefs: ReadonlySet<string>,
-    depth: number,
-  ): unknown => {
-    if (depth > 16) return { type: "object" };
-    if (Array.isArray(node)) {
-      return node.map((item) => transform(item, false, seenRefs, depth + 1));
-    }
-    if (!isRecord(node)) return node;
-
-    if (typeof node.$ref === "string") {
-      const target = resolveLocalSchemaRef(node.$ref, defs, seenRefs);
-      if (target !== undefined) {
-        const nextSeen = new Set(seenRefs);
-        nextSeen.add(node.$ref);
-        const resolved = transform(target, optional, nextSeen, depth + 1);
-        if (isRecord(resolved)) {
-          const description =
-            typeof node.description === "string" ? node.description : resolved.description;
-          return description !== undefined ? { ...resolved, description } : resolved;
-        }
-        return resolved;
-      }
-      return { type: "object" };
-    }
-
-    const requiredSet = new Set(
-      Array.isArray(node.required)
-        ? node.required.filter((entry): entry is string => typeof entry === "string")
-        : [],
-    );
-
-    let out: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(node)) {
-      if (key === "$defs" || key === "definitions" || key === "$schema" || key === "$id") {
-        continue;
-      }
-      if (key === "additionalProperties" && value === true) continue;
-      if (SAFE_INTEGER_SCHEMA_BOUNDS[key] === value) continue;
-      if (
-        key === "enum" &&
-        Array.isArray(value) &&
-        value.some((item) => typeof item !== "string")
-      ) {
-        continue;
-      }
-      if (key === "const") {
-        if (typeof value === "string") {
-          out.type = "string";
-          out.enum = [value];
-        }
-        continue;
-      }
-      if (key === "type" && Array.isArray(value)) {
-        const hasNull = value.includes("null");
-        const nonNullTypes = value.filter(
-          (entry): entry is string => typeof entry === "string" && entry !== "null",
-        );
-        const keptTypes = !optional && hasNull ? [...nonNullTypes, "null"] : nonNullTypes;
-        if (keptTypes.length === 1) {
-          out.type = keptTypes[0];
-        } else if (keptTypes.length > 1) {
-          out.anyOf = keptTypes.map((branchType) => {
-            if (branchType !== "array") {
-              return { type: branchType };
-            }
-            const normalizedItems = sanitizeArrayItems(
-              node.items,
-              node.additionalItems,
-              seenRefs,
-              depth,
-            );
-            return {
-              type: "array",
-              items: normalizedItems.items,
-              ...(normalizedItems.emptyOnly ? { maxItems: 0 } : {}),
-            };
-          });
-        }
-        continue;
-      }
-      if (key === "properties" && isRecord(value)) {
-        const nextProps: Record<string, unknown> = {};
-        for (const [propName, propVal] of Object.entries(value)) {
-          if (propName === "_wc") continue;
-          nextProps[propName] = transform(propVal, !requiredSet.has(propName), seenRefs, depth + 1);
-        }
-        out.properties = nextProps;
-        continue;
-      }
-      if (key === "required" && Array.isArray(value)) {
-        const filtered = value.filter(
-          (entry): entry is string => typeof entry === "string" && entry !== "_wc",
-        );
-        if (filtered.length > 0) {
-          out.required = filtered;
-        }
-        continue;
-      }
-      out[key] = transform(value, false, seenRefs, depth + 1);
-    }
-
-    if (Array.isArray(node.type) && Array.isArray(out.anyOf)) {
-      delete out.items;
-      delete out.additionalItems;
-    }
-
-    const unionKey = Array.isArray(out.oneOf)
-      ? "oneOf"
-      : Array.isArray(out.anyOf)
-        ? "anyOf"
-        : undefined;
-    if (unionKey !== undefined) {
-      const rawBranches = out[unionKey] as ReadonlyArray<unknown>;
-      const flattened = rawBranches
-        .flatMap((branch) => {
-          if (isRecord(branch) && Array.isArray(branch.oneOf)) return branch.oneOf;
-          if (isRecord(branch) && Array.isArray(branch.anyOf)) return branch.anyOf;
-          return [branch];
-        })
-        .filter((branch) => !(optional && isNullJsonSchema(branch)));
-      const { oneOf: _oneOf, anyOf: _anyOf, ...rest } = out;
-      const merged = flattened.length === 1 ? flattened[0] : mergeObjectUnionBranches(flattened);
-      if (isRecord(merged)) {
-        const mergedProperties =
-          isRecord(merged.properties) && isRecord(rest.properties)
-            ? { ...merged.properties, ...rest.properties }
-            : undefined;
-        out = {
-          ...merged,
-          ...rest,
-          ...(mergedProperties !== undefined ? { properties: mergedProperties } : {}),
-        };
-      } else if (flattened.length > 1) {
-        // Preserve multi-type non-object unions (e.g. string | string[]) instead of dropping branches.
-        out = { ...rest, anyOf: flattened };
-      } else if (flattened.length === 1 && isRecord(flattened[0])) {
-        out = { ...flattened[0], ...rest };
-      } else {
-        out = { ...rest, type: "string" };
-      }
-    }
-
-    if (out.type === "array" && !isRecord(out.items)) {
-      // Gemini FunctionDeclaration requires every array schema to declare a Schema object for items.
-      const normalizedItems = sanitizeArrayItems(node.items, node.additionalItems, seenRefs, depth);
-      out.items = normalizedItems.items;
-      if (normalizedItems.emptyOnly) {
-        out.maxItems = 0;
-      }
-      delete out.additionalItems;
-    }
-
-    return out;
-  };
-
-  const sanitized = transform(rawSchema, false, new Set<string>(), 0);
-  const root = isRecord(sanitized) ? sanitized : { type: "object", properties: {} };
-  if (typeof root.type !== "string") {
-    root.type = "object";
-  }
-  if (!isRecord(root.properties)) {
-    root.properties = {};
-  }
-  return root;
-};
-
-const normalizePromotedToolFromManifest = (
-  toolName: PromotedCodingToolName,
-  manifest: Record<string, unknown>,
-): Record<string, unknown> | null => {
-  const rawSchema = isRecord(manifest.input_schema)
-    ? manifest.input_schema
-    : isRecord(manifest.inputSchema)
-      ? manifest.inputSchema
-      : undefined;
-  if (rawSchema === undefined) return null;
-
-  const inputSchema = sanitizeMcpToolInputSchema(structuredClone(rawSchema));
-
-  const description =
-    typeof manifest.description === "string" && manifest.description.trim().length > 0
-      ? manifest.description.trim()
-      : `Invoke WebCodex ${toolName} tool.`;
-
-  const annotations =
-    toolName === "get_git_status"
-      ? { readOnlyHint: true }
-      : { readOnlyHint: false, destructiveHint: true };
-
-  return {
-    name: toolName,
-    description,
-    inputSchema,
-    annotations,
-  };
-};
 
 const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Array<unknown> => {
   const payloads: Array<unknown> = [];
@@ -1169,66 +136,6 @@ const extractServerVersionFromPayload = (payload: unknown): string | undefined =
   return version.length > 0 ? version : undefined;
 };
 
-const extractManifestObjectFromToolResult = (
-  payload: unknown,
-): Record<string, unknown> | undefined => {
-  if (!isRecord(payload) || payload.error !== undefined || !isRecord(payload.result)) {
-    return undefined;
-  }
-  if (payload.result.isError === true) return undefined;
-
-  const structured = isRecord(payload.result.structuredContent)
-    ? payload.result.structuredContent
-    : undefined;
-  if (structured !== undefined) {
-    if (structured.success === false) return undefined;
-    if (isRecord(structured.output)) return structured.output;
-    if (isRecord(structured.input_schema) || isRecord(structured.inputSchema)) return structured;
-  }
-
-  if (Array.isArray(payload.result.content)) {
-    for (const block of payload.result.content) {
-      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-      try {
-        const parsed: unknown = JSON.parse(block.text);
-        if (!isRecord(parsed)) continue;
-        if (parsed.success === false) return undefined;
-        if (isRecord(parsed.output)) return parsed.output;
-        if (isRecord(parsed.input_schema) || isRecord(parsed.inputSchema)) return parsed;
-      } catch {
-        // Ignore non-JSON text blocks.
-      }
-    }
-  }
-  return undefined;
-};
-
-const collectMissingPromotedToolsFromPayload = (
-  payload: unknown,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-): Array<PromotedCodingToolName> => {
-  if (!isRecord(payload) || !isRecord(payload.result) || !Array.isArray(payload.result.tools)) {
-    return [];
-  }
-  const nativeNames = new Set<string>();
-  for (const entry of payload.result.tools) {
-    if (isRecord(entry) && typeof entry.name === "string") {
-      nativeNames.add(entry.name);
-    }
-  }
-  if (!nativeNames.has("call_runtime_tool") || !nativeNames.has("read_tool_manifest")) {
-    return [];
-  }
-  const hasTrustedSubpaths = trustedSubpaths !== undefined && trustedSubpaths.length > 0;
-  return PROMOTED_CODING_TOOLS.filter((name) => {
-    if (nativeNames.has(name)) return false;
-    if (hasTrustedSubpaths && REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(name)) {
-      return false;
-    }
-    return true;
-  });
-};
-
 const extractToolMetaFromListPayload = (
   payload: unknown,
   origin: string,
@@ -1240,712 +147,32 @@ const extractToolMetaFromListPayload = (
     readonly promotedTools?: ReadonlyArray<Record<string, unknown>>;
   },
 ): unknown => {
-  if (!isRecord(payload) || !isRecord(payload.result) || !Array.isArray(payload.result.tools)) {
-    return payload;
-  }
-  const normalizedCaps = normalizeRemoteWorkspaceCapabilities(capabilities);
-  const hasTrustedSubpaths =
-    options?.trustedSubpaths !== undefined && options.trustedSubpaths.length > 0;
-
-  // Record raw upstream native tools before admin/capability filtering so call forwarding
-  // accurately distinguishes native top-level tools from promoted runtime-gateway tools.
-  const nativeNames = new Set<string>();
-  for (const entry of payload.result.tools) {
-    if (isRecord(entry) && typeof entry.name === "string") {
-      nativeNames.add(entry.name);
-    }
-  }
-  options?.nativeToolsByOrigin?.set(origin, nativeNames);
-
-  const filteredTools: unknown[] = [];
-  const emittedNames = new Set<string>();
-
-  const resolveTypedLocalSchemaRef = (
-    ref: string,
-    rawRoot: Record<string, unknown>,
-    seenRefs: ReadonlySet<string>,
-  ): unknown => {
-    if (seenRefs.has(ref)) return undefined;
-    const match = /^#\/(\$defs|definitions)\/(.+)$/.exec(ref);
-    if (!match?.[1] || !match[2]) return undefined;
-    const container = rawRoot[match[1]];
-    if (!isRecord(container)) return undefined;
-    const key = match[2].replace(/~1/g, "/").replace(/~0/g, "~");
-    return Object.hasOwn(container, key) ? container[key] : undefined;
-  };
-
-  const upstreamSchemaAcceptsEnvObject = (
-    schema: unknown,
-    rawRoot: Record<string, unknown>,
-    seenRefs: ReadonlySet<string>,
-    depth = 0,
-  ): boolean => {
-    if (depth > 8 || !isRecord(schema)) return false;
-    // Sibling `type` constrains all keywords conjunctively: if present and excluding "object", reject.
-    const explicitTypeAllowsObject =
-      schema.type === undefined
-        ? undefined
-        : schema.type === "object" ||
-          (Array.isArray(schema.type) && schema.type.includes("object"));
-    if (explicitTypeAllowsObject === false) {
-      return false;
-    }
-    if (schema.additionalProperties === false) {
-      return false;
-    }
-    if (typeof schema.$ref === "string") {
-      const target = resolveTypedLocalSchemaRef(schema.$ref, rawRoot, seenRefs);
-      if (target === undefined) return false;
-      const nextSeen = new Set(seenRefs);
-      nextSeen.add(schema.$ref);
-      return upstreamSchemaAcceptsEnvObject(target, rawRoot, nextSeen, depth + 1);
-    }
-    const union = Array.isArray(schema.anyOf)
-      ? schema.anyOf
-      : Array.isArray(schema.oneOf)
-        ? schema.oneOf
-        : undefined;
-    if (union !== undefined) {
-      return union.some((branch) =>
-        upstreamSchemaAcceptsEnvObject(branch, rawRoot, seenRefs, depth + 1),
-      );
-    }
-    if (explicitTypeAllowsObject === true) return true;
-    return isRecord(schema.properties) || schema.additionalProperties !== undefined;
-  };
-
-  const processToolEntry = (entry: Record<string, unknown>, name: string): void => {
-    const annotations = isRecord(entry.annotations) ? entry.annotations : undefined;
-    const inputSchema = isRecord(entry.inputSchema) ? entry.inputSchema : undefined;
-    const rawProps = isRecord(inputSchema?.properties) ? inputSchema.properties : undefined;
-    const rawEnvSchema = rawProps !== undefined ? rawProps.env : undefined;
-    const hasEnvParam =
-      inputSchema !== undefined &&
-      upstreamSchemaAcceptsEnvObject(rawEnvSchema, inputSchema, new Set<string>());
-    const sanitizedSchema =
-      inputSchema !== undefined ? sanitizeMcpToolInputSchema(inputSchema) : undefined;
-    const properties = isRecord(sanitizedSchema?.properties)
-      ? sanitizedSchema.properties
-      : rawProps;
-    const hasProjectParam = properties !== undefined && Object.hasOwn(properties, "project");
-    const hasProjectIdParam = properties !== undefined && Object.hasOwn(properties, "project_id");
-    cache.set(`${origin}::${name}`, {
-      readOnlyHint: annotations?.readOnlyHint === true,
-      hasProjectParam,
-      hasProjectIdParam,
-      hasEnvParam,
-      additionalPropertiesFalse: inputSchema?.additionalProperties === false,
-    });
-    const exposedEntry =
-      sanitizedSchema !== undefined
-        ? {
-            ...entry,
-            inputSchema:
-              !NO_PROJECT_INJECTION_TOOLS.has(name) && (hasProjectParam || hasProjectIdParam)
-                ? makeProjectOptionalInInputSchema(sanitizedSchema)
-                : sanitizedSchema,
-          }
-        : entry;
-    emittedNames.add(name);
-    filteredTools.push(exposedEntry);
-  };
-
-  for (const entry of payload.result.tools) {
-    if (!isRecord(entry) || typeof entry.name !== "string") continue;
-    if (isBlockedAdminTool(entry.name)) continue;
-    const requiredCap = requiredExtendedCapabilityForTool(entry.name);
-    if (requiredCap !== undefined && !normalizedCaps[requiredCap]) continue;
-    if (
-      hasTrustedSubpaths &&
-      REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(entry.name.toLowerCase())
-    ) {
-      continue;
-    }
-    processToolEntry(entry, entry.name);
-  }
-
-  if (options?.promotedTools !== undefined) {
-    for (const promoted of options.promotedTools) {
-      if (!isRecord(promoted) || typeof promoted.name !== "string") continue;
-      if (nativeNames.has(promoted.name) || emittedNames.has(promoted.name)) continue;
-      if (isBlockedAdminTool(promoted.name)) continue;
-      if (
-        hasTrustedSubpaths &&
-        REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(promoted.name.toLowerCase())
-      ) {
-        continue;
-      }
-      processToolEntry(promoted, promoted.name);
-    }
-  }
-
-  return {
-    ...payload,
-    result: {
-      ...payload.result,
-      tools: filteredTools,
-    },
-  };
+  const catalog = shapeToolCatalog(payload, capabilities, options);
+  if (catalog === undefined) return payload;
+  options?.nativeToolsByOrigin?.set(origin, catalog.nativeNames);
+  for (const [name, meta] of catalog.meta) cache.set(`${origin}::${name}`, meta);
+  return catalog.payload;
 };
 
-const PLACEHOLDER_CONTENT_TEXT =
-  /^(?:webcodex tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
-
-const LARGE_BINARY_FIELD_KEYS = new Set([
-  "data",
-  "blob",
-  "screenshot",
-  "image",
-  "image_base64",
-  "png_base64",
-  "jpeg_base64",
-]);
-
-const compactStructuredForTextSummary = (value: unknown, depth = 0): unknown => {
-  if (depth > 8 || value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => compactStructuredForTextSummary(item, depth + 1));
-  }
-  const next: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (
-      typeof child === "string" &&
-      child.length > 4096 &&
-      LARGE_BINARY_FIELD_KEYS.has(key.toLowerCase())
-    ) {
-      next[key] = `[binary omitted: ${child.length} chars]`;
-      continue;
-    }
-    next[key] = compactStructuredForTextSummary(child, depth + 1);
-  }
-  return next;
-};
-
-const isRedundantStructuredTextBlock = (
-  text: string,
-  structured: unknown,
-  serializedStructured: string,
-): boolean => {
-  const trimmed = text.trim();
-  if (trimmed.length === 0 || PLACEHOLDER_CONTENT_TEXT.test(trimmed)) return true;
-  if (trimmed === serializedStructured) return true;
-  if (!isRecord(structured)) return false;
-
-  // Avoid duplicating WebCodex JSON summaries ONLY when every key in the parsed JSON block
-  // matches an identical value already present in structuredContent (or structuredContent.output).
-  if (
-    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"))
-  ) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (isRecord(parsed)) {
-        const entries = Object.entries(parsed);
-        const structuredOut = isRecord(structured.output) ? structured.output : undefined;
-        const isSubsetOf = (target: Record<string, unknown> | undefined): boolean =>
-          target !== undefined &&
-          entries.length > 0 &&
-          entries.every(
-            ([k, v]) => Object.hasOwn(target, k) && JSON.stringify(target[k]) === JSON.stringify(v),
-          );
-        if (isSubsetOf(structured) || isSubsetOf(structuredOut)) {
-          return true;
-        }
-      }
-    } catch {
-      // Fall through to substring checks for non-JSON text blocks.
-    }
-  }
-
-  const errorText = typeof structured.error === "string" ? structured.error.trim() : "";
-  if (errorText.length > 0 && trimmed === errorText) {
-    return true;
-  }
-  const outputObj = isRecord(structured.output) ? structured.output : undefined;
-  const stdoutTail = typeof outputObj?.stdout_tail === "string" ? outputObj.stdout_tail.trim() : "";
-  const stderrTail = typeof outputObj?.stderr_tail === "string" ? outputObj.stderr_tail.trim() : "";
-  if (stdoutTail.length > 0 && trimmed === stdoutTail) {
-    return true;
-  }
-  if (stderrTail.length > 0 && trimmed === stderrTail) {
-    return true;
-  }
-  // WebCodex formats non-zero command failures as `<error>\n\nstderr_tail:\n<stderr_tail>`
-  // (and/or `stdout_tail:\n<stdout_tail>`). Drop the summary ONLY when every section matches its
-  // exact corresponding structured field, preserving stream attribution and repeated lines.
-  const normalizeBlock = (value: string): string => value.replace(/\r\n/g, "\n").trim();
-  const normError = normalizeBlock(errorText);
-  const normStdout = normalizeBlock(stdoutTail);
-  const normStderr = normalizeBlock(stderrTail);
-  if (normError.length > 0 || normStdout.length > 0 || normStderr.length > 0) {
-    const headerPattern = /^(stdout_tail|stderr_tail|stdout|stderr|error):$/i;
-    const rawLines = normalizeBlock(trimmed).split("\n");
-    const sections: Array<{ readonly kind: string; readonly lines: Array<string> }> = [];
-    let currentKind = "preamble";
-    let currentLines: Array<string> = [];
-    let sawSectionHeader = false;
-    for (const line of rawLines) {
-      const headerMatch = headerPattern.exec(line.trim());
-      if (headerMatch?.[1] !== undefined) {
-        if (currentKind !== "preamble" || currentLines.some((entry) => entry.trim().length > 0)) {
-          sections.push({ kind: currentKind, lines: currentLines });
-        }
-        sawSectionHeader = true;
-        currentKind = headerMatch[1].toLowerCase();
-        currentLines = [];
-      } else {
-        currentLines.push(line);
-      }
-    }
-    if (currentKind !== "preamble" || currentLines.some((entry) => entry.trim().length > 0)) {
-      sections.push({ kind: currentKind, lines: currentLines });
-    }
-    if (sawSectionHeader && sections.length > 0) {
-      const seenSlots = new Set<"error" | "stdout" | "stderr">();
-      const matchesUniqueSlot = (kind: string, body: string): boolean => {
-        if (kind === "preamble" || kind === "error") {
-          if (seenSlots.has("error") || normError.length === 0 || body !== normError) return false;
-          seenSlots.add("error");
-          return true;
-        }
-        if (kind === "stdout_tail" || kind === "stdout") {
-          if (seenSlots.has("stdout") || normStdout.length === 0 || body !== normStdout) {
-            return false;
-          }
-          seenSlots.add("stdout");
-          return true;
-        }
-        if (kind === "stderr_tail" || kind === "stderr") {
-          if (seenSlots.has("stderr") || normStderr.length === 0 || body !== normStderr) {
-            return false;
-          }
-          seenSlots.add("stderr");
-          return true;
-        }
-        return false;
-      };
-      if (
-        sections.every((section) =>
-          matchesUniqueSlot(section.kind, section.lines.join("\n").trim()),
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-};
-
-/**
- * WebCodex MCP returns the real tool payload in `result.structuredContent` and puts only a
- * placeholder string in `result.content[0].text`. Clients that only read `content[]` (such as
- * Antigravity/ACP) otherwise see nothing. Materialize redacted `structuredContent` into `content[]`
- * while preserving `structuredContent` for hosts that support it natively.
- */
-const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json => {
-  if (!isRecord(payload) || !isRecord(payload.result)) return payload;
-  const result = payload.result;
-  const structured = result.structuredContent;
-  if (structured === undefined || structured === null) return payload;
-
-  const serializedStructured = JSON.stringify(compactStructuredForTextSummary(structured));
-  const existingContent = Array.isArray(result.content) ? result.content : [];
-
-  const textBlocks = existingContent.filter(
-    (entry): entry is Record<string, unknown> & { readonly text: string } =>
-      isRecord(entry) && entry.type === "text" && typeof entry.text === "string",
-  );
-  const alreadyContainsStructured = textBlocks.some(
-    (block) => block.text.trim() === serializedStructured,
-  );
-  if (alreadyContainsStructured) {
-    const deduped = (existingContent as Schema.Json[]).filter(
-      (entry) =>
-        !(
-          isRecord(entry) &&
-          entry.type === "text" &&
-          typeof entry.text === "string" &&
-          entry.text.trim() !== serializedStructured &&
-          isRedundantStructuredTextBlock(entry.text, structured, serializedStructured)
-        ),
-    );
-    if (deduped.length === existingContent.length) return payload;
-    return {
-      ...(payload as Record<string, Schema.Json>),
-      result: {
-        ...(result as Record<string, Schema.Json>),
-        content: deduped,
-      },
-    };
-  }
-
-  const nonRedundantBlocks = (existingContent as Schema.Json[]).filter(
-    (entry) =>
-      !(
-        isRecord(entry) &&
-        entry.type === "text" &&
-        typeof entry.text === "string" &&
-        isRedundantStructuredTextBlock(entry.text, structured, serializedStructured)
-      ),
-  );
-
-  const nextContent: Schema.Json[] = [
-    ...nonRedundantBlocks,
-    { type: "text", text: serializedStructured },
-  ];
-
-  return {
-    ...(payload as Record<string, Schema.Json>),
-    result: {
-      ...(result as Record<string, Schema.Json>),
-      content: nextContent,
-    },
-  };
-};
-
-interface SessionJobTracker {
-  readonly ackedTerminalJobIds: Set<string>;
-  readonly userStoppedJobIds: Set<string>;
+interface SessionJobState {
+  current: SessionJobTracker;
 }
 
-const addBoundedJobId = (set: Set<string>, jobId: string): void => {
-  if (set.has(jobId)) return;
-  if (set.size >= MAX_TRACKED_TERMINAL_JOBS) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
-  }
-  set.add(jobId);
-};
-
-const isTerminalJobEntry = (entry: Record<string, unknown>): boolean => {
-  if (entry.terminal === true) return true;
-  if (typeof entry.status === "string" && TERMINAL_JOB_STATUSES.has(entry.status.toLowerCase())) {
-    return true;
-  }
-  if (typeof entry.outcome === "string" && TERMINAL_JOB_STATUSES.has(entry.outcome.toLowerCase())) {
-    return true;
-  }
-  return false;
-};
-
-const pruneAttentionInEnvelope = (
-  envelope: Record<string, unknown>,
-  toolName: string | undefined,
-  tracker: SessionJobTracker,
-  requestedStopJobId?: string,
-): Record<string, unknown> => {
-  const output = isRecord(envelope.output) ? envelope.output : undefined;
-
-  if (toolName === "stop_job") {
-    const outputJobId =
-      typeof output?.job_id === "string" && WEBCODEX_JOB_ID_PATTERN.test(output.job_id)
-        ? output.job_id
-        : requestedStopJobId;
-    if (outputJobId !== undefined && WEBCODEX_JOB_ID_PATTERN.test(outputJobId)) {
-      if (
-        output?.stop_request_accepted === true ||
-        output?.already_stop_requested === true ||
-        output?.already_finished === true ||
-        envelope.success === true
-      ) {
-        addBoundedJobId(tracker.userStoppedJobIds, outputJobId);
-        if (output?.already_finished === true) {
-          addBoundedJobId(tracker.ackedTerminalJobIds, outputJobId);
-        }
-      }
-    }
-  }
-
-  if (toolName === "observe_jobs" && Array.isArray(output?.items)) {
-    const nextItems = output.items.map((rawItem) => {
-      if (!isRecord(rawItem)) return rawItem;
-      const jobId = typeof rawItem.job_id === "string" ? rawItem.job_id : undefined;
-      if (jobId !== undefined && isTerminalJobEntry(rawItem)) {
-        addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
-        if (
-          tracker.userStoppedJobIds.has(jobId) &&
-          (rawItem.status === "stopped" ||
-            rawItem.status === "cancelled" ||
-            rawItem.status === "canceled")
-        ) {
-          return { ...rawItem, stopped_by_request: true };
-        }
-      }
-      return rawItem;
-    });
-    return { ...envelope, output: { ...output, items: nextItems } };
-  }
-
-  if (toolName === "list_jobs") {
-    return envelope;
-  }
-
-  const pruneAttentionContainer = (container: Record<string, unknown>): Record<string, unknown> => {
-    const attention = container.job_attention;
-    if (!isRecord(attention) || !Array.isArray(attention.items)) return container;
-    const keptItems: unknown[] = [];
-    for (const rawItem of attention.items) {
-      if (!isRecord(rawItem)) {
-        keptItems.push(rawItem);
-        continue;
-      }
-      const jobId = typeof rawItem.job_id === "string" ? rawItem.job_id : undefined;
-      const terminal = isTerminalJobEntry(rawItem);
-      if (jobId !== undefined) {
-        if (tracker.ackedTerminalJobIds.has(jobId)) {
-          continue;
-        }
-        if (terminal && tracker.userStoppedJobIds.has(jobId)) {
-          addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
-          continue;
-        }
-        if (terminal) {
-          addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
-        }
-      }
-      keptItems.push(rawItem);
-    }
-    if (keptItems.length === 0) {
-      const { job_attention: _omitted, ...rest } = container;
-      return rest;
-    }
-    return {
-      ...container,
-      job_attention: {
-        ...attention,
-        items: keptItems,
-      },
-    };
-  };
-
-  let nextEnvelope = pruneAttentionContainer(envelope);
-  if (isRecord(nextEnvelope.output)) {
-    nextEnvelope = {
-      ...nextEnvelope,
-      output: pruneAttentionContainer(nextEnvelope.output),
-    };
-  }
-  return nextEnvelope;
-};
-
-const pruneRepeatedJobAttentionInPayload = (
+const pruneJobAttention = (
   payload: unknown,
   toolName: string | undefined,
-  tracker: SessionJobTracker | undefined,
+  state: SessionJobState | undefined,
   requestedStopJobId?: string,
 ): unknown => {
-  if (tracker === undefined || !isRecord(payload) || !isRecord(payload.result)) return payload;
-  const result = payload.result;
-  let changed = false;
-  let nextStructured = result.structuredContent;
-  if (isRecord(result.structuredContent)) {
-    const pruned = pruneAttentionInEnvelope(
-      result.structuredContent,
-      toolName,
-      tracker,
-      requestedStopJobId,
-    );
-    if (pruned !== result.structuredContent) {
-      nextStructured = pruned;
-      changed = true;
-    }
-  }
-  let nextContent = result.content;
-  if (Array.isArray(result.content)) {
-    const mapped = result.content.map((block) => {
-      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return block;
-      const trimmed = block.text.trim();
-      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return block;
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (!isRecord(parsed)) return block;
-        const pruned = pruneAttentionInEnvelope(parsed, toolName, tracker, requestedStopJobId);
-        if (pruned !== parsed) {
-          changed = true;
-          return { ...block, text: JSON.stringify(pruned) };
-        }
-      } catch {
-        // Ignore non-JSON text blocks.
-      }
-      return block;
-    });
-    nextContent = mapped;
-  }
-  if (!changed) return payload;
-  return {
-    ...payload,
-    result: {
-      ...result,
-      ...(nextStructured !== undefined ? { structuredContent: nextStructured } : {}),
-      ...(nextContent !== undefined ? { content: nextContent } : {}),
-    },
-  };
-};
-
-const extractPendingRunProcessJobId = (payload: unknown): string | undefined => {
-  if (!isRecord(payload) || !isRecord(payload.result) || payload.result.isError === true) {
-    return undefined;
-  }
-  const inspectEnvelope = (env: unknown): string | undefined => {
-    if (!isRecord(env) || env.success === false) return undefined;
-    const output = isRecord(env.output) ? env.output : env;
-    const status = typeof output.status === "string" ? output.status.toLowerCase() : "";
-    const jobId = typeof output.job_id === "string" ? output.job_id.trim() : "";
-    if (status === "pending" && WEBCODEX_JOB_ID_PATTERN.test(jobId)) {
-      return jobId;
-    }
-    return undefined;
-  };
-  const fromStructured = inspectEnvelope(payload.result.structuredContent);
-  if (fromStructured !== undefined) return fromStructured;
-  if (Array.isArray(payload.result.content)) {
-    for (const block of payload.result.content) {
-      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-      try {
-        const parsed: unknown = JSON.parse(block.text);
-        const found = inspectEnvelope(parsed);
-        if (found !== undefined) return found;
-      } catch {
-        // Ignore non-JSON blocks.
-      }
-    }
-  }
-  return undefined;
-};
-
-const extractTerminalObservedJobItem = (
-  payloads: ReadonlyArray<unknown>,
-  jobId: string,
-): Record<string, unknown> | undefined => {
-  for (const payload of payloads) {
-    if (!isRecord(payload) || !isRecord(payload.result) || payload.result.isError === true) {
-      continue;
-    }
-    const envelopes: unknown[] = [];
-    if (isRecord(payload.result.structuredContent)) {
-      envelopes.push(payload.result.structuredContent);
-    }
-    if (Array.isArray(payload.result.content)) {
-      for (const block of payload.result.content) {
-        if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-        try {
-          envelopes.push(JSON.parse(block.text));
-        } catch {
-          // Ignore non-JSON text blocks.
-        }
-      }
-    }
-    for (const env of envelopes) {
-      if (!isRecord(env) || env.success === false) continue;
-      const output = isRecord(env.output) ? env.output : env;
-      if (!Array.isArray(output.items)) continue;
-      for (const item of output.items) {
-        if (isRecord(item) && item.job_id === jobId && isTerminalJobEntry(item)) {
-          return item;
-        }
-      }
-    }
-  }
-  return undefined;
-};
-
-const mergeObservedTerminalJobIntoRunProcessPayload = (
-  originalPayload: unknown,
-  terminalItem: Record<string, unknown>,
-  jobId: string,
-): { readonly payload: unknown; readonly merged: boolean } => {
-  if (!isRecord(originalPayload) || !isRecord(originalPayload.result)) {
-    return { payload: originalPayload, merged: false };
-  }
-  const result = originalPayload.result;
-  const mergeOutput = (base: Record<string, unknown>): Record<string, unknown> => ({
-    ...base,
-    ...terminalItem,
-    status: terminalItem.status ?? "completed",
-    terminal: true,
-    auto_waited: true,
-  });
-
-  const statusLower =
-    typeof terminalItem.status === "string" ? terminalItem.status.toLowerCase() : "";
-  const failedCommand =
-    terminalItem.command_ok === false ||
-    (typeof terminalItem.exit_code === "number" && terminalItem.exit_code !== 0) ||
-    statusLower === "failed" ||
-    statusLower === "error" ||
-    statusLower === "timed_out" ||
-    statusLower === "timeout" ||
-    statusLower === "cancelled" ||
-    statusLower === "canceled" ||
-    statusLower === "stopped";
-
-  let baseEnvelope: Record<string, unknown> | undefined = isRecord(result.structuredContent)
-    ? result.structuredContent
-    : undefined;
-  let matchingTextBlockIndex = -1;
-  if (Array.isArray(result.content)) {
-    for (let i = 0; i < result.content.length; i++) {
-      const block = result.content[i];
-      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-      try {
-        const parsed: unknown = JSON.parse(block.text);
-        if (isRecord(parsed)) {
-          const out = isRecord(parsed.output) ? parsed.output : parsed;
-          if (out.job_id === jobId) {
-            matchingTextBlockIndex = i;
-            if (baseEnvelope === undefined) baseEnvelope = parsed;
-            break;
-          }
-        }
-      } catch {
-        // Ignore non-JSON text blocks.
-      }
-    }
-  }
-
-  if (baseEnvelope === undefined) {
-    return { payload: originalPayload, merged: false };
-  }
-
-  const baseOutput = isRecord(baseEnvelope.output) ? baseEnvelope.output : baseEnvelope;
-  const nextEnvelope: Record<string, unknown> = isRecord(baseEnvelope.output)
-    ? {
-        ...baseEnvelope,
-        success: !failedCommand,
-        output: mergeOutput(baseOutput),
-        ...(typeof terminalItem.error === "string" && terminalItem.error.length > 0
-          ? { error: terminalItem.error }
-          : {}),
-      }
-    : {
-        ...mergeOutput(baseOutput),
-        success: !failedCommand,
-        ...(typeof terminalItem.error === "string" && terminalItem.error.length > 0
-          ? { error: terminalItem.error }
-          : {}),
-      };
-
-  const serializedEnvelope = JSON.stringify(nextEnvelope);
-  const nextContent = Array.isArray(result.content)
-    ? matchingTextBlockIndex >= 0
-      ? result.content.map((block, idx) =>
-          idx === matchingTextBlockIndex ? { type: "text", text: serializedEnvelope } : block,
-        )
-      : [{ type: "text", text: serializedEnvelope }, ...result.content]
-    : [{ type: "text", text: serializedEnvelope }];
-
-  return {
-    merged: true,
-    payload: {
-      ...originalPayload,
-      result: {
-        ...result,
-        ...(failedCommand ? { isError: true } : {}),
-        ...(isRecord(result.structuredContent) ? { structuredContent: nextEnvelope } : {}),
-        content: nextContent,
-      },
-    },
-  };
+  if (state === undefined) return payload;
+  const result = pruneRepeatedJobAttentionInPayload(
+    payload,
+    toolName,
+    state.current,
+    requestedStopJobId,
+  );
+  state.current = result.tracker;
+  return result.payload;
 };
 
 interface ScopeRedactionMemory {
@@ -2005,16 +232,14 @@ const sanitizeSseBody = (
   isToolsList: boolean,
   origin: string,
   toolMetaCache: Map<string, CachedToolMeta>,
-  scopeMemory?: ScopeRedactionMemory,
   capabilities?: RemoteWorkspaceCapabilities,
   listOptions?: {
     readonly nativeToolsByOrigin?: Map<string, Set<string>>;
     readonly trustedSubpaths?: ReadonlyArray<string>;
     readonly promotedTools?: ReadonlyArray<Record<string, unknown>>;
-    readonly upstreamVersionByOrigin?: Map<string, string>;
   },
   attentionOptions?: {
-    readonly tracker: SessionJobTracker;
+    readonly tracker: SessionJobState;
     readonly toolNameById?: ReadonlyMap<string, string>;
     readonly stopJobIdById?: ReadonlyMap<string, string>;
     readonly singleToolName?: string;
@@ -2049,25 +274,6 @@ const sanitizeSseBody = (
     }
     try {
       let parsed: unknown = JSON.parse(rawData);
-      const serverVersion = extractServerVersionFromPayload(parsed);
-      if (serverVersion !== undefined) {
-        listOptions?.upstreamVersionByOrigin?.set(origin, serverVersion);
-      }
-      if (scopeMemory !== undefined) {
-        const harvested = collectPayloadRedactionHints(parsed);
-        for (const root of harvested.projectRoots) scopeMemory.projectRoots.add(root);
-        for (const host of harvested.hostnames) scopeMemory.hostnames.add(host);
-        for (const user of harvested.usernames) scopeMemory.usernames.add(user);
-      }
-      const enrichedContext: WebCodexRedactionContext =
-        scopeMemory === undefined
-          ? context
-          : {
-              ...context,
-              projectRoots: [...(context.projectRoots ?? []), ...scopeMemory.projectRoots],
-              knownHostnames: [...(context.knownHostnames ?? []), ...scopeMemory.hostnames],
-              knownUsernames: [...(context.knownUsernames ?? []), ...scopeMemory.usernames],
-            };
       if (isToolsList) {
         parsed = extractToolMetaFromListPayload(
           parsed,
@@ -2085,15 +291,10 @@ const sanitizeSseBody = (
           itemId !== undefined
             ? attentionOptions.stopJobIdById?.get(itemId)
             : attentionOptions.requestedStopJobId;
-        parsed = pruneRepeatedJobAttentionInPayload(
-          parsed,
-          itemToolName,
-          attentionOptions.tracker,
-          itemStopJobId,
-        );
+        parsed = pruneJobAttention(parsed, itemToolName, attentionOptions.tracker, itemStopJobId);
       }
       const redacted = ensureTextContentForStructuredResult(
-        redactMcpResponsePayload(parsed, enrichedContext, { isToolsList }),
+        redactMcpResponsePayload(parsed, context, { isToolsList }),
       );
       outputBlocks.push([...prefixLines, `data: ${JSON.stringify(redacted)}`].join("\n"));
     } catch {
@@ -2157,16 +358,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     Deferred.Deferred<Record<string, unknown> | null>
   >();
   const scopeRedactionMemory = new Map<string, ScopeRedactionMemory>();
-  const sessionJobTrackers = new Map<string, SessionJobTracker>();
+  const sessionJobTrackers = new Map<string, SessionJobState>();
 
-  const getSessionJobTracker = (baseKey: string, upstreamSessionId?: string): SessionJobTracker => {
+  const getSessionJobTracker = (baseKey: string, upstreamSessionId?: string): SessionJobState => {
     const trackerKey = `${baseKey}::${upstreamSessionId ?? ""}`;
     let tracker = sessionJobTrackers.get(trackerKey);
     if (tracker === undefined) {
-      tracker = {
-        ackedTerminalJobIds: new Set<string>(),
-        userStoppedJobIds: new Set<string>(),
-      };
+      tracker = { current: { ackedTerminalJobIds: new Set(), userStoppedJobIds: new Set() } };
       sessionJobTrackers.set(trackerKey, tracker);
     }
     return tracker;
@@ -2199,11 +397,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     return memory;
   };
 
-  const recordHintsIntoMemory = (memory: ScopeRedactionMemory, payload: unknown): void => {
+  const recordHintsIntoMemory = (memory: ScopeRedactionMemory, payload: unknown) => {
     const harvested = collectPayloadRedactionHints(payload);
     for (const root of harvested.projectRoots) memory.projectRoots.add(root);
     for (const host of harvested.hostnames) memory.hostnames.add(host);
     for (const user of harvested.usernames) memory.usernames.add(user);
+    return harvested;
   };
 
   const sessionKey = (threadId: ThreadId, origin: string) => `${threadId}::${origin}`;
@@ -2537,59 +736,15 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           errorPayload: jsonRpcErrorObject(id, -32602, "Tool name is required."),
         };
       }
-      const rawArgs = isRecord(params?.arguments) ? structuredClone(params.arguments) : {};
-      const innerRuntimeToolName =
-        toolName === "call_runtime_tool"
-          ? typeof rawArgs.tool === "string"
-            ? rawArgs.tool.trim()
-            : typeof rawArgs.name === "string"
-              ? rawArgs.name.trim()
-              : typeof rawArgs.tool_name === "string"
-                ? rawArgs.tool_name.trim()
-                : ""
-          : "";
-      const effectiveToolName = innerRuntimeToolName.length > 0 ? innerRuntimeToolName : toolName;
-      if (isBlockedAdminTool(toolName) || isBlockedAdminTool(effectiveToolName)) {
+      const incomingArgs = isRecord(params?.arguments) ? params.arguments : {};
+      const toolCall = validateToolCall(toolName, incomingArgs);
+      if (!toolCall.ok) {
         return {
           ok: false as const,
-          errorPayload: jsonRpcErrorObject(
-            id,
-            -32602,
-            `Tool "${effectiveToolName}" is blocked by workspace isolation.`,
-          ),
+          errorPayload: jsonRpcErrorObject(id, -32602, toolCall.error),
         };
       }
-
-      if (
-        toolName === "call_runtime_tool" &&
-        rawArgs.arguments !== undefined &&
-        !isRecord(rawArgs.arguments)
-      ) {
-        return {
-          ok: false as const,
-          errorPayload: jsonRpcErrorObject(
-            id,
-            -32602,
-            'call_runtime_tool "arguments" must be a JSON object.',
-          ),
-        };
-      }
-
-      const hasDisallowedSidecar =
-        Object.hasOwn(rawArgs, "_wc") ||
-        (toolName === "call_runtime_tool" &&
-          isRecord(rawArgs.arguments) &&
-          Object.hasOwn(rawArgs.arguments, "_wc"));
-      if (hasDisallowedSidecar) {
-        return {
-          ok: false as const,
-          errorPayload: jsonRpcErrorObject(
-            id,
-            -32602,
-            'The "_wc" control sidecar is not supported through the remote workspace proxy.',
-          ),
-        };
-      }
+      const { effectiveToolName } = toolCall;
 
       // First resolve read access to get the pinned origin so we can inspect cached tool annotations.
       const baseAccess = yield* remoteWorkspace
@@ -2602,11 +757,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         };
       }
 
+      const { trustedSubpaths, capabilities } = baseAccess.success;
       if (
-        baseAccess.success.trustedSubpaths !== undefined &&
-        baseAccess.success.trustedSubpaths.length > 0 &&
-        (REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(toolName.toLowerCase()) ||
-          REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS.has(effectiveToolName.toLowerCase()))
+        toolBlockedByTrustedSubpaths(toolName, trustedSubpaths) ||
+        toolBlockedByTrustedSubpaths(effectiveToolName, trustedSubpaths)
       ) {
         return {
           ok: false as const,
@@ -2618,19 +772,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         };
       }
 
-      // Enforce per-project extended capability toggles (Computer Use, Browser, Plugins, Local MCP)
-      // for both direct calls and call_runtime_tool invocations before reaching upstream.
-      const requiredCap =
-        requiredExtendedCapabilityForTool(toolName) ??
-        requiredExtendedCapabilityForTool(effectiveToolName);
-      if (requiredCap !== undefined) {
-        const enabledCaps = normalizeRemoteWorkspaceCapabilities(baseAccess.success.capabilities);
-        if (!enabledCaps[requiredCap]) {
-          return {
-            ok: false as const,
-            errorPayload: jsonRpcErrorObject(id, -32001, disabledCapabilityMessage(requiredCap)),
-          };
-        }
+      const capabilityError = toolCapabilityError(toolName, effectiveToolName, capabilities);
+      if (capabilityError !== undefined) {
+        return {
+          ok: false as const,
+          errorPayload: jsonRpcErrorObject(id, -32001, capabilityError),
+        };
       }
 
       const cachedMeta = toolMetaCache.get(`${baseAccess.success.origin}::${toolName}`);
@@ -2656,131 +803,35 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const access = checkedAccess.success;
-      const boundRunner = extractRunnerIdFromTarget(access.project);
-      const boundLeaf = extractProjectLeafFromTarget(access.project);
-      const enforceClientIdRunnerScope = RUNNER_CLIENT_ID_TOOL_PATTERN.test(effectiveToolName);
-      const scopeError = rewriteAndValidateArguments(
-        rawArgs,
+      const scoped = validateAndRewriteToolArguments(
+        incomingArgs,
+        effectiveToolName,
+        accessKind,
         access.project,
-        boundRunner,
-        boundLeaf,
         access.trustedSubpaths,
-        accessKind === "edit",
-        enforceClientIdRunnerScope,
       );
-      if (scopeError !== undefined) {
+      if (!scoped.ok) {
         return {
           ok: false as const,
-          errorPayload: jsonRpcErrorObject(id, -32602, scopeError),
+          errorPayload: jsonRpcErrorObject(id, -32602, scoped.error),
         };
       }
-
-      // Inject pinned project target unless already set or explicitly disallowed by schema.
-      const hasProjectAlready =
-        typeof rawArgs.project === "string" || typeof rawArgs.project_id === "string";
-      if (toolName === "plugin_tool") {
-        // WebCodex plugin_tool only accepts `project` on action="describe" (rejects it on list/check/reload/call).
-        if (rawArgs.action === "describe" && !hasProjectAlready) {
-          rawArgs.project = access.project;
-        }
-      } else if (toolName === "call_runtime_tool") {
-        const innerArgs = isRecord(rawArgs.arguments) ? rawArgs.arguments : {};
-        if (rawArgs.arguments === undefined) {
-          rawArgs.arguments = innerArgs;
-        }
-        const innerHasProject =
-          typeof innerArgs.project === "string" || typeof innerArgs.project_id === "string";
-        if (effectiveToolName === "plugin_tool") {
-          if (innerArgs.action === "describe" && !innerHasProject) {
-            innerArgs.project = access.project;
-          }
-        } else if (
-          effectiveToolName.length > 0 &&
-          !innerHasProject &&
-          !NO_PROJECT_INJECTION_TOOLS.has(effectiveToolName)
-        ) {
-          if (effectiveCachedMeta?.hasProjectIdParam && !effectiveCachedMeta.hasProjectParam) {
-            innerArgs.project_id = access.project;
-          } else if (
-            effectiveCachedMeta === undefined ||
-            effectiveCachedMeta.hasProjectParam ||
-            !effectiveCachedMeta.additionalPropertiesFalse ||
-            PROMOTED_CODING_TOOL_SET.has(effectiveToolName)
-          ) {
-            innerArgs.project = access.project;
-          }
-        }
-      } else if (!hasProjectAlready && !NO_PROJECT_INJECTION_TOOLS.has(toolName)) {
-        if (cachedMeta?.hasProjectIdParam && !cachedMeta.hasProjectParam) {
-          rawArgs.project_id = access.project;
-        } else if (
-          cachedMeta === undefined ||
-          cachedMeta.hasProjectParam ||
-          !cachedMeta.additionalPropertiesFalse
-        ) {
-          rawArgs.project = access.project;
-        }
+      const injected = injectToolArguments(scoped.args, {
+        toolName,
+        effectiveToolName,
+        project: access.project,
+        trustedSubpaths: access.trustedSubpaths,
+        effectiveMeta: effectiveCachedMeta,
+        promoted: PROMOTED_CODING_TOOL_SET.has(effectiveToolName),
+        serverTimeZone,
+      });
+      if (!injected.ok) {
+        return {
+          ok: false as const,
+          errorPayload: jsonRpcErrorObject(id, -32602, injected.error),
+        };
       }
-
-      // Enforce trustedSubpaths on root-defaulting tools (both direct calls and call_runtime_tool).
-      const requiredSubpathField =
-        access.trustedSubpaths !== undefined && access.trustedSubpaths.length > 0
-          ? TRUSTED_SUBPATH_DEFAULT_FIELD_BY_TOOL.get(effectiveToolName.toLowerCase())
-          : undefined;
-      if (requiredSubpathField !== undefined && access.trustedSubpaths !== undefined) {
-        const targetArgs =
-          toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
-            ? rawArgs.arguments
-            : rawArgs;
-        const currentFieldValue = targetArgs[requiredSubpathField];
-        const hasExplicitValue =
-          typeof currentFieldValue === "string" && currentFieldValue.trim().length > 0;
-        if (!hasExplicitValue) {
-          if (access.trustedSubpaths.length === 1) {
-            targetArgs[requiredSubpathField] = access.trustedSubpaths[0];
-          } else {
-            return {
-              ok: false as const,
-              errorPayload: jsonRpcErrorObject(
-                id,
-                -32602,
-                `Tool "${effectiveToolName}" requires an explicit "${requiredSubpathField}" within trusted subpaths.`,
-              ),
-            };
-          }
-        }
-      }
-
-      const effectiveArgs =
-        toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
-          ? rawArgs.arguments
-          : rawArgs;
-
-      // Align Runner command timezone with the zxcz Code server's own timezone and disable ANSI
-      // color escape clutter by default when the tool's env schema allows arbitrary string entries.
-      if (
-        effectiveCachedMeta !== undefined
-          ? effectiveCachedMeta.hasEnvParam
-          : isRecord(effectiveArgs.env)
-      ) {
-        const existingEnv = isRecord(effectiveArgs.env) ? effectiveArgs.env : {};
-        const nextEnv: Record<string, unknown> = { ...existingEnv };
-        let envChanged = false;
-        if (
-          serverTimeZone !== undefined &&
-          (typeof existingEnv.TZ !== "string" || existingEnv.TZ.trim().length === 0)
-        ) {
-          nextEnv.TZ = serverTimeZone;
-          envChanged = true;
-        }
-        if (existingEnv.NO_COLOR === undefined && existingEnv.FORCE_COLOR === undefined) {
-          nextEnv.NO_COLOR = "1";
-          envChanged = true;
-        }
-        if (envChanged) {
-          effectiveArgs.env = nextEnv;
-        }
-      }
+      const { args: rawArgs, effectiveArgs } = injected;
 
       const requestedStopJobId =
         effectiveToolName === "stop_job" && typeof effectiveArgs.job_id === "string"
@@ -2899,14 +950,24 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         mode: "strict",
       };
       if (forwarded.success.contentType.includes("text/event-stream")) {
+        const payloads = parseJsonRpcPayloadsFromText(
+          forwarded.success.text,
+          forwarded.success.contentType,
+        );
+        const hints = recordHintsIntoMemory(scopeMemory, payloads);
         return HttpServerResponse.text(
           sanitizeSseBody(
             forwarded.success.text,
-            redactionCtx,
+            {
+              ...redactionCtx,
+              projectRoots: [...scopeMemory.projectRoots],
+              knownHostnames: [...scopeMemory.hostnames],
+              knownUsernames: [...scopeMemory.usernames],
+              knownRunnerClientIds: hints.runnerClientIds,
+            },
             false,
             access.success.origin,
             toolMetaCache,
-            scopeMemory,
           ),
           {
             status: forwarded.success.status,
@@ -3211,7 +1272,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       if (!merged) {
         return pendingPayload;
       }
-      addBoundedJobId(jobTracker.ackedTerminalJobIds, jobId);
+      jobTracker.current = acknowledgeTerminalJob(jobTracker.current, jobId);
       return mergedPayload;
     });
 
@@ -3221,17 +1282,22 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         upstream.success.contentType,
       );
       recordServerVersionFromPayloads(resolvedAccess.origin, ssePayloads);
+      // The JSON frames can introduce identifiers echoed in SSE comments or earlier frames.
+      const frameHints = recordHintsIntoMemory(scopeMemory, ssePayloads);
       if (singleRunProcessAutoWait && ssePayloads.length === 1) {
         const waitedPayload = yield* tryAutoWaitPendingRunProcess(ssePayloads[0]);
         if (waitedPayload !== ssePayloads[0]) {
-          recordHintsIntoMemory(scopeMemory, waitedPayload);
-          const pruned = pruneRepeatedJobAttentionInPayload(
+          const waitedHints = recordHintsIntoMemory(scopeMemory, waitedPayload);
+          const pruned = pruneJobAttention(
             waitedPayload,
             singleToolName,
             jobTracker,
             singleRequestedStopJobId,
           );
-          const redactionCtx = buildRedactionContext();
+          const redactionCtx = {
+            ...buildRedactionContext(),
+            knownRunnerClientIds: [...frameHints.runnerClientIds, ...waitedHints.runnerClientIds],
+          };
           const redactedSsePayload = ensureTextContentForStructuredResult(
             redactMcpResponsePayload(pruned, redactionCtx, { isToolsList: false }),
           );
@@ -3257,11 +1323,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         : [];
       const sanitizedSse = sanitizeSseBody(
         upstream.success.text,
-        buildRedactionContext(),
+        { ...buildRedactionContext(), knownRunnerClientIds: frameHints.runnerClientIds },
         isToolsList,
         resolvedAccess.origin,
         toolMetaCache,
-        scopeMemory,
         resolvedAccess.capabilities,
         {
           nativeToolsByOrigin: nativeUpstreamToolsByOrigin,
@@ -3269,7 +1334,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             ? {}
             : { trustedSubpaths: resolvedAccess.trustedSubpaths }),
           promotedTools,
-          upstreamVersionByOrigin,
         },
         {
           tracker: jobTracker,
@@ -3328,7 +1392,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     let parsed: unknown = parsedUpstream.success;
-    recordHintsIntoMemory(scopeMemory, parsed);
+    const knownRunnerClientIds = recordHintsIntoMemory(scopeMemory, parsed).runnerClientIds;
 
     if (Array.isArray(parsed)) {
       recordServerVersionFromPayloads(resolvedAccess.origin, parsed);
@@ -3362,16 +1426,23 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               resolvedAccess.capabilities,
               listOptions,
             )
-          : pruneRepeatedJobAttentionInPayload(
+          : pruneJobAttention(
               item,
               itemId !== undefined ? requestToolNameById.get(itemId) : undefined,
               jobTracker,
               itemId !== undefined ? requestStopJobIdById.get(itemId) : undefined,
             );
         return ensureTextContentForStructuredResult(
-          redactMcpResponsePayload(filtered, buildRedactionContext(itemMode), {
-            isToolsList: itemIsToolsList,
-          }),
+          redactMcpResponsePayload(
+            filtered,
+            {
+              ...buildRedactionContext(itemMode),
+              ...(itemIsToolsList ? {} : { knownRunnerClientIds }),
+            },
+            {
+              isToolsList: itemIsToolsList,
+            },
+          ),
         );
       });
       return HttpServerResponse.jsonUnsafe([...sanitizedList, ...immediateErrors], {
@@ -3408,18 +1479,20 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         const waited = yield* tryAutoWaitPendingRunProcess(parsed);
         if (waited !== parsed) {
           parsed = waited;
-          recordHintsIntoMemory(scopeMemory, parsed);
+          knownRunnerClientIds.push(...recordHintsIntoMemory(scopeMemory, parsed).runnerClientIds);
         }
       }
-      parsed = pruneRepeatedJobAttentionInPayload(
-        parsed,
-        singleToolName,
-        jobTracker,
-        singleRequestedStopJobId,
-      );
+      parsed = pruneJobAttention(parsed, singleToolName, jobTracker, singleRequestedStopJobId);
     }
     const redacted = ensureTextContentForStructuredResult(
-      redactMcpResponsePayload(parsed, buildRedactionContext(), { isToolsList }),
+      redactMcpResponsePayload(
+        parsed,
+        {
+          ...buildRedactionContext(),
+          ...(isToolsList ? {} : { knownRunnerClientIds }),
+        },
+        { isToolsList },
+      ),
     );
 
     // Surface upstream HTTP 4xx/5xx JSON errors as HTTP 200 JSON-RPC/tool errors so MCP clients

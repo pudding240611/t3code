@@ -25,6 +25,51 @@ const THREAD_ID = ThreadId.make("thread-proxy-1");
 const PROVIDER_INSTANCE_ID = ProviderInstanceId.make("provider-inst-1");
 const ATTEMPT_ID = RunAttemptId.make("attempt-1");
 
+const SOURCE_FIXTURE = 'export const settings = { locale: "en_US", path: ".env.local" };\n';
+
+const seededRunnerFixture = (seed: number) => {
+  let state = seed;
+  const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 16;
+  const suffix = next().toString(36);
+  const hostname = `private-host-${suffix}`;
+  const username = `private-user-${suffix}`;
+  const clientId = `private-client-${suffix}`;
+  const home = `/home/${username}`;
+  const secrets = [hostname, username, clientId, home];
+  const nest = (value: unknown) => {
+    let nested = value;
+    const depth = 1 + (next() % 3);
+    for (let i = 0; i < depth; i++) {
+      switch (next() % 3) {
+        case 0:
+          nested = [i, nested, false];
+          break;
+        case 1:
+          nested = { [`entry_${next()}`]: nested };
+          break;
+        case 2:
+          nested = JSON.stringify({ embedded: nested });
+          break;
+      }
+    }
+    return nested;
+  };
+  const status = {
+    runners: [
+      {
+        status: "online",
+        client_id: clientId,
+        hostname,
+        username,
+        home,
+        extra: nest(secrets.map((secret) => nest(`Diagnostic: ${secret}`))),
+      },
+    ],
+    echo: nest(secrets.join(" ")),
+  };
+  return { secrets, status };
+};
+
 describe("RedactingWebCodexMcpProxy", () => {
   let upstreamOrigin = "";
   let upstreamServer: ReturnType<typeof NodeHttp.createServer>;
@@ -220,6 +265,27 @@ describe("RedactingWebCodexMcpProxy", () => {
             return;
           }
 
+          if (
+            toolName === "read_files" &&
+            Array.isArray(params?.arguments?.paths) &&
+            params.arguments.paths[0] === "fixtures/redaction.ts"
+          ) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  structuredContent: {
+                    files: [{ path: "fixtures/redaction.ts", text: SOURCE_FIXTURE }],
+                    runners: [{ status: "online", client_id: "settings" }],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
           if (toolName === "read_files") {
             res.writeHead(200, { "content-type": "application/json" });
             res.end(
@@ -360,6 +426,24 @@ describe("RedactingWebCodexMcpProxy", () => {
                 },
               }),
             );
+            return;
+          }
+
+          if (toolName === "get_runtime_status" && typeof id === "number") {
+            const { secrets, status } = seededRunnerFixture(id);
+            const result = {
+              content: [{ type: "text", text: JSON.stringify({ diagnostics: status }) }],
+              structuredContent: status,
+            };
+            const payload = JSON.stringify({ jsonrpc: "2.0", id, result });
+            if (id % 2 === 0) {
+              res.writeHead(200, { "content-type": "text/event-stream" });
+              const echo = secrets.join(" ");
+              res.end(`: ${echo}\n\ndata: ${payload}\n\ndata: ${echo}\n\ndata: [DONE]\n\n`);
+            } else {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(payload);
+            }
             return;
           }
 
@@ -956,6 +1040,46 @@ describe("RedactingWebCodexMcpProxy", () => {
       expect(errRes.text).not.toContain("/Users/alice/secret/id_rsa");
       expect(errRes.text).not.toContain(TEST_PAT);
     }),
+  );
+
+  it.live(
+    "scrubs seeded runner metadata across JSON and SSE while preserving read_files source",
+    () =>
+      Effect.gen(function* () {
+        for (let seed = 1; seed <= 16; seed++) {
+          const response = yield* runProxyRequest({
+            body: {
+              jsonrpc: "2.0",
+              id: seed,
+              method: "tools/call",
+              params: { name: "get_runtime_status", arguments: {} },
+            },
+          });
+          expect(response.status).toBe(200);
+          expect(response.text).toContain("online");
+          if (seed % 2 === 0) {
+            expect(response.contentType).toContain("text/event-stream");
+            expect(response.text).toContain("data: [DONE]");
+          }
+          for (const secret of seededRunnerFixture(seed).secrets) {
+            expect(response.text, `seed ${seed}`).not.toContain(secret);
+          }
+        }
+
+        const file = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "source",
+            method: "tools/call",
+            params: { name: "read_files", arguments: { paths: ["fixtures/redaction.ts"] } },
+          },
+        });
+        expect(file.json).toMatchObject({
+          result: {
+            structuredContent: { files: [{ path: "fixtures/redaction.ts", text: SOURCE_FIXTURE }] },
+          },
+        });
+      }),
   );
 
   it.live(
