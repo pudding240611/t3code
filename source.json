@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "name": "zxcz Code",
+  "identifier": "de.zxcz.code.sidestore",
+  "subtitle": "Self-hosted coding agent workspace",
+  "description": "Unsigned zxcz Code iOS builds for SideStore sideloading (free Apple ID compatible, single App ID).",
+  "iconURL": "https://raw.githubusercontent.com/pudding240611/t3code/sidestore/icon.png",
+  "website": "https://zxcz.de/",
+  "sourceURL": "https://raw.githubusercontent.com/pudding240611/t3code/sidestore/source.json",
+  "tintColor": "#09090B",
+  "featuredApps": [
+    "de.zxcz.code"
+  ],
+  "apps": [
+    {
+      "name": "zxcz Code",
+      "bundleIdentifier": "de.zxcz.code",
+      "developerName": "zxcz",
+      "subtitle": "Self-hosted coding agent workspace",
+      "localizedDescription": "Connect to your self-hosted zxcz Code servers, manage coding agents, WebCodex remote workspaces, and custom OpenAI-compatible voice dictation on iOS.",
+      "iconURL": "https://raw.githubusercontent.com/pudding240611/t3code/sidestore/icon.png",
+      "tintColor": "#09090B",
+      "category": "developer",
+      "versions": [
+        {
+          "version": "2.4.0",
+          "buildVersion": "2",
+          "date": "2026-12-05T00:05:07Z",
+          "localizedDescription": "zxcz Code iOS 2.4.0 (build 2) for SideStore (iOS 26+, free Apple ID compatible, 1 App ID).",
+          "downloadURL": "https://github.com/pudding240611/t3code/releases/download/ios-v2.4.0-b2/zxcz-code-2.4.0-b2-ios-sidestore.ipa",
+          "size": 46989878,
+          "sha256": "644ccf841fb88d64823fb8593fad683896ab80244f11ce9e01752efcc5b76efc",
+          "minOSVersion": "26.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "keychain-access-groups"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Allow zxcz Code to connect to zxcz Code servers on your local network or tailnet.",
+          "NSCameraUsageDescription": "Allow zxcz Code to access your camera so you can scan pairing QR codes.",
+          "NSPhotoLibraryAddUsageDescription": "Allow zxcz Code to save images to your photo library.",
+          "NSMicrophoneUsageDescription": "Allow zxcz Code to use your microphone for voice input.",
+          "NSFaceIDUsageDescription": "Allow zxczCode to access your Face ID biometric data."
+        }
+      }
+    }
+  ],
+  "news": []
+}
