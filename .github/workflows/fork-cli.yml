@@ -19,6 +19,11 @@ on:
         description: "Fork package version, for example 0.1.14-fork.1"
         required: true
         type: string
+      publish:
+        description: "Create GitHub release v<version> with the built archive(s) and SHA256SUMS"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -154,7 +159,7 @@ jobs:
         with:
           name: zxcz-code-${{ env.PACKAGE_VERSION }}-${{ matrix.key }}
           path: |
-            release-cli/*.tar.gz
+            release-cli/t3-*.tar.gz
             release-cli/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
@@ -208,3 +213,114 @@ jobs:
           gh release create "$tag" package/t3-linux-x64.cms --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "$version" --prerelease --latest=false \
             --notes "Managed Linux x64 update from build/cli at $GITHUB_SHA."
+
+  publish-release:
+    needs: [select-platforms, build]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release version
+        id: validate
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.14-fork.1."
+            exit 1
+          fi
+          {
+            echo "version=$REQUESTED_VERSION"
+            echo "tag=v$REQUESTED_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download built CLI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zxcz-code-${{ steps.validate.outputs.version }}-*
+          path: artifacts
+          merge-multiple: false
+
+      - name: Verify SHA256SUMS and stage release assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          MATRIX_JSON: ${{ needs.select-platforms.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          : > release-assets/SHA256SUMS
+
+          count=0
+          while IFS=$'\t' read -r key resource_key; do
+            artifact_dir="artifacts/zxcz-code-${VERSION}-${key}"
+            archive="t3-${VERSION}-${resource_key}.tar.gz"
+            if [[ ! -f "$artifact_dir/$archive" || ! -f "$artifact_dir/SHA256SUMS" ]]; then
+              echo "::error::Missing $archive or SHA256SUMS in $artifact_dir."
+              exit 1
+            fi
+            if [[ "$(awk '{print $2}' "$artifact_dir/SHA256SUMS")" != "$archive" ]]; then
+              echo "::error::Unexpected SHA256SUMS entry in $artifact_dir."
+              exit 1
+            fi
+            (cd "$artifact_dir" && sha256sum -c SHA256SUMS)
+            cp "$artifact_dir/$archive" "release-assets/$archive"
+            cat "$artifact_dir/SHA256SUMS" >> release-assets/SHA256SUMS
+            count=$((count + 1))
+          done < <(jq -r '.include[] | [.key, .resource_key] | @tsv' <<< "$MATRIX_JSON")
+
+          if [[ "$count" -eq 0 ]]; then
+            echo "::error::No platform archives were staged."
+            exit 1
+          fi
+
+          LC_ALL=C sort -k2,2 -o release-assets/SHA256SUMS release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(release-assets/t3-*.tar.gz)
+          if [[ ${#archives[@]} -eq 0 || ! -f release-assets/SHA256SUMS ]]; then
+            echo "::error::Missing staged release archives or SHA256SUMS."
+            exit 1
+          fi
+
+          if existing_json=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish,assets 2>/dev/null); then
+            existing_target=$(jq -r '.targetCommitish' <<< "$existing_json")
+            if [[ "$existing_target" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release $TAG already exists targeting $existing_target (expected $GITHUB_SHA)."
+              exit 1
+            fi
+            expected_assets=$(
+              {
+                for f in "${archives[@]}" release-assets/SHA256SUMS; do
+                  basename "$f"
+                done
+              } | LC_ALL=C sort
+            )
+            existing_assets=$(jq -r '.assets[].name' <<< "$existing_json" | LC_ALL=C sort)
+            if [[ "$existing_assets" == "$expected_assets" ]]; then
+              echo "Release $TAG already exists for $GITHUB_SHA with matching assets; skipping."
+              exit 0
+            fi
+            echo "::error::Release $TAG already exists for $GITHUB_SHA with different assets."
+            exit 1
+          fi
+
+          gh release create "$TAG" "${archives[@]}" release-assets/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "zxcz Code CLI $VERSION built from $GITHUB_SHA."
