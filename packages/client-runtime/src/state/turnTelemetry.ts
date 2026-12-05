@@ -66,7 +66,31 @@ export interface DeriveTurnTelemetryInput {
   readonly activeModel?: string | null | undefined;
   readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>> | undefined;
   readonly nowMs?: number | undefined;
+  /** Optional instantaneous sliding-window state sampled from real text deltas while streaming. */
+  readonly liveSpeedWindow?: LiveTokenSpeedWindowState | null | undefined;
 }
+
+export interface LiveTokenSpeedSample {
+  readonly atMs: number;
+  readonly activeGenMs: number;
+  readonly tokens: number;
+}
+
+export interface LiveTokenSpeedWindowState {
+  readonly scopeKey: string | null;
+  readonly samples: ReadonlyArray<LiveTokenSpeedSample>;
+  readonly lastTps: number | null;
+}
+
+export const EMPTY_LIVE_TOKEN_SPEED_WINDOW: LiveTokenSpeedWindowState = {
+  scopeKey: null,
+  samples: [],
+  lastTps: null,
+};
+
+const OPEN_STREAM_ACTIVE_WINDOW_MS = 2_000;
+const LIVE_SPEED_SLIDING_WINDOW_MS = 5_000;
+const LIVE_SPEED_MIN_WINDOW_MS = 400;
 
 const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2RunStatus>([
   "preparing",
@@ -93,6 +117,14 @@ const TEXT_GENERATION_ITEM_TYPES = new Set<string>([
   "assistant_message",
   "reasoning",
   "proposed_plan",
+]);
+
+const TOOL_WAIT_ITEM_TYPES = new Set<string>([
+  "command_execution",
+  "dynamic_tool",
+  "file_change",
+  "file_search",
+  "web_search",
 ]);
 
 type TelemetryTurnItem =
@@ -129,28 +161,75 @@ function streamedTextOf(item: TelemetryTurnItem): string {
   return "";
 }
 
-function mergeIntervalsDurationMs(intervals: ReadonlyArray<readonly [number, number]>): number {
-  if (intervals.length === 0) return 0;
+function mergeIntervals(
+  intervals: ReadonlyArray<readonly [number, number]>,
+): ReadonlyArray<readonly [number, number]> {
+  if (intervals.length === 0) return [];
   const sorted = [...intervals].sort((left, right) => left[0] - right[0] || left[1] - right[1]);
-  let total = 0;
+  const merged: Array<readonly [number, number]> = [];
   let [currentStart, currentEnd] = sorted[0]!;
   for (let index = 1; index < sorted.length; index += 1) {
     const [start, end] = sorted[index]!;
     if (start <= currentEnd) {
       if (end > currentEnd) currentEnd = end;
     } else {
-      total += currentEnd - currentStart;
+      merged.push([currentStart, currentEnd]);
       currentStart = start;
       currentEnd = end;
     }
   }
-  total += currentEnd - currentStart;
+  merged.push([currentStart, currentEnd]);
+  return merged;
+}
+
+function sumIntervalsDurationMs(intervals: ReadonlyArray<readonly [number, number]>): number {
+  let total = 0;
+  for (const [start, end] of intervals) {
+    if (end > start) total += end - start;
+  }
   return total;
+}
+
+function subtractIntervals(
+  base: ReadonlyArray<readonly [number, number]>,
+  excluded: ReadonlyArray<readonly [number, number]>,
+): ReadonlyArray<readonly [number, number]> {
+  const mergedBase = mergeIntervals(base);
+  if (mergedBase.length === 0) return [];
+  const mergedExcluded = mergeIntervals(excluded);
+  if (mergedExcluded.length === 0) return mergedBase;
+
+  const result: Array<readonly [number, number]> = [];
+  let exIdx = 0;
+  for (const [bStart, bEnd] of mergedBase) {
+    let cursor = bStart;
+    while (exIdx < mergedExcluded.length && mergedExcluded[exIdx]![1] <= bStart) {
+      exIdx += 1;
+    }
+    let scan = exIdx;
+    while (scan < mergedExcluded.length && mergedExcluded[scan]![0] < bEnd) {
+      const [eStart, eEnd] = mergedExcluded[scan]!;
+      if (eStart > cursor) {
+        result.push([cursor, Math.min(eStart, bEnd)]);
+      }
+      if (eEnd > cursor) {
+        cursor = eEnd;
+      }
+      if (cursor >= bEnd) break;
+      scan += 1;
+    }
+    if (cursor < bEnd) {
+      result.push([cursor, bEnd]);
+    }
+  }
+  return result;
 }
 
 interface TextGenerationMetrics {
   readonly streamedTokens: number;
   readonly generationDurationMs: number;
+  readonly toolWaitIntervals: ReadonlyArray<readonly [number, number]>;
+  readonly latestTextAtMs: number | null;
 }
 
 function computeTextGenerationMetrics(
@@ -160,9 +239,13 @@ function computeTextGenerationMetrics(
   activeNowMs: number | null,
 ): TextGenerationMetrics {
   let streamedTokens = 0;
-  const intervals: Array<readonly [number, number]> = [];
+  let latestTextAtMs: number | null = null;
+  const generationIntervals: Array<readonly [number, number]> = [];
+  const toolWaitIntervals: Array<readonly [number, number]> = [];
   for (const item of items) {
-    if (!TEXT_GENERATION_ITEM_TYPES.has(item.type)) continue;
+    const isTextItem = TEXT_GENERATION_ITEM_TYPES.has(item.type);
+    const isToolWaitItem = TOOL_WAIT_ITEM_TYPES.has(item.type);
+    if (!isTextItem && !isToolWaitItem) continue;
     const matchesRun =
       targetRun !== null &&
       item.runId === targetRun.id &&
@@ -171,15 +254,35 @@ function computeTextGenerationMetrics(
       targetRun === null && targetTurn !== null && item.providerTurnId === targetTurn.id;
     if (!matchesRun && !matchesTurn) continue;
 
+    const startMs = epochMs(item.startedAt);
+    const completedMs = epochMs(item.completedAt);
+    const updatedMs = "updatedAt" in item ? epochMs(item.updatedAt) : null;
+
+    if (isToolWaitItem) {
+      if (startMs === null) continue;
+      const isOpenTool =
+        completedMs === null && (item.status === "running" || item.status === "pending");
+      const endMs =
+        completedMs ??
+        (isOpenTool && activeNowMs !== null
+          ? Math.max(updatedMs ?? startMs, activeNowMs)
+          : updatedMs);
+      if (endMs !== null && endMs > startMs) {
+        toolWaitIntervals.push([startMs, endMs]);
+      }
+      continue;
+    }
+
     const text = streamedTextOf(item);
     if (text.length > 0) {
       streamedTokens += estimateTokensFromText(text);
+      const textTs = completedMs ?? updatedMs ?? startMs;
+      if (textTs !== null && (latestTextAtMs === null || textTs > latestTextAtMs)) {
+        latestTextAtMs = textTs;
+      }
     }
 
-    const startMs = epochMs(item.startedAt);
     if (startMs === null) continue;
-    const completedMs = epochMs(item.completedAt);
-    const updatedMs = "updatedAt" in item ? epochMs(item.updatedAt) : null;
     const isOpen =
       completedMs === null &&
       (item.status === "running" ||
@@ -187,20 +290,171 @@ function computeTextGenerationMetrics(
         ("streaming" in item && item.streaming === true));
     let endMs = completedMs;
     if (endMs === null) {
-      const candidates = [updatedMs, isOpen ? activeNowMs : null].filter(
-        (value): value is number => value !== null && value > startMs,
-      );
-      if (candidates.length > 0) {
-        endMs = Math.max(...candidates);
+      if (updatedMs !== null) {
+        // Cap open streaming items strictly at updatedAt so pausing never causes a sawtooth drop/jump.
+        endMs = updatedMs;
+      } else if (
+        isOpen &&
+        activeNowMs !== null &&
+        activeNowMs > startMs &&
+        activeNowMs - startMs <= OPEN_STREAM_ACTIVE_WINDOW_MS
+      ) {
+        endMs = activeNowMs;
       }
     }
     if (endMs !== null && endMs > startMs) {
-      intervals.push([startMs, endMs]);
+      generationIntervals.push([startMs, endMs]);
+    }
+  }
+  const activeGenerationIntervals = subtractIntervals(generationIntervals, toolWaitIntervals);
+  return {
+    streamedTokens,
+    generationDurationMs: sumIntervalsDurationMs(activeGenerationIntervals),
+    toolWaitIntervals: mergeIntervals(toolWaitIntervals),
+    latestTextAtMs,
+  };
+}
+
+function liveSpeedScopeKey(
+  targetRun: DeriveTurnTelemetryInput["runs"][number] | null,
+  targetTurn: OrchestrationV2ProviderTurn | null,
+): string | null {
+  if (targetRun !== null) return `${targetRun.id}:${targetTurn?.id ?? "none"}`;
+  return targetTurn?.id ?? null;
+}
+
+/**
+ * Updates a sliding-window instantaneous live decode tok/s tracker from streamed text arrivals.
+ * Uses active generation duration (excluding blocking tool waits) as the denominator and starts
+ * a fresh burst across >2s pauses.
+ */
+export function updateLiveTokenSpeedWindow(
+  prev: LiveTokenSpeedWindowState,
+  input: {
+    readonly scopeKey: string | null;
+    readonly isStreamingActive: boolean;
+    readonly totalTokens: number;
+    readonly activeGenMs: number;
+    readonly latestTextAtMs: number | null;
+    readonly nowMs: number;
+  },
+): LiveTokenSpeedWindowState {
+  if (!input.isStreamingActive || input.scopeKey === null) {
+    return prev.scopeKey === null && prev.samples.length === 0 && prev.lastTps === null
+      ? prev
+      : EMPTY_LIVE_TOKEN_SPEED_WINDOW;
+  }
+  const sampleAtMs = input.latestTextAtMs ?? input.nowMs;
+  if (input.scopeKey !== prev.scopeKey) {
+    return {
+      scopeKey: input.scopeKey,
+      samples:
+        input.totalTokens > 0
+          ? [{ atMs: sampleAtMs, activeGenMs: input.activeGenMs, tokens: input.totalTokens }]
+          : [],
+      lastTps: null,
+    };
+  }
+  if (input.totalTokens <= 0) {
+    return prev;
+  }
+  const lastSample = prev.samples.at(-1);
+  if (lastSample !== undefined && input.totalTokens === lastSample.tokens) {
+    return prev;
+  }
+  const nextAtMs =
+    lastSample !== undefined && sampleAtMs < lastSample.atMs ? lastSample.atMs : sampleAtMs;
+  const nextActiveGenMs =
+    lastSample !== undefined && input.activeGenMs < lastSample.activeGenMs
+      ? lastSample.activeGenMs
+      : input.activeGenMs;
+  // A pause >2s or a token counter reset starts a fresh burst so wait time never inflates the denominator.
+  const startedNewBurst =
+    lastSample !== undefined &&
+    (input.totalTokens < lastSample.tokens ||
+      nextAtMs - lastSample.atMs > OPEN_STREAM_ACTIVE_WINDOW_MS);
+  const appended: Array<LiveTokenSpeedSample> = startedNewBurst
+    ? [{ atMs: nextAtMs, activeGenMs: nextActiveGenMs, tokens: input.totalTokens }]
+    : [
+        ...prev.samples,
+        { atMs: nextAtMs, activeGenMs: nextActiveGenMs, tokens: input.totalTokens },
+      ];
+  const cutoffMs = nextAtMs - LIVE_SPEED_SLIDING_WINDOW_MS;
+  let firstKeepIdx = 0;
+  while (firstKeepIdx + 1 < appended.length && appended[firstKeepIdx + 1]!.atMs <= cutoffMs) {
+    firstKeepIdx += 1;
+  }
+  const pruned = firstKeepIdx > 0 ? appended.slice(firstKeepIdx) : appended;
+  const oldest = pruned[0];
+  const newest = pruned.at(-1);
+  let lastTps = prev.lastTps;
+  if (oldest !== undefined && newest !== undefined) {
+    const wallDeltaMs = newest.atMs - oldest.atMs;
+    const activeDeltaMs = newest.activeGenMs - oldest.activeGenMs;
+    const deltaMs = activeDeltaMs > 0 ? Math.min(activeDeltaMs, wallDeltaMs) : wallDeltaMs;
+    const deltaTokens = newest.tokens - oldest.tokens;
+    if (deltaMs >= LIVE_SPEED_MIN_WINDOW_MS && deltaTokens > 0) {
+      lastTps = deltaTokens / (deltaMs / 1_000);
     }
   }
   return {
-    streamedTokens,
-    generationDurationMs: mergeIntervalsDurationMs(intervals),
+    scopeKey: input.scopeKey,
+    samples: pruned,
+    lastTps,
+  };
+}
+
+/** Samples active turn streamed text tokens and active generation duration for sliding-window speed. */
+export function sampleLiveTokenSpeedInput(
+  input: Pick<
+    DeriveTurnTelemetryInput,
+    | "runs"
+    | "providerTurns"
+    | "visibleTurnItems"
+    | "streamedTurnItems"
+    | "contextWindow"
+    | "activeProviderThreadId"
+  >,
+  nowMs: number,
+): {
+  readonly scopeKey: string | null;
+  readonly isStreamingActive: boolean;
+  readonly totalTokens: number;
+  readonly activeGenMs: number;
+  readonly latestTextAtMs: number | null;
+  readonly nowMs: number;
+} {
+  const deliveredTurns = input.providerTurns.filter(isDeliveredProviderTurn);
+  const orderedRuns =
+    input.runs.length > 0
+      ? input.runs.filter(isExecutedOrActiveRun).sort(compareRunsByWorkStarted)
+      : [];
+  const targetRun = selectTargetRunFromOrdered(orderedRuns, deliveredTurns, input.visibleTurnItems);
+  const targetTurn = selectTargetTurn(deliveredTurns, targetRun, input.activeProviderThreadId);
+  const isTargetActive =
+    (targetTurn !== null && (targetTurn.status === "running" || targetTurn.status === "pending")) ||
+    (targetRun !== null && ACTIVE_RUN_STATUSES.has(targetRun.status));
+  const scopeKey = liveSpeedScopeKey(targetRun, targetTurn);
+  if (!isTargetActive || scopeKey === null) {
+    return {
+      scopeKey,
+      isStreamingActive: false,
+      totalTokens: 0,
+      activeGenMs: 0,
+      latestTextAtMs: null,
+      nowMs,
+    };
+  }
+  const generationItems: ReadonlyArray<TelemetryTurnItem> =
+    input.streamedTurnItems ?? input.visibleTurnItems.map(({ item }) => item);
+  const activeGen = computeTextGenerationMetrics(generationItems, targetRun, targetTurn, nowMs);
+  return {
+    scopeKey,
+    isStreamingActive: true,
+    totalTokens: activeGen.streamedTokens,
+    activeGenMs: activeGen.generationDurationMs,
+    latestTextAtMs: activeGen.latestTextAtMs,
+    nowMs,
   };
 }
 
@@ -694,10 +948,10 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const isTargetLatestTurn =
     targetRun === null || latestRun === null || targetRun.id === latestRun.id;
 
-  const runStartMs =
-    targetRun !== null ? epochMs(orchestrationV2RunWorkStartedAt(targetRun)) : null;
   const effectiveStartMs =
-    runStartMs ?? (targetTurn?.startedAt != null ? epochMs(targetTurn.startedAt) : null);
+    epochMs(targetTurn?.startedAt) ??
+    epochMs(targetRun?.startedAt) ??
+    epochMs(targetRun?.requestedAt);
   const firstOutputMs = findFirstOutputMs(
     input.visibleTurnItems,
     targetRun,
@@ -754,14 +1008,14 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
       ? Math.max(0, Math.min(100, (usage.cachedInputTokens / usage.inputTokens) * 100))
       : null;
 
-  const metricsRunStartMs =
-    metricsRun !== null ? epochMs(orchestrationV2RunWorkStartedAt(metricsRun)) : null;
+  const turnStartMs =
+    epochMs(metricsTurn?.startedAt) ??
+    epochMs(metricsRun?.startedAt) ??
+    epochMs(metricsRun?.requestedAt);
   const metricsFirstOutputMs =
     fallbackUsageTurn !== null
-      ? findFirstOutputMs(input.visibleTurnItems, metricsRun, metricsTurn, metricsRunStartMs)
+      ? findFirstOutputMs(input.visibleTurnItems, metricsRun, metricsTurn, turnStartMs)
       : firstOutputMs;
-  const turnStartMs =
-    metricsTurn?.startedAt != null ? epochMs(metricsTurn.startedAt) : metricsRunStartMs;
   const turnCompletedMs =
     metricsTurn?.completedAt != null
       ? epochMs(metricsTurn.completedAt)
@@ -780,7 +1034,16 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const liveUpdatedMs =
     metricsTurn?.tokenUsage?.updatedAt != null ? epochMs(metricsTurn.tokenUsage.updatedAt) : null;
   const latestItemMs = findLatestItemMs(input.visibleTurnItems, metricsRun, metricsTurn);
-  const validNowMs = nowMs !== null && (turnStartMs === null || nowMs > turnStartMs) ? nowMs : null;
+  const latestActivityMs =
+    liveUpdatedMs !== null && latestItemMs !== null
+      ? Math.max(liveUpdatedMs, latestItemMs)
+      : (liveUpdatedMs ?? latestItemMs);
+  const validNowMs =
+    nowMs !== null &&
+    (turnStartMs === null || nowMs > turnStartMs) &&
+    (latestActivityMs === null || nowMs - latestActivityMs <= OPEN_STREAM_ACTIVE_WINDOW_MS)
+      ? nowMs
+      : null;
   const activeCandidates = [liveUpdatedMs, latestItemMs, validNowMs].filter(
     (value): value is number => value !== null && (turnStartMs === null || value > turnStartMs),
   );
@@ -788,18 +1051,31 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
   const endMs = turnCompletedMs ?? (isMetricsActive ? activeEndMs : null);
 
   let tps: number | null = null;
+  const activeScopeKey = liveSpeedScopeKey(targetRun, targetTurn);
+  const liveWindowTps =
+    isTargetActive &&
+    activeScopeKey !== null &&
+    input.liveSpeedWindow != null &&
+    input.liveSpeedWindow.scopeKey === activeScopeKey &&
+    input.liveSpeedWindow.lastTps !== null &&
+    Number.isFinite(input.liveSpeedWindow.lastTps) &&
+    input.liveSpeedWindow.lastTps > 0
+      ? input.liveSpeedWindow.lastTps
+      : null;
   const liveStreamedActive =
     isTargetActive &&
     rawUsage.outputTokens === null &&
     activeGen.streamedTokens > 0 &&
     activeGen.generationDurationMs >= 200;
-  if (liveStreamedActive) {
+  if (liveWindowTps !== null) {
+    tps = liveWindowTps;
+  } else if (liveStreamedActive) {
     // Provider has not emitted mid-turn output counters yet (e.g. ACP/Antigravity): estimate live decode speed from streamed text.
     tps = activeGen.streamedTokens / (activeGen.generationDurationMs / 1_000);
   } else if (usage.outputTokens !== null && usage.outputTokens > 0) {
     let genDurationMs: number | null = null;
     if (metricsGen.generationDurationMs >= 200) {
-      // Summing only text/reasoning intervals excludes tool execution waits from model decode tok/s.
+      // Summing only text/reasoning intervals (minus overlapping tool waits) excludes tool waits from model decode tok/s.
       genDurationMs = metricsGen.generationDurationMs;
     } else if (endMs !== null && turnStartMs !== null) {
       const decodeStartMs =
@@ -808,7 +1084,12 @@ export function deriveTurnTelemetry(input: DeriveTurnTelemetryInput): TurnTeleme
         endMs - metricsFirstOutputMs >= 200
           ? metricsFirstOutputMs
           : turnStartMs;
-      const elapsed = endMs - decodeStartMs;
+      const elapsed =
+        endMs > decodeStartMs
+          ? sumIntervalsDurationMs(
+              subtractIntervals([[decodeStartMs, endMs]], metricsGen.toolWaitIntervals),
+            )
+          : 0;
       if (elapsed >= 50) genDurationMs = elapsed;
     } else if (
       isTargetLatestTurn &&

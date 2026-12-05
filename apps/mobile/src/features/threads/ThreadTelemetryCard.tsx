@@ -7,9 +7,13 @@ import {
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   deriveTurnTelemetry,
+  EMPTY_LIVE_TOKEN_SPEED_WINDOW,
   formatTelemetryTokens,
   formatTelemetryUsdCost,
   hasTurnTelemetryData,
+  sampleLiveTokenSpeedInput,
+  updateLiveTokenSpeedWindow,
+  type LiveTokenSpeedWindowState,
   type TurnTelemetrySnapshot,
 } from "@t3tools/client-runtime/turn-telemetry";
 import type { ScopedThreadRef, UsageModelPriceOverride } from "@t3tools/contracts";
@@ -156,16 +160,53 @@ function useThreadTelemetryState(input: {
   const snapshot = useAtomValue(sourceAtom);
   const nowMinuteMs = useNowMinuteMs();
   const isActive = input.threadRef !== null && hasActiveTelemetryWork(snapshot);
-  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [liveSample, setLiveSample] = useState<{
+    readonly nowMs: number;
+    readonly speedWindow: LiveTokenSpeedWindowState;
+  }>(() => ({
+    nowMs: Date.now(),
+    speedWindow: EMPTY_LIVE_TOKEN_SPEED_WINDOW,
+  }));
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to a 1s wall-clock timer while streaming so live TPS/TTFT/context tick on mobile without subscribing to every streamed token chunk
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to a 500ms wall-clock sampler while streaming so sliding-window live TPS/TTFT/context tick on mobile without subscribing to every streamed token chunk
   useEffect(() => {
-    if (!isActive) return;
-    const timer = setInterval(() => {
-      setLiveNowMs(Date.now());
-    }, 1_000);
+    if (!isActive || input.threadRef === null) return;
+    const ref = input.threadRef;
+    const sampleOnce = () => {
+      const nowMs = Date.now();
+      const projection =
+        typeof environmentThreadDetails.threadAtom === "function"
+          ? registry.get(environmentThreadDetails.threadAtom(ref))?.projection
+          : undefined;
+      setLiveSample((prev) => {
+        if (projection === undefined) {
+          return { ...prev, nowMs };
+        }
+        const activeProviderThread =
+          projection.providerThreads.find(
+            (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+          ) ?? null;
+        const speedInput = sampleLiveTokenSpeedInput(
+          {
+            runs: projection.runs,
+            providerTurns: projection.providerTurns,
+            visibleTurnItems: projection.visibleTurnItems,
+            streamedTurnItems: projection.turnItems,
+            contextWindow: snapshot?.contextWindow ?? null,
+            activeProviderThreadId: activeProviderThread?.id ?? null,
+          },
+          nowMs,
+        );
+        return {
+          nowMs,
+          speedWindow: updateLiveTokenSpeedWindow(prev.speedWindow, speedInput),
+        };
+      });
+    };
+    sampleOnce();
+    const timer = setInterval(sampleOnce, 500);
     return () => clearInterval(timer);
-  }, [isActive]);
+  }, [input.threadRef, isActive, registry, snapshot?.contextWindow]);
 
   if (snapshot === null) {
     return { telemetry: null, contextWindow: null };
@@ -184,7 +225,8 @@ function useThreadTelemetryState(input: {
     activeProviderThreadId: snapshot.activeProviderThreadId,
     activeModel: input.activeModel,
     priceOverrides: input.priceOverrides,
-    nowMs: isActive ? liveNowMs : nowMinuteMs,
+    nowMs: isActive ? liveSample.nowMs : nowMinuteMs,
+    liveSpeedWindow: isActive ? liveSample.speedWindow : null,
   });
   return { telemetry, contextWindow: snapshot.contextWindow };
 }

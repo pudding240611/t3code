@@ -12,7 +12,11 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import type { ContextWindowSnapshot } from "./contextWindow.ts";
-import { deriveTurnTelemetry } from "./turnTelemetry.ts";
+import {
+  deriveTurnTelemetry,
+  EMPTY_LIVE_TOKEN_SPEED_WINDOW,
+  updateLiveTokenSpeedWindow,
+} from "./turnTelemetry.ts";
 
 const t = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -952,5 +956,338 @@ describe("deriveTurnTelemetry", () => {
 
     expect(telemetry.runningCount).toBe(1);
     expect(telemetry.ttftSeconds).toBeCloseTo(3.4, 1);
+  });
+
+  it("measures TTFT from this turn's startedAt rather than cross-turn cumulative workStartedAt", () => {
+    const providerThreadId = ProviderThreadId.make("pt-ttft-multi");
+    const runId = RunId.make("run-2-woke");
+    const attemptId = RunAttemptId.make("attempt-2");
+    const turnId = ProviderTurnId.make("turn-2");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: runId,
+          ordinal: 2,
+          status: "completed",
+          providerThreadId,
+          activeAttemptId: attemptId,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          // workStartedAt was carried over from run 1 three minutes earlier.
+          workStartedAt: t("2026-12-04T05:00:00.000Z"),
+          requestedAt: t("2026-12-04T05:03:00.000Z"),
+          startedAt: t("2026-12-04T05:03:00.200Z"),
+          completedAt: t("2026-12-04T05:03:08.000Z"),
+        },
+      ],
+      providerTurns: [
+        {
+          id: turnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-2"),
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 2,
+          status: "completed",
+          startedAt: t("2026-12-04T05:03:00.500Z"),
+          completedAt: t("2026-12-04T05:03:08.000Z"),
+          model: "gemini-4-neon",
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("item-2"),
+            threadId: ThreadId.make("thread-multi"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "assistant_message",
+            status: "completed",
+            title: null,
+            messageId: "msg-2" as never,
+            streaming: false,
+            startedAt: t("2026-12-04T05:03:02.300Z"),
+            completedAt: t("2026-12-04T05:03:08.000Z"),
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+    });
+
+    // Must be 1.8s (05:03:02.3 - 05:03:00.5), NOT 182.3s from cumulative workStartedAt.
+    expect(telemetry.ttftSeconds).toBeCloseTo(1.8, 2);
+  });
+
+  it("subtracts overlapping tool waits and caps open streaming items at updatedAt after 2s idle", () => {
+    const providerThreadId = ProviderThreadId.make("pt-overlap");
+    const runId = RunId.make("run-overlap");
+    const attemptId = RunAttemptId.make("attempt-overlap");
+    const turnId = ProviderTurnId.make("turn-overlap");
+
+    // Open streaming assistant item spans 05:00:00 -> 05:00:20 (updatedAt), while a dynamic_tool ran 05:00:04 -> 05:00:18 (14s).
+    // Now is 05:00:45 (25s past updatedAt while waiting for another tool): denominator must stay 6s (20s - 14s), NOT 45s.
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "running",
+          providerThreadId,
+          activeAttemptId: attemptId,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:00:00.000Z"),
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: null,
+        },
+      ],
+      providerTurns: [
+        {
+          id: turnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-overlap"),
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: null,
+          model: "gemini-4-neon",
+        },
+      ],
+      visibleTurnItems: [],
+      streamedTurnItems: [
+        {
+          id: TurnItemId.make("item-stream"),
+          threadId: ThreadId.make("thread-overlap"),
+          runId,
+          nodeId: null,
+          providerThreadId,
+          providerTurnId: turnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "assistant_message",
+          status: "running",
+          title: null,
+          messageId: "msg-stream" as never,
+          streaming: true,
+          text: "a".repeat(1_200), // ~300 tokens
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          updatedAt: t("2026-12-04T05:00:20.000Z"),
+          completedAt: null,
+        } as never,
+        {
+          id: TurnItemId.make("item-tool"),
+          threadId: ThreadId.make("thread-overlap"),
+          runId,
+          nodeId: null,
+          providerThreadId,
+          providerTurnId: turnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          type: "dynamic_tool",
+          status: "completed",
+          title: "remote_run",
+          startedAt: t("2026-12-04T05:00:04.000Z"),
+          updatedAt: t("2026-12-04T05:00:18.000Z"),
+          completedAt: t("2026-12-04T05:00:18.000Z"),
+        } as never,
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+      nowMs: Date.parse("2026-12-04T05:00:45.000Z"),
+    });
+
+    // 300 tokens / 6s active generation = 50 tok/s.
+    expect(telemetry.tps).toBeCloseTo(50, 0);
+  });
+
+  it("tracks instantaneous sliding-window live speed, excludes short tool waits, and breaks bursts across >2s pauses", () => {
+    const scopeKey = "run-burst:turn-1";
+    let state = updateLiveTokenSpeedWindow(EMPTY_LIVE_TOKEN_SPEED_WINDOW, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 100,
+      activeGenMs: 1_000,
+      latestTextAtMs: 1_000,
+      nowMs: 1_000,
+    });
+    expect(state.lastTps).toBeNull();
+
+    // +120 tokens in 1s active generation -> 120 tok/s.
+    state = updateLiveTokenSpeedWindow(state, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 220,
+      activeGenMs: 2_000,
+      latestTextAtMs: 2_000,
+      nowMs: 2_000,
+    });
+    expect(state.lastTps).toBeCloseTo(120, 1);
+
+    // Short 1.1s tool wait inside a 1.8s wall interval: only 0.7s active generation for +70 tokens -> 100 tok/s (weighted over window).
+    state = updateLiveTokenSpeedWindow(state, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 290,
+      activeGenMs: 2_700,
+      latestTextAtMs: 3_800,
+      nowMs: 3_800,
+    });
+    // Window [100..290] = +190 tokens over activeGen [1000..2700] = 1.7s -> ~111.8 tok/s (not 190/2.8s = 67.9 tok/s).
+    expect(state.lastTps).toBeCloseTo(190 / 1.7, 1);
+
+    // Pause for 20s waiting on a tool (tokens unchanged) -> holds speed.
+    state = updateLiveTokenSpeedWindow(state, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 290,
+      activeGenMs: 2_700,
+      latestTextAtMs: 3_800,
+      nowMs: 23_800,
+    });
+    expect(state.lastTps).toBeCloseTo(190 / 1.7, 1);
+
+    // Model resumes after 20s gap -> starts a fresh burst (holds previous speed, does not divide by 20s).
+    state = updateLiveTokenSpeedWindow(state, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 350,
+      activeGenMs: 3_000,
+      latestTextAtMs: 23_800,
+      nowMs: 23_800,
+    });
+    expect(state.lastTps).toBeCloseTo(190 / 1.7, 1);
+
+    // +90 tokens in 1s in the new burst -> updates smoothly to 90 tok/s.
+    state = updateLiveTokenSpeedWindow(state, {
+      scopeKey,
+      isStreamingActive: true,
+      totalTokens: 440,
+      activeGenMs: 4_000,
+      latestTextAtMs: 24_800,
+      nowMs: 24_800,
+    });
+    expect(state.lastTps).toBeCloseTo(90, 1);
+
+    // Advancing to a new provider turn on the same run resets the scope cleanly.
+    const nextTurn = updateLiveTokenSpeedWindow(state, {
+      scopeKey: "run-burst:turn-2",
+      isStreamingActive: true,
+      totalTokens: 20,
+      activeGenMs: 200,
+      latestTextAtMs: 30_000,
+      nowMs: 30_000,
+    });
+    expect(nextTurn.lastTps).toBeNull();
+    expect(nextTurn.samples).toHaveLength(1);
+  });
+
+  it("does not subtract parallel subagent durations from parent decode speed", () => {
+    const providerThreadId = ProviderThreadId.make("pt-subagent");
+    const runId = RunId.make("run-subagent");
+    const attemptId = RunAttemptId.make("attempt-subagent");
+    const turnId = ProviderTurnId.make("turn-subagent");
+
+    const telemetry = deriveTurnTelemetry({
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "completed",
+          providerThreadId,
+          activeAttemptId: attemptId,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          },
+          requestedAt: t("2026-12-04T05:00:00.000Z"),
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:00:10.000Z"),
+        },
+      ],
+      providerTurns: [
+        {
+          id: turnId,
+          providerThreadId,
+          nodeId: NodeId.make("node-subagent"),
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed",
+          startedAt: t("2026-12-04T05:00:00.000Z"),
+          completedAt: t("2026-12-04T05:00:10.000Z"),
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: true,
+            inputTokens: 10_000,
+            outputTokens: 200,
+          },
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: TurnItemId.make("item-sub"),
+            threadId: ThreadId.make("thread-sub"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "subagent",
+            status: "completed",
+            title: "Child worker",
+            subagentId: NodeId.make("child-1"),
+            startedAt: t("2026-12-04T05:00:01.000Z"),
+            completedAt: t("2026-12-04T05:00:10.000Z"),
+          } as never,
+        },
+        {
+          item: {
+            id: TurnItemId.make("item-parent-reply"),
+            threadId: ThreadId.make("thread-sub"),
+            runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: turnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            type: "assistant_message",
+            status: "completed",
+            title: null,
+            messageId: "msg-parent" as never,
+            streaming: false,
+            startedAt: t("2026-12-04T05:00:02.000Z"),
+            completedAt: t("2026-12-04T05:00:06.000Z"),
+          },
+        },
+      ],
+      subagents: [],
+      contextWindow: null,
+      activeProviderThreadId: providerThreadId,
+    });
+
+    // Parent generated 200 tokens over 4s (05:00:02 -> 05:00:06) -> 50 tok/s (not erased by parallel subagent).
+    expect(telemetry.tps).toBeCloseTo(50, 1);
   });
 });
