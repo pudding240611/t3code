@@ -15,7 +15,7 @@ Pass `--no-fetch` to inspect offline or `--json` for structured output.
 ## Cadence and merge strategy
 
 - **Cadence**: Sync **weekly** (or right after a major upstream fix) so drift stays small and conflict resolution takes minutes instead of hours.
-- **Prefer merge over rebase**: This fork carries ~36+ substantial commits (WebCodex Hub/proxy, memory, proposals, probation updates, Cloudflare Access, cgroup limits, branding). Rebasing forces re-resolving the same conflicts across dozens of commits and rewrites shared branch history (`personal/remote-workspace`, `build/cli`). Merge `upstream/main` into a fresh sync branch from `personal/remote-workspace` to resolve each conflict once and keep a clean audit trail.
+- **Prefer merge over rebase**: This fork carries dozens of substantial commits (WebCodex Hub/proxy, memory, proposals, probation updates, Cloudflare Access, cgroup limits, branding). Rebasing forces re-resolving the same conflicts across dozens of commits and rewrites shared branch history (`personal/remote-workspace`, `build/cli`). Merge `upstream/main` into a fresh sync branch from `personal/remote-workspace` to resolve each conflict once and keep a clean audit trail.
 
 ```sh
 git fetch --no-tags upstream main
