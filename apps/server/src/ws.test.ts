@@ -903,7 +903,9 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
-  Layer.mock(RemoteWorkspace.RemoteWorkspace)({}),
+  Layer.mock(RemoteWorkspace.RemoteWorkspace)({
+    resolveActiveProjectForCwd: () => Effect.undefined,
+  }),
   Layer.mock(CrossProjectMemory.CrossProjectMemory)({}),
   Layer.mock(OptimizationProposals.OptimizationProposals)({}),
   Layer.mock(MuseBotProposalSource.MuseBotProposalSource)({}),

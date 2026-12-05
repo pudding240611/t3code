@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - guarded reads need the no-follow and nonblocking open flags.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import {
@@ -42,6 +43,7 @@ import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import {
   isPrivateEnvironmentKey,
   normalizedKey,
@@ -194,7 +196,7 @@ export const instructions = (
   if (mode === "full") {
     const caps = normalizeRemoteWorkspaceCapabilities(capabilities);
     const enabledExtended: string[] = [];
-    const enabledToolHints: string[] = ["apply_patch", "get_git_status"];
+    const enabledToolHints: string[] = ["apply_patch", "get_git_status", "stop_job"];
     if (caps.computerUse) {
       enabledExtended.push("Computer Use");
       enabledToolHints.push("observe_computer", "control_computer");
@@ -222,7 +224,7 @@ export const instructions = (
     const extendedToolClause =
       enabledExtended.length > 0 ? `, plus ${enabledExtended.join(", ")}` : "";
     return [
-      'This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, edits (edit_project_files and apply_patch when listed), Git status/diffs (get_git_status when listed, review_changes), shell/process/script execution, and jobs' +
+      'This thread is bound to a remote WebCodex project (full proxy mode). Use the "webcodex" MCP server tools directly for project inspection, reads, searches, edits (edit_project_files and apply_patch when listed), Git status/diffs (get_git_status when listed, review_changes), shell/process/script execution (prefer run_shell with sync_wait_secs=30..45 for 10-45s build/test commands), and jobs (observe_jobs, stop_job when listed)' +
         extendedToolClause +
         ` (use read_tool_manifest + call_runtime_tool for any additional runtime tools such as ${enabledToolHints.join(", ")} when not listed directly).`,
       'You may omit "project" or pass "workspace"; the proxy binds it to this project automatically.',
@@ -255,6 +257,34 @@ type ProjectBindingState =
     }
   | { readonly status: "unbound" };
 
+export interface ResolvedRemoteProjectForCwd {
+  readonly projectId: ProjectId;
+  readonly target: string;
+  readonly originFingerprint: string;
+  /** Structured fingerprint of origin, credential, target, and trustedSubpaths for cache isolation. */
+  readonly bindingRevision: string;
+  readonly mode: RemoteWorkspaceMode;
+  readonly trustedSubpaths?: ReadonlyArray<string>;
+  /** Present when the project is bound to a remote workspace whose connection/PAT is unavailable. */
+  readonly unavailableReason?: string;
+}
+
+export type ProjectReadOnlyTool = "read_files" | "list_project_files" | "review_changes";
+
+const computeBindingRevision = (
+  projectId: ProjectId,
+  origin: string,
+  token: string,
+  target: string,
+  trustedSubpaths: readonly string[] | undefined,
+): string =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([projectId, origin, token, target, [...(trustedSubpaths ?? [])].toSorted()]),
+    )
+    .digest("hex")
+    .slice(0, 24);
+
 export class RemoteWorkspace extends Context.Service<
   RemoteWorkspace,
   {
@@ -268,6 +298,14 @@ export class RemoteWorkspace extends Context.Service<
     readonly listProjectJobs: (
       input: RemoteWorkspaceListProjectJobsInput,
     ) => Effect.Effect<RemoteWorkspaceProjectJobs, RemoteWorkspaceRpcError>;
+    readonly resolveActiveProjectForCwd: (
+      cwd: string,
+    ) => Effect.Effect<ResolvedRemoteProjectForCwd | undefined>;
+    readonly callReadOnlyForProject: (
+      projectId: ProjectId,
+      tool: ProjectReadOnlyTool,
+      args: JsonObject,
+    ) => Effect.Effect<ToolResult, RemoteWorkspaceError>;
     readonly getActiveConnection: () => Effect.Effect<
       | {
           readonly origin: string;
@@ -686,6 +724,48 @@ const sanitizeToolParams = (
   return args;
 };
 
+const LIST_PROJECT_FILES_ARGS = new Set([
+  "project",
+  "path",
+  "max_depth",
+  "limit",
+  "max_entries",
+  "include_hidden",
+]);
+
+const sanitizeProjectReadOnlyParams = (
+  tool: ProjectReadOnlyTool,
+  args: JsonObject,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): JsonObject | undefined => {
+  if (tool === "read_files" || tool === "review_changes") {
+    return sanitizeToolParams(tool, args, trustedSubpaths);
+  }
+  const hasTrusted = trustedSubpaths !== undefined && trustedSubpaths.length > 0;
+  const clean = pickAllowedKeys(args, LIST_PROJECT_FILES_ARGS);
+  if (clean === undefined) return undefined;
+  let nextPath: string | undefined;
+  if (clean.path !== undefined) {
+    const normalized = normalizeProjectRelativePath(clean.path, {
+      allowDot: !hasTrusted,
+      stripTrailingSlash: true,
+    });
+    if (
+      normalized === undefined ||
+      !isWithinTrustedSubpaths(normalized, trustedSubpaths, !hasTrusted)
+    ) {
+      return undefined;
+    }
+    nextPath = normalized;
+  } else if (trustedSubpaths !== undefined && trustedSubpaths.length === 1) {
+    nextPath = trustedSubpaths[0];
+  }
+  return {
+    ...clean,
+    ...(nextPath === undefined ? {} : { path: nextPath }),
+  };
+};
+
 const normalizeTrustedSubpathsMap = (
   projects: RemoteWorkspaceStatus["bindings"],
   raw: Record<string, ReadonlyArray<string>> | undefined,
@@ -857,6 +937,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const mac = yield* Mac.Mac;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const secrets = yield* ServerSecretStore;
   const { stateDir, secretsDir } = yield* ServerConfig;
   const platform = yield* HostProcess.Platform;
@@ -1266,7 +1347,7 @@ const make = Effect.gen(function* () {
 
   const requestTool = Effect.fn("RemoteWorkspace.requestTool")(function* (
     config: ActiveConfig,
-    tool: Tool,
+    tool: Tool | ProjectReadOnlyTool,
     params: JsonObject,
     authorize?: Effect.Effect<void, RemoteWorkspaceError>,
   ) {
@@ -1711,11 +1792,198 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const canonicalizeCwdForLookup = (value: string) => {
+    const resolved = path.resolve(value);
+    return fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+  };
+
+  const resolveActiveProjectForCwd = Effect.fn("RemoteWorkspace.resolveActiveProjectForCwd")(
+    function* (cwd: string): Effect.fn.Return<ResolvedRemoteProjectForCwd | undefined> {
+      if (Option.isNone(projectStore)) return undefined;
+      const { active, bindingVerified, status } = yield* current;
+      const hasSavedBindings = Object.keys(status.bindings).length > 0;
+      if (
+        bindingVerified &&
+        !hasSavedBindings &&
+        (active === undefined || Object.keys(active.projects).length === 0)
+      ) {
+        return undefined;
+      }
+
+      const store = projectStore.value;
+      const toResolved = (projectId: ProjectId): ResolvedRemoteProjectForCwd | undefined => {
+        if (!bindingVerified) {
+          return {
+            projectId,
+            target: "",
+            originFingerprint: "unavailable",
+            bindingRevision: computeBindingRevision(projectId, "unavailable", "", "", undefined),
+            mode: "restricted",
+            unavailableReason: bindingFileIssue,
+          };
+        }
+        const savedTarget = Object.hasOwn(status.bindings, projectId)
+          ? status.bindings[projectId]
+          : undefined;
+        const activeTarget = active === undefined ? undefined : projectTarget(active, projectId);
+        const target = activeTarget ?? savedTarget;
+        if (target === undefined) return undefined;
+        if (active === undefined) {
+          const savedSubpaths = Object.hasOwn(status.trustedSubpaths ?? {}, projectId)
+            ? status.trustedSubpaths?.[projectId]
+            : undefined;
+          return {
+            projectId,
+            target,
+            originFingerprint: "unavailable",
+            bindingRevision: computeBindingRevision(
+              projectId,
+              status.endpoint ?? "unavailable",
+              "",
+              target,
+              savedSubpaths,
+            ),
+            mode:
+              Object.hasOwn(status.modes ?? {}, projectId) &&
+              status.modes?.[projectId] !== undefined
+                ? status.modes[projectId]
+                : "restricted",
+            ...(savedSubpaths !== undefined && savedSubpaths.length > 0
+              ? { trustedSubpaths: savedSubpaths }
+              : {}),
+            unavailableReason:
+              status.configIssue ?? "The WebCodex personal access token is missing.",
+          };
+        }
+        const trustedSubpaths = projectTrustedSubpaths(active, projectId);
+        const bindingRevision = computeBindingRevision(
+          projectId,
+          active.origin,
+          active.token,
+          target,
+          trustedSubpaths,
+        );
+        return {
+          projectId,
+          target,
+          originFingerprint: active.originFingerprint,
+          bindingRevision,
+          mode: projectMode(active, projectId),
+          ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+        };
+      };
+
+      const direct = yield* store
+        .findActiveByWorkspaceRoot(cwd)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(direct)) {
+        const resolved = toResolved(direct.value.projectId);
+        if (resolved !== undefined) return resolved;
+      }
+
+      const canonicalInput = yield* canonicalizeCwdForLookup(cwd);
+      if (canonicalInput !== cwd) {
+        const byCanonical = yield* store
+          .findActiveByWorkspaceRoot(canonicalInput)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(byCanonical)) {
+          const resolved = toResolved(byCanonical.value.projectId);
+          if (resolved !== undefined) return resolved;
+        }
+      }
+
+      const shells = yield* store.listShells().pipe(Effect.orElseSucceed(() => []));
+      for (const shell of shells) {
+        const resolved = toResolved(shell.id);
+        if (resolved === undefined) continue;
+        const canonicalRoot = yield* canonicalizeCwdForLookup(shell.workspaceRoot);
+        if (canonicalRoot === canonicalInput) {
+          return resolved;
+        }
+      }
+
+      // Thread review and VCS callers may pass a thread's worktreePath rather than the project root.
+      const worktrees = yield* projections
+        .getThreadWorktreePaths({ includeArchived: true })
+        .pipe(Effect.orElseSucceed(() => []));
+      for (const entry of worktrees) {
+        if (
+          entry.worktreePath !== cwd &&
+          (yield* canonicalizeCwdForLookup(entry.worktreePath)) !== canonicalInput
+        ) {
+          continue;
+        }
+        const thread = yield* projections
+          .findThread(entry.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (thread !== null) {
+          const resolved = toResolved(thread.projectId);
+          if (resolved !== undefined) {
+            return resolved;
+          }
+        }
+      }
+      return undefined;
+    },
+  );
+
+  const callReadOnlyForProject = Effect.fn("RemoteWorkspace.callReadOnlyForProject")(function* (
+    projectId: ProjectId,
+    tool: ProjectReadOnlyTool,
+    args: JsonObject,
+  ): Effect.fn.Return<ToolResult, RemoteWorkspaceError> {
+    const { active } = yield* current;
+    const project = projectTarget(active, projectId);
+    if (active === undefined || project === undefined) {
+      return yield* new RemoteWorkspaceError({ reason: "unbound" });
+    }
+    const trustedSubpaths = projectTrustedSubpaths(active, projectId);
+    const sanitized = sanitizeProjectReadOnlyParams(tool, args, trustedSubpaths);
+    if (sanitized === undefined) {
+      return yield* new RemoteWorkspaceError({ reason: "invalid_path" });
+    }
+    const { result } = yield* requestTool(active, tool, {
+      ...sanitized,
+      project,
+    });
+    const snapshot = yield* current;
+    const currentTrusted =
+      snapshot.active === undefined
+        ? undefined
+        : projectTrustedSubpaths(snapshot.active, projectId);
+    const currentTrustedSorted = [...(currentTrusted ?? [])].toSorted();
+    const expectedTrustedSorted = [...(trustedSubpaths ?? [])].toSorted();
+    const trustedSubpathsChanged =
+      currentTrustedSorted.length !== expectedTrustedSorted.length ||
+      currentTrustedSorted.some((entry, index) => entry !== expectedTrustedSorted[index]);
+    if (
+      snapshot.active?.origin !== active.origin ||
+      snapshot.active.token !== active.token ||
+      projectTarget(snapshot.active, projectId) !== project ||
+      trustedSubpathsChanged
+    ) {
+      return yield* new RemoteWorkspaceError({ reason: "target_changed" });
+    }
+    const output = translateOutput(result.output, {
+      token: active.token,
+      origin: active.origin,
+      mode: "code",
+      ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
+    });
+    return {
+      success: result.success,
+      output,
+      ...(result.error === undefined ? {} : { error: result.error }),
+    };
+  });
+
   return RemoteWorkspace.of({
     getStatus,
     configure,
     setProjectBinding,
     listProjectJobs,
+    resolveActiveProjectForCwd,
+    callReadOnlyForProject,
     getActiveConnection: Effect.fn("RemoteWorkspace.getActiveConnection")(function* () {
       const { active } = yield* current;
       return active === undefined

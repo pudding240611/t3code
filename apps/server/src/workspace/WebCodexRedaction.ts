@@ -119,7 +119,9 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
 const RUNNER_PLACEHOLDER_KEYS = new Set(["runner", "runner_id"]);
+const BOUND_PROJECT_ALIAS_KEYS = new Set(["project", "job_project", "project_id"]);
 const USERNAME_HINT_KEYS = new Set(["user", "username"]);
+const ANSI_ESCAPE_SEQUENCE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 // Opaque protocol cursors whose validated cursor format must never be mutated by IP/host/tz regexes.
 const OPAQUE_PROTOCOL_TOKEN_KEYS = new Set(["after_observation_token", "observation_token"]);
 // Matches WebCodex job observation cursors (e.g. `wj3_7it2rJOePcMMNFk2.4.0.0`): non-IP alphanumeric/underscore
@@ -440,7 +442,16 @@ const formatIsoInTimeZone = (
 
 export const redactWebCodexText = (text: string, context: WebCodexRedactionContext): string => {
   const mode = context.mode ?? "strict";
-  let out = redactSecretAndOrigin(text, context.token, context.origin, context.boundProject);
+  // Strip ANSI escape sequences BEFORE secret/origin redaction in diagnostic/strict modes so
+  // color codes inserted mid-token can never split a secret past matching and reassemble it.
+  const normalizedInput =
+    mode === "code" || mode === "schema" ? text : text.replace(ANSI_ESCAPE_SEQUENCE, "");
+  let out = redactSecretAndOrigin(
+    normalizedInput,
+    context.token,
+    context.origin,
+    context.boundProject,
+  );
 
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
@@ -529,12 +540,22 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
     .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]")
     .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
-      if (value === "UTC" || value === "Etc/UTC" || value === "GMT" || value === "Z") {
+      if (
+        value === "UTC" ||
+        value === "Etc/UTC" ||
+        value === "GMT" ||
+        value === "Z" ||
+        (context.serverTimeZone !== undefined && value === context.serverTimeZone)
+      ) {
         return full;
       }
       return `${key}=[redacted-timezone]`;
     })
-    .replace(IANA_TIMEZONE, "[redacted-timezone]")
+    .replace(IANA_TIMEZONE, (tz) =>
+      context.serverTimeZone !== undefined && tz === context.serverTimeZone
+        ? tz
+        : "[redacted-timezone]",
+    )
     .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
     .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]")
     .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
@@ -820,6 +841,16 @@ const redactValueRecursive = (
       !IPV4_CONTAINS_CHECK.test(child)
     ) {
       next[key] = redactSecretAndOrigin(child, context.token, context.origin, context.boundProject);
+      continue;
+    }
+    if (
+      !insidePropertiesMap &&
+      BOUND_PROJECT_ALIAS_KEYS.has(normalizedKey(key)) &&
+      typeof child === "string" &&
+      context.boundProject !== undefined &&
+      child.trim() === context.boundProject
+    ) {
+      next[key] = "workspace";
       continue;
     }
     if (

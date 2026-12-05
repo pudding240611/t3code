@@ -1919,6 +1919,14 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, [environmentId, gitStatusCwd, liveIsGitRepo]);
   const isGitRepo = liveIsGitRepo ?? recallCheckoutIsRepo(environmentId, gitStatusCwd) ?? true;
+  const activeRemoteProjectTarget = useAtomValue(
+    activeProject
+      ? remoteWorkspaceEnvironment.projectTarget(
+          scopeProjectRef(activeProject.environmentId, activeProject.id),
+        )
+      : noRemoteMemoryTarget,
+  );
+  const isRemoteWorkspaceProject = activeRemoteProjectTarget?.kind === "webcodex";
   // A plain folder holding tracked repositories has turn diffs without being a Git repository.
   const diffAvailable =
     isGitRepo ||
@@ -4197,8 +4205,10 @@ export default function ChatView(props: ChatViewProps) {
                                   projectId={activeThread.projectId}
                                   worktreePath={activeThread.worktreePath}
                                   isServerThread={isServerThread}
-                                  showGitControls={workspaceModesOffered}
-                                  showBranchControls={isGitRepo}
+                                  showGitControls={
+                                    workspaceModesOffered && !isRemoteWorkspaceProject
+                                  }
+                                  showBranchControls={isGitRepo && !isRemoteWorkspaceProject}
                                   {...(routeKind === "draft" && draftId ? { draftId } : {})}
                                   onEnvModeChange={onEnvModeChangeStable}
                                   startFromOrigin={startFromOrigin}
@@ -4321,8 +4331,8 @@ export default function ChatView(props: ChatViewProps) {
                   }
                   gitCwd={gitCwd}
                   workspaceMutationId={workspaceRevision.revision}
-                  isGitRepo={isGitRepo}
-                  offersWorkspaceModes={workspaceModesOffered}
+                  isGitRepo={isGitRepo && !isRemoteWorkspaceProject}
+                  offersWorkspaceModes={workspaceModesOffered && !isRemoteWorkspaceProject}
                   envLocked={envLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}

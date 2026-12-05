@@ -490,6 +490,8 @@ describe("RedactingWebCodexMcpProxy", () => {
           configure: () => Effect.die("unused"),
           setProjectBinding: () => Effect.die("unused"),
           listProjectJobs: () => Effect.die("unused"),
+          resolveActiveProjectForCwd: () => Effect.undefined,
+          callReadOnlyForProject: () => Effect.die("unused"),
           getActiveConnection: () =>
             Effect.succeed({
               origin: upstreamOrigin,
@@ -646,6 +648,8 @@ describe("RedactingWebCodexMcpProxy", () => {
             configure: () => Effect.die("unused"),
             setProjectBinding: () => Effect.die("unused"),
             listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
             getActiveConnection: () =>
               Effect.succeed({
                 origin: upstreamOrigin,
@@ -784,6 +788,8 @@ describe("RedactingWebCodexMcpProxy", () => {
             configure: () => Effect.die("unused"),
             setProjectBinding: () => Effect.die("unused"),
             listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
             getActiveConnection: () =>
               Effect.succeed({
                 origin: upstreamOrigin,
@@ -1664,6 +1670,35 @@ describe("RedactingWebCodexMcpProxy", () => {
                   );
                   return;
                 }
+                if (targetTool === "stop_job") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "WebCodex tool completed successfully." }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            name: "stop_job",
+                            description: "Stop a running background job",
+                            input_schema: {
+                              type: "object",
+                              required: ["project", "job_id"],
+                              properties: {
+                                project: { type: "string" },
+                                job_id: { type: "string" },
+                                confirm: { type: "boolean" },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(
                   JSON.stringify({
@@ -1726,6 +1761,8 @@ describe("RedactingWebCodexMcpProxy", () => {
               configure: () => Effect.die("unused"),
               setProjectBinding: () => Effect.die("unused"),
               listProjectJobs: () => Effect.die("unused"),
+              resolveActiveProjectForCwd: () => Effect.undefined,
+              callReadOnlyForProject: () => Effect.die("unused"),
               bindingStateForProject: () => Effect.die("unused"),
               isThreadBound: () => Effect.succeed(true),
               isThreadRestrictedBound: () => Effect.succeed(false),
@@ -1833,7 +1870,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               method: "tools/list",
               params: {},
             });
-            expect(manifestCalls.toSorted()).toEqual(["apply_patch", "get_git_status"]);
+            expect(manifestCalls.toSorted()).toEqual(["apply_patch", "get_git_status", "stop_job"]);
             const tools1 = (
               list1.json.result as {
                 tools: Array<{
@@ -1849,6 +1886,9 @@ describe("RedactingWebCodexMcpProxy", () => {
             const toolMap = new Map(tools1.map((t) => [t.name, t]));
             expect(toolMap.has("apply_patch")).toBe(true);
             expect(toolMap.has("get_git_status")).toBe(true);
+            expect(toolMap.has("stop_job")).toBe(true);
+            expect(toolMap.get("stop_job")?.annotations?.readOnlyHint).toBe(false);
+            expect(toolMap.get("stop_job")?.inputSchema?.required).toEqual(["job_id"]);
             expect(toolMap.get("get_git_status")?.annotations?.readOnlyHint).toBe(true);
             expect(toolMap.get("apply_patch")?.annotations?.readOnlyHint).toBe(false);
             expect(toolMap.get("apply_patch")?.inputSchema?.properties?._wc).toBeUndefined();
@@ -2291,4 +2331,593 @@ describe("RedactingWebCodexMcpProxy", () => {
     expect(codeText).toContain("[redacted-host-path]");
     expect(codeText).not.toContain(TEST_PAT);
   });
+
+  it.effect(
+    "sanitizes oneOf/$defs schemas, deduplicates failure content, prunes repeated job_attention, auto-waits pending run_process, preserves serverTimeZone, strips ANSI, and normalizes bound project to workspace",
+    () =>
+      Effect.gen(function* () {
+        const upstreamCalls: Array<{
+          readonly name: string;
+          readonly arguments?: Record<string, unknown>;
+        }> = [];
+        const stage1Server = NodeHttp.createServer((req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              readonly id?: unknown;
+              readonly method?: string;
+              readonly params?: {
+                readonly name?: string;
+                readonly arguments?: Record<string, unknown>;
+              };
+            };
+            const id = payload.id ?? null;
+
+            if (payload.method === "tools/list") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    tools: [
+                      {
+                        name: "call_runtime_tool",
+                        description: "Invoke runtime tool",
+                        inputSchema: { type: "object", properties: { tool: { type: "string" } } },
+                      },
+                      {
+                        name: "read_tool_manifest",
+                        description: "Read manifest",
+                        inputSchema: {
+                          type: "object",
+                          properties: { tool_name: { type: "string" } },
+                        },
+                      },
+                      {
+                        name: "run_process",
+                        description: "Run native executable",
+                        inputSchema: {
+                          type: "object",
+                          required: ["project", "executable"],
+                          properties: {
+                            project: { type: "string" },
+                            executable: { type: "string" },
+                            purpose: { type: "string" },
+                            interactive: { type: "boolean" },
+                            env: { type: "object" },
+                          },
+                        },
+                      },
+                      {
+                        name: "observe_jobs",
+                        description: "Observe jobs",
+                        inputSchema: { type: "object", properties: { items: { type: "array" } } },
+                      },
+                      {
+                        name: "review_changes",
+                        description: "Review changes",
+                        inputSchema: {
+                          type: "object",
+                          required: ["project"],
+                          properties: { project: { type: "string" } },
+                        },
+                      },
+                    ],
+                  },
+                }),
+              );
+              return;
+            }
+
+            if (payload.method === "tools/call") {
+              const name = payload.params?.name ?? "";
+              const args = payload.params?.arguments ?? {};
+              upstreamCalls.push({ name, arguments: args });
+
+              if (name === "read_tool_manifest") {
+                const targetTool = args.tool_name;
+                if (targetTool === "edit_project_files") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "ok" }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            name: "edit_project_files",
+                            description: "Edit files atomically",
+                            input_schema: {
+                              type: "object",
+                              additionalProperties: true,
+                              $defs: {
+                                CreateOp: {
+                                  type: "object",
+                                  required: ["kind", "path", "content"],
+                                  properties: {
+                                    kind: { const: "create" },
+                                    path: { type: "string" },
+                                    content: { type: "string" },
+                                  },
+                                },
+                                DeleteOp: {
+                                  type: "object",
+                                  required: ["kind", "path"],
+                                  properties: {
+                                    kind: { const: "delete" },
+                                    path: { type: "string" },
+                                  },
+                                },
+                              },
+                              required: ["project", "changes"],
+                              properties: {
+                                project: { type: "string" },
+                                mode_code: { type: "integer", enum: [1, 2] },
+                                changes: {
+                                  type: "array",
+                                  items: {
+                                    oneOf: [
+                                      { $ref: "#/$defs/CreateOp" },
+                                      { $ref: "#/$defs/DeleteOp" },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (targetTool === "stop_job") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "ok" }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            name: "stop_job",
+                            description: "Stop job",
+                            input_schema: {
+                              type: "object",
+                              required: ["project", "job_id"],
+                              properties: {
+                                project: { type: "string" },
+                                job_id: { type: "string" },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { isError: true, content: [{ type: "text", text: "not found" }] },
+                  }),
+                );
+                return;
+              }
+
+              if (name === "run_process") {
+                if (args.executable === "vitest-fail") {
+                  const longFailure = `${String.fromCharCode(27)}[31mFAIL${String.fromCharCode(27)}[39m src/date.test.ts:42:5 expected 2026-03-31 received 2026-03-28 tz=Asia/Shanghai hostTz=America/Los_Angeles`;
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        isError: true,
+                        content: [{ type: "text", text: longFailure }],
+                        structuredContent: {
+                          success: false,
+                          error: "Command exited with status 1",
+                          output: {
+                            exit_code: 1,
+                            stderr_tail: longFailure,
+                            job_attention: {
+                              items: [
+                                {
+                                  job_id: "wc_job_old_done_1",
+                                  status: "completed",
+                                  terminal: true,
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (args.executable === "pnpm-slow") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "WebCodex tool completed." }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            status: "pending",
+                            job_id: "wc_job_autowait_1",
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (args.executable === "dev-server") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "WebCodex tool completed." }],
+                        structuredContent: {
+                          success: true,
+                          output: {
+                            status: "pending",
+                            job_id: "wc_job_bg_server_1",
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+              }
+
+              if (name === "observe_jobs") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: "WebCodex tool completed." }],
+                      structuredContent: {
+                        success: true,
+                        output: {
+                          items: [
+                            {
+                              job_id: "wc_job_autowait_1",
+                              status: "completed",
+                              terminal: true,
+                              exit_code: 0,
+                              command_ok: true,
+                              stdout_tail: "40 passed (40)",
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  }),
+                );
+                return;
+              }
+
+              if (name === "call_runtime_tool" && args.tool === "stop_job") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: "WebCodex tool completed." }],
+                      structuredContent: {
+                        success: true,
+                        output: {
+                          job_id: "wc_job_bg_server_1",
+                          stop_request_accepted: true,
+                          already_finished: false,
+                        },
+                      },
+                    },
+                  }),
+                );
+                return;
+              }
+
+              if (name === "review_changes") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: "WebCodex tool completed." }],
+                      structuredContent: {
+                        success: true,
+                        output: {
+                          project: BOUND_PROJECT,
+                          other_ref: "agent:other-runner:secret-repo",
+                          next_call: {
+                            tool: "review_changes",
+                            arguments: {
+                              project: BOUND_PROJECT,
+                              continuation: "tok1",
+                            },
+                          },
+                          job_attention: {
+                            items: [
+                              { job_id: "wc_job_old_done_1", status: "completed", terminal: true },
+                              { job_id: "wc_job_bg_server_1", status: "stopped", terminal: true },
+                              { job_id: "wc_job_autowait_1", status: "completed", terminal: true },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  }),
+                );
+                return;
+              }
+            }
+
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+          });
+        });
+
+        const stage1Origin = yield* Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              stage1Server.listen(0, "127.0.0.1", () => {
+                const addr = stage1Server.address() as NodeNet.AddressInfo | null;
+                if (!addr) {
+                  reject(new Error("failed to bind stage1 mock server"));
+                  return;
+                }
+                resolve(`http://127.0.0.1:${addr.port}`);
+              });
+            }),
+        );
+
+        try {
+          const remoteWorkspaceLayer = Layer.mock(RemoteWorkspace)({
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin: stage1Origin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+              }),
+          });
+          const proxyLayer = Layer.effect(
+            RedactingWebCodexMcpProxy,
+            makeProxy({ serverTimeZone: "Asia/Shanghai" }),
+          ).pipe(Layer.provide(Layer.mergeAll(remoteWorkspaceLayer, FetchHttpClient.layer)));
+
+          const callOnProxy = (body: unknown) =>
+            Effect.gen(function* () {
+              const proxy = yield* RedactingWebCodexMcpProxy;
+              const req = HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              );
+              const response = yield* proxy.handleHttpRequest(req).pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  environmentId: EnvironmentId.make("env-1"),
+                  capabilities: new Set<never>(),
+                  issuedAt: 1_700_000_000_000,
+                  requestNamespace: "req-thread",
+                  thread: {
+                    threadId: THREAD_ID,
+                    providerSessionId: "psess-1",
+                    providerInstanceId: PROVIDER_INSTANCE_ID,
+                    attemptId: ATTEMPT_ID,
+                  },
+                  client: undefined,
+                }),
+              );
+              const webResponse = yield* Effect.promise(() =>
+                Promise.resolve(response).then((r) => {
+                  const bodyChunk = (r.body as { body?: Uint8Array })?.body;
+                  return bodyChunk ? Buffer.from(bodyChunk).toString("utf8") : "";
+                }),
+              );
+              return {
+                status: response.status,
+                json: JSON.parse(webResponse) as Record<string, unknown>,
+              };
+            });
+
+          yield* Effect.gen(function* () {
+            // 1. tools/list sanitizes edit_project_files schema (inlines $defs/$ref, merges oneOf, converts const, drops non-string enum)
+            //    and promotes stop_job.
+            const listRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "list",
+              method: "tools/list",
+              params: {},
+            });
+            const tools = (
+              listRes.json.result as {
+                tools: Array<{ name: string; inputSchema?: Record<string, unknown> }>;
+              }
+            ).tools;
+            const editSchema = tools.find((t) => t.name === "edit_project_files")?.inputSchema as {
+              $defs?: unknown;
+              additionalProperties?: unknown;
+              required?: Array<string>;
+              properties?: {
+                mode_code?: { enum?: unknown };
+                changes?: {
+                  items?: {
+                    type?: string;
+                    oneOf?: unknown;
+                    properties?: {
+                      kind?: { enum?: Array<string> };
+                      path?: unknown;
+                      content?: unknown;
+                    };
+                    required?: Array<string>;
+                  };
+                };
+              };
+            };
+            expect(editSchema).toBeDefined();
+            expect(editSchema.$defs).toBeUndefined();
+            expect(editSchema.additionalProperties).toBeUndefined();
+            expect(editSchema.required).toEqual(["changes"]);
+            expect(editSchema.properties?.mode_code?.enum).toBeUndefined();
+            expect(editSchema.properties?.changes?.items?.oneOf).toBeUndefined();
+            expect(editSchema.properties?.changes?.items?.type).toBe("object");
+            expect(editSchema.properties?.changes?.items?.properties?.kind?.enum).toEqual([
+              "create",
+              "delete",
+            ]);
+            expect(editSchema.properties?.changes?.items?.required).toEqual(["kind", "path"]);
+            expect(tools.some((t) => t.name === "stop_job")).toBe(true);
+
+            // 2. Failure response: NO_COLOR=1 injected, ANSI stripped, serverTimeZone ("Asia/Shanghai") preserved while
+            //    foreign timezone ("America/Los_Angeles") redacted, redundant error text block deduplicated (single content block),
+            //    and wc_job_old_done_1 delivered once then acked.
+            const failRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "fail",
+              method: "tools/call",
+              params: {
+                name: "run_process",
+                arguments: { executable: "vitest-fail", purpose: "test" },
+              },
+            });
+            const failSent = upstreamCalls.find(
+              (call) => call.name === "run_process" && call.arguments?.executable === "vitest-fail",
+            );
+            expect((failSent?.arguments?.env as Record<string, string>)?.NO_COLOR).toBe("1");
+            expect((failSent?.arguments?.env as Record<string, string>)?.TZ).toBe("Asia/Shanghai");
+            const failResult = failRes.json.result as {
+              content: Array<{ text: string }>;
+              structuredContent: {
+                output: {
+                  stderr_tail: string;
+                  job_attention?: { items: Array<{ job_id: string }> };
+                };
+              };
+            };
+            expect(failResult.content).toHaveLength(1);
+            expect(failResult.structuredContent.output.stderr_tail).toContain(
+              "FAIL src/date.test.ts:42:5",
+            );
+            expect(failResult.structuredContent.output.stderr_tail).not.toContain(
+              String.fromCharCode(27),
+            );
+            expect(failResult.structuredContent.output.stderr_tail).toContain("tz=Asia/Shanghai");
+            expect(failResult.structuredContent.output.stderr_tail).toContain(
+              "hostTz=[redacted-timezone]",
+            );
+            expect(failResult.structuredContent.output.job_attention?.items).toHaveLength(1);
+
+            // 3. Pending non-interactive run_process transparently auto-waits via observe_jobs and returns completed output in 1 call.
+            const slowRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "slow",
+              method: "tools/call",
+              params: {
+                name: "run_process",
+                arguments: { executable: "pnpm-slow", purpose: "test" },
+              },
+            });
+            const slowStructured = (
+              slowRes.json.result as {
+                structuredContent: {
+                  success: boolean;
+                  output: { status: string; auto_waited?: boolean; stdout_tail?: string };
+                };
+              }
+            ).structuredContent;
+            expect(slowStructured.success).toBe(true);
+            expect(slowStructured.output.status).toBe("completed");
+            expect(slowStructured.output.auto_waited).toBe(true);
+            expect(slowStructured.output.stdout_tail).toBe("40 passed (40)");
+
+            // 4. Background server (purpose: "operation") does NOT auto-wait, and stopping it via stop_job tracks it.
+            const bgCallsBefore = upstreamCalls.filter((c) => c.name === "observe_jobs").length;
+            const bgRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "bg",
+              method: "tools/call",
+              params: {
+                name: "run_process",
+                arguments: { executable: "dev-server", purpose: "operation" },
+              },
+            });
+            expect(upstreamCalls.filter((c) => c.name === "observe_jobs").length).toBe(
+              bgCallsBefore,
+            );
+            expect(
+              (
+                bgRes.json.result as {
+                  structuredContent: { output: { status: string; job_id: string } };
+                }
+              ).structuredContent.output.status,
+            ).toBe("pending");
+
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "stop",
+              method: "tools/call",
+              params: { name: "stop_job", arguments: { job_id: "wc_job_bg_server_1" } },
+            });
+
+            // 5. Subsequent review_changes prunes all acked/user-stopped job_attention entries completely,
+            //    normalizes boundProject fields to "workspace", and redacts foreign project to "[remote project]".
+            const reviewRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "review",
+              method: "tools/call",
+              params: { name: "review_changes", arguments: {} },
+            });
+            const reviewOut = (
+              reviewRes.json.result as {
+                structuredContent: {
+                  output: {
+                    project: string;
+                    other_ref: string;
+                    next_call: { arguments: { project: string } };
+                    job_attention?: unknown;
+                  };
+                };
+              }
+            ).structuredContent.output;
+            expect(reviewOut.project).toBe("workspace");
+            expect(reviewOut.next_call.arguments.project).toBe("workspace");
+            expect(reviewOut.other_ref).toBe("[remote project]");
+            expect(reviewOut.job_attention).toBeUndefined();
+          }).pipe(Effect.provide(proxyLayer));
+        } finally {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                stage1Server.close(() => resolve());
+              }),
+          );
+        }
+      }),
+  );
 });

@@ -1661,7 +1661,9 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(WebCodexHub.layer),
       Layer.provideMerge(
         RemoteWorkspace.layer.pipe(
-          Layer.provide(Layer.merge(ProjectionStoreV2.layer, ServerSecretStore.layer)),
+          Layer.provide(
+            Layer.mergeAll(ProjectionStoreV2.layer, ProjectStore.layer, ServerSecretStore.layer),
+          ),
           Layer.provide(layerPersistence),
         ),
       ),

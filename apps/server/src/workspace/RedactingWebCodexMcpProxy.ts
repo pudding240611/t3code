@@ -37,10 +37,30 @@ const MANIFEST_FETCH_TIMEOUT = "4 seconds";
 const TRANSIENT_MANIFEST_NEGATIVE_TTL_MS = 30_000;
 const CONTROL_OR_SCHEME_OR_BACKSLASH = /[\p{Cc}\\:]/u;
 
-const PROMOTED_CODING_TOOLS = ["edit_project_files", "apply_patch", "get_git_status"] as const;
+const PROMOTED_CODING_TOOLS = [
+  "edit_project_files",
+  "apply_patch",
+  "get_git_status",
+  "stop_job",
+] as const;
 type PromotedCodingToolName = (typeof PROMOTED_CODING_TOOLS)[number];
 const PROMOTED_CODING_TOOL_SET = new Set<string>(PROMOTED_CODING_TOOLS);
-const GATEWAY_FALLBACK_TOOLS = new Set<string>(["apply_patch", "get_git_status"]);
+const GATEWAY_FALLBACK_TOOLS = new Set<string>(["apply_patch", "get_git_status", "stop_job"]);
+const MAX_TRACKED_TERMINAL_JOBS = 200;
+const RUN_PROCESS_AUTO_WAIT_SECS = 20;
+const RUN_PROCESS_AUTO_WAIT_TIMEOUT = "30 seconds";
+const WEBCODEX_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]+$/;
+const TERMINAL_JOB_STATUSES = new Set([
+  "completed",
+  "failed",
+  "stopped",
+  "cancelled",
+  "canceled",
+  "timed_out",
+  "timeout",
+  "exited",
+  "error",
+]);
 const REPO_WIDE_TOOLS_BLOCKED_WITH_TRUSTED_SUBPATHS = new Set<string>([
   "get_git_status",
   "work_on_project",
@@ -629,6 +649,277 @@ const makeProjectOptionalInInputSchema = (
   return cloned;
 };
 
+const SAFE_INTEGER_SCHEMA_BOUNDS: Record<string, number> = {
+  maximum: Number.MAX_SAFE_INTEGER,
+  minimum: Number.MIN_SAFE_INTEGER,
+};
+
+const isNullJsonSchema = (value: unknown): boolean =>
+  isRecord(value) && value.type === "null" && Object.keys(value).length === 1;
+
+const resolveLocalSchemaRef = (
+  ref: string,
+  defs: Record<string, unknown>,
+  seenRefs: ReadonlySet<string>,
+): unknown => {
+  if (seenRefs.has(ref)) return undefined;
+  const match = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(ref);
+  if (!match?.[1]) return undefined;
+  const key = match[1].replace(/~1/g, "/").replace(/~0/g, "~");
+  return Object.hasOwn(defs, key) ? defs[key] : undefined;
+};
+
+const unionTagValue = (branch: Record<string, unknown>, key: string): string | undefined => {
+  const props = isRecord(branch.properties) ? branch.properties : undefined;
+  const prop = props !== undefined && isRecord(props[key]) ? props[key] : undefined;
+  if (prop === undefined) return undefined;
+  if (typeof prop.const === "string") return prop.const;
+  if (Array.isArray(prop.enum) && prop.enum.length === 1 && typeof prop.enum[0] === "string") {
+    return prop.enum[0];
+  }
+  return undefined;
+};
+
+const mergeObjectUnionBranches = (
+  branches: ReadonlyArray<unknown>,
+): Record<string, unknown> | undefined => {
+  if (branches.length < 2) return undefined;
+  const objects = branches.filter(
+    (
+      branch,
+    ): branch is Record<string, unknown> & { readonly properties: Record<string, unknown> } =>
+      isRecord(branch) &&
+      (branch.type === "object" || branch.type === undefined) &&
+      isRecord(branch.properties),
+  );
+  if (objects.length !== branches.length) return undefined;
+
+  const firstKeys = Object.keys(objects[0]!.properties);
+  const tagKey = firstKeys.find((key) => {
+    const values = objects.map((obj) => unionTagValue(obj, key));
+    return (
+      values.every((val): val is string => val !== undefined) &&
+      new Set(values).size === values.length
+    );
+  });
+
+  const mergedProps: Record<string, unknown> = {};
+  if (tagKey !== undefined) {
+    mergedProps[tagKey] = {
+      type: "string",
+      enum: objects.map((obj) => unionTagValue(obj, tagKey)!),
+    };
+  }
+  for (const obj of objects) {
+    for (const [propName, propSchema] of Object.entries(obj.properties)) {
+      if (propName === tagKey) continue;
+      if (!Object.hasOwn(mergedProps, propName)) {
+        mergedProps[propName] = propSchema;
+        continue;
+      }
+      const existing = mergedProps[propName];
+      if (isRecord(existing) && isRecord(propSchema)) {
+        if (JSON.stringify(existing) === JSON.stringify(propSchema)) {
+          continue;
+        }
+        const sharedDescription =
+          typeof existing.description === "string"
+            ? existing.description
+            : typeof propSchema.description === "string"
+              ? propSchema.description
+              : undefined;
+        if (
+          existing.type === "string" &&
+          propSchema.type === "string" &&
+          Array.isArray(existing.enum) &&
+          Array.isArray(propSchema.enum)
+        ) {
+          mergedProps[propName] = {
+            type: "string",
+            enum: [...new Set([...existing.enum, ...propSchema.enum])],
+            ...(sharedDescription !== undefined ? { description: sharedDescription } : {}),
+          };
+        } else if (typeof existing.type === "string" && existing.type === propSchema.type) {
+          // Same base type across branches, but different constraints: drop branch-specific
+          // constraints (enum, pattern, min/max, nested items/properties) so valid inputs
+          // for later branches are never rejected.
+          mergedProps[propName] = {
+            type: existing.type,
+            ...(sharedDescription !== undefined ? { description: sharedDescription } : {}),
+          };
+        } else {
+          // Different types across branches: relax to avoid rejecting valid inputs from later branches.
+          mergedProps[propName] =
+            sharedDescription !== undefined ? { description: sharedDescription } : {};
+        }
+      }
+    }
+  }
+
+  const requiredLists = objects.map((obj) =>
+    Array.isArray(obj.required)
+      ? obj.required.filter((entry): entry is string => typeof entry === "string")
+      : [],
+  );
+  const [firstRequired = [], ...otherRequired] = requiredLists;
+  const commonRequired = firstRequired.filter(
+    (name) => name !== tagKey && otherRequired.every((list) => list.includes(name)),
+  );
+  const finalRequired = tagKey !== undefined ? [tagKey, ...commonRequired] : commonRequired;
+
+  return {
+    type: "object",
+    properties: mergedProps,
+    ...(finalRequired.length > 0 ? { required: finalRequired } : {}),
+  };
+};
+
+// Normalize JSON Schemas (oneOf/anyOf unions, $ref/$defs, const, non-string enums) so strict
+// MCP clients such as Gemini/Antigravity do not silently drop promoted tools like edit_project_files.
+const sanitizeMcpToolInputSchema = (
+  rawSchema: Record<string, unknown>,
+): Record<string, unknown> => {
+  const defs: Record<string, unknown> = {
+    ...(isRecord(rawSchema.definitions) ? rawSchema.definitions : {}),
+    ...(isRecord(rawSchema.$defs) ? rawSchema.$defs : {}),
+  };
+
+  const transform = (
+    node: unknown,
+    optional: boolean,
+    seenRefs: ReadonlySet<string>,
+    depth: number,
+  ): unknown => {
+    if (depth > 16) return { type: "object" };
+    if (Array.isArray(node)) {
+      return node.map((item) => transform(item, false, seenRefs, depth + 1));
+    }
+    if (!isRecord(node)) return node;
+
+    if (typeof node.$ref === "string") {
+      const target = resolveLocalSchemaRef(node.$ref, defs, seenRefs);
+      if (target !== undefined) {
+        const nextSeen = new Set(seenRefs);
+        nextSeen.add(node.$ref);
+        const resolved = transform(target, optional, nextSeen, depth + 1);
+        if (isRecord(resolved)) {
+          const description =
+            typeof node.description === "string" ? node.description : resolved.description;
+          return description !== undefined ? { ...resolved, description } : resolved;
+        }
+        return resolved;
+      }
+      return { type: "object" };
+    }
+
+    const requiredSet = new Set(
+      Array.isArray(node.required)
+        ? node.required.filter((entry): entry is string => typeof entry === "string")
+        : [],
+    );
+
+    let out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "$defs" || key === "definitions" || key === "$schema" || key === "$id") {
+        continue;
+      }
+      if (key === "additionalProperties" && value === true) continue;
+      if (SAFE_INTEGER_SCHEMA_BOUNDS[key] === value) continue;
+      if (
+        key === "enum" &&
+        Array.isArray(value) &&
+        value.some((item) => typeof item !== "string")
+      ) {
+        continue;
+      }
+      if (key === "const") {
+        if (typeof value === "string") {
+          out.type = "string";
+          out.enum = [value];
+        }
+        continue;
+      }
+      if (key === "type" && Array.isArray(value)) {
+        const hasNull = value.includes("null");
+        const nonNullTypes = value.filter(
+          (entry): entry is string => typeof entry === "string" && entry !== "null",
+        );
+        const keptTypes = !optional && hasNull ? [...nonNullTypes, "null"] : nonNullTypes;
+        if (keptTypes.length === 1) {
+          out.type = keptTypes[0];
+        } else if (keptTypes.length > 1) {
+          out.anyOf = keptTypes.map((branchType) => ({
+            type: branchType,
+            ...(branchType === "array" && node.items !== undefined
+              ? { items: transform(node.items, false, seenRefs, depth + 1) }
+              : {}),
+          }));
+        }
+        continue;
+      }
+      if (key === "properties" && isRecord(value)) {
+        const nextProps: Record<string, unknown> = {};
+        for (const [propName, propVal] of Object.entries(value)) {
+          if (propName === "_wc") continue;
+          nextProps[propName] = transform(propVal, !requiredSet.has(propName), seenRefs, depth + 1);
+        }
+        out.properties = nextProps;
+        continue;
+      }
+      if (key === "required" && Array.isArray(value)) {
+        const filtered = value.filter(
+          (entry): entry is string => typeof entry === "string" && entry !== "_wc",
+        );
+        if (filtered.length > 0) {
+          out.required = filtered;
+        }
+        continue;
+      }
+      out[key] = transform(value, false, seenRefs, depth + 1);
+    }
+
+    const unionKey = Array.isArray(out.oneOf)
+      ? "oneOf"
+      : Array.isArray(out.anyOf)
+        ? "anyOf"
+        : undefined;
+    if (unionKey !== undefined) {
+      const rawBranches = out[unionKey] as ReadonlyArray<unknown>;
+      const flattened = rawBranches
+        .flatMap((branch) => {
+          if (isRecord(branch) && Array.isArray(branch.oneOf)) return branch.oneOf;
+          if (isRecord(branch) && Array.isArray(branch.anyOf)) return branch.anyOf;
+          return [branch];
+        })
+        .filter((branch) => !(optional && isNullJsonSchema(branch)));
+      const { oneOf: _oneOf, anyOf: _anyOf, ...rest } = out;
+      const merged = flattened.length === 1 ? flattened[0] : mergeObjectUnionBranches(flattened);
+      if (isRecord(merged)) {
+        out = { ...merged, ...rest };
+      } else if (flattened.length > 1) {
+        // Preserve multi-type non-object unions (e.g. string | string[]) instead of dropping branches.
+        out = { ...rest, anyOf: flattened };
+      } else if (flattened.length === 1 && isRecord(flattened[0])) {
+        out = { ...flattened[0], ...rest };
+      } else {
+        out = { ...rest, type: "string" };
+      }
+    }
+
+    return out;
+  };
+
+  const sanitized = transform(rawSchema, false, new Set<string>(), 0);
+  const root = isRecord(sanitized) ? sanitized : { type: "object", properties: {} };
+  if (typeof root.type !== "string") {
+    root.type = "object";
+  }
+  if (!isRecord(root.properties)) {
+    root.properties = {};
+  }
+  return root;
+};
+
 const normalizePromotedToolFromManifest = (
   toolName: PromotedCodingToolName,
   manifest: Record<string, unknown>,
@@ -640,21 +931,7 @@ const normalizePromotedToolFromManifest = (
       : undefined;
   if (rawSchema === undefined) return null;
 
-  const inputSchema = structuredClone(rawSchema);
-  if (typeof inputSchema.type !== "string") {
-    inputSchema.type = "object";
-  }
-  const props = isRecord(inputSchema.properties) ? inputSchema.properties : {};
-  inputSchema.properties = props;
-  delete props._wc;
-  if (Array.isArray(inputSchema.required)) {
-    const nextRequired = inputSchema.required.filter((entry) => entry !== "_wc");
-    if (nextRequired.length === 0) {
-      delete inputSchema.required;
-    } else {
-      inputSchema.required = nextRequired;
-    }
-  }
+  const inputSchema = sanitizeMcpToolInputSchema(structuredClone(rawSchema));
 
   const description =
     typeof manifest.description === "string" && manifest.description.trim().length > 0
@@ -677,14 +954,19 @@ const normalizePromotedToolFromManifest = (
 const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Array<unknown> => {
   const payloads: Array<unknown> = [];
   if (contentType.includes("text/event-stream")) {
-    for (const line of rawText.split(/\r?\n/)) {
-      if (!line.startsWith("data:")) continue;
-      const rawData = line.slice(5).trim();
+    const blocks = rawText.split(/\r?\n\r?\n/);
+    for (const block of blocks) {
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (!line.startsWith("data:")) continue;
+        dataLines.push(line.slice(5).trimStart());
+      }
+      const rawData = dataLines.join("\n").trim();
       if (rawData.length === 0 || rawData === "[DONE]") continue;
       try {
         payloads.push(JSON.parse(rawData));
       } catch {
-        // Ignore malformed SSE event line.
+        // Ignore malformed SSE event payload.
       }
     }
     return payloads;
@@ -700,6 +982,12 @@ const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Arr
     // Ignore non-JSON body.
   }
   return payloads;
+};
+
+const jsonRpcIdKey = (id: unknown): string | undefined => {
+  if (typeof id === "string") return `s:${id}`;
+  if (typeof id === "number") return `n:${id}`;
+  return undefined;
 };
 
 const extractServerVersionFromPayload = (payload: unknown): string | undefined => {
@@ -817,13 +1105,16 @@ const extractToolMetaFromListPayload = (
       hasEnvParam,
       additionalPropertiesFalse: inputSchema?.additionalProperties === false,
     });
+    const sanitizedSchema =
+      inputSchema !== undefined ? sanitizeMcpToolInputSchema(inputSchema) : undefined;
     const exposedEntry =
-      !NO_PROJECT_INJECTION_TOOLS.has(name) &&
-      inputSchema !== undefined &&
-      (hasProjectParam || hasProjectIdParam)
+      sanitizedSchema !== undefined
         ? {
             ...entry,
-            inputSchema: makeProjectOptionalInInputSchema(inputSchema),
+            inputSchema:
+              !NO_PROJECT_INJECTION_TOOLS.has(name) && (hasProjectParam || hasProjectIdParam)
+                ? makeProjectOptionalInInputSchema(sanitizedSchema)
+                : sanitizedSchema,
           }
         : entry;
     emittedNames.add(name);
@@ -901,6 +1192,58 @@ const compactStructuredForTextSummary = (value: unknown, depth = 0): unknown => 
   return next;
 };
 
+const isRedundantStructuredTextBlock = (
+  text: string,
+  structured: unknown,
+  serializedStructured: string,
+): boolean => {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || PLACEHOLDER_CONTENT_TEXT.test(trimmed)) return true;
+  if (trimmed === serializedStructured) return true;
+  if (!isRecord(structured)) return false;
+
+  // Avoid duplicating WebCodex JSON summaries ONLY when every key in the parsed JSON block
+  // matches an identical value already present in structuredContent (or structuredContent.output).
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        const entries = Object.entries(parsed);
+        const structuredOut = isRecord(structured.output) ? structured.output : undefined;
+        const isSubsetOf = (target: Record<string, unknown> | undefined): boolean =>
+          target !== undefined &&
+          entries.length > 0 &&
+          entries.every(
+            ([k, v]) => Object.hasOwn(target, k) && JSON.stringify(target[k]) === JSON.stringify(v),
+          );
+        if (isSubsetOf(structured) || isSubsetOf(structuredOut)) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to substring checks for non-JSON text blocks.
+    }
+  }
+
+  const errorText = typeof structured.error === "string" ? structured.error.trim() : "";
+  if (errorText.length > 0 && trimmed === errorText) {
+    return true;
+  }
+  const outputObj = isRecord(structured.output) ? structured.output : undefined;
+  const stdoutTail = typeof outputObj?.stdout_tail === "string" ? outputObj.stdout_tail.trim() : "";
+  const stderrTail = typeof outputObj?.stderr_tail === "string" ? outputObj.stderr_tail.trim() : "";
+  if (stdoutTail.length > 0 && trimmed === stdoutTail) {
+    return true;
+  }
+  if (stderrTail.length > 0 && trimmed === stderrTail) {
+    return true;
+  }
+  return false;
+};
+
 /**
  * WebCodex MCP returns the real tool payload in `result.structuredContent` and puts only a
  * placeholder string in `result.content[0].text`. Clients that only read `content[]` (such as
@@ -923,20 +1266,39 @@ const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json
   const alreadyContainsStructured = textBlocks.some(
     (block) => block.text.trim() === serializedStructured,
   );
-  if (alreadyContainsStructured) return payload;
+  if (alreadyContainsStructured) {
+    const deduped = (existingContent as Schema.Json[]).filter(
+      (entry) =>
+        !(
+          isRecord(entry) &&
+          entry.type === "text" &&
+          typeof entry.text === "string" &&
+          entry.text.trim() !== serializedStructured &&
+          isRedundantStructuredTextBlock(entry.text, structured, serializedStructured)
+        ),
+    );
+    if (deduped.length === existingContent.length) return payload;
+    return {
+      ...(payload as Record<string, Schema.Json>),
+      result: {
+        ...(result as Record<string, Schema.Json>),
+        content: deduped,
+      },
+    };
+  }
 
-  const nonPlaceholderBlocks = (existingContent as Schema.Json[]).filter(
+  const nonRedundantBlocks = (existingContent as Schema.Json[]).filter(
     (entry) =>
       !(
         isRecord(entry) &&
         entry.type === "text" &&
         typeof entry.text === "string" &&
-        (entry.text.trim().length === 0 || PLACEHOLDER_CONTENT_TEXT.test(entry.text.trim()))
+        isRedundantStructuredTextBlock(entry.text, structured, serializedStructured)
       ),
   );
 
   const nextContent: Schema.Json[] = [
-    ...nonPlaceholderBlocks,
+    ...nonRedundantBlocks,
     { type: "text", text: serializedStructured },
   ];
 
@@ -949,11 +1311,401 @@ const ensureTextContentForStructuredResult = (payload: Schema.Json): Schema.Json
   };
 };
 
+interface SessionJobTracker {
+  readonly ackedTerminalJobIds: Set<string>;
+  readonly userStoppedJobIds: Set<string>;
+}
+
+const addBoundedJobId = (set: Set<string>, jobId: string): void => {
+  if (set.has(jobId)) return;
+  if (set.size >= MAX_TRACKED_TERMINAL_JOBS) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(jobId);
+};
+
+const isTerminalJobEntry = (entry: Record<string, unknown>): boolean => {
+  if (entry.terminal === true) return true;
+  if (typeof entry.status === "string" && TERMINAL_JOB_STATUSES.has(entry.status.toLowerCase())) {
+    return true;
+  }
+  if (typeof entry.outcome === "string" && TERMINAL_JOB_STATUSES.has(entry.outcome.toLowerCase())) {
+    return true;
+  }
+  return false;
+};
+
+const pruneAttentionInEnvelope = (
+  envelope: Record<string, unknown>,
+  toolName: string | undefined,
+  tracker: SessionJobTracker,
+  requestedStopJobId?: string,
+): Record<string, unknown> => {
+  const output = isRecord(envelope.output) ? envelope.output : undefined;
+
+  if (toolName === "stop_job") {
+    const outputJobId =
+      typeof output?.job_id === "string" && WEBCODEX_JOB_ID_PATTERN.test(output.job_id)
+        ? output.job_id
+        : requestedStopJobId;
+    if (outputJobId !== undefined && WEBCODEX_JOB_ID_PATTERN.test(outputJobId)) {
+      if (
+        output?.stop_request_accepted === true ||
+        output?.already_stop_requested === true ||
+        output?.already_finished === true ||
+        envelope.success === true
+      ) {
+        addBoundedJobId(tracker.userStoppedJobIds, outputJobId);
+        if (output?.already_finished === true) {
+          addBoundedJobId(tracker.ackedTerminalJobIds, outputJobId);
+        }
+      }
+    }
+  }
+
+  if (toolName === "observe_jobs" && Array.isArray(output?.items)) {
+    const nextItems = output.items.map((rawItem) => {
+      if (!isRecord(rawItem)) return rawItem;
+      const jobId = typeof rawItem.job_id === "string" ? rawItem.job_id : undefined;
+      if (jobId !== undefined && isTerminalJobEntry(rawItem)) {
+        addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
+        if (
+          tracker.userStoppedJobIds.has(jobId) &&
+          (rawItem.status === "stopped" ||
+            rawItem.status === "cancelled" ||
+            rawItem.status === "canceled")
+        ) {
+          return { ...rawItem, stopped_by_request: true };
+        }
+      }
+      return rawItem;
+    });
+    return { ...envelope, output: { ...output, items: nextItems } };
+  }
+
+  if (toolName === "list_jobs") {
+    return envelope;
+  }
+
+  const pruneAttentionContainer = (container: Record<string, unknown>): Record<string, unknown> => {
+    const attention = container.job_attention;
+    if (!isRecord(attention) || !Array.isArray(attention.items)) return container;
+    const keptItems: unknown[] = [];
+    for (const rawItem of attention.items) {
+      if (!isRecord(rawItem)) {
+        keptItems.push(rawItem);
+        continue;
+      }
+      const jobId = typeof rawItem.job_id === "string" ? rawItem.job_id : undefined;
+      const terminal = isTerminalJobEntry(rawItem);
+      if (jobId !== undefined) {
+        if (tracker.ackedTerminalJobIds.has(jobId)) {
+          continue;
+        }
+        if (terminal && tracker.userStoppedJobIds.has(jobId)) {
+          addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
+          continue;
+        }
+        if (terminal) {
+          addBoundedJobId(tracker.ackedTerminalJobIds, jobId);
+        }
+      }
+      keptItems.push(rawItem);
+    }
+    if (keptItems.length === 0) {
+      const { job_attention: _omitted, ...rest } = container;
+      return rest;
+    }
+    return {
+      ...container,
+      job_attention: {
+        ...attention,
+        items: keptItems,
+      },
+    };
+  };
+
+  let nextEnvelope = pruneAttentionContainer(envelope);
+  if (isRecord(nextEnvelope.output)) {
+    nextEnvelope = {
+      ...nextEnvelope,
+      output: pruneAttentionContainer(nextEnvelope.output),
+    };
+  }
+  return nextEnvelope;
+};
+
+const pruneRepeatedJobAttentionInPayload = (
+  payload: unknown,
+  toolName: string | undefined,
+  tracker: SessionJobTracker | undefined,
+  requestedStopJobId?: string,
+): unknown => {
+  if (tracker === undefined || !isRecord(payload) || !isRecord(payload.result)) return payload;
+  const result = payload.result;
+  let changed = false;
+  let nextStructured = result.structuredContent;
+  if (isRecord(result.structuredContent)) {
+    const pruned = pruneAttentionInEnvelope(
+      result.structuredContent,
+      toolName,
+      tracker,
+      requestedStopJobId,
+    );
+    if (pruned !== result.structuredContent) {
+      nextStructured = pruned;
+      changed = true;
+    }
+  }
+  let nextContent = result.content;
+  if (Array.isArray(result.content)) {
+    const mapped = result.content.map((block) => {
+      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return block;
+      const trimmed = block.text.trim();
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return block;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (!isRecord(parsed)) return block;
+        const pruned = pruneAttentionInEnvelope(parsed, toolName, tracker, requestedStopJobId);
+        if (pruned !== parsed) {
+          changed = true;
+          return { ...block, text: JSON.stringify(pruned) };
+        }
+      } catch {
+        // Ignore non-JSON text blocks.
+      }
+      return block;
+    });
+    nextContent = mapped;
+  }
+  if (!changed) return payload;
+  return {
+    ...payload,
+    result: {
+      ...result,
+      ...(nextStructured !== undefined ? { structuredContent: nextStructured } : {}),
+      ...(nextContent !== undefined ? { content: nextContent } : {}),
+    },
+  };
+};
+
+const extractPendingRunProcessJobId = (payload: unknown): string | undefined => {
+  if (!isRecord(payload) || !isRecord(payload.result) || payload.result.isError === true) {
+    return undefined;
+  }
+  const inspectEnvelope = (env: unknown): string | undefined => {
+    if (!isRecord(env) || env.success === false) return undefined;
+    const output = isRecord(env.output) ? env.output : env;
+    const status = typeof output.status === "string" ? output.status.toLowerCase() : "";
+    const jobId = typeof output.job_id === "string" ? output.job_id.trim() : "";
+    if (status === "pending" && WEBCODEX_JOB_ID_PATTERN.test(jobId)) {
+      return jobId;
+    }
+    return undefined;
+  };
+  const fromStructured = inspectEnvelope(payload.result.structuredContent);
+  if (fromStructured !== undefined) return fromStructured;
+  if (Array.isArray(payload.result.content)) {
+    for (const block of payload.result.content) {
+      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+      try {
+        const parsed: unknown = JSON.parse(block.text);
+        const found = inspectEnvelope(parsed);
+        if (found !== undefined) return found;
+      } catch {
+        // Ignore non-JSON blocks.
+      }
+    }
+  }
+  return undefined;
+};
+
+const extractTerminalObservedJobItem = (
+  payloads: ReadonlyArray<unknown>,
+  jobId: string,
+): Record<string, unknown> | undefined => {
+  for (const payload of payloads) {
+    if (!isRecord(payload) || !isRecord(payload.result) || payload.result.isError === true) {
+      continue;
+    }
+    const envelopes: unknown[] = [];
+    if (isRecord(payload.result.structuredContent)) {
+      envelopes.push(payload.result.structuredContent);
+    }
+    if (Array.isArray(payload.result.content)) {
+      for (const block of payload.result.content) {
+        if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+        try {
+          envelopes.push(JSON.parse(block.text));
+        } catch {
+          // Ignore non-JSON text blocks.
+        }
+      }
+    }
+    for (const env of envelopes) {
+      if (!isRecord(env) || env.success === false) continue;
+      const output = isRecord(env.output) ? env.output : env;
+      if (!Array.isArray(output.items)) continue;
+      for (const item of output.items) {
+        if (isRecord(item) && item.job_id === jobId && isTerminalJobEntry(item)) {
+          return item;
+        }
+      }
+    }
+  }
+  return undefined;
+};
+
+const mergeObservedTerminalJobIntoRunProcessPayload = (
+  originalPayload: unknown,
+  terminalItem: Record<string, unknown>,
+  jobId: string,
+): { readonly payload: unknown; readonly merged: boolean } => {
+  if (!isRecord(originalPayload) || !isRecord(originalPayload.result)) {
+    return { payload: originalPayload, merged: false };
+  }
+  const result = originalPayload.result;
+  const mergeOutput = (base: Record<string, unknown>): Record<string, unknown> => ({
+    ...base,
+    ...terminalItem,
+    status: terminalItem.status ?? "completed",
+    terminal: true,
+    auto_waited: true,
+  });
+
+  const statusLower =
+    typeof terminalItem.status === "string" ? terminalItem.status.toLowerCase() : "";
+  const failedCommand =
+    terminalItem.command_ok === false ||
+    (typeof terminalItem.exit_code === "number" && terminalItem.exit_code !== 0) ||
+    statusLower === "failed" ||
+    statusLower === "error" ||
+    statusLower === "timed_out" ||
+    statusLower === "timeout" ||
+    statusLower === "cancelled" ||
+    statusLower === "canceled" ||
+    statusLower === "stopped";
+
+  let baseEnvelope: Record<string, unknown> | undefined = isRecord(result.structuredContent)
+    ? result.structuredContent
+    : undefined;
+  let matchingTextBlockIndex = -1;
+  if (Array.isArray(result.content)) {
+    for (let i = 0; i < result.content.length; i++) {
+      const block = result.content[i];
+      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+      try {
+        const parsed: unknown = JSON.parse(block.text);
+        if (isRecord(parsed)) {
+          const out = isRecord(parsed.output) ? parsed.output : parsed;
+          if (out.job_id === jobId) {
+            matchingTextBlockIndex = i;
+            if (baseEnvelope === undefined) baseEnvelope = parsed;
+            break;
+          }
+        }
+      } catch {
+        // Ignore non-JSON text blocks.
+      }
+    }
+  }
+
+  if (baseEnvelope === undefined) {
+    return { payload: originalPayload, merged: false };
+  }
+
+  const baseOutput = isRecord(baseEnvelope.output) ? baseEnvelope.output : baseEnvelope;
+  const nextEnvelope: Record<string, unknown> = isRecord(baseEnvelope.output)
+    ? {
+        ...baseEnvelope,
+        success: !failedCommand,
+        output: mergeOutput(baseOutput),
+        ...(typeof terminalItem.error === "string" && terminalItem.error.length > 0
+          ? { error: terminalItem.error }
+          : {}),
+      }
+    : {
+        ...mergeOutput(baseOutput),
+        success: !failedCommand,
+        ...(typeof terminalItem.error === "string" && terminalItem.error.length > 0
+          ? { error: terminalItem.error }
+          : {}),
+      };
+
+  const serializedEnvelope = JSON.stringify(nextEnvelope);
+  const nextContent = Array.isArray(result.content)
+    ? matchingTextBlockIndex >= 0
+      ? result.content.map((block, idx) =>
+          idx === matchingTextBlockIndex ? { type: "text", text: serializedEnvelope } : block,
+        )
+      : [{ type: "text", text: serializedEnvelope }, ...result.content]
+    : [{ type: "text", text: serializedEnvelope }];
+
+  return {
+    merged: true,
+    payload: {
+      ...originalPayload,
+      result: {
+        ...result,
+        ...(failedCommand ? { isError: true } : {}),
+        ...(isRecord(result.structuredContent) ? { structuredContent: nextEnvelope } : {}),
+        content: nextContent,
+      },
+    },
+  };
+};
+
 interface ScopeRedactionMemory {
   readonly projectRoots: Set<string>;
   readonly hostnames: Set<string>;
   readonly usernames: Set<string>;
 }
+
+const rewriteSingleSseEventPayload = (
+  rawSse: string,
+  replacementPayload: unknown,
+  context: WebCodexRedactionContext,
+): string => {
+  const replacementJson = JSON.stringify(replacementPayload);
+  const blocks = rawSse.split(/\r?\n\r?\n/);
+  let replaced = false;
+  const rewrittenBlocks = blocks.map((block) => {
+    if (block.length === 0) return block;
+    const lines = block.split(/\r?\n/);
+    if (!replaced) {
+      const dataLines: string[] = [];
+      const nonDataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice("data:".length).replace(/^ /, ""));
+        } else {
+          nonDataLines.push(redactWebCodexText(line, context));
+        }
+      }
+      if (dataLines.length > 0) {
+        const joinedData = dataLines.join("\n").trim();
+        let isJsonPayload = false;
+        if (joinedData.length > 0) {
+          try {
+            JSON.parse(joinedData);
+            isJsonPayload = true;
+          } catch {
+            isJsonPayload = false;
+          }
+        }
+        if (isJsonPayload) {
+          replaced = true;
+          return [...nonDataLines, `data: ${replacementJson}`].join("\n");
+        }
+      }
+    }
+    // Redact every non-replaced block (comments, non-JSON data events, trailing events)
+    // so untouched SSE frames never bypass redaction.
+    return lines.map((line) => redactWebCodexText(line, context)).join("\n");
+  });
+  return replaced ? rewrittenBlocks.join("\n\n") : `data: ${replacementJson}\n\n`;
+};
 
 const sanitizeSseBody = (
   rawSse: string,
@@ -969,17 +1721,38 @@ const sanitizeSseBody = (
     readonly promotedTools?: ReadonlyArray<Record<string, unknown>>;
     readonly upstreamVersionByOrigin?: Map<string, string>;
   },
+  attentionOptions?: {
+    readonly tracker: SessionJobTracker;
+    readonly toolNameById?: ReadonlyMap<string, string>;
+    readonly stopJobIdById?: ReadonlyMap<string, string>;
+    readonly singleToolName?: string;
+    readonly requestedStopJobId?: string;
+  },
 ): string => {
-  const lines = rawSse.split(/\r?\n/);
-  const output: string[] = [];
-  for (const line of lines) {
-    if (!line.startsWith("data:")) {
-      output.push(redactWebCodexText(line, context));
+  const blocks = rawSse.split(/\r?\n\r?\n/);
+  const outputBlocks: string[] = [];
+  for (const block of blocks) {
+    if (block.length === 0) {
+      outputBlocks.push("");
       continue;
     }
-    const rawData = line.slice(5).trim();
+    const lines = block.split(/\r?\n/);
+    const prefixLines: string[] = [];
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      } else {
+        prefixLines.push(redactWebCodexText(line, context));
+      }
+    }
+    if (dataLines.length === 0) {
+      outputBlocks.push(prefixLines.join("\n"));
+      continue;
+    }
+    const rawData = dataLines.join("\n").trim();
     if (rawData.length === 0 || rawData === "[DONE]") {
-      output.push(line);
+      outputBlocks.push([...prefixLines, `data: ${rawData}`].join("\n"));
       continue;
     }
     try {
@@ -1011,16 +1784,33 @@ const sanitizeSseBody = (
           capabilities,
           listOptions,
         );
+      } else if (attentionOptions !== undefined) {
+        const itemId = isRecord(parsed) ? jsonRpcIdKey(parsed.id) : undefined;
+        const itemToolName =
+          (itemId !== undefined ? attentionOptions.toolNameById?.get(itemId) : undefined) ??
+          attentionOptions.singleToolName;
+        const itemStopJobId =
+          itemId !== undefined
+            ? attentionOptions.stopJobIdById?.get(itemId)
+            : attentionOptions.requestedStopJobId;
+        parsed = pruneRepeatedJobAttentionInPayload(
+          parsed,
+          itemToolName,
+          attentionOptions.tracker,
+          itemStopJobId,
+        );
       }
       const redacted = ensureTextContentForStructuredResult(
         redactMcpResponsePayload(parsed, enrichedContext, { isToolsList }),
       );
-      output.push(`data: ${JSON.stringify(redacted)}`);
+      outputBlocks.push([...prefixLines, `data: ${JSON.stringify(redacted)}`].join("\n"));
     } catch {
-      output.push(`data: ${redactWebCodexText(rawData, context)}`);
+      outputBlocks.push(
+        [...prefixLines, `data: ${redactWebCodexText(rawData, context)}`].join("\n"),
+      );
     }
   }
-  return output.join("\n");
+  return outputBlocks.join("\n\n");
 };
 
 const decodeUnknownJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -1075,6 +1865,29 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     Deferred.Deferred<Record<string, unknown> | null>
   >();
   const scopeRedactionMemory = new Map<string, ScopeRedactionMemory>();
+  const sessionJobTrackers = new Map<string, SessionJobTracker>();
+
+  const getSessionJobTracker = (baseKey: string, upstreamSessionId?: string): SessionJobTracker => {
+    const trackerKey = `${baseKey}::${upstreamSessionId ?? ""}`;
+    let tracker = sessionJobTrackers.get(trackerKey);
+    if (tracker === undefined) {
+      tracker = {
+        ackedTerminalJobIds: new Set<string>(),
+        userStoppedJobIds: new Set<string>(),
+      };
+      sessionJobTrackers.set(trackerKey, tracker);
+    }
+    return tracker;
+  };
+
+  const clearSessionJobTrackers = (baseKey: string): void => {
+    const prefix = `${baseKey}::`;
+    for (const existingKey of sessionJobTrackers.keys()) {
+      if (existingKey.startsWith(prefix)) {
+        sessionJobTrackers.delete(existingKey);
+      }
+    }
+  };
 
   const getScopeMemory = (origin: string, project: string): ScopeRedactionMemory => {
     const scopeKey = `${origin}::${project}`;
@@ -1646,16 +2459,40 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
       }
 
-      // Align Runner command timezone with the zxcz Code server's own timezone when tool supports env.
-      if (
-        serverTimeZone !== undefined &&
-        (cachedMeta?.hasEnvParam === true || isRecord(rawArgs.env))
-      ) {
+      // Align Runner command timezone with the zxcz Code server's own timezone and disable ANSI
+      // color escape clutter by default when the tool supports env.
+      if (cachedMeta?.hasEnvParam === true || isRecord(rawArgs.env)) {
         const existingEnv = isRecord(rawArgs.env) ? rawArgs.env : {};
-        if (typeof existingEnv.TZ !== "string" || existingEnv.TZ.trim().length === 0) {
-          rawArgs.env = { ...existingEnv, TZ: serverTimeZone };
+        const nextEnv: Record<string, unknown> = { ...existingEnv };
+        let envChanged = false;
+        if (
+          serverTimeZone !== undefined &&
+          (typeof existingEnv.TZ !== "string" || existingEnv.TZ.trim().length === 0)
+        ) {
+          nextEnv.TZ = serverTimeZone;
+          envChanged = true;
+        }
+        if (existingEnv.NO_COLOR === undefined && existingEnv.FORCE_COLOR === undefined) {
+          nextEnv.NO_COLOR = "1";
+          envChanged = true;
+        }
+        if (envChanged) {
+          rawArgs.env = nextEnv;
         }
       }
+
+      const effectiveArgs =
+        toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
+          ? rawArgs.arguments
+          : rawArgs;
+      const requestedStopJobId =
+        effectiveToolName === "stop_job" && typeof effectiveArgs.job_id === "string"
+          ? effectiveArgs.job_id.trim()
+          : undefined;
+      const eligibleForRunProcessAutoWait =
+        effectiveToolName === "run_process" &&
+        effectiveArgs.interactive !== true &&
+        effectiveArgs.purpose !== "operation";
 
       // Wrap direct calls to promoted non-native tools through WebCodex's call_runtime_tool gateway
       // after all authorization, path/patch checks, and project injection have completed.
@@ -1687,6 +2524,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         access,
         method,
         toolName: effectiveToolName,
+        requestedStopJobId,
+        eligibleForRunProcessAutoWait,
         preparedMessage: {
           ...input.message,
           params: upstreamParams,
@@ -1734,6 +2573,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const upstreamSession = sessionIds.get(key);
       if (request.method === "DELETE") {
         sessionIds.delete(key);
+        clearSessionJobTrackers(key);
       }
       const forwarded = yield* forwardUpstream({
         origin: access.success.origin,
@@ -1830,7 +2670,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     let isInitialize = false;
     let isToolsCall = false;
     let isCodeContentTool = false;
+    let singleToolName: string | undefined;
+    let singleRequestedStopJobId: string | undefined;
+    let singleRunProcessAutoWait = false;
     const requestModeById = new Map<string, "code" | "schema" | "strict">();
+    const requestToolNameById = new Map<string, string>();
+    const requestStopJobIdById = new Map<string, string>();
 
     const expectsJsonRpcResponse = (msg: unknown): boolean =>
       isRecord(msg) && typeof msg.method === "string" && msg.id !== undefined;
@@ -1855,13 +2700,25 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (prepared.method === "initialize") isInitialize = true;
         if (prepared.method === "tools/call") {
           isToolsCall = true;
-          if ("toolName" in prepared && CODE_CONTENT_TOOL_NAMES.has(prepared.toolName)) {
-            isCodeContentTool = true;
-            itemMode = "code";
+          if ("toolName" in prepared) {
+            singleToolName = prepared.toolName;
+            singleRequestedStopJobId = prepared.requestedStopJobId;
+            singleRunProcessAutoWait = !isBatch && prepared.eligibleForRunProcessAutoWait === true;
+            if (CODE_CONTENT_TOOL_NAMES.has(prepared.toolName)) {
+              isCodeContentTool = true;
+              itemMode = "code";
+            }
           }
         }
-        if (isRecord(msg) && (typeof msg.id === "string" || typeof msg.id === "number")) {
-          requestModeById.set(String(msg.id), itemMode);
+        const msgId = isRecord(msg) ? jsonRpcIdKey(msg.id) : undefined;
+        if (msgId !== undefined) {
+          requestModeById.set(msgId, itemMode);
+          if ("toolName" in prepared) {
+            requestToolNameById.set(msgId, prepared.toolName);
+            if (prepared.requestedStopJobId !== undefined) {
+              requestStopJobIdById.set(msgId, prepared.requestedStopJobId);
+            }
+          }
         }
         preparedMessages.push(prepared.preparedMessage);
       }
@@ -1907,6 +2764,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         (upstream.success.status === 400 && /session/i.test(upstream.success.text)))
     ) {
       sessionIds.delete(key);
+      clearSessionJobTrackers(key);
       upstreamSession = yield* initializeUpstreamSession(
         threadId,
         resolvedAccess.origin,
@@ -1947,6 +2805,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     if (upstream.success.upstreamSessionId !== undefined) {
+      const previousSession = sessionIds.get(key);
+      if (previousSession !== undefined && previousSession !== upstream.success.upstreamSessionId) {
+        clearSessionJobTrackers(key);
+      }
       sessionIds.set(key, upstream.success.upstreamSessionId);
     }
     const activeUpstreamSession = upstream.success.upstreamSessionId ?? upstreamSession;
@@ -1987,6 +2849,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }
 
     const scopeMemory = getScopeMemory(resolvedAccess.origin, resolvedAccess.project);
+    const jobTracker = getSessionJobTracker(key, activeUpstreamSession);
     const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
     const buildRedactionContext = (
       modeOverride?: "code" | "schema" | "strict",
@@ -2003,12 +2866,88 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       stripScopeMetadata: false,
     });
 
+    const tryAutoWaitPendingRunProcess = Effect.fn(
+      "RedactingWebCodexMcpProxy.tryAutoWaitPendingRunProcess",
+    )(function* (pendingPayload: unknown) {
+      if (!singleRunProcessAutoWait) return pendingPayload;
+      const jobId = extractPendingRunProcessJobId(pendingPayload);
+      if (jobId === undefined) return pendingPayload;
+      const waited = yield* forwardUpstream({
+        origin: resolvedAccess.origin,
+        token: resolvedAccess.token,
+        method: "POST",
+        sessionId: activeUpstreamSession,
+        protocolVersion,
+        timeout: RUN_PROCESS_AUTO_WAIT_TIMEOUT,
+        body: {
+          jsonrpc: "2.0",
+          id: `t3-proxy-autowait-${jobId}`,
+          method: "tools/call",
+          params: {
+            name: "observe_jobs",
+            arguments: {
+              items: [{ job_id: jobId }],
+              wait_secs: RUN_PROCESS_AUTO_WAIT_SECS,
+              wake_on: "terminal",
+              summary_only: false,
+              tail_lines: 200,
+            },
+          },
+        },
+      }).pipe(Effect.result);
+      if (waited._tag === "Failure" || waited.success.status >= 400) {
+        return pendingPayload;
+      }
+      const observedPayloads = parseJsonRpcPayloadsFromText(
+        waited.success.text,
+        waited.success.contentType,
+      );
+      const terminalItem = extractTerminalObservedJobItem(observedPayloads, jobId);
+      if (terminalItem === undefined) {
+        return pendingPayload;
+      }
+      const { payload: mergedPayload, merged } = mergeObservedTerminalJobIntoRunProcessPayload(
+        pendingPayload,
+        terminalItem,
+        jobId,
+      );
+      if (!merged) {
+        return pendingPayload;
+      }
+      addBoundedJobId(jobTracker.ackedTerminalJobIds, jobId);
+      return mergedPayload;
+    });
+
     if (upstream.success.contentType.includes("text/event-stream")) {
       const ssePayloads = parseJsonRpcPayloadsFromText(
         upstream.success.text,
         upstream.success.contentType,
       );
       recordServerVersionFromPayloads(resolvedAccess.origin, ssePayloads);
+      if (singleRunProcessAutoWait && ssePayloads.length === 1) {
+        const waitedPayload = yield* tryAutoWaitPendingRunProcess(ssePayloads[0]);
+        if (waitedPayload !== ssePayloads[0]) {
+          recordHintsIntoMemory(scopeMemory, waitedPayload);
+          const pruned = pruneRepeatedJobAttentionInPayload(
+            waitedPayload,
+            singleToolName,
+            jobTracker,
+            singleRequestedStopJobId,
+          );
+          const redactionCtx = buildRedactionContext();
+          const redactedSsePayload = ensureTextContentForStructuredResult(
+            redactMcpResponsePayload(pruned, redactionCtx, { isToolsList: false }),
+          );
+          return HttpServerResponse.text(
+            rewriteSingleSseEventPayload(upstream.success.text, redactedSsePayload, redactionCtx),
+            {
+              status: 200,
+              contentType: "text/event-stream",
+              headers: responseHeaders,
+            },
+          );
+        }
+      }
       const promotedTools = isToolsList
         ? yield* resolvePromotedToolsForPayloads({
             payloads: ssePayloads,
@@ -2034,6 +2973,15 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             : { trustedSubpaths: resolvedAccess.trustedSubpaths }),
           promotedTools,
           upstreamVersionByOrigin,
+        },
+        {
+          tracker: jobTracker,
+          toolNameById: requestToolNameById,
+          stopJobIdById: requestStopJobIdById,
+          ...(singleToolName === undefined ? {} : { singleToolName }),
+          ...(singleRequestedStopJobId === undefined
+            ? {}
+            : { requestedStopJobId: singleRequestedStopJobId }),
         },
       );
       return HttpServerResponse.text(sanitizedSse, {
@@ -2084,7 +3032,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
     let parsed: unknown = parsedUpstream.success;
     recordHintsIntoMemory(scopeMemory, parsed);
-    const redactionContext = buildRedactionContext();
 
     if (Array.isArray(parsed)) {
       recordServerVersionFromPayloads(resolvedAccess.origin, parsed);
@@ -2106,10 +3053,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         promotedTools,
       };
       const sanitizedList = parsed.map((item) => {
-        const itemId =
-          isRecord(item) && (typeof item.id === "string" || typeof item.id === "number")
-            ? String(item.id)
-            : undefined;
+        const itemId = isRecord(item) ? jsonRpcIdKey(item.id) : undefined;
         const itemMode =
           itemId !== undefined ? (requestModeById.get(itemId) ?? "strict") : "strict";
         const itemIsToolsList = itemMode === "schema";
@@ -2121,7 +3065,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               resolvedAccess.capabilities,
               listOptions,
             )
-          : item;
+          : pruneRepeatedJobAttentionInPayload(
+              item,
+              itemId !== undefined ? requestToolNameById.get(itemId) : undefined,
+              jobTracker,
+              itemId !== undefined ? requestStopJobIdById.get(itemId) : undefined,
+            );
         return ensureTextContentForStructuredResult(
           redactMcpResponsePayload(filtered, buildRedactionContext(itemMode), {
             isToolsList: itemIsToolsList,
@@ -2157,9 +3106,23 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           promotedTools,
         },
       );
+    } else {
+      if (singleRunProcessAutoWait) {
+        const waited = yield* tryAutoWaitPendingRunProcess(parsed);
+        if (waited !== parsed) {
+          parsed = waited;
+          recordHintsIntoMemory(scopeMemory, parsed);
+        }
+      }
+      parsed = pruneRepeatedJobAttentionInPayload(
+        parsed,
+        singleToolName,
+        jobTracker,
+        singleRequestedStopJobId,
+      );
     }
     const redacted = ensureTextContentForStructuredResult(
-      redactMcpResponsePayload(parsed, redactionContext, { isToolsList }),
+      redactMcpResponsePayload(parsed, buildRedactionContext(), { isToolsList }),
     );
 
     // Surface upstream HTTP 4xx/5xx JSON errors as HTTP 200 JSON-RPC/tool errors so MCP clients

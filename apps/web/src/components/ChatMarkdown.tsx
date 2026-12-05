@@ -58,7 +58,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type {
   CodexArtifactTemplate,
   CodexArtifactTemplateKind,
@@ -152,6 +152,7 @@ import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
 import { useOpenIssueLink } from "../lib/openIssueLink";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
+import { remoteWorkspaceEnvironment } from "../state/remoteWorkspace";
 import { useEnvironmentQuery } from "../state/query";
 import { readThreadShell, useProjects } from "../state/entities";
 import { serverEnvironment } from "../state/server";
@@ -1010,8 +1011,26 @@ function useChatMarkdownState(
       mediaMimeTypeFromExtension(
         fileLinkMeta.basename.slice(fileLinkMeta.basename.lastIndexOf(".")),
       ) !== null;
-    const panelPath =
+    const threadProjectId = threadRef ? readThreadShell(threadRef)?.projectId : undefined;
+    const isRemoteWorkspaceProject =
+      environmentId !== null &&
+      threadProjectId !== undefined &&
+      appAtomRegistry.get(
+        remoteWorkspaceEnvironment.projectTarget(scopeProjectRef(environmentId, threadProjectId)),
+      )?.kind === "webcodex";
+    const remoteWorkspaceRelativePath =
+      isRemoteWorkspaceProject &&
+      fileLinkMeta.workspaceRelativePath === null &&
+      fileLinkMeta.filePath.startsWith("/workspace/")
+        ? fileLinkMeta.filePath.slice("/workspace/".length)
+        : null;
+    const effectiveWorkspaceRelativePath =
       fileLinkMeta.workspaceRelativePath ??
+      (remoteWorkspaceRelativePath !== null && remoteWorkspaceRelativePath.length > 0
+        ? remoteWorkspaceRelativePath
+        : null);
+    const panelPath =
+      effectiveWorkspaceRelativePath ??
       (!canPreviewMedia && isHostPath(fileLinkMeta.filePath) ? fileLinkMeta.filePath : null);
 
     return (
@@ -1025,7 +1044,7 @@ function useChatMarkdownState(
             : fileLinkMeta.filePath
         }
         isAppBundle={isAppBundle}
-        workspaceRelativePath={fileLinkMeta.workspaceRelativePath}
+        workspaceRelativePath={effectiveWorkspaceRelativePath}
         panelPath={isAppBundle ? null : panelPath}
         line={fileLinkMeta.line}
         label={fileLinkLabel(
