@@ -680,9 +680,103 @@ const unionTagValue = (branch: Record<string, unknown>, key: string): string | u
   return undefined;
 };
 
+const hasPatternProperties = (schema: Record<string, unknown>): boolean =>
+  isRecord(schema.patternProperties) && Object.keys(schema.patternProperties).length > 0;
+
+const strictlyForbidsExtraKeys = (schema: Record<string, unknown>): boolean =>
+  schema.additionalProperties === false && !hasPatternProperties(schema);
+
+const mergeSharedUnionPropertySchema = (
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> => {
+  if (JSON.stringify(existing) === JSON.stringify(incoming)) {
+    return existing;
+  }
+  const sharedDescription =
+    typeof existing.description === "string"
+      ? existing.description
+      : typeof incoming.description === "string"
+        ? incoming.description
+        : undefined;
+  const descriptionField =
+    sharedDescription !== undefined ? { description: sharedDescription } : {};
+  if (depth > 8) {
+    // At the recursion cap, drop array/object structure instead of fabricating a mismatched items type.
+    if (
+      typeof existing.type === "string" &&
+      existing.type === incoming.type &&
+      existing.type !== "array"
+    ) {
+      return {
+        type: existing.type,
+        ...descriptionField,
+      };
+    }
+    return descriptionField;
+  }
+  if (
+    existing.type === "string" &&
+    incoming.type === "string" &&
+    Array.isArray(existing.enum) &&
+    Array.isArray(incoming.enum)
+  ) {
+    return {
+      type: "string",
+      enum: [...new Set([...existing.enum, ...incoming.enum])],
+      ...descriptionField,
+    };
+  }
+  if (existing.type === "array" && incoming.type === "array") {
+    let mergedItems: Record<string, unknown>;
+    if (isRecord(existing.items) && isRecord(incoming.items)) {
+      const candidate = mergeSharedUnionPropertySchema(existing.items, incoming.items, depth + 1);
+      mergedItems =
+        typeof candidate.type === "string" || Array.isArray(candidate.anyOf)
+          ? candidate
+          : { anyOf: [existing.items, incoming.items] };
+    } else if (isRecord(existing.items)) {
+      mergedItems = {};
+    } else if (isRecord(incoming.items)) {
+      mergedItems = {};
+    } else {
+      mergedItems = {};
+    }
+    return {
+      type: "array",
+      items: mergedItems,
+      ...descriptionField,
+    };
+  }
+  if (
+    existing.type === "object" &&
+    incoming.type === "object" &&
+    isRecord(existing.properties) &&
+    isRecord(incoming.properties)
+  ) {
+    const mergedObject = mergeObjectUnionBranches([existing, incoming], depth + 1);
+    if (mergedObject !== undefined) {
+      return { ...mergedObject, ...descriptionField };
+    }
+  }
+  if (typeof existing.type === "string" && existing.type === incoming.type) {
+    // Same base type across branches, but different constraints: drop branch-specific
+    // constraints (enum, pattern, min/max) so valid inputs for later branches are not rejected.
+    return {
+      type: existing.type,
+      ...descriptionField,
+    };
+  }
+  // Different types across branches: relax to avoid rejecting valid inputs from later branches.
+  return descriptionField;
+};
+
 const mergeObjectUnionBranches = (
   branches: ReadonlyArray<unknown>,
+  depth = 0,
 ): Record<string, unknown> | undefined => {
+  if (depth > 8) return undefined;
   if (branches.length < 2) return undefined;
   const objects = branches.filter(
     (
@@ -710,50 +804,40 @@ const mergeObjectUnionBranches = (
       enum: objects.map((obj) => unionTagValue(obj, tagKey)!),
     };
   }
+  const allPropNames = new Set<string>();
   for (const obj of objects) {
-    for (const [propName, propSchema] of Object.entries(obj.properties)) {
-      if (propName === tagKey) continue;
-      if (!Object.hasOwn(mergedProps, propName)) {
-        mergedProps[propName] = propSchema;
-        continue;
-      }
-      const existing = mergedProps[propName];
-      if (isRecord(existing) && isRecord(propSchema)) {
-        if (JSON.stringify(existing) === JSON.stringify(propSchema)) {
-          continue;
-        }
-        const sharedDescription =
-          typeof existing.description === "string"
-            ? existing.description
-            : typeof propSchema.description === "string"
-              ? propSchema.description
-              : undefined;
-        if (
-          existing.type === "string" &&
-          propSchema.type === "string" &&
-          Array.isArray(existing.enum) &&
-          Array.isArray(propSchema.enum)
-        ) {
-          mergedProps[propName] = {
-            type: "string",
-            enum: [...new Set([...existing.enum, ...propSchema.enum])],
-            ...(sharedDescription !== undefined ? { description: sharedDescription } : {}),
-          };
-        } else if (typeof existing.type === "string" && existing.type === propSchema.type) {
-          // Same base type across branches, but different constraints: drop branch-specific
-          // constraints (enum, pattern, min/max, nested items/properties) so valid inputs
-          // for later branches are never rejected.
-          mergedProps[propName] = {
-            type: existing.type,
-            ...(sharedDescription !== undefined ? { description: sharedDescription } : {}),
-          };
-        } else {
-          // Different types across branches: relax to avoid rejecting valid inputs from later branches.
-          mergedProps[propName] =
-            sharedDescription !== undefined ? { description: sharedDescription } : {};
-        }
+    for (const propName of Object.keys(obj.properties)) {
+      if (propName !== tagKey) allPropNames.add(propName);
+    }
+  }
+  for (const propName of allPropNames) {
+    const declaring: Array<unknown> = [];
+    let allOmittingForbidExtra = true;
+    for (const obj of objects) {
+      if (Object.hasOwn(obj.properties, propName)) {
+        declaring.push(obj.properties[propName]);
+      } else if (!strictlyForbidsExtraKeys(obj)) {
+        allOmittingForbidExtra = false;
       }
     }
+    if (!allOmittingForbidExtra) {
+      // A sibling branch omits this key without forbidding extra keys, so it accepts any value.
+      const firstDesc = declaring.find(
+        (entry): entry is Record<string, unknown> =>
+          isRecord(entry) && typeof entry.description === "string",
+      )?.description;
+      mergedProps[propName] = typeof firstDesc === "string" ? { description: firstDesc } : {};
+      continue;
+    }
+    let merged: unknown = declaring[0];
+    for (let i = 1; i < declaring.length; i += 1) {
+      const next = declaring[i];
+      merged =
+        isRecord(merged) && isRecord(next)
+          ? mergeSharedUnionPropertySchema(merged, next, depth + 1)
+          : {};
+    }
+    mergedProps[propName] = merged;
   }
 
   const requiredLists = objects.map((obj) =>
@@ -762,10 +846,9 @@ const mergeObjectUnionBranches = (
       : [],
   );
   const [firstRequired = [], ...otherRequired] = requiredLists;
-  const commonRequired = firstRequired.filter(
-    (name) => name !== tagKey && otherRequired.every((list) => list.includes(name)),
+  const finalRequired = firstRequired.filter((name) =>
+    otherRequired.every((list) => list.includes(name)),
   );
-  const finalRequired = tagKey !== undefined ? [tagKey, ...commonRequired] : commonRequired;
 
   return {
     type: "object",
@@ -782,6 +865,62 @@ const sanitizeMcpToolInputSchema = (
   const defs: Record<string, unknown> = {
     ...(isRecord(rawSchema.definitions) ? rawSchema.definitions : {}),
     ...(isRecord(rawSchema.$defs) ? rawSchema.$defs : {}),
+  };
+
+  const sanitizeArrayItems = (
+    rawItems: unknown,
+    rawAdditionalItems: unknown,
+    seenRefs: ReadonlySet<string>,
+    depth: number,
+  ): { readonly items: Record<string, unknown>; readonly emptyOnly?: true } => {
+    if (rawItems === false) {
+      return { items: {}, emptyOnly: true };
+    }
+    if (isRecord(rawItems)) {
+      const transformed = transform(rawItems, false, seenRefs, depth + 1);
+      if (transformed === false) {
+        return { items: {}, emptyOnly: true };
+      }
+      if (isRecord(transformed)) {
+        return { items: transformed };
+      }
+      return { items: {} };
+    }
+    if (Array.isArray(rawItems)) {
+      const resolvedAdditional =
+        rawAdditionalItems === undefined
+          ? undefined
+          : transform(rawAdditionalItems, false, seenRefs, depth + 1);
+      // Open tuples (additionalItems omitted or resolving to true) permit arbitrary trailing elements.
+      if (resolvedAdditional === undefined || resolvedAdditional === true) {
+        return { items: {} };
+      }
+      const resolvedEntries = rawItems.map((entry) => transform(entry, false, seenRefs, depth + 1));
+      if (isRecord(resolvedAdditional)) {
+        resolvedEntries.push(resolvedAdditional);
+      }
+      if (resolvedEntries.some((entry) => entry === true)) {
+        return { items: {} };
+      }
+      const transformed = resolvedEntries.filter((entry): entry is Record<string, unknown> =>
+        isRecord(entry),
+      );
+      const deduped: Array<Record<string, unknown>> = [];
+      const seen = new Set<string>();
+      for (const entry of transformed) {
+        const key = JSON.stringify(entry);
+        if (!seen.has(key)) {
+          seen.add(key);
+          deduped.push(entry);
+        }
+      }
+      if (deduped.length === 0) {
+        return resolvedAdditional === false ? { items: {}, emptyOnly: true } : { items: {} };
+      }
+      if (deduped.length === 1) return { items: deduped[0]! };
+      return { items: { anyOf: deduped } };
+    }
+    return { items: {} };
   };
 
   const transform = (
@@ -848,12 +987,22 @@ const sanitizeMcpToolInputSchema = (
         if (keptTypes.length === 1) {
           out.type = keptTypes[0];
         } else if (keptTypes.length > 1) {
-          out.anyOf = keptTypes.map((branchType) => ({
-            type: branchType,
-            ...(branchType === "array" && node.items !== undefined
-              ? { items: transform(node.items, false, seenRefs, depth + 1) }
-              : {}),
-          }));
+          out.anyOf = keptTypes.map((branchType) => {
+            if (branchType !== "array") {
+              return { type: branchType };
+            }
+            const normalizedItems = sanitizeArrayItems(
+              node.items,
+              node.additionalItems,
+              seenRefs,
+              depth,
+            );
+            return {
+              type: "array",
+              items: normalizedItems.items,
+              ...(normalizedItems.emptyOnly ? { maxItems: 0 } : {}),
+            };
+          });
         }
         continue;
       }
@@ -878,6 +1027,11 @@ const sanitizeMcpToolInputSchema = (
       out[key] = transform(value, false, seenRefs, depth + 1);
     }
 
+    if (Array.isArray(node.type) && Array.isArray(out.anyOf)) {
+      delete out.items;
+      delete out.additionalItems;
+    }
+
     const unionKey = Array.isArray(out.oneOf)
       ? "oneOf"
       : Array.isArray(out.anyOf)
@@ -895,7 +1049,15 @@ const sanitizeMcpToolInputSchema = (
       const { oneOf: _oneOf, anyOf: _anyOf, ...rest } = out;
       const merged = flattened.length === 1 ? flattened[0] : mergeObjectUnionBranches(flattened);
       if (isRecord(merged)) {
-        out = { ...merged, ...rest };
+        const mergedProperties =
+          isRecord(merged.properties) && isRecord(rest.properties)
+            ? { ...merged.properties, ...rest.properties }
+            : undefined;
+        out = {
+          ...merged,
+          ...rest,
+          ...(mergedProperties !== undefined ? { properties: mergedProperties } : {}),
+        };
       } else if (flattened.length > 1) {
         // Preserve multi-type non-object unions (e.g. string | string[]) instead of dropping branches.
         out = { ...rest, anyOf: flattened };
@@ -904,6 +1066,16 @@ const sanitizeMcpToolInputSchema = (
       } else {
         out = { ...rest, type: "string" };
       }
+    }
+
+    if (out.type === "array" && !isRecord(out.items)) {
+      // Gemini FunctionDeclaration requires every array schema to declare a Schema object for items.
+      const normalizedItems = sanitizeArrayItems(node.items, node.additionalItems, seenRefs, depth);
+      out.items = normalizedItems.items;
+      if (normalizedItems.emptyOnly) {
+        out.maxItems = 0;
+      }
+      delete out.additionalItems;
     }
 
     return out;

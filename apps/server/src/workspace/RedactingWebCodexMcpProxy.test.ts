@@ -2435,6 +2435,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                               type: "object",
                               additionalProperties: true,
                               $defs: {
+                                Any: true,
                                 CreateOp: {
                                   type: "object",
                                   required: ["kind", "path", "content"],
@@ -2442,6 +2443,12 @@ describe("RedactingWebCodexMcpProxy", () => {
                                     kind: { const: "create" },
                                     path: { type: "string" },
                                     content: { type: "string" },
+                                    exclude_packages: {
+                                      type: "array",
+                                      minItems: 1,
+                                      description: "Packages to exclude on create",
+                                      items: { type: "string" },
+                                    },
                                   },
                                 },
                                 DeleteOp: {
@@ -2450,6 +2457,12 @@ describe("RedactingWebCodexMcpProxy", () => {
                                   properties: {
                                     kind: { const: "delete" },
                                     path: { type: "string" },
+                                    exclude_packages: {
+                                      type: "array",
+                                      maxItems: 10,
+                                      description: "Packages to exclude on delete",
+                                      items: { type: "string" },
+                                    },
                                   },
                                 },
                               },
@@ -2457,6 +2470,89 @@ describe("RedactingWebCodexMcpProxy", () => {
                               properties: {
                                 project: { type: "string" },
                                 mode_code: { type: "integer", enum: [1, 2] },
+                                optional_tag_union: {
+                                  oneOf: [
+                                    {
+                                      type: "object",
+                                      properties: {
+                                        kind: { const: "a" },
+                                        options: {
+                                          type: "object",
+                                          additionalProperties: false,
+                                          properties: {
+                                            extra: { type: "number" },
+                                            shared: { type: "string" },
+                                          },
+                                        },
+                                      },
+                                    },
+                                    {
+                                      type: "object",
+                                      properties: {
+                                        kind: { const: "b" },
+                                        options: {
+                                          type: "object",
+                                          additionalProperties: false,
+                                          patternProperties: { "^ex": { type: "string" } },
+                                          properties: {
+                                            shared: { type: "string" },
+                                          },
+                                        },
+                                      },
+                                    },
+                                  ],
+                                },
+                                closed_true_tuple: {
+                                  type: "array",
+                                  items: [true],
+                                  additionalItems: false,
+                                },
+                                closed_ref_true_tuple: {
+                                  type: "array",
+                                  items: [{ $ref: "#/$defs/Any" }],
+                                  additionalItems: false,
+                                },
+                                union_with_parent_props: {
+                                  type: "object",
+                                  properties: {
+                                    kind: { type: "string" },
+                                  },
+                                  oneOf: [
+                                    {
+                                      type: "object",
+                                      additionalProperties: false,
+                                      properties: {
+                                        kind: { const: "a" },
+                                        flag: { type: "boolean" },
+                                      },
+                                    },
+                                    {
+                                      type: "object",
+                                      additionalProperties: false,
+                                      properties: {
+                                        kind: { const: "b" },
+                                        path: { type: "string" },
+                                      },
+                                    },
+                                  ],
+                                },
+                                closed_tuple_or_string: {
+                                  type: ["array", "string"],
+                                  items: [{ type: "number" }, { type: "string" }],
+                                  additionalItems: false,
+                                },
+                                open_tuple_or_string: {
+                                  type: ["array", "string"],
+                                  items: [{ type: "number" }],
+                                },
+                                bool_items_or_string: {
+                                  type: ["array", "string"],
+                                  items: true,
+                                },
+                                empty_array_or_string: {
+                                  type: ["array", "string"],
+                                  items: false,
+                                },
                                 changes: {
                                   type: "array",
                                   items: {
@@ -2766,6 +2862,56 @@ describe("RedactingWebCodexMcpProxy", () => {
               required?: Array<string>;
               properties?: {
                 mode_code?: { enum?: unknown };
+                optional_tag_union?: {
+                  type?: string;
+                  required?: Array<string>;
+                  properties?: {
+                    kind?: { enum?: Array<string> };
+                    options?: {
+                      type?: string;
+                      properties?: {
+                        extra?: Record<string, unknown>;
+                        shared?: Record<string, unknown>;
+                      };
+                    };
+                  };
+                };
+                closed_tuple_or_string?: {
+                  items?: unknown;
+                  additionalItems?: unknown;
+                  anyOf?: Array<{ type?: string; items?: unknown; maxItems?: number }>;
+                };
+                open_tuple_or_string?: {
+                  items?: unknown;
+                  anyOf?: Array<{ type?: string; items?: unknown }>;
+                };
+                bool_items_or_string?: {
+                  items?: unknown;
+                  anyOf?: Array<{ type?: string; items?: unknown }>;
+                };
+                empty_array_or_string?: {
+                  items?: unknown;
+                  anyOf?: Array<{ type?: string; items?: unknown; maxItems?: number }>;
+                };
+                closed_true_tuple?: {
+                  type?: string;
+                  items?: unknown;
+                  maxItems?: number;
+                };
+                closed_ref_true_tuple?: {
+                  type?: string;
+                  items?: unknown;
+                  maxItems?: number;
+                };
+                union_with_parent_props?: {
+                  type?: string;
+                  additionalProperties?: unknown;
+                  properties?: {
+                    kind?: Record<string, unknown>;
+                    flag?: Record<string, unknown>;
+                    path?: Record<string, unknown>;
+                  };
+                };
                 changes?: {
                   items?: {
                     type?: string;
@@ -2774,6 +2920,12 @@ describe("RedactingWebCodexMcpProxy", () => {
                       kind?: { enum?: Array<string> };
                       path?: unknown;
                       content?: unknown;
+                      exclude_packages?: {
+                        type?: string;
+                        items?: { type?: string };
+                        minItems?: number;
+                        maxItems?: number;
+                      };
                     };
                     required?: Array<string>;
                   };
@@ -2791,6 +2943,60 @@ describe("RedactingWebCodexMcpProxy", () => {
               "create",
               "delete",
             ]);
+            // DeleteOp does not forbid extra keys, so one-sided CreateOp.content must not reject other types.
+            expect(editSchema.properties?.changes?.items?.properties?.content).toEqual({});
+            expect(editSchema.properties?.changes?.items?.properties?.exclude_packages).toEqual({
+              type: "array",
+              items: { type: "string" },
+              description: "Packages to exclude on create",
+            });
+            expect(editSchema.properties?.optional_tag_union?.required).toBeUndefined();
+            expect(editSchema.properties?.optional_tag_union?.properties?.kind?.enum).toEqual([
+              "a",
+              "b",
+            ]);
+            expect(editSchema.properties?.optional_tag_union?.properties?.options).toEqual({
+              type: "object",
+              properties: {
+                extra: {},
+                shared: { type: "string" },
+              },
+            });
+            expect(editSchema.properties?.closed_tuple_or_string?.items).toBeUndefined();
+            expect(editSchema.properties?.closed_tuple_or_string?.additionalItems).toBeUndefined();
+            expect(editSchema.properties?.closed_tuple_or_string?.anyOf).toEqual([
+              { type: "array", items: { anyOf: [{ type: "number" }, { type: "string" }] } },
+              { type: "string" },
+            ]);
+            expect(editSchema.properties?.open_tuple_or_string?.items).toBeUndefined();
+            expect(editSchema.properties?.open_tuple_or_string?.anyOf).toEqual([
+              { type: "array", items: {} },
+              { type: "string" },
+            ]);
+            expect(editSchema.properties?.bool_items_or_string?.items).toBeUndefined();
+            expect(editSchema.properties?.bool_items_or_string?.anyOf).toEqual([
+              { type: "array", items: {} },
+              { type: "string" },
+            ]);
+            expect(editSchema.properties?.empty_array_or_string?.items).toBeUndefined();
+            expect(editSchema.properties?.empty_array_or_string?.anyOf).toEqual([
+              { type: "array", items: {}, maxItems: 0 },
+              { type: "string" },
+            ]);
+            expect(editSchema.properties?.closed_true_tuple).toEqual({
+              type: "array",
+              items: {},
+            });
+            expect(editSchema.properties?.closed_ref_true_tuple).toEqual({
+              type: "array",
+              items: {},
+            });
+            expect(
+              editSchema.properties?.union_with_parent_props?.additionalProperties,
+            ).toBeUndefined();
+            expect(editSchema.properties?.union_with_parent_props?.properties?.path).toEqual({
+              type: "string",
+            });
             expect(editSchema.properties?.changes?.items?.required).toEqual(["kind", "path"]);
             expect(tools.some((t) => t.name === "stop_job")).toBe(true);
 
