@@ -1260,14 +1260,73 @@ const extractToolMetaFromListPayload = (
   const filteredTools: unknown[] = [];
   const emittedNames = new Set<string>();
 
+  const resolveTypedLocalSchemaRef = (
+    ref: string,
+    rawRoot: Record<string, unknown>,
+    seenRefs: ReadonlySet<string>,
+  ): unknown => {
+    if (seenRefs.has(ref)) return undefined;
+    const match = /^#\/(\$defs|definitions)\/(.+)$/.exec(ref);
+    if (!match?.[1] || !match[2]) return undefined;
+    const container = rawRoot[match[1]];
+    if (!isRecord(container)) return undefined;
+    const key = match[2].replace(/~1/g, "/").replace(/~0/g, "~");
+    return Object.hasOwn(container, key) ? container[key] : undefined;
+  };
+
+  const upstreamSchemaAcceptsEnvObject = (
+    schema: unknown,
+    rawRoot: Record<string, unknown>,
+    seenRefs: ReadonlySet<string>,
+    depth = 0,
+  ): boolean => {
+    if (depth > 8 || !isRecord(schema)) return false;
+    // Sibling `type` constrains all keywords conjunctively: if present and excluding "object", reject.
+    const explicitTypeAllowsObject =
+      schema.type === undefined
+        ? undefined
+        : schema.type === "object" ||
+          (Array.isArray(schema.type) && schema.type.includes("object"));
+    if (explicitTypeAllowsObject === false) {
+      return false;
+    }
+    if (schema.additionalProperties === false) {
+      return false;
+    }
+    if (typeof schema.$ref === "string") {
+      const target = resolveTypedLocalSchemaRef(schema.$ref, rawRoot, seenRefs);
+      if (target === undefined) return false;
+      const nextSeen = new Set(seenRefs);
+      nextSeen.add(schema.$ref);
+      return upstreamSchemaAcceptsEnvObject(target, rawRoot, nextSeen, depth + 1);
+    }
+    const union = Array.isArray(schema.anyOf)
+      ? schema.anyOf
+      : Array.isArray(schema.oneOf)
+        ? schema.oneOf
+        : undefined;
+    if (union !== undefined) {
+      return union.some((branch) =>
+        upstreamSchemaAcceptsEnvObject(branch, rawRoot, seenRefs, depth + 1),
+      );
+    }
+    if (explicitTypeAllowsObject === true) return true;
+    return isRecord(schema.properties) || schema.additionalProperties !== undefined;
+  };
+
   const processToolEntry = (entry: Record<string, unknown>, name: string): void => {
     const annotations = isRecord(entry.annotations) ? entry.annotations : undefined;
     const inputSchema = isRecord(entry.inputSchema) ? entry.inputSchema : undefined;
-    const properties = isRecord(inputSchema?.properties) ? inputSchema.properties : undefined;
-    const envSchema =
-      properties !== undefined && isRecord(properties.env) ? properties.env : undefined;
+    const rawProps = isRecord(inputSchema?.properties) ? inputSchema.properties : undefined;
+    const rawEnvSchema = rawProps !== undefined ? rawProps.env : undefined;
     const hasEnvParam =
-      envSchema !== undefined && (envSchema.type === undefined || envSchema.type === "object");
+      inputSchema !== undefined &&
+      upstreamSchemaAcceptsEnvObject(rawEnvSchema, inputSchema, new Set<string>());
+    const sanitizedSchema =
+      inputSchema !== undefined ? sanitizeMcpToolInputSchema(inputSchema) : undefined;
+    const properties = isRecord(sanitizedSchema?.properties)
+      ? sanitizedSchema.properties
+      : rawProps;
     const hasProjectParam = properties !== undefined && Object.hasOwn(properties, "project");
     const hasProjectIdParam = properties !== undefined && Object.hasOwn(properties, "project_id");
     cache.set(`${origin}::${name}`, {
@@ -1277,8 +1336,6 @@ const extractToolMetaFromListPayload = (
       hasEnvParam,
       additionalPropertiesFalse: inputSchema?.additionalProperties === false,
     });
-    const sanitizedSchema =
-      inputSchema !== undefined ? sanitizeMcpToolInputSchema(inputSchema) : undefined;
     const exposedEntry =
       sanitizedSchema !== undefined
         ? {
@@ -1412,6 +1469,69 @@ const isRedundantStructuredTextBlock = (
   }
   if (stderrTail.length > 0 && trimmed === stderrTail) {
     return true;
+  }
+  // WebCodex formats non-zero command failures as `<error>\n\nstderr_tail:\n<stderr_tail>`
+  // (and/or `stdout_tail:\n<stdout_tail>`). Drop the summary ONLY when every section matches its
+  // exact corresponding structured field, preserving stream attribution and repeated lines.
+  const normalizeBlock = (value: string): string => value.replace(/\r\n/g, "\n").trim();
+  const normError = normalizeBlock(errorText);
+  const normStdout = normalizeBlock(stdoutTail);
+  const normStderr = normalizeBlock(stderrTail);
+  if (normError.length > 0 || normStdout.length > 0 || normStderr.length > 0) {
+    const headerPattern = /^(stdout_tail|stderr_tail|stdout|stderr|error):$/i;
+    const rawLines = normalizeBlock(trimmed).split("\n");
+    const sections: Array<{ readonly kind: string; readonly lines: Array<string> }> = [];
+    let currentKind = "preamble";
+    let currentLines: Array<string> = [];
+    let sawSectionHeader = false;
+    for (const line of rawLines) {
+      const headerMatch = headerPattern.exec(line.trim());
+      if (headerMatch?.[1] !== undefined) {
+        if (currentKind !== "preamble" || currentLines.some((entry) => entry.trim().length > 0)) {
+          sections.push({ kind: currentKind, lines: currentLines });
+        }
+        sawSectionHeader = true;
+        currentKind = headerMatch[1].toLowerCase();
+        currentLines = [];
+      } else {
+        currentLines.push(line);
+      }
+    }
+    if (currentKind !== "preamble" || currentLines.some((entry) => entry.trim().length > 0)) {
+      sections.push({ kind: currentKind, lines: currentLines });
+    }
+    if (sawSectionHeader && sections.length > 0) {
+      const seenSlots = new Set<"error" | "stdout" | "stderr">();
+      const matchesUniqueSlot = (kind: string, body: string): boolean => {
+        if (kind === "preamble" || kind === "error") {
+          if (seenSlots.has("error") || normError.length === 0 || body !== normError) return false;
+          seenSlots.add("error");
+          return true;
+        }
+        if (kind === "stdout_tail" || kind === "stdout") {
+          if (seenSlots.has("stdout") || normStdout.length === 0 || body !== normStdout) {
+            return false;
+          }
+          seenSlots.add("stdout");
+          return true;
+        }
+        if (kind === "stderr_tail" || kind === "stderr") {
+          if (seenSlots.has("stderr") || normStderr.length === 0 || body !== normStderr) {
+            return false;
+          }
+          seenSlots.add("stderr");
+          return true;
+        }
+        return false;
+      };
+      if (
+        sections.every((section) =>
+          matchesUniqueSlot(section.kind, section.lines.join("\n").trim()),
+        )
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 };
@@ -2631,10 +2751,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
       }
 
+      const effectiveArgs =
+        toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
+          ? rawArgs.arguments
+          : rawArgs;
+
       // Align Runner command timezone with the zxcz Code server's own timezone and disable ANSI
-      // color escape clutter by default when the tool supports env.
-      if (cachedMeta?.hasEnvParam === true || isRecord(rawArgs.env)) {
-        const existingEnv = isRecord(rawArgs.env) ? rawArgs.env : {};
+      // color escape clutter by default when the tool's env schema allows arbitrary string entries.
+      if (
+        effectiveCachedMeta !== undefined
+          ? effectiveCachedMeta.hasEnvParam
+          : isRecord(effectiveArgs.env)
+      ) {
+        const existingEnv = isRecord(effectiveArgs.env) ? effectiveArgs.env : {};
         const nextEnv: Record<string, unknown> = { ...existingEnv };
         let envChanged = false;
         if (
@@ -2649,14 +2778,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           envChanged = true;
         }
         if (envChanged) {
-          rawArgs.env = nextEnv;
+          effectiveArgs.env = nextEnv;
         }
       }
 
-      const effectiveArgs =
-        toolName === "call_runtime_tool" && isRecord(rawArgs.arguments)
-          ? rawArgs.arguments
-          : rawArgs;
       const requestedStopJobId =
         effectiveToolName === "stop_job" && typeof effectiveArgs.job_id === "string"
           ? effectiveArgs.job_id.trim()

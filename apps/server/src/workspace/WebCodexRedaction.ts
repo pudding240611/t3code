@@ -119,6 +119,20 @@ const PROJECT_ROOT_HINT_KEYS = new Set([
 
 const HOSTNAME_HINT_KEYS = new Set(["hostname", "fqdn", "runner_host", "host"]);
 const RUNNER_PLACEHOLDER_KEYS = new Set(["runner", "runner_id"]);
+const RUNNER_RECORD_MARKER_KEYS = new Set([
+  "allowed_roots",
+  "host_context",
+  "connected",
+  "online",
+  "last_seen_at",
+  "last_heartbeat_at",
+  "runner_version",
+  "capabilities",
+  "status",
+]);
+const isRunnerRecord = (obj: JsonObject): boolean =>
+  typeof obj.client_id === "string" &&
+  Object.keys(obj).some((k) => RUNNER_RECORD_MARKER_KEYS.has(normalizedKey(k)));
 const BOUND_PROJECT_ALIAS_KEYS = new Set(["project", "job_project", "project_id"]);
 const USERNAME_HINT_KEYS = new Set(["user", "username"]);
 const ANSI_ESCAPE_SEQUENCE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -635,9 +649,18 @@ export const collectPayloadRedactionHints = (
       usernames: [...outUsers],
     };
   }
+  const obj = asJsonObject(value);
   for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     const norm = normalizedKey(key);
     if (typeof child === "string") {
+      if (norm === "client_id" && obj !== undefined && isRunnerRecord(obj)) {
+        continue;
+      }
+      const parsedContainer = tryParseJsonContainer(child);
+      if (parsedContainer !== undefined) {
+        collectPayloadRedactionHints(parsedContainer, outRoots, outHosts, outUsers, depth + 1);
+        continue;
+      }
       harvestFromString(child, outUsers, outHosts);
       if (PROJECT_ROOT_HINT_KEYS.has(norm)) {
         const candidate = normalizeProjectRootCandidate(child);
@@ -693,7 +716,11 @@ const redactContentItems = (
       if (isPrivateEnvironmentKey(key, context.stripScopeMetadata ?? false)) {
         continue;
       }
-      if (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) && typeof child === "string") {
+      if (
+        (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) ||
+          (normalizedKey(key) === "client_id" && isRunnerRecord(obj))) &&
+        typeof child === "string"
+      ) {
         next[key] = "[redacted-host]";
         continue;
       }
@@ -855,7 +882,8 @@ const redactValueRecursive = (
     }
     if (
       !insidePropertiesMap &&
-      RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) &&
+      (RUNNER_PLACEHOLDER_KEYS.has(normalizedKey(key)) ||
+        (normalizedKey(key) === "client_id" && isRunnerRecord(obj))) &&
       typeof child === "string"
     ) {
       next[key] = "[redacted-host]";

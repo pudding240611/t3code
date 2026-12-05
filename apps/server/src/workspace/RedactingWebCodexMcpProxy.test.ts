@@ -2386,7 +2386,58 @@ describe("RedactingWebCodexMcpProxy", () => {
                             executable: { type: "string" },
                             purpose: { type: "string" },
                             interactive: { type: "boolean" },
-                            env: { type: "object" },
+                            env: {
+                              anyOf: [
+                                { type: "object", additionalProperties: { type: "string" } },
+                                { type: "null" },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                      {
+                        name: "get_runtime_status",
+                        description: "Get runtime status",
+                        inputSchema: {
+                          type: "object",
+                          properties: { compact: { type: "boolean" } },
+                        },
+                      },
+                      {
+                        name: "run-process",
+                        description: "Hyphenated tool name regression check",
+                        inputSchema: {
+                          type: "object",
+                          properties: { project: { type: "string" } },
+                        },
+                      },
+                      {
+                        name: "closed_env_tool",
+                        description: "Tool with closed env object",
+                        inputSchema: {
+                          type: "object",
+                          properties: {
+                            project: { type: "string" },
+                            env: {
+                              type: ["object", "null"],
+                              additionalProperties: false,
+                            },
+                          },
+                        },
+                      },
+                      {
+                        name: "null_env_tool",
+                        description: "Tool with null-only env",
+                        inputSchema: {
+                          type: "object",
+                          $defs: { EnvVal: { type: "object" } },
+                          definitions: { EnvVal: { type: "null" } },
+                          properties: {
+                            project: { type: "string" },
+                            env: {
+                              type: ["null"],
+                              anyOf: [{ type: "object" }, { $ref: "#/definitions/EnvVal" }],
+                            },
                           },
                         },
                       },
@@ -2610,9 +2661,72 @@ describe("RedactingWebCodexMcpProxy", () => {
                 return;
               }
 
+              if (name === "null_env_tool" || name === "closed_env_tool") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: "ok" }],
+                      structuredContent: { success: true, output: { ok: true } },
+                    },
+                  }),
+                );
+                return;
+              }
+
+              if (name === "call_runtime_tool") {
+                const innerTool = typeof args.tool === "string" ? args.tool : "";
+                if (innerTool === "run_process") {
+                  res.writeHead(200, { "content-type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: "ok" }],
+                        structuredContent: {
+                          success: true,
+                          output: { status: "completed", stdout_tail: "wrapped-ok" },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+              }
+
+              if (name === "get_runtime_status") {
+                const statusPayload = {
+                  success: true,
+                  output: {
+                    runners: [
+                      { client_id: "seattle-vps", status: "online" },
+                      { client_id: "macbook-pro", status: "stale" },
+                      { client_id: "run-process.local", status: "stale" },
+                    ],
+                  },
+                };
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: JSON.stringify(statusPayload) }],
+                      structuredContent: statusPayload,
+                    },
+                  }),
+                );
+                return;
+              }
+
               if (name === "run_process") {
                 if (args.executable === "vitest-fail") {
                   const longFailure = `${String.fromCharCode(27)}[31mFAIL${String.fromCharCode(27)}[39m src/date.test.ts:42:5 expected 2026-03-31 received 2026-03-28 tz=Asia/Shanghai hostTz=America/Los_Angeles`;
+                  const errorMsg =
+                    "Command exited with status 1.\nLogs: see output.stdout_tail and output.stderr_tail.\n";
                   res.writeHead(200, { "content-type": "application/json" });
                   res.end(
                     JSON.stringify({
@@ -2620,13 +2734,18 @@ describe("RedactingWebCodexMcpProxy", () => {
                       id,
                       result: {
                         isError: true,
-                        content: [{ type: "text", text: longFailure }],
+                        content: [
+                          {
+                            type: "text",
+                            text: `${errorMsg}\n\nstderr_tail:\n${longFailure}\n`,
+                          },
+                        ],
                         structuredContent: {
                           success: false,
-                          error: "Command exited with status 1",
+                          error: errorMsg,
                           output: {
                             exit_code: 1,
-                            stderr_tail: longFailure,
+                            stderr_tail: `${longFailure}\n`,
                             job_attention: {
                               items: [
                                 {
@@ -3114,6 +3233,93 @@ describe("RedactingWebCodexMcpProxy", () => {
             expect(reviewOut.project).toBe("workspace");
             expect(reviewOut.next_call.arguments.project).toBe("workspace");
             expect(reviewOut.other_ref).toBe("[remote project]");
+
+            // 6. get_runtime_status redacts client_id on ALL runner records (including stale/offline foreign runners)
+            //    without polluting global learned hostnames or breaking subsequent tools/list names.
+            const statusRes = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "status",
+              method: "tools/call",
+              params: { name: "get_runtime_status", arguments: { compact: false } },
+            });
+            const statusRaw = JSON.stringify(statusRes.json);
+            expect(statusRaw).not.toContain("macbook-pro");
+            expect(statusRaw).not.toContain("seattle-vps");
+            const statusRunners = (
+              statusRes.json.result as {
+                structuredContent: {
+                  output: { runners: Array<{ client_id: string }> };
+                };
+              }
+            ).structuredContent.output.runners;
+            expect(statusRunners.map((r) => r.client_id)).toEqual([
+              "[redacted-host]",
+              "[redacted-host]",
+              "[redacted-host]",
+            ]);
+
+            // Subsequent tools/list must still advertise run-process intact even after seeing
+            // client_id: "run-process.local" inside both structuredContent and JSON content[].text.
+            const listAfterStatus = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "list-after-status",
+              method: "tools/list",
+              params: {},
+            });
+            const namesAfterStatus = (
+              listAfterStatus.json.result as { tools: Array<{ name: string }> }
+            ).tools.map((t) => t.name);
+            expect(namesAfterStatus).toContain("run-process");
+
+            // 7. call_runtime_tool wrapping run_process injects TZ and NO_COLOR into inner arguments.env,
+            //    while null_env_tool (env: { type: ["null"] }) must NOT receive an injected env object.
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "wrapped-env",
+              method: "tools/call",
+              params: {
+                name: "call_runtime_tool",
+                arguments: {
+                  tool: "run_process",
+                  arguments: { executable: "wrapped-check", purpose: "diagnostic" },
+                },
+              },
+            });
+            const wrappedSent = upstreamCalls.find(
+              (c) =>
+                c.name === "call_runtime_tool" &&
+                c.arguments?.tool === "run_process" &&
+                (c.arguments?.arguments as Record<string, unknown>)?.executable === "wrapped-check",
+            );
+            const wrappedEnv = (wrappedSent?.arguments?.arguments as Record<string, unknown>)
+              ?.env as Record<string, string> | undefined;
+            expect(wrappedEnv?.NO_COLOR).toBe("1");
+            expect(wrappedEnv?.TZ).toBe("Asia/Shanghai");
+
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "null-env",
+              method: "tools/call",
+              params: { name: "null_env_tool", arguments: {} },
+            });
+            const nullEnvSent = upstreamCalls.find((c) => c.name === "null_env_tool");
+            expect(nullEnvSent?.arguments?.env).toBeUndefined();
+
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "closed-env",
+              method: "tools/call",
+              params: { name: "closed_env_tool", arguments: {} },
+            });
+            yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "closed-env-explicit",
+              method: "tools/call",
+              params: { name: "closed_env_tool", arguments: { env: {} } },
+            });
+            const closedEnvCalls = upstreamCalls.filter((c) => c.name === "closed_env_tool");
+            expect(closedEnvCalls[0]?.arguments?.env).toBeUndefined();
+            expect(closedEnvCalls[1]?.arguments?.env).toEqual({});
             expect(reviewOut.job_attention).toBeUndefined();
           }).pipe(Effect.provide(proxyLayer));
         } finally {
