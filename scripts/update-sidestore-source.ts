@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Standalone release CLI script for updating SideStore source.json.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off - Standalone release CLI script for updating SideStore source.json.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
