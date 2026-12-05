@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.4.1",
+          "buildVersion": "3",
+          "date": "2026-12-05T13:12:12Z",
+          "localizedDescription": "Cloudflare Access Service Token support (HTTP/RPC, native WebSocket with redirect refusal, redirect-safe media/PDF/HTML-SVG/preview-stream) and WebCodex remote file preview parity.",
+          "downloadURL": "https://github.com/pudding240611/t3code/releases/download/ios-v2.4.1-b3/zxcz-code-2.4.1-b3-ios-sidestore.ipa",
+          "size": 47044777,
+          "sha256": "95cefa931f8bc34eddcb6ec6e12333b49b4789cdd9be9781a1224433b7c0b2dc",
+          "minOSVersion": "26.0"
+        },
+        {
           "version": "2.4.0",
           "buildVersion": "2",
           "date": "2026-12-05T00:05:07Z",
