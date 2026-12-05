@@ -43,7 +43,8 @@ export function isHostCredentialRefusal(error: ConnectionAttemptError): boolean 
     error._tag === "ConnectionBlockedError" &&
     error.hop === "server" &&
     (error.reason === "authentication" || error.reason === "permission") &&
-    error.failureCause !== "clock_skew"
+    error.failureCause !== "clock_skew" &&
+    error.failureCause !== "cloudflare_access"
   );
 }
 
@@ -302,6 +303,15 @@ export function mapRemoteEnvironmentError(
         traceId: error.traceId,
         hop: "server",
         via,
+      });
+    case "RemoteEnvironmentCloudflareAccessBlockedError":
+      return new ConnectionBlockedError({
+        reason: "authentication",
+        ...detailFromError(error),
+        hop: "server",
+        via,
+        failureCause: "cloudflare_access",
+        httpStatus: error.status,
       });
     case "RemoteEnvironmentAuthInvalidJsonError":
     case "RemoteEnvironmentAuthUndeclaredStatusError":

@@ -7,6 +7,11 @@ import { msg } from "gt-react-native";
 import { useEffect, useEffectEvent, useId } from "react";
 
 import { m } from "../../i18n/messages";
+import {
+  downloadAttachmentForPreview,
+  type AttachmentPreviewFile,
+} from "../../lib/attachmentDownload";
+import { sameOriginHeadersForEnvironmentUrl } from "../../lib/environmentGatewayHeaders";
 import { loadLocalAttachmentPreview } from "../../lib/localAttachmentPreview";
 import { usePreviewPresentation, videoPreviewKey } from "../../lib/previewPresentation";
 import { fullscreenVideoClosed, fullscreenVideoOpened } from "../../lib/videoAudioSession";
@@ -97,12 +102,32 @@ function NativeVideoPreview(props: {
     let ready = false;
     fullscreenVideoOpened();
     void (async () => {
-      const file =
+      let file: AttachmentPreviewFile | null =
         localAttachment !== null
           ? await loadLocalAttachmentPreview(localAttachment, controller.signal)
           : null;
       if (localAttachment !== null && !file) return;
-      const uri = file?.uri ?? (await resolvePlaybackUrl());
+      let uri = file?.uri ?? (await resolvePlaybackUrl());
+      if (
+        file === null &&
+        /^https?:\/\//i.test(uri) &&
+        sameOriginHeadersForEnvironmentUrl(environmentId, uri) !== undefined
+      ) {
+        // AVKit cannot attach Cloudflare Access headers safely, so download via redirect:"manual"
+        // Fetch and hand AVKit the local file:// URI instead.
+        const downloaded = await downloadAttachmentForPreview({
+          url: uri,
+          environmentId,
+          attachment: { name, mimeType: "video/mp4" },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || downloaded === null) {
+          downloaded?.dispose();
+          return;
+        }
+        file = downloaded;
+        uri = downloaded.uri;
+      }
       if (controller.signal.aborted) {
         file?.dispose();
         return;
@@ -153,7 +178,7 @@ function NativeVideoPreview(props: {
       release();
       void NativeControls.dismissVideo(identifier).catch(() => undefined);
     };
-  }, [localAttachment, name, source.sourceIdentifier, identifier]);
+  }, [localAttachment, environmentId, name, source.sourceIdentifier, identifier]);
 
   return null;
 }

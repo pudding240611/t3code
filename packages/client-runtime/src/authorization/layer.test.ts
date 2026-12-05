@@ -1379,4 +1379,84 @@ describe("RemoteEnvironmentAuthorization", () => {
       expect(yield* Ref.get(harness.bootstrapCalls)).toBe(1);
     }),
   );
+
+  it.effect(
+    "sends and preserves Cloudflare Access credentials across direct DPoP token renewal",
+    () =>
+      Effect.gen(function* () {
+        const connection = { connectionId: "direct-cf-1", httpBaseUrl: ENDPOINT.httpBaseUrl };
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewed-cf-token")],
+          credentials: [
+            [
+              "direct-cf-1",
+              new DpopConnectionCredential({
+                accessToken: "expiring-direct-token",
+                expiresAtEpochMs: 1_000,
+                cfAccessClientId: "cf-id-1234.access",
+                cfAccessClientSecret: "cf-secret-5678",
+                cfAccessOrigin: new URL(ENDPOINT.httpBaseUrl).origin,
+              }),
+            ],
+          ],
+        });
+
+        const storedAfterRenewal = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+          const authorized = yield* remote.authorizeDirectDpopHttp(connection);
+          expect(authorized.accessToken).toBe("renewed-cf-token");
+          return yield* credentials.get("direct-cf-1");
+        }).pipe(Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+
+        expect(Option.getOrUndefined(storedAfterRenewal)).toMatchObject({
+          _tag: "DpopConnectionCredential",
+          accessToken: "renewed-cf-token",
+          cfAccessClientId: "cf-id-1234.access",
+          cfAccessClientSecret: "cf-secret-5678",
+        });
+        expect(harness.fetch.calls).toHaveLength(1);
+        const headers = new Headers(harness.fetch.calls[0]![1]?.headers);
+        expect(headers.get("CF-Access-Client-Id")).toBe("cf-id-1234.access");
+        expect(headers.get("CF-Access-Client-Secret")).toBe("cf-secret-5678");
+      }),
+  );
+
+  it.effect(
+    "omits Cloudflare Access headers on learned-route DPoP renewal and never resurrects cleared secrets",
+    () =>
+      Effect.gen(function* () {
+        const learnedConnection = {
+          connectionId: "direct-cf-learned",
+          httpBaseUrl: "http://192.168.1.50:3773",
+          allowGatewayHeaders: false,
+        };
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewed-learned-token")],
+          credentials: [
+            [
+              "direct-cf-learned",
+              new DpopConnectionCredential({
+                accessToken: "expiring-token",
+                expiresAtEpochMs: 1_000,
+                cfAccessClientId: "cf-id-1234.access",
+                cfAccessClientSecret: "cf-secret-5678",
+                cfAccessOrigin: new URL(ENDPOINT.httpBaseUrl).origin,
+              }),
+            ],
+          ],
+        });
+
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const authorized = yield* remote.authorizeDirectDpopHttp(learnedConnection);
+          expect(authorized.accessToken).toBe("renewed-learned-token");
+        }).pipe(Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+
+        expect(harness.fetch.calls).toHaveLength(1);
+        const headers = new Headers(harness.fetch.calls[0]![1]?.headers);
+        expect(headers.get("CF-Access-Client-Id")).toBeNull();
+        expect(headers.get("CF-Access-Client-Secret")).toBeNull();
+      }),
+  );
 });

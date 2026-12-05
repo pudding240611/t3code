@@ -1,8 +1,16 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useEvent } from "expo";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { useIsFocused } from "@react-navigation/native";
 import { T, useGT } from "gt-react-native";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "./ui/AppActivityIndicator";
@@ -16,9 +24,20 @@ import { type MediaActionsSource } from "../lib/mediaActionsSource";
 import { useMediaVideoPlayback } from "../lib/useMediaVideoPlayback";
 import { MediaActionsMenu } from "./MediaActionsMenu";
 import { createAudioPlaybackSession } from "../lib/audioSession";
+import {
+  downloadAttachmentForPreview,
+  type AttachmentPreviewFile,
+} from "../lib/attachmentDownload";
+import {
+  getEnvironmentGatewayHeadersVersion,
+  sameOriginHeadersForEnvironmentUrl,
+  subscribeEnvironmentGatewayHeaders,
+} from "../lib/environmentGatewayHeaders";
+import { useGatewaySafeUri } from "../lib/gatewayCachedAsset";
 
 function LoadedMediaVideo(props: {
   readonly uri: string;
+  readonly environmentId?: EnvironmentId | null;
   readonly resolvePlaybackUri?: () => Promise<string | null>;
   readonly playRequested: boolean;
   readonly paused: boolean;
@@ -68,6 +87,12 @@ function LoadedMediaVideo(props: {
       previousPlaybackRequested.current = false;
     };
   }, [active, fullscreen, player, playback]);
+  const gatewayVersion = useSyncExternalStore(
+    subscribeEnvironmentGatewayHeaders,
+    getEnvironmentGatewayHeadersVersion,
+    getEnvironmentGatewayHeadersVersion,
+  );
+  const ownedGatewayFileRef = useRef<AttachmentPreviewFile | null>(null);
   const { status } = useEvent(player, "statusChange", { status: player.status });
   const loadSource = useEffectEvent(async (signal: AbortSignal) => {
     const playIfUninterrupted = createPlayRequest();
@@ -76,7 +101,32 @@ function LoadedMediaVideo(props: {
     if (uri === null) throw new Error("Video unavailable");
     playback.pause();
     previousPlaybackRequested.current = false;
-    await player.replaceAsync({ uri, contentType: "progressive" });
+    let playbackUri = uri;
+    const headers = sameOriginHeadersForEnvironmentUrl(props.environmentId, uri);
+    if (headers !== undefined && /^https?:\/\//i.test(uri)) {
+      // Download via redirect:"manual" Fetch so native ExoPlayer/AVPlayer never receive
+      // CF-Access-Client-Secret and can never forward it across HTTP redirects.
+      const downloaded = await downloadAttachmentForPreview({
+        url: uri,
+        environmentId: props.environmentId,
+        attachment: { name: "video.mp4", mimeType: "video/mp4" },
+        signal,
+      });
+      if (signal.aborted || downloaded === null) {
+        downloaded?.dispose();
+        return;
+      }
+      ownedGatewayFileRef.current?.dispose();
+      ownedGatewayFileRef.current = downloaded;
+      playbackUri = downloaded.uri;
+    } else {
+      ownedGatewayFileRef.current?.dispose();
+      ownedGatewayFileRef.current = null;
+    }
+    await player.replaceAsync({
+      uri: playbackUri,
+      contentType: "progressive",
+    });
     if (!signal.aborted && props.playRequested) await playIfUninterrupted();
   });
 
@@ -94,9 +144,13 @@ function LoadedMediaVideo(props: {
         if (!controller.signal.aborted) setLoadState("error");
       },
     );
-    return () => controller.abort();
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A play request or Retry (attempt) reloads the source into the same player.
-  }, [player, props.playRequested, attempt]);
+    return () => {
+      controller.abort();
+      ownedGatewayFileRef.current?.dispose();
+      ownedGatewayFileRef.current = null;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A play request, Retry (attempt), or gateway credential change reloads the source into the same player.
+  }, [player, props.playRequested, attempt, gatewayVersion]);
 
   return (
     <View collapsable={false} style={{ flex: 1 }}>
@@ -138,6 +192,7 @@ function LoadedMediaVideo(props: {
 
 interface MediaVideoPlayerProps {
   readonly uri: string | null;
+  readonly environmentId?: EnvironmentId | null;
   readonly resolvePlaybackUri?: () => Promise<string | null>;
   readonly name: string;
   readonly thumbnailKey: string;
@@ -167,7 +222,16 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
     : gt("Video unavailable");
   const [videoSize, setVideoSize] = useState<{ width: number; height: number } | null>(null);
   const [bounds, setBounds] = useState<{ width: number; height: number } | null>(null);
-  const sizeSource = props.fitToVideo && isFocused && videoSize === null ? props.uri : null;
+  const needsThumbnail =
+    !props.unavailable &&
+    playbackUri === null &&
+    (props.thumbnailVisible !== false ||
+      (props.fitToVideo === true && isFocused && videoSize === null));
+  const { uri: safeThumbnailUri } = useGatewaySafeUri(
+    props.environmentId,
+    needsThumbnail ? props.uri : null,
+  );
+  const sizeSource = props.fitToVideo && isFocused && videoSize === null ? safeThumbnailUri : null;
   // Queue before the poster so early Play cannot cancel the extraction that supplies frame dimensions.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads native thumbnail dimensions independently of the poster's lifetime
   useLayoutEffect(() => {
@@ -202,6 +266,7 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
       {playbackUri ? (
         <LoadedMediaVideo
           uri={props.uri ?? playbackUri}
+          environmentId={props.environmentId}
           resolvePlaybackUri={props.resolvePlaybackUri}
           playRequested={!props.expanded || props.autoPlay === true}
           paused={(props.paused ?? false) || mediaActions.sharing}
@@ -233,7 +298,7 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
             {!props.unavailable ? (
               <VideoThumbnailImage
                 cacheKey={props.thumbnailKey}
-                source={props.thumbnailVisible === false ? null : props.uri}
+                source={props.thumbnailVisible === false ? null : safeThumbnailUri}
                 contentFit="contain"
               />
             ) : null}

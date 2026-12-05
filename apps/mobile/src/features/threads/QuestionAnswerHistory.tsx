@@ -8,7 +8,8 @@ import { Pressable, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { getQuestionAnswerText } from "@t3tools/client-runtime/work-log/user-input";
 import { AppText as Text } from "../../components/ui/AppText";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 import { useAssetUrl } from "../../state/assets";
 
 function AnswerFile(props: {
@@ -16,7 +17,13 @@ function AnswerFile(props: {
   attachment: UserInputAttachments[string][number];
 }) {
   const resource = { _tag: "attachment", attachmentId: props.attachment.id } as const;
-  const url = useAssetUrl(props.environmentId, resource);
+  const rawUrl = useAssetUrl(props.environmentId, resource);
+  const { uri: safeImageUrl } = useGatewaySafeUri(
+    props.environmentId,
+    props.attachment.type === "image" ? rawUrl : null,
+    assetImageCacheKey(props.environmentId, resource),
+  );
+  const url = rawUrl;
   return (
     <Pressable
       accessibilityRole="link"
@@ -27,9 +34,9 @@ function AnswerFile(props: {
       }}
       className="gap-1"
     >
-      {props.attachment.type === "image" && url ? (
+      {props.attachment.type === "image" && safeImageUrl ? (
         <Image
-          source={assetImageSource(props.environmentId, resource, url)}
+          source={assetImageSource(props.environmentId, resource, safeImageUrl)}
           cachePolicy="memory-disk"
           style={{ width: 160, height: 96 }}
           contentFit="contain"

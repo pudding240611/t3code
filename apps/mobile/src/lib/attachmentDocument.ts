@@ -19,6 +19,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FileBackedComposerAttachment } from "./composerImages";
 import { localAttachmentPreviewAtom, localAttachmentPreviewState } from "./localAttachmentPreview";
 import { downloadAndShareAttachment, shareLocalAttachment } from "./attachmentDownload";
+import { mergeSameOriginHeaders } from "./environmentGatewayHeaders";
 import { refreshAssetUrl, useFreshAssetUrl, useRefreshAssetUrl } from "../state/assets";
 import { attachmentDocumentPresentation } from "./attachmentDocumentPresentation";
 
@@ -51,12 +52,18 @@ async function readAttachmentText(key: AttachmentTextKey, signal: AbortSignal) {
     if (!refreshed) throw new Error(m(msg("Reconnect to this environment and try again.")));
     target = refreshed;
   }
-  const response = await fetch(target, {
-    signal,
-    headers: {
+  const { headers, hasGatewayHeaders } = mergeSameOriginHeaders(
+    target,
+    {
       ...(key.sizeBytes > 0 ? { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } : {}),
       ...(key.revision > 0 ? { "Cache-Control": "no-cache" } : {}),
     },
+    key.environmentId,
+  );
+  const response = await fetch(target, {
+    signal,
+    ...(headers === undefined ? {} : { headers }),
+    ...(hasGatewayHeaders ? { redirect: "manual" } : {}),
   });
   return readFilePreviewResponse(response, signal);
 }
@@ -169,7 +176,12 @@ export function useAttachmentDocument(input: {
     };
     const result = await settlePromise(async () => {
       if (isLocalUri(uri)) await shareLocalAttachment({ ...request, uri });
-      else await downloadAndShareAttachment({ ...request, url: (await refresh()) ?? uri });
+      else
+        await downloadAndShareAttachment({
+          ...request,
+          url: (await refresh()) ?? uri,
+          environmentId,
+        });
     });
     if (shareController.current === controller) shareController.current = null;
     if (controller.signal.aborted) return;

@@ -86,6 +86,7 @@ export type ConnectionHop = typeof ConnectionHop.Type;
 export const ConnectionFailureCause = Schema.Literals([
   ...RelayEnvironmentEndpointFailure.literals,
   "clock_skew",
+  "cloudflare_access",
   "not_linked",
   "relay_error",
   "tunnel_pending",
@@ -161,6 +162,8 @@ export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
   readonly httpBaseUrl: string;
+  /** False for learned LAN/tailnet routes so gateway headers are never sent during renewal. */
+  readonly allowGatewayHeaders?: boolean;
 }
 
 export interface PreparedConnection {
@@ -169,6 +172,8 @@ export interface PreparedConnection {
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
+  /** Optional same-origin gateway headers (such as Cloudflare Access Service Token headers). */
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly target: ConnectionTarget;
   /** What the server said about itself while this connection was prepared. */
   readonly descriptor?: ExecutionEnvironmentDescriptor;

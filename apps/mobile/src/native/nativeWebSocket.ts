@@ -1,3 +1,7 @@
-import * as Socket from "effect/socket/Socket";
-
-export const layer = Socket.layerWebSocketConstructorGlobal;
+export {
+  Connection,
+  layer,
+  openMobileWebSocket,
+  Sockets,
+  type NativeModule,
+} from "./t3WebSocketClient";

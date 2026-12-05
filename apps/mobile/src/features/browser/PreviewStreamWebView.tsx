@@ -19,6 +19,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type Ref,
 } from "react";
 import { msg, useGT, useMessages } from "gt-react-native";
@@ -26,6 +27,7 @@ import { Platform, Pressable, TextInput, View } from "react-native";
 import { LegendList } from "@legendapp/list/react-native";
 import { WebView } from "react-native-webview";
 import * as Clipboard from "expo-clipboard";
+import { fetch as expoFetch } from "expo/fetch";
 
 import { AppText } from "../../components/ui/AppText";
 import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
@@ -33,6 +35,14 @@ import { Sheet } from "../../components/ui/Sheet";
 import { PdfPreview } from "../../components/PdfPreview";
 import { m } from "../../i18n/messages";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
+import {
+  getEnvironmentGatewayHeadersVersion,
+  isSameOriginAsEnvironmentUrl,
+  sameOriginHeadersForEnvironmentUrl,
+  subscribeEnvironmentGatewayHeaders,
+} from "../../lib/environmentGatewayHeaders";
+import { openMobileWebSocket } from "../../native/nativeWebSocket";
+import type * as Socket from "effect/socket/Socket";
 import { beginForegroundHandoff } from "../../lib/foreground-handoff";
 import { usePreviewStreamAccess } from "../../state/preview";
 import { previewPromptText } from "./previewPromptText";
@@ -41,7 +51,18 @@ import {
   previewStreamDocument,
   previewStreamMessage,
   type PreviewStreamConfiguration,
+  type PreviewStreamNativeSocketEvent,
 } from "./preview-stream-document";
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
 
 export interface PreviewStreamRef {
   readonly command: (input: PreviewStreamInput) => void;
@@ -71,7 +92,11 @@ type NativeStreamBridge = {
   readonly pdfUri?: string | null;
 };
 
-async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean) {
+async function sendFilesToPage(
+  chooser: PreviewStreamFileChooser,
+  pick: boolean,
+  environmentId: EnvironmentId,
+) {
   const body = new FormData();
   if (pick) {
     const { getDocumentAsync } = await import("expo-document-picker");
@@ -90,15 +115,17 @@ async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean)
       } as unknown as Blob);
     }
   }
-  const response = await fetch(chooser.uploadUrl, {
+  const headers = sameOriginHeadersForEnvironmentUrl(environmentId, chooser.uploadUrl);
+  const response = await expoFetch(chooser.uploadUrl, {
     method: "POST",
     body,
     credentials: chooser.credentials ? "include" : "omit",
+    ...(headers === undefined ? {} : { headers: { ...headers }, redirect: "manual" }),
   });
   if (!response.ok) throw new Error((await response.text()) || m(msg("The upload was refused.")));
 }
 
-function offerDownload(download: PreviewStreamDownload) {
+function offerDownload(download: PreviewStreamDownload, environmentId: EnvironmentId) {
   Dialog.alert(m(msg("Downloaded {fileName}", { fileName: download.fileName })), undefined, [
     { text: m(msg("Not now")), style: "cancel" },
     {
@@ -106,6 +133,7 @@ function offerDownload(download: PreviewStreamDownload) {
       onPress: () =>
         void downloadAndShareAttachment({
           url: download.url,
+          environmentId,
           attachment: { name: download.fileName, mimeType: "application/octet-stream" },
           signal: new AbortController().signal,
         }).catch((cause: unknown) =>
@@ -172,8 +200,16 @@ export function PreviewStreamWebView(
 function AuthorizedPreviewStream({
   ref,
   ...props
-}: Omit<PreviewStreamConfiguration, "labels"> & NativeStreamBridge) {
+}: Omit<PreviewStreamConfiguration, "labels"> &
+  NativeStreamBridge & { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
+  const gatewayVersion = useSyncExternalStore(
+    subscribeEnvironmentGatewayHeaders,
+    getEnvironmentGatewayHeadersVersion,
+    getEnvironmentGatewayHeadersVersion,
+  );
+  const useNativeWebSocketBridge =
+    sameOriginHeadersForEnvironmentUrl(props.environmentId, props.access.wsBase) !== undefined;
   const [attempt, setAttempt] = useState(0);
   const [previousAccess, setPreviousAccess] = useState(props.access);
   // Wait for refreshed access, including cookie credentials with unchanged JSON.
@@ -189,6 +225,7 @@ function AuthorizedPreviewStream({
     tabId: props.tabId,
     interactive: props.interactive,
     background: props.background,
+    useNativeWebSocketBridge,
     labels: {
       page: gt("Browser page"),
       pageInput: gt("Browser page input"),
@@ -198,9 +235,10 @@ function AuthorizedPreviewStream({
   } satisfies PreviewStreamConfiguration);
   return (
     <PreviewStreamDocumentView
-      key={`${attempt}:${configuration}`}
+      key={`${attempt}:${gatewayVersion}:${configuration}`}
       {...props}
       ref={ref}
+      wsBaseUrl={props.access.wsBase}
       configuration={configuration}
       onUnauthorized={() => {
         const refusals = ++unauthorized.current;
@@ -229,6 +267,8 @@ function AuthorizedPreviewStream({
 
 function PreviewStreamDocumentView({
   ref,
+  environmentId,
+  wsBaseUrl,
   configuration,
   background,
   compact,
@@ -244,6 +284,8 @@ function PreviewStreamDocumentView({
   onStreaming,
   onRecoverProcess,
 }: Omit<NativeStreamBridge, "onUnauthorized" | "onRefused"> & {
+  readonly environmentId: EnvironmentId;
+  readonly wsBaseUrl: string;
   readonly configuration: string;
   readonly background: string;
   readonly onUnauthorized: () => boolean;
@@ -252,6 +294,7 @@ function PreviewStreamDocumentView({
   readonly onRecoverProcess: () => boolean;
 }) {
   const webView = useRef<WebView<object>>(null);
+  const bridgedSockets = useRef(new Map<number, Socket.WebSocketLike>());
   const gt = useGT();
   const messages = useMessages();
   const active = useRef(false);
@@ -269,7 +312,7 @@ function PreviewStreamDocumentView({
     const chooser = fileChooser;
     if (!chooser) return;
     setFileChooser(null);
-    void sendFilesToPage(chooser, pick).catch((cause: unknown) =>
+    void sendFilesToPage(chooser, pick, environmentId).catch((cause: unknown) =>
       Dialog.alert(
         m(msg("Could not send the files to the page")),
         cause instanceof Error ? (errorDisplayMessage(cause, m) ?? cause.message) : undefined,
@@ -295,10 +338,26 @@ function PreviewStreamDocumentView({
     clearTimeout(bootstrapTimer.current);
     bootstrapTimer.current = null;
   };
+  const closeAllBridgedSockets = useEffectEvent(() => {
+    for (const socket of bridgedSockets.current.values()) {
+      try {
+        socket.close(1000, "viewer closed");
+      } catch {
+        // Ignore already-closed native sockets.
+      }
+    }
+    bridgedSockets.current.clear();
+  });
+  const postWsEventToWebView = (event: PreviewStreamNativeSocketEvent) => {
+    webView.current?.injectJavaScript(
+      `window.T3PreviewStream?.wsEvent(${JSON.stringify(event)}); true;`,
+    );
+  };
   const fail = (message: string) => {
     if (!active.current || failed.current) return;
     failed.current = true;
     clearBootstrapTimer();
+    closeAllBridgedSockets();
     webView.current?.injectJavaScript("window.T3PreviewStream?.stop(); true;");
     onStreamingChange?.(false);
     setControl(null);
@@ -325,6 +384,7 @@ function PreviewStreamDocumentView({
       if (bootstrapTimer.current !== null) clearTimeout(bootstrapTimer.current);
       bootstrapTimer.current = null;
       active.current = false;
+      closeAllBridgedSockets();
       view?.injectJavaScript("window.T3PreviewStream?.stop(); true;");
       streamEnded();
     };
@@ -427,7 +487,7 @@ function PreviewStreamDocumentView({
                 void Clipboard.setStringAsync(message.text).catch(() => undefined);
                 return;
               case "download":
-                offerDownload(message);
+                offerDownload(message, environmentId);
                 return;
               case "fileChooser":
                 setFileChooser(message.chooser);
@@ -438,6 +498,86 @@ function PreviewStreamDocumentView({
               case "pictureInPicture":
                 onPictureInPicture?.(message, message.detail);
                 return;
+              case "wsOpen": {
+                if (!isSameOriginAsEnvironmentUrl(message.url, wsBaseUrl)) {
+                  postWsEventToWebView({ type: "error", id: message.id });
+                  postWsEventToWebView({
+                    type: "close",
+                    id: message.id,
+                    code: 1008,
+                    reason: "Cross-origin preview socket refused.",
+                  });
+                  return;
+                }
+                const headers = sameOriginHeadersForEnvironmentUrl(environmentId, message.url);
+                const wsOptions = headers === undefined ? undefined : { headers };
+                try {
+                  const socket = openMobileWebSocket(message.url, wsOptions);
+                  bridgedSockets.current.set(message.id, socket);
+                  socket.addEventListener("open", () => {
+                    postWsEventToWebView({ type: "open", id: message.id });
+                  });
+                  socket.addEventListener("message", (wsEvent) => {
+                    if (!active.current || failed.current) return;
+                    const payload = (wsEvent as { readonly data?: unknown }).data;
+                    if (typeof payload === "string") {
+                      postWsEventToWebView({ type: "text", id: message.id, data: payload });
+                    } else if (payload instanceof Uint8Array) {
+                      postWsEventToWebView({
+                        type: "binary",
+                        id: message.id,
+                        base64: bytesToBase64(payload),
+                      });
+                    } else if (payload instanceof ArrayBuffer) {
+                      postWsEventToWebView({
+                        type: "binary",
+                        id: message.id,
+                        base64: bytesToBase64(new Uint8Array(payload)),
+                      });
+                    }
+                  });
+                  socket.addEventListener("error", () => {
+                    postWsEventToWebView({ type: "error", id: message.id });
+                  });
+                  socket.addEventListener("close", (closeEvent) => {
+                    bridgedSockets.current.delete(message.id);
+                    const detail = closeEvent as {
+                      readonly code?: number;
+                      readonly reason?: string;
+                    };
+                    postWsEventToWebView({
+                      type: "close",
+                      id: message.id,
+                      code: detail.code ?? 1006,
+                      ...(detail.reason === undefined ? {} : { reason: detail.reason }),
+                    });
+                  });
+                } catch {
+                  postWsEventToWebView({ type: "error", id: message.id });
+                  postWsEventToWebView({
+                    type: "close",
+                    id: message.id,
+                    code: 1006,
+                    reason: "Could not open native preview socket.",
+                  });
+                }
+                return;
+              }
+              case "wsSend": {
+                const socket = bridgedSockets.current.get(message.id);
+                if (socket && socket.readyState === 1) {
+                  socket.send(message.data);
+                }
+                return;
+              }
+              case "wsClose": {
+                const socket = bridgedSockets.current.get(message.id);
+                if (socket) {
+                  bridgedSockets.current.delete(message.id);
+                  socket.close(message.code, message.reason);
+                }
+                return;
+              }
               case "status":
                 if (message.status !== "connecting") clearBootstrapTimer();
                 if (message.status === "error") {
@@ -458,7 +598,7 @@ function PreviewStreamDocumentView({
         />
         {pdfUri ? (
           <View className="absolute inset-0">
-            <PdfPreview key={pdfUri} uri={pdfUri} />
+            <PdfPreview key={pdfUri} uri={pdfUri} environmentId={environmentId} />
           </View>
         ) : null}
       </View>

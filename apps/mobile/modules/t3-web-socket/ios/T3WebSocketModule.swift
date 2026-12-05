@@ -4,6 +4,7 @@ import Foundation
 private final class Connection {
   let id: Int
   var task: URLSessionWebSocketTask?
+  var hasCustomHeaders = false
   var finished = false
   var requestedCloseCode: Int?
   var failure: String?
@@ -32,24 +33,11 @@ public final class T3WebSocketModule: Module {
     Events("open", "message", "close", "error")
 
     Function("connect") { (url: URL, protocols: [String]) -> Int in
-      let connection = self.withLock { () -> Connection in
-        let connection = Connection(id: self.nextId)
-        self.nextId += 1
-        self.connections[connection.id] = connection
-        return connection
-      }
-      let session = self.session ?? self.makeSession()
-      self.session = session
-      let task = protocols.isEmpty
-        ? session.webSocketTask(with: url)
-        : session.webSocketTask(with: url, protocols: protocols)
-      // The app splits frames at 48 KiB, but older servers and the outdated-host probe send whole
-      // messages, so stay well above URLSession's 1 MiB default.
-      task.maximumMessageSize = 128 * 1024 * 1024
-      self.withLock { connection.task = task }
-      task.resume()
-      self.receive(on: connection, task: task)
-      return connection.id
+      return self.startConnection(url: url, protocols: protocols, headers: nil)
+    }
+
+    Function("connectWithHeaders") { (url: URL, protocols: [String], headers: [String: String]) -> Int in
+      return self.startConnection(url: url, protocols: protocols, headers: headers)
     }
 
     Function("sendText") { (id: Int, text: String) in
@@ -81,6 +69,43 @@ public final class T3WebSocketModule: Module {
     OnDestroy {
       self.session?.invalidateAndCancel()
     }
+  }
+
+  private func startConnection(url: URL, protocols: [String], headers: [String: String]?) -> Int {
+    let connection = self.withLock { () -> Connection in
+      let connection = Connection(id: self.nextId)
+      self.nextId += 1
+      self.connections[connection.id] = connection
+      return connection
+    }
+    let session = self.session ?? self.makeSession()
+    self.session = session
+    let hasHeaders = headers.map { !$0.isEmpty } ?? false
+    let task: URLSessionWebSocketTask
+    if let headers, !headers.isEmpty {
+      var request = URLRequest(url: url)
+      for (name, value) in headers {
+        request.setValue(value, forHTTPHeaderField: name)
+      }
+      if !protocols.isEmpty {
+        request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
+      }
+      task = session.webSocketTask(with: request)
+    } else {
+      task = protocols.isEmpty
+        ? session.webSocketTask(with: url)
+        : session.webSocketTask(with: url, protocols: protocols)
+    }
+    // The app splits frames at 48 KiB, but older servers and the outdated-host probe send whole
+    // messages, so stay well above URLSession's 1 MiB default.
+    task.maximumMessageSize = 128 * 1024 * 1024
+    self.withLock {
+      connection.hasCustomHeaders = hasHeaders
+      connection.task = task
+    }
+    task.resume()
+    self.receive(on: connection, task: task)
+    return connection.id
   }
 
   private func makeSession() -> URLSession {
@@ -134,6 +159,13 @@ public final class T3WebSocketModule: Module {
     task.cancel()
   }
 
+  fileprivate func allowsRedirect(task: URLSessionTask) -> Bool {
+    guard let connection = connection(for: task) else { return true }
+    // Never follow HTTP redirects when custom handshake headers (such as Cloudflare Access
+    // Service Token credentials) were attached, preventing cross-origin or HTTPS->HTTP leaks.
+    return withLock { !connection.hasCustomHeaders }
+  }
+
   fileprivate func didOpen(task: URLSessionWebSocketTask) {
     guard let connection = connection(for: task) else { return }
     sendEvent("open", ["id": connection.id])
@@ -180,6 +212,20 @@ private final class SessionDelegate: NSObject, URLSessionWebSocketDelegate {
 
   func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
     module?.didClose(task: webSocketTask, code: closeCode, reason: reason)
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    if module?.allowsRedirect(task: task) == false {
+      completionHandler(nil)
+      return
+    }
+    completionHandler(request)
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { downloadAttachmentForPreview } from "./attachmentDownload";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
@@ -25,13 +26,18 @@ export function pdfLinkUrl(href: string, sourceUri: string): string | null {
   }
 }
 
-export async function preparePdfPreview(uri: string, signal: AbortSignal) {
+export async function preparePdfPreview(
+  uri: string,
+  signal: AbortSignal,
+  environmentId?: EnvironmentId | null,
+) {
   if (signal.aborted) return null;
   const source = uri.split("#", 1)[0]!;
   const cached = /^(file|content):/.test(source)
     ? { uri: source, dispose: () => {} }
     : await downloadAttachmentForPreview({
         url: source,
+        environmentId,
         attachment: { name: "preview.pdf", mimeType: "application/pdf" },
         signal,
       });

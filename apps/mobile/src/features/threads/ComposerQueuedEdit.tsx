@@ -7,7 +7,8 @@ import { Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useAssetUrl } from "../../state/assets";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 
 export function ComposerQueuedEditBanner(props: {
   readonly saving: boolean;
@@ -75,7 +76,12 @@ function QueuedEditAttachmentChip(props: {
     mimeType: attachment.mimeType,
     disposition: "inline",
   } as const;
-  const url = useAssetUrl(props.environmentId, isImage ? resource : null);
+  const rawUrl = useAssetUrl(props.environmentId, isImage ? resource : null);
+  const { uri: url } = useGatewaySafeUri(
+    props.environmentId,
+    rawUrl,
+    assetImageCacheKey(props.environmentId, resource),
+  );
 
   return (
     <View className="max-w-[180px] flex-row items-center gap-2 rounded-xl border border-border bg-card py-1 pl-1 pr-2">

@@ -31,6 +31,7 @@ import {
 } from "../state/server.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as ConnectionResolver from "./resolver.ts";
+import { sameOriginGatewayHeaders } from "./cloudflareAccess.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import {
   connectionRoutes,
@@ -125,6 +126,11 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
 
     const result = yield* Effect.scoped(
       Effect.gen(function* () {
+        const socketHeaders = sameOriginGatewayHeaders(
+          prepared.socketUrl,
+          prepared.httpBaseUrl,
+          prepared.gatewayHeaders,
+        );
         const protocolContext = yield* Layer.build(
           Layer.effect(
             RpcClient.Protocol,
@@ -138,6 +144,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
               Layer.mergeAll(
                 Socket.layerWebSocket(prepared.socketUrl, {
                   openTimeout: SOCKET_OPEN_TIMEOUT,
+                  ...(socketHeaders === undefined ? {} : { headers: socketHeaders }),
                 }).pipe(
                   Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)),
                 ),
@@ -218,15 +225,23 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
       ...connectionRoutes(entry).flatMap((route) => routeHttpBaseUrl(route) ?? []),
     ].filter((url, index, all) => all.indexOf(url) === index);
     const resumed = yield* Effect.firstSuccessOf(
-      pollUrls.map((httpBaseUrl) =>
-        fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
+      pollUrls.map((httpBaseUrl) => {
+        const gatewayHeaders = sameOriginGatewayHeaders(
+          httpBaseUrl,
+          prepared.httpBaseUrl,
+          prepared.gatewayHeaders,
+        );
+        return fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl,
+          ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
+        }).pipe(
           Effect.filterOrFail(
             (descriptor) =>
               descriptor.environmentId === environmentId && isCompatibleDescriptor(descriptor),
             () => "not-ready" as const,
           ),
-        ),
-      ),
+        );
+      }),
     ).pipe(
       Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.option,

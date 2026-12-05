@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { Button } from "../../components/ui/Button";
 import { useAudioPlayerStatus } from "expo-audio";
 import { T, useGT } from "gt-react-native";
@@ -13,8 +14,12 @@ function timestamp(seconds: number) {
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
 }
 
-export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
-  const player = usePlaybackAudioPlayer(props.uri);
+export function AudioFilePreview(props: {
+  uri: string;
+  environmentId?: EnvironmentId | null;
+  onRetry: () => void;
+}) {
+  const player = usePlaybackAudioPlayer(props.uri, props.environmentId);
   const gt = useGT();
   const status = useAudioPlayerStatus(player);
   const [playbackRequested, setPlaybackRequested] = useState(false);

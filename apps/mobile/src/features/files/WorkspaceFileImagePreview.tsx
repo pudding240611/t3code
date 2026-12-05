@@ -1,9 +1,11 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useId, useState } from "react";
 import { Image, Pressable, View } from "react-native";
 
 import { useBarOverlap } from "../../components/ui/useBarInset";
-import { FilePreviewLoading } from "./FilePreviewFeedback";
+import { FilePreviewLoading, FilePreviewNotice } from "./FilePreviewFeedback";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { PresentationSource } from "../../components/ui/NativePresentation";
@@ -77,17 +79,28 @@ function ResolvedWorkspaceFileImagePreview(props: {
 export function WorkspaceFileImagePreview(props: {
   readonly accessibilityLabel: string;
   readonly uri: string | null;
+  readonly environmentId?: EnvironmentId | null;
   readonly actionsSource?: MediaActionsSource;
 }) {
   const gt = useGT();
-  if (props.uri === null) {
+  const { uri: safeUri, error: gatewayError } = useGatewaySafeUri(props.environmentId, props.uri);
+  if (gatewayError !== null) {
+    return (
+      <View className="flex-1 bg-card">
+        <FilePreviewNotice title={gt("No preview for this file")}>
+          {gt("The file could not be rendered.")}
+        </FilePreviewNotice>
+      </View>
+    );
+  }
+  if (safeUri === null) {
     return <FilePreviewLoading message={gt("Preparing image preview...")} background="card" />;
   }
 
   return (
     <ResolvedWorkspaceFileImagePreview
       accessibilityLabel={props.accessibilityLabel}
-      uri={props.uri}
+      uri={safeUri}
       actionsSource={props.actionsSource}
     />
   );

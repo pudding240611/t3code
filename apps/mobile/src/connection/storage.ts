@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/platform";
 import { TokenStore } from "@t3tools/client-runtime/authorization";
 import {
+  type ConnectionCredential,
   ConnectionTransientError,
   CredentialStore,
   ProfileStore,
@@ -130,6 +131,40 @@ export const layer = Layer.effectContext(
             credential,
           }),
         })),
+      update: (connectionId, updater) =>
+        Effect.suspend(() => {
+          let updated: Option.Option<ConnectionCredential> = Option.none();
+          return catalog
+            .update((document) => {
+              const existing = Option.fromUndefinedOr(
+                document.credentials.find((entry) => entry.connectionId === connectionId)
+                  ?.credential,
+              );
+              updated = updater(existing);
+              if (Option.isNone(updated)) {
+                return {
+                  ...document,
+                  credentials: removeCatalogValue(
+                    document.credentials,
+                    (value) => value.connectionId,
+                    connectionId,
+                  ),
+                };
+              }
+              return {
+                ...document,
+                credentials: replaceCatalogValue(
+                  document.credentials,
+                  (value) => value.connectionId,
+                  {
+                    connectionId,
+                    credential: updated.value,
+                  },
+                ),
+              };
+            })
+            .pipe(Effect.map(() => updated));
+        }),
       remove: (connectionId) =>
         catalog.update((document) => ({
           ...document,

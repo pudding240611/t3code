@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  type ConnectionOnboarding,
   RelayConnectionRegistration,
   RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
@@ -70,10 +71,23 @@ export function useConnectionController() {
     [registeredIds, relayEnvironments],
   );
 
-  const connectPairingUrl = (pairingUrl: string, expectedEnvironmentId?: EnvironmentId) =>
+  const connectPairingUrl = (
+    pairingUrl: string,
+    expectedEnvironmentId?: EnvironmentId,
+    options?: {
+      readonly cfAccessClientId?: string;
+      readonly cfAccessClientSecret?: string;
+    },
+  ) =>
     connectPairingUrlMutation({
       pairingUrl,
       ...(expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId }),
+      ...(options?.cfAccessClientId === undefined
+        ? {}
+        : { cfAccessClientId: options.cfAccessClientId }),
+      ...(options?.cfAccessClientSecret === undefined
+        ? {}
+        : { cfAccessClientSecret: options.cfAccessClientSecret }),
     });
   const connectRelayEnvironment = (environment: RelayClientEnvironmentRecord) =>
     registerEnvironment(
@@ -90,12 +104,17 @@ export function useConnectionController() {
     setEnvironmentEnabledMutation({ environmentId, enabled });
   const updateEnvironment = (
     environmentId: EnvironmentId,
-    updates: { readonly label: string; readonly displayUrl: string },
+    updates: {
+      readonly label: string;
+      readonly displayUrl: string;
+      readonly cfAccess?: ConnectionOnboarding.CloudflareAccessUpdateInput;
+    },
   ) =>
     updateBearer({
       environmentId,
       label: updates.label,
       httpBaseUrl: updates.displayUrl,
+      ...(updates.cfAccess === undefined ? {} : { cfAccess: updates.cfAccess }),
     });
 
   return {

@@ -8,6 +8,7 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock("react-native", () => ({ View: harness.Passthrough }));
+vi.mock("expo/fetch", () => ({ fetch: vi.fn() }));
 vi.mock("expo-image", () => ({ Image: () => <img alt="" /> }));
 vi.mock("./ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("./ui/AppText", () => ({

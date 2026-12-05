@@ -123,9 +123,14 @@ export const exchangeRemoteDpopAccessToken = Effect.fn(
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly dpopProof: string;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "auth",
+    input.gatewayHeaders,
+  );
   const response = yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, "/oauth/token"),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
@@ -151,9 +156,14 @@ export const bootstrapRemoteBearerSession = Effect.fn(
   readonly credential: string;
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
   readonly clientMetadata?: AuthClientPresentationMetadata;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "auth",
+    input.gatewayHeaders,
+  );
   return yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, "/oauth/token"),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
@@ -176,9 +186,14 @@ export const fetchRemoteSessionState = Effect.fn(
 )(function* (input: {
   readonly httpBaseUrl: string;
   readonly bearerToken: string;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "auth",
+    input.gatewayHeaders,
+  );
   return yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, "/api/auth/session"),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
@@ -220,9 +235,14 @@ export const issueRemoteWebSocketTicket = Effect.fn(
   readonly httpBaseUrl: string;
   readonly bearerToken: string;
   readonly use?: AuthWebSocketTicketUse;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "auth",
+    input.gatewayHeaders,
+  );
   const headers = { authorization: `Bearer ${input.bearerToken}` };
   return yield* issueWebSocketTicketWithFallback(input.use, (use) =>
     executeEnvironmentHttpRequest(
@@ -244,9 +264,14 @@ export const issueRemoteDpopWebSocketTicket = Effect.fn(
   readonly use?: AuthWebSocketTicketUse;
   /** Proof for the bare path, used only when the server lacks the `/:use` route. */
   readonly fallbackProof?: Effect.Effect<string, E>;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "auth",
+    input.gatewayHeaders,
+  );
   const fallbackProof = input.fallbackProof;
   return yield* issueWebSocketTicketWithFallback(
     input.use,
@@ -284,12 +309,14 @@ export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
   readonly bearerToken: string;
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly connectionMethod?: ClientConnectionMethod;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
   const issued = yield* issueRemoteWebSocketTicket({
     httpBaseUrl: input.httpBaseUrl,
     bearerToken: input.bearerToken,
     use: "rpc",
+    ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
 
@@ -322,6 +349,7 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
   }) => Effect.Effect<string, E>;
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly connectionMethod?: ClientConnectionMethod;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }) {
   const ticketProof = yield* input.createProof({
@@ -341,6 +369,7 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
         accessToken: input.accessToken,
       }),
     ),
+    ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
   const url = rpcSocketUrl(input.wsBaseUrl);

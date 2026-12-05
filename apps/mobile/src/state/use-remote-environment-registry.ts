@@ -2,6 +2,10 @@ import * as Dialog from "../components/ui/Dialog";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
+import type {
+  ConnectionFailureCause,
+  ConnectionOnboarding,
+} from "@t3tools/client-runtime/connection";
 import { Discovery } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -55,17 +59,33 @@ export interface PairingOutcome {
   readonly ok: boolean;
   /** Shown beside the pairing form; null when the failure got its own dialog. */
   readonly error: string | null;
+  readonly failureCause?: ConnectionFailureCause;
+}
+
+export interface PairingCloudflareAccessOptions {
+  readonly cfAccessClientId?: string;
+  readonly cfAccessClientSecret?: string;
 }
 
 /** Pairs with the environment behind a pairing link and saves it. */
 export async function pairEnvironment(
   pairingUrl: string,
   expectedEnvironmentId?: EnvironmentId,
+  options?: PairingCloudflareAccessOptions,
 ): Promise<PairingOutcome> {
   const result = await runAtomCommand(
     appAtomRegistry,
     connectPairingUrlCommand,
-    { pairingUrl, ...(expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId }) },
+    {
+      pairingUrl,
+      ...(expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId }),
+      ...(options?.cfAccessClientId === undefined
+        ? {}
+        : { cfAccessClientId: options.cfAccessClientId }),
+      ...(options?.cfAccessClientSecret === undefined
+        ? {}
+        : { cfAccessClientSecret: options.cfAccessClientSecret }),
+    },
     { reportFailure: false },
   );
   if (AsyncResult.isSuccess(result)) {
@@ -74,6 +94,13 @@ export async function pairEnvironment(
   }
   const error = Cause.squash(result.cause);
   const message = errorDisplayMessage(error, m) ?? m(msg("Failed to pair with the environment."));
+  const failureCause =
+    error !== null &&
+    typeof error === "object" &&
+    "failureCause" in error &&
+    typeof error.failureCause === "string"
+      ? (error.failureCause as ConnectionFailureCause)
+      : undefined;
   if (
     error !== null &&
     typeof error === "object" &&
@@ -81,9 +108,9 @@ export async function pairEnvironment(
     error.reason === "unsupported"
   ) {
     Dialog.alert(m(msg("Client not supported")), message);
-    return { ok: false, error: null };
+    return { ok: false, error: null, ...(failureCause === undefined ? {} : { failureCause }) };
   }
-  return { ok: false, error: message };
+  return { ok: false, error: message, ...(failureCause === undefined ? {} : { failureCause }) };
 }
 
 const remoteEnvironmentProjections = createRemoteEnvironmentProjectionAtoms({
@@ -171,15 +198,22 @@ export function useRemoteConnections() {
     appAtomRegistry.set(connectionPairingUrlAtom, pairingUrl);
   };
 
-  const onConnectPress = (pairingUrl?: string, expectedEnvironmentId?: EnvironmentId) =>
-    pairEnvironment(pairingUrl ?? connectionPairingUrl, expectedEnvironmentId);
+  const onConnectPress = (
+    pairingUrl?: string,
+    expectedEnvironmentId?: EnvironmentId,
+    options?: PairingCloudflareAccessOptions,
+  ) => pairEnvironment(pairingUrl ?? connectionPairingUrl, expectedEnvironmentId, options);
 
   const onReconnectEnvironment = useRetryEnvironment();
   const onSetEnvironmentEnabled = (environmentId: EnvironmentId, enabled: boolean) =>
     controller.setEnvironmentEnabled(environmentId, enabled);
   const onUpdateEnvironment = (
     environmentId: EnvironmentId,
-    updates: { readonly label: string; readonly displayUrl: string },
+    updates: {
+      readonly label: string;
+      readonly displayUrl: string;
+      readonly cfAccess?: ConnectionOnboarding.CloudflareAccessUpdateInput;
+    },
   ) => controller.updateEnvironment(environmentId, updates);
 
   const onRemoveEnvironmentPress = (environmentId: EnvironmentId) => {

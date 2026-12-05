@@ -14,7 +14,19 @@ const { Children, harness } = vi.hoisted(() => ({
 
 vi.mock("react-native", () => ({
   View: Children,
-  Pressable: Children,
+  Pressable: ({
+    children,
+    onPress,
+    accessibilityLabel,
+  }: {
+    children?: ReactNode;
+    onPress?: () => void;
+    accessibilityLabel?: string;
+  }) => (
+    <button type="button" aria-label={accessibilityLabel} onClick={onPress}>
+      {children}
+    </button>
+  ),
   Linking: { openSettings: vi.fn() },
   StyleSheet: { absoluteFill: {} },
 }));
@@ -69,7 +81,32 @@ vi.mock("../../lib/useUniwindTheme", () => ({ useUniwindTheme: () => ({}) }));
 vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
   useAppearancePreferences: () => ({ themeAppearance: "dark" }),
 }));
-vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: Children }));
+vi.mock("../settings/components/SettingsScreen", () => ({
+  SettingsScreen: ({
+    children,
+    actions,
+  }: {
+    children?: ReactNode;
+    actions?: ReadonlyArray<{
+      readonly accessibilityLabel: string;
+      readonly onPress: () => void;
+      readonly disabled?: boolean;
+    }>;
+  }) => (
+    <div>
+      {actions?.map((action) => (
+        <button
+          key={action.accessibilityLabel}
+          type="button"
+          aria-label={action.accessibilityLabel}
+          disabled={action.disabled}
+          onClick={action.onPress}
+        />
+      ))}
+      {children}
+    </div>
+  ),
+}));
 vi.mock("../settings/settings-navigation", () => ({
   leaveSettingsPage: vi.fn(),
   openSettings: vi.fn(),
@@ -152,6 +189,70 @@ it("splits a pasted pairing link and preserves the code during address edits", (
       expect(address.value).toBe(value);
       expect(code.value).toBe("replacement-code");
     }
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("passes optional Cloudflare Access Service Token on submit and blocks partial input", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("__DEV__", false);
+  harness.pendingConnectionError = null;
+  harness.connectPress.mockReset();
+  harness.connectPress.mockResolvedValue({ ok: true, error: null });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+
+  const enter = (input: HTMLInputElement, value: string) => {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  try {
+    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
+    // Collapsed by default.
+    expect(container.querySelector('input[aria-label="CF-Access-Client-Id"]')).toBeNull();
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Advanced · Cloudflare Access"]',
+    )!;
+    act(() => toggle.click());
+
+    const address = container.querySelector<HTMLInputElement>('input[aria-label="Address"]')!;
+    const code = container.querySelector<HTMLInputElement>('input[aria-label="Code"]')!;
+    const cfId = container.querySelector<HTMLInputElement>(
+      'input[aria-label="CF-Access-Client-Id"]',
+    )!;
+    const cfSecret = container.querySelector<HTMLInputElement>(
+      'input[aria-label="CF-Access-Client-Secret"]',
+    )!;
+    const submit = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Add environment"]',
+    )!;
+
+    enter(address, "https://code.zxcz.de");
+    enter(code, "pair-code-123");
+    enter(cfId, "client-id.access");
+    await act(async () => {
+      submit.click();
+    });
+    expect(harness.connectPress).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("CF-Access-Client-Id");
+
+    enter(cfSecret, "client-secret-xyz");
+    await act(async () => {
+      submit.click();
+    });
+    expect(harness.connectPress).toHaveBeenCalledWith(
+      "https://code.zxcz.de/#token=pair-code-123",
+      undefined,
+      {
+        cfAccessClientId: "client-id.access",
+        cfAccessClientSecret: "client-secret-xyz",
+      },
+    );
   } finally {
     act(() => root.unmount());
   }

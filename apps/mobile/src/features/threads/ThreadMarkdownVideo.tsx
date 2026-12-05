@@ -38,6 +38,7 @@ export function ThreadMarkdownVideo(props: {
     <MediaVideoPlayer
       key={thumbnailKey}
       uri={uri}
+      environmentId={"environmentId" in source ? source.environmentId : null}
       resolvePlaybackUri={
         "resource" in source
           ? async () => mediaVideoPreviewUri(source, await refreshAssetUrl())

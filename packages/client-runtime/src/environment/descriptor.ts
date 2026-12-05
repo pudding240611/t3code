@@ -7,8 +7,16 @@ const DEFAULT_REMOTE_REQUEST_TIMEOUT_MS = 10_000;
 
 export const fetchRemoteEnvironmentDescriptor = Effect.fn(
   "clientRuntime.environment.fetchRemoteEnvironmentDescriptor",
-)(function* (input: { readonly httpBaseUrl: string; readonly timeoutMs?: number }) {
-  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "metadata");
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly timeoutMs?: number;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(
+    input.httpBaseUrl,
+    "metadata",
+    input.gatewayHeaders,
+  );
   return yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, "/.well-known/t3/environment"),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,

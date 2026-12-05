@@ -34,6 +34,13 @@ import {
   SshConnectionRegistration,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
+import {
+  buildCloudflareAccessHeaders,
+  httpsOriginOf,
+  maskCloudflareAccessClientId,
+  normalizeCloudflareAccessInput,
+  type NormalizedCloudflareAccessServiceToken,
+} from "./cloudflareAccess.ts";
 import { mapRemoteEnvironmentError } from "./errors.ts";
 import {
   BearerConnectionTarget,
@@ -44,13 +51,15 @@ import {
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
-import { connectionRoutes, routeEntry, sshTargetKey } from "./routes.ts";
+import { connectionRoutes, credentialConnectionId, routeEntry, sshTargetKey } from "./routes.ts";
 
 export interface PairingConnectionInput {
   readonly pairingUrl?: string;
   readonly host?: string;
   readonly pairingCode?: string;
   readonly expectedEnvironmentId?: EnvironmentId;
+  readonly cfAccessClientId?: string;
+  readonly cfAccessClientSecret?: string;
 }
 
 export interface SshConnectionInput {
@@ -59,10 +68,25 @@ export interface SshConnectionInput {
   readonly expectedEnvironmentId?: EnvironmentId;
 }
 
+export type CloudflareAccessUpdateInput =
+  | { readonly mode: "keep" }
+  | { readonly mode: "clear" }
+  | {
+      readonly mode: "set";
+      readonly cfAccessClientId: string;
+      readonly cfAccessClientSecret: string;
+    };
+
+export interface CloudflareAccessSummary {
+  readonly configured: boolean;
+  readonly maskedClientId: string | null;
+}
+
 export interface BearerConnectionUpdateInput {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly httpBaseUrl: string;
+  readonly cfAccess?: CloudflareAccessUpdateInput;
 }
 
 export class ConnectionOnboarding extends Context.Service<
@@ -83,6 +107,9 @@ export class ConnectionOnboarding extends Context.Service<
     readonly updateBearer: (
       input: BearerConnectionUpdateInput,
     ) => Effect.Effect<void, ConnectionAttemptError | Persistence.ConnectionPersistenceError>;
+    readonly getCloudflareAccessSummary: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<CloudflareAccessSummary>;
     /** Whether `host` answers this device as `environmentId`. Nothing is sent but the question. */
     readonly reaches: (input: {
       readonly host: string;
@@ -122,13 +149,76 @@ function differentMachineError(label: string) {
   });
 }
 
+function invalidCloudflareAccessError() {
+  return new ConnectionBlockedError({
+    reason: "configuration",
+    ...translatableDetail(
+      msg("Enter both CF-Access-Client-Id and CF-Access-Client-Secret, or leave both empty."),
+    ),
+  });
+}
+
+function cloudflareAccessRequiresHttpsError() {
+  return new ConnectionBlockedError({
+    reason: "configuration",
+    ...translatableDetail(msg("Cloudflare Access Service Tokens require an HTTPS server address.")),
+  });
+}
+
+function withCloudflareAccessFields(
+  credential: ConnectionCredential,
+  cfAccess:
+    | (NormalizedCloudflareAccessServiceToken & { readonly cfAccessOrigin: string })
+    | undefined,
+): ConnectionCredential {
+  const cfFields =
+    cfAccess === undefined
+      ? {}
+      : {
+          cfAccessClientId: cfAccess.cfAccessClientId,
+          cfAccessClientSecret: cfAccess.cfAccessClientSecret,
+          cfAccessOrigin: cfAccess.cfAccessOrigin,
+        };
+  if (credential._tag === "DpopConnectionCredential") {
+    return new DpopConnectionCredential({
+      accessToken: credential.accessToken,
+      expiresAtEpochMs: credential.expiresAtEpochMs,
+      ...cfFields,
+    });
+  }
+  return new BearerConnectionCredential({
+    token: credential.token,
+    ...cfFields,
+  });
+}
+
 export const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
 )(function* (input: PairingConnectionInput) {
   const target = yield* resolvePairingTarget(input);
+  const normalizedCfAccess = normalizeCloudflareAccessInput({
+    ...(input.cfAccessClientId === undefined ? {} : { cfAccessClientId: input.cfAccessClientId }),
+    ...(input.cfAccessClientSecret === undefined
+      ? {}
+      : { cfAccessClientSecret: input.cfAccessClientSecret }),
+  });
+  if (!normalizedCfAccess.ok) {
+    return yield* invalidCloudflareAccessError();
+  }
+  const cfAccess = normalizedCfAccess.value;
+  let cfAccessOrigin: string | undefined;
+  if (cfAccess !== undefined) {
+    const httpsOrigin = httpsOriginOf(target.httpBaseUrl);
+    if (httpsOrigin === null) {
+      return yield* cloudflareAccessRequiresHttpsError();
+    }
+    cfAccessOrigin = httpsOrigin;
+  }
+  const gatewayHeaders = buildCloudflareAccessHeaders(cfAccess);
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl: target.httpBaseUrl,
+    ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
   // Checked before redeeming the one-time code, so a wrong link is not spent.
   if (
@@ -174,18 +264,28 @@ export const preparePairingRegistration = Effect.fn(
           })
           .pipe(Effect.option)
       : Option.none<string>();
+  const cfFields =
+    cfAccess === undefined || cfAccessOrigin === undefined
+      ? {}
+      : {
+          cfAccessClientId: cfAccess.cfAccessClientId,
+          cfAccessClientSecret: cfAccess.cfAccessClientSecret,
+          cfAccessOrigin,
+        };
   if (Option.isSome(dpopProof)) {
     const access = yield* exchangeRemoteDpopAccessToken({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
       clientMetadata: presentation.metadata,
       dpopProof: dpopProof.value,
+      ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
     }).pipe(Effect.mapError(mapRemoteEnvironmentError));
     return new BearerConnectionRegistration({
       ...route,
       credential: new DpopConnectionCredential({
         accessToken: access.access_token,
         expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+        ...cfFields,
       }),
     });
   }
@@ -193,12 +293,14 @@ export const preparePairingRegistration = Effect.fn(
     httpBaseUrl: target.httpBaseUrl,
     credential: target.credential,
     clientMetadata: presentation.metadata,
+    ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
 
   return new BearerConnectionRegistration({
     ...route,
     credential: new BearerConnectionCredential({
       token: access.access_token,
+      ...cfFields,
     }),
   });
 });
@@ -242,22 +344,61 @@ const reachesEnvironment = Effect.fn("clientRuntime.connection.onboarding.reache
 
 const isBearerProfile = Schema.is(BearerConnectionProfile);
 
+function primaryBearerRoute(saved: ConnectionCatalogEntry) {
+  const routes = connectionRoutes(saved);
+  return (
+    routes.find(
+      (candidate) =>
+        candidate.target._tag === "BearerConnectionTarget" &&
+        !(
+          Option.isSome(candidate.profile) &&
+          isBearerProfile(candidate.profile.value) &&
+          candidate.profile.value.learned === true
+        ),
+    ) ?? routes.find((candidate) => candidate.target._tag === "BearerConnectionTarget")
+  );
+}
+
+const getCloudflareAccessSummary = Effect.fn(
+  "clientRuntime.connection.onboarding.getCloudflareAccessSummary",
+)(function* (environmentId: EnvironmentId) {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+  const saved = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
+  if (saved === undefined) {
+    return { configured: false, maskedClientId: null };
+  }
+  const route = primaryBearerRoute(saved);
+  if (route === undefined || route.target._tag !== "BearerConnectionTarget") {
+    return { configured: false, maskedClientId: null };
+  }
+  const credential = yield* credentials
+    .get(credentialConnectionId(route.target.connectionId))
+    .pipe(Effect.orElseSucceed(() => Option.none<ConnectionCredential>()));
+  if (Option.isNone(credential)) {
+    return { configured: false, maskedClientId: null };
+  }
+  const normalized = normalizeCloudflareAccessInput(credential.value);
+  if (!normalized.ok || normalized.value === undefined) {
+    return { configured: false, maskedClientId: null };
+  }
+  return {
+    configured: true,
+    maskedClientId: maskCloudflareAccessClientId(normalized.value.cfAccessClientId),
+  };
+});
+
 const updateBearerConnection = Effect.fn(
   "clientRuntime.connection.onboarding.updateBearerConnection",
 )(function* (input: BearerConnectionUpdateInput) {
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const saved = (yield* SubscriptionRef.get(registry.entries)).get(input.environmentId);
-  const route =
-    saved === undefined
-      ? undefined
-      : connectionRoutes(saved).find(
-          (candidate) => candidate.target._tag === "BearerConnectionTarget",
-        );
+  const route = saved === undefined ? undefined : primaryBearerRoute(saved);
   const entry = saved === undefined || route === undefined ? saved : routeEntry(saved, route);
   const credential =
     entry?.target._tag === "BearerConnectionTarget"
-      ? yield* credentials.get(entry.target.connectionId)
+      ? yield* credentials.get(credentialConnectionId(entry.target.connectionId))
       : Option.none();
   const registration = yield* prepareBearerConnectionUpdate({
     input,
@@ -313,6 +454,36 @@ export const prepareBearerConnectionUpdate = Effect.fn(
           : translatableDetail(msg("The environment URL is invalid."))),
       }),
   });
+  const previousOrigin = new URL(entry.profile.value.httpBaseUrl).origin;
+  const nextOrigin = new URL(httpBaseUrl).origin;
+  const originChanged = previousOrigin !== nextOrigin;
+  let nextCredential = credential.value;
+  if (options.input.cfAccess !== undefined) {
+    if (options.input.cfAccess.mode === "clear") {
+      nextCredential = withCloudflareAccessFields(credential.value, undefined);
+    } else if (options.input.cfAccess.mode === "set") {
+      const normalized = normalizeCloudflareAccessInput({
+        cfAccessClientId: options.input.cfAccess.cfAccessClientId,
+        cfAccessClientSecret: options.input.cfAccess.cfAccessClientSecret,
+      });
+      if (!normalized.ok || normalized.value === undefined) {
+        return yield* invalidCloudflareAccessError();
+      }
+      const httpsOrigin = httpsOriginOf(httpBaseUrl);
+      if (httpsOrigin === null) {
+        return yield* cloudflareAccessRequiresHttpsError();
+      }
+      nextCredential = withCloudflareAccessFields(credential.value, {
+        ...normalized.value,
+        cfAccessOrigin: httpsOrigin,
+      });
+    } else if (originChanged) {
+      // Never migrate an existing Service Token to a different host/origin silently.
+      nextCredential = withCloudflareAccessFields(credential.value, undefined);
+    }
+  } else if (originChanged) {
+    nextCredential = withCloudflareAccessFields(credential.value, undefined);
+  }
   const connectionId = entry.target.connectionId;
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({
@@ -327,7 +498,7 @@ export const prepareBearerConnectionUpdate = Effect.fn(
       httpBaseUrl,
       wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
     }),
-    credential: credential.value,
+    credential: nextCredential,
   });
 });
 
@@ -400,6 +571,13 @@ export const make = Effect.gen(function* () {
     updateBearer: Effect.fnUntraced(
       function* (input) {
         return yield* updateBearerConnection(input);
+      },
+      Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
+      Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),
+    ),
+    getCloudflareAccessSummary: Effect.fnUntraced(
+      function* (environmentId) {
+        return yield* getCloudflareAccessSummary(environmentId);
       },
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
       Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),

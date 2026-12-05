@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { FilePasswordPrompt } from "../features/files/FilePasswordPrompt";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
@@ -15,15 +16,16 @@ import { m } from "../i18n/messages";
 import { tryOpenExternalUrl } from "../lib/openExternalUrl";
 import { ControlPill } from "./ui/ControlPill";
 
-const preparedPdfAtom = Atom.family((uri: string) =>
-  Atom.make(
+const preparedPdfAtom = Atom.family((key: string) => {
+  const [environmentId, uri] = JSON.parse(key) as [EnvironmentId | null, string];
+  return Atom.make(
     // The downloaded copy lives as long as a viewer reads it; Retry refreshes the atom,
     // which closes the scope and discards the copy before downloading again. Acquisition
     // stays interruptible so closing the viewer aborts the download.
     Effect.acquireRelease(
       Effect.tryPromise({
         try: (signal) => {
-          const prepared = preparePdfPreview(uri, signal);
+          const prepared = preparePdfPreview(uri, signal, environmentId);
           // An interrupt can land after the copy exists but before acquireRelease owns it.
           signal.addEventListener("abort", () => {
             void prepared.then(
@@ -46,16 +48,28 @@ const preparedPdfAtom = Atom.family((uri: string) =>
       ),
       (file) => Effect.sync(file.dispose),
     ),
-  ).pipe(Atom.withLabel(`android-pdf-preview:${uri}`)),
-);
+  ).pipe(Atom.withLabel(`android-pdf-preview:${uri}`));
+});
 
-export function PdfPreview(props: { readonly uri: string }) {
-  return <PdfPreviewSession key={props.uri} uri={props.uri} />;
+export function PdfPreview(props: {
+  readonly uri: string;
+  readonly environmentId?: EnvironmentId | null;
+}) {
+  return (
+    <PdfPreviewSession
+      key={`${props.environmentId ?? ""}:${props.uri}`}
+      uri={props.uri}
+      environmentId={props.environmentId ?? null}
+    />
+  );
 }
 
-function PdfPreviewSession(props: { readonly uri: string }) {
+function PdfPreviewSession(props: {
+  readonly uri: string;
+  readonly environmentId: EnvironmentId | null;
+}) {
   const gt = useGT();
-  const atom = preparedPdfAtom(props.uri);
+  const atom = preparedPdfAtom(JSON.stringify([props.environmentId, props.uri]));
   const prepared = useAtomValue(atom);
   const refresh = useAtomRefresh(atom);
   // A render failure belongs to the downloaded copy that failed; Retry replaces it.

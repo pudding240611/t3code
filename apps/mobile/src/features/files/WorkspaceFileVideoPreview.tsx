@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { View } from "react-native";
 
 import { useBarOverlap } from "../../components/ui/useBarInset";
@@ -8,6 +9,7 @@ export function WorkspaceFileVideoPreview(props: {
   readonly name: string;
   readonly thumbnailKey: string;
   readonly uri: string | null;
+  readonly environmentId?: EnvironmentId | null;
   readonly source: MediaVideoPreviewSource | null;
   readonly resolvePlaybackUri: () => Promise<string | null>;
 }) {
@@ -21,6 +23,7 @@ export function WorkspaceFileVideoPreview(props: {
     >
       <MediaVideoPlayer
         uri={uri}
+        environmentId={props.environmentId}
         resolvePlaybackUri={props.resolvePlaybackUri}
         name={props.name}
         thumbnailKey={props.thumbnailKey}

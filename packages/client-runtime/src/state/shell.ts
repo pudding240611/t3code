@@ -27,6 +27,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { observeServerTime } from "../clock.ts";
+import { sameGatewayHeaders } from "../connection/cloudflareAccess.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -130,7 +131,13 @@ function shellIdentity(
 
 function sameConnection(left: PreparedConnection, right: PreparedConnection): boolean {
   const keys = Object.keys({ ...left, ...right }) as Array<keyof PreparedConnection>;
-  return keys.every((key) => key === "httpAuthorization" || left[key] === right[key]);
+  return keys.every((key) => {
+    if (key === "httpAuthorization") return true;
+    if (key === "gatewayHeaders") {
+      return sameGatewayHeaders(left.gatewayHeaders, right.gatewayHeaders);
+    }
+    return left[key] === right[key];
+  });
 }
 
 /** Null for a server whose descriptor does not name its shell flags; only its config does. */

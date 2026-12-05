@@ -1,9 +1,11 @@
-import type { ChatFileAttachment } from "@t3tools/contracts";
+import type { ChatFileAttachment, EnvironmentId } from "@t3tools/contracts";
+import { fetch as expoFetch } from "expo/fetch";
 import type { Directory } from "expo-file-system";
 import type { SharingOptions } from "expo-sharing";
 import { msg } from "gt-react-native";
 
 import { m } from "../i18n/messages";
+import { sameOriginHeadersForEnvironmentUrl } from "./environmentGatewayHeaders";
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { uuidv4 } from "./uuid";
 
@@ -169,10 +171,42 @@ export function nativeViewerErrorMessage(cause: unknown): string {
     : m(msg("The file could not be opened. Check the connection and try again."));
 }
 
+async function downloadFileWithRedirectGuard(input: {
+  readonly File: typeof import("expo-file-system").File;
+  readonly url: string;
+  readonly target: InstanceType<typeof import("expo-file-system").File>;
+  readonly signal: AbortSignal;
+  readonly environmentId?: EnvironmentId | null;
+}): Promise<void> {
+  const headers = sameOriginHeadersForEnvironmentUrl(input.environmentId, input.url);
+  if (headers === undefined) {
+    await input.File.downloadFileAsync(input.url, input.target, { signal: input.signal });
+    return;
+  }
+  // Use expo/fetch explicitly with redirect:"manual" whenever gateway headers are attached so
+  // native downloaders and RN fetch fallback can never forward CF-Access-Client-Secret on redirect.
+  const response = await expoFetch(input.url, {
+    headers: { ...headers },
+    signal: input.signal,
+    redirect: "manual",
+  });
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(
+      `Refused redirect (${response.status}) while downloading with gateway headers.`,
+    );
+  }
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} while downloading attachment.`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  await input.target.write(bytes);
+}
+
 export async function openAttachmentInViewer(input: {
   readonly uri: string;
   readonly attachment: AttachmentFileMetadata;
   readonly signal: AbortSignal;
+  readonly environmentId?: EnvironmentId | null;
 }): Promise<void> {
   const { File } = await import("expo-file-system");
   const { requireNativeModule } = await import("expo");
@@ -182,7 +216,13 @@ export async function openAttachmentInViewer(input: {
     if (/^(file|content):/.test(input.uri)) {
       await new File(input.uri).copy(cached.file);
     } else {
-      await File.downloadFileAsync(input.uri, cached.file, { signal: input.signal });
+      await downloadFileWithRedirectGuard({
+        File,
+        url: input.uri,
+        target: cached.file,
+        signal: input.signal,
+        environmentId: input.environmentId,
+      });
     }
     if (input.signal.aborted) return;
     const endHandoff = beginForegroundHandoff();
@@ -207,6 +247,7 @@ export async function downloadAttachmentForPreview(input: {
   readonly url: string;
   readonly attachment: AttachmentFileMetadata;
   readonly signal: AbortSignal;
+  readonly environmentId?: EnvironmentId | null;
 }): Promise<AttachmentPreviewFile | null> {
   if (input.signal.aborted) return null;
   const { File } = await import("expo-file-system");
@@ -216,7 +257,13 @@ export async function downloadAttachmentForPreview(input: {
       cached.preview.dispose();
       return null;
     }
-    await File.downloadFileAsync(input.url, cached.file, { signal: input.signal });
+    await downloadFileWithRedirectGuard({
+      File,
+      url: input.url,
+      target: cached.file,
+      signal: input.signal,
+      environmentId: input.environmentId,
+    });
     if (input.signal.aborted) {
       cached.preview.dispose();
       return null;
@@ -240,6 +287,7 @@ export async function downloadAndShareAttachment(input: {
   readonly attachment: AttachmentFileMetadata;
   readonly signal: AbortSignal;
   readonly sourceIdentifier?: string;
+  readonly environmentId?: EnvironmentId | null;
 }): Promise<void> {
   if ((await availableSharing(input.signal)) === null) return;
   const file = await downloadAttachmentForPreview(input);

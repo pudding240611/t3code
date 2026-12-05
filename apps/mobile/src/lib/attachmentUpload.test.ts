@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readAtom: vi.fn(),
   upload: vi.fn(),
+  fetch: vi.fn(),
   writeFile: vi.fn(),
   deleteFile: vi.fn(),
   readBase64: vi.fn(),
@@ -31,6 +32,10 @@ const mocks = vi.hoisted(() => ({
         result._tag === "Success" ? Effect.succeed(result.value) : Effect.fail(result.error),
       ),
     ),
+}));
+
+vi.mock("expo/fetch", () => ({
+  fetch: (...args: unknown[]) => mocks.fetch(...args),
 }));
 
 vi.mock("@t3tools/client-runtime/state/runtime", async () => {

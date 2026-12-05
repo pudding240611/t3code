@@ -114,6 +114,8 @@ function headline(
       return resolve(msg("{host} runs an older zxcz Code", { host }));
     case "clock_skew":
       return resolve(msg("This device's clock is off"));
+    case "cloudflare_access":
+      return resolve(msg("{host} is protected by Cloudflare Access", { host }));
     case "not_linked":
       return resolve(msg("{host} is not linked to your T3 Connect account", { host }));
     case "relay_error":
@@ -214,6 +216,19 @@ function steps(
           msg("Turn on automatic date and time on this device and on {host}, then retry.", {
             host,
           }),
+        ),
+      ];
+    case "cloudflare_access":
+      return [
+        resolve(
+          msg(
+            "In the mobile app, enter a valid Cloudflare Access Service Token (CF-Access-Client-Id and CF-Access-Client-Secret) in this environment's settings. In a browser, sign in through Cloudflare Access first.",
+          ),
+        ),
+        resolve(
+          msg(
+            "Check that your Cloudflare Access policy allows Service Auth for this Service Token.",
+          ),
         ),
       ];
     case "not_linked":

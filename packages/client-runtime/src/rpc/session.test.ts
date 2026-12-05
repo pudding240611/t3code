@@ -57,11 +57,17 @@ class TestWebSocket {
   readyState = TestWebSocket.CONNECTING;
   readonly sent: string[] = [];
   readonly url: string;
+  readonly options: Socket.WebSocketConstructorOptions | undefined;
   readonly sentChanges: Queue.Queue<void>;
   private readonly listeners = new Map<SocketEventType, Set<SocketListener>>();
 
-  constructor(url: string, sentChanges: Queue.Queue<void>) {
+  constructor(
+    url: string,
+    sentChanges: Queue.Queue<void>,
+    options?: Socket.WebSocketConstructorOptions,
+  ) {
     this.url = url;
+    this.options = options;
     this.sentChanges = sentChanges;
   }
 
@@ -219,8 +225,8 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
 ) {
   const sentChanges = yield* Queue.unbounded<void>();
   const sockets = Object.assign([] as TestWebSocket[], { changes: yield* Queue.unbounded<void>() });
-  const layerConstructor = Layer.succeed(Socket.WebSocketConstructor, (url) => {
-    const socket = new TestWebSocket(url, sentChanges);
+  const layerConstructor = Layer.succeed(Socket.WebSocketConstructor, (url, wsOptions) => {
+    const socket = new TestWebSocket(url, sentChanges, wsOptions);
     sockets.push(socket);
     Queue.offerUnsafe(sockets.changes, undefined);
     return socket as unknown as globalThis.WebSocket;
@@ -1228,5 +1234,50 @@ describe("RpcSessionFactory", () => {
       expect(config.issues).toEqual([]);
       expect(config.availableEditors).toEqual(["zed"]);
     }),
+  );
+
+  it.effect(
+    "passes gateway headers on same-origin WebSocket upgrades and omits them cross-origin",
+    () =>
+      Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory();
+        const gatewayHeaders = {
+          "CF-Access-Client-Id": "id-123456.access",
+          "CF-Access-Client-Secret": "secret-7890",
+        };
+
+        const connectAndInspect = (connection: PreparedConnection, index: number) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* factory.connect(connection);
+              const socket = yield* awaitSocket(sockets, index);
+              socket.open();
+              return socket.options;
+            }),
+          );
+
+        expect(
+          yield* connectAndInspect(
+            {
+              ...PREPARED,
+              gatewayHeaders,
+            },
+            0,
+          ),
+        ).toEqual({ headers: gatewayHeaders });
+
+        expect(
+          yield* connectAndInspect(
+            {
+              ...PREPARED,
+              socketUrl: "wss://other-host.example.test/ws?wsTicket=test",
+              gatewayHeaders,
+            },
+            1,
+          ),
+        ).toBeUndefined();
+
+        expect(yield* connectAndInspect(PREPARED, 2)).toBeUndefined();
+      }),
   );
 });

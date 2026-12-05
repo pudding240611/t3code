@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import { fetch as expoFetch } from "expo/fetch";
 
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 
@@ -19,7 +20,9 @@ function configuredRelayUrl(): string {
   return resolveCloudPublicConfig().relay.url ?? "http://relay.invalid";
 }
 
-const layerHttpClient = layerRemoteHttpClient(fetch);
+// Always bind Effect's HTTP client to expo/fetch explicitly so redirect:"manual" is honored
+// even if EXPO_PUBLIC_USE_RN_FETCH is set on Android.
+const layerHttpClient = layerRemoteHttpClient(expoFetch as unknown as typeof globalThis.fetch);
 
 type RuntimeLayerSource =
   | ReturnType<typeof ManagedRelayLayer.layer>

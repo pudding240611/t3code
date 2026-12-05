@@ -1,20 +1,38 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { epubPreviewUrl } from "@t3tools/shared/filePreview";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { View } from "react-native";
 import { WebView } from "react-native-webview";
 import { useContentBottomInset, useContentTopInset } from "../../components/ui/useBarInset";
+import {
+  getEnvironmentGatewayHeadersVersion,
+  sameOriginHeadersForEnvironmentUrl,
+  subscribeEnvironmentGatewayHeaders,
+} from "../../lib/environmentGatewayHeaders";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { FilePreviewLoading, FilePreviewNotice } from "./FilePreviewFeedback";
 
-export function EpubFilePreview(props: { readonly uri: string | null; readonly name: string }) {
+export function EpubFilePreview(props: {
+  readonly uri: string | null;
+  readonly name: string;
+  readonly environmentId?: EnvironmentId | null;
+}) {
   const gt = useGT();
   const header = useContentTopInset();
   const bottom = useContentBottomInset();
   const url = props.uri ? epubPreviewUrl(props.uri, props.name) : null;
   const [failed, setFailed] = useState(false);
+  useSyncExternalStore(
+    subscribeEnvironmentGatewayHeaders,
+    getEnvironmentGatewayHeadersVersion,
+    getEnvironmentGatewayHeadersVersion,
+  );
   if (!props.uri) return <FilePreviewLoading message={gt("Loading file...")} />;
-  if (!url || failed) {
+  const headers = url ? sameOriginHeadersForEnvironmentUrl(props.environmentId, url) : undefined;
+  // Never pass Cloudflare Access headers into WebView (where Android navigation callbacks default
+  // to allowing redirects on JS timeout, and reader subrequests lack custom headers anyway).
+  if (!url || failed || headers !== undefined) {
     return (
       <View className="flex-1 bg-sheet" style={{ paddingTop: header }}>
         <FilePreviewNotice title={gt("No preview for this file")}>

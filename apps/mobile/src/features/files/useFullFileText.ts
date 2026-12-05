@@ -1,11 +1,12 @@
 import type { AssetResource, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMemo } from "react";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
+import { sameOriginHeadersForEnvironmentUrl } from "../../lib/environmentGatewayHeaders";
 import { useAssetUrlState } from "../../state/assets";
 
 // Whole-file reads past this stay on the 1 MB RPC preview; a phone lays out every source row.
@@ -16,21 +17,32 @@ export const MOBILE_FULL_FILE_MAX_BYTES = 8 * 1024 * 1024;
  * the revision cannot see a same-size edit, so a reopened file downloads its text again.
  */
 const fullFileTextAtom = Atom.family((key: string) => {
-  const [uri] = JSON.parse(key) as [string, string];
+  const [uri, _revision, environmentId] = JSON.parse(key) as [string, string, EnvironmentId | null];
   return connectionAtomRuntime
     .atom(
-      HttpClient.get(uri).pipe(
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.flatMap((response) => {
-          // The file can grow after the preview read; never buffer past the cap. React Native's
-          // fetch buffers the whole body, so a response without a length is refused, not trusted.
-          const length = Number(response.headers["content-length"] ?? Number.NaN);
-          return Number.isFinite(length) && length <= MOBILE_FULL_FILE_MAX_BYTES
-            ? response.text
-            : Effect.succeed(null);
-        }),
-        Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-      ),
+      Effect.suspend(() => {
+        // Resolve headers at execution time so rotation/clearing never reuses stale credentials.
+        const headers = sameOriginHeadersForEnvironmentUrl(environmentId, uri);
+        const request =
+          headers === undefined
+            ? HttpClientRequest.get(uri)
+            : HttpClientRequest.setHeaders(HttpClientRequest.get(uri), headers);
+        return HttpClient.execute(request).pipe(
+          Effect.flatMap(HttpClientResponse.filterStatusOk),
+          Effect.flatMap((response) => {
+            // The file can grow after the preview read; never buffer past the cap. React Native's
+            // fetch buffers the whole body, so a response without a length is refused, not trusted.
+            const length = Number(response.headers["content-length"] ?? Number.NaN);
+            return Number.isFinite(length) && length <= MOBILE_FULL_FILE_MAX_BYTES
+              ? response.text
+              : Effect.succeed(null);
+          }),
+          Effect.provideService(FetchHttpClient.RequestInit, {
+            cache: "no-store",
+            ...(headers === undefined ? {} : { redirect: "manual" }),
+          }),
+        );
+      }),
     )
     .pipe(Atom.withLabel(`full-file-text:${key}`));
 });
@@ -59,7 +71,9 @@ export function useFullFileText(input: {
   const assetUrl = useAssetUrlState(input.environmentId, resource, input.revision);
   const uri = resource !== null && assetUrl._tag === "Success" ? assetUrl.url : null;
   const result = useAtomValue(
-    uri === null ? noFullFileTextAtom : fullFileTextAtom(JSON.stringify([uri, input.revision])),
+    uri === null
+      ? noFullFileTextAtom
+      : fullFileTextAtom(JSON.stringify([uri, input.revision, input.environmentId])),
   );
   // The caller keeps showing the 1 MB preview and its partial-file notice.
   return AsyncResult.isSuccess(result) ? result.value : null;

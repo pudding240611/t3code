@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "./runtime";
 
@@ -16,12 +17,24 @@ export const connectPairingUrl = createRuntimeCommand(connectionAtomRuntime, {
   concurrency: {
     mode: "singleFlight",
     // The same link used for another machine needs its own expected-machine check.
-    key: (input: { readonly pairingUrl: string; readonly expectedEnvironmentId?: EnvironmentId }) =>
-      JSON.stringify([input.pairingUrl, input.expectedEnvironmentId ?? null]),
+    // Never include CF Access secrets in the flight key.
+    key: (input: {
+      readonly pairingUrl: string;
+      readonly expectedEnvironmentId?: EnvironmentId;
+      readonly cfAccessClientId?: string;
+      readonly cfAccessClientSecret?: string;
+    }) =>
+      JSON.stringify([
+        input.pairingUrl,
+        input.expectedEnvironmentId ?? null,
+        Boolean(input.cfAccessClientId?.trim()),
+      ]),
   },
   execute: (input: {
     readonly pairingUrl: string;
     readonly expectedEnvironmentId?: EnvironmentId;
+    readonly cfAccessClientId?: string;
+    readonly cfAccessClientSecret?: string;
   }) =>
     ConnectionOnboarding.ConnectionOnboarding.pipe(
       Effect.flatMap((onboarding) => onboarding.registerPairing(input)),
@@ -39,11 +52,22 @@ export const updateBearerConnection = createRuntimeCommand(connectionAtomRuntime
     readonly environmentId: EnvironmentId;
     readonly label: string;
     readonly httpBaseUrl: string;
+    readonly cfAccess?: ConnectionOnboarding.CloudflareAccessUpdateInput;
   }) =>
     ConnectionOnboarding.ConnectionOnboarding.pipe(
       Effect.flatMap((onboarding) => onboarding.updateBearer(input)),
     ),
 });
+
+export const cloudflareAccessSummaryAtom = Atom.family((environmentId: EnvironmentId) =>
+  connectionAtomRuntime
+    .atom(
+      ConnectionOnboarding.ConnectionOnboarding.pipe(
+        Effect.flatMap((onboarding) => onboarding.getCloudflareAccessSummary(environmentId)),
+      ),
+    )
+    .pipe(Atom.withLabel(`mobile:connection:cloudflare-access-summary:${environmentId}`)),
+);
 
 export const reachesEnvironment = createRuntimeCommand(connectionAtomRuntime, {
   label: "mobile:connection:reaches-environment",

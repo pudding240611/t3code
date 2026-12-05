@@ -94,6 +94,50 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
       expect(error.message).toContain("QuotaExceededError");
     }),
   );
+
+  it.effect("leaves valid catalog records untouched when corrupt read recovery rechecks", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      const repairedRaw = encodeCatalog({
+        ...emptyCatalog,
+        disabledEnvironmentIds: [EnvironmentId.make("env-repaired")],
+      });
+      const puts: Array<{ readonly key: IDBValidKey; readonly value: unknown }> = [];
+      let readCount = 0;
+      const database = {
+        transaction: () => {
+          const transaction = Object.assign(new EventTarget(), {
+            error: null as DOMException | null,
+            objectStore: () => ({
+              get: () => {
+                const request = Object.assign(new EventTarget(), {
+                  result: readCount++ === 0 ? "{corrupt" : repairedRaw,
+                  error: null,
+                });
+                queueMicrotask(() => {
+                  request.dispatchEvent(new Event("success"));
+                  queueMicrotask(() => transaction.dispatchEvent(new Event("complete")));
+                });
+                return request;
+              },
+              put: (value: unknown, key: IDBValidKey) => {
+                puts.push({ key, value });
+              },
+            }),
+          });
+          return transaction;
+        },
+      } as unknown as IDBDatabase;
+
+      const backend = ConnectionStorage.makeCatalogBackend(fixedHandle(database));
+      const store = yield* ConnectionStorage.makeCatalogStore(backend);
+
+      const loaded = yield* store.read;
+
+      expect(loaded.disabledEnvironmentIds).toEqual([EnvironmentId.make("env-repaired")]);
+      expect(puts).toEqual([]);
+    }),
+  );
 });
 
 describe("IndexedDB connection recovery", () => {

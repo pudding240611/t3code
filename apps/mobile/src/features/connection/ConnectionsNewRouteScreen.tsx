@@ -1,3 +1,8 @@
+import {
+  CF_ACCESS_CLIENT_ID_HEADER,
+  CF_ACCESS_CLIENT_SECRET_HEADER,
+  normalizeCloudflareAccessInput,
+} from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
 import { ListRow } from "../../components/ui/ListRow";
@@ -14,7 +19,7 @@ import {
 } from "@react-navigation/native";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Linking, Pressable, StyleSheet, View } from "react-native";
 import Svg, { Defs, RadialGradient, Rect, Stop } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -85,6 +90,10 @@ function PairingForm({
   const [initialPairing] = useState(() => parsePairingUrl(routePairingUrl || connectionPairingUrl));
   const [hostInput, setHostInput] = useState(linked?.host ?? initialPairing.host);
   const [codeInput, setCodeInput] = useState(initialPairing.code);
+  const [cfExpanded, setCfExpanded] = useState(false);
+  const [cfClientId, setCfClientId] = useState("");
+  const [cfClientSecret, setCfClientSecret] = useState("");
+  const [showCfSecret, setShowCfSecret] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   // The user's own edit or submit dismisses the dev auto-connect report.
@@ -174,20 +183,38 @@ function PairingForm({
   };
 
   const handleSubmit = async () => {
+    const normalizedCf = normalizeCloudflareAccessInput({
+      cfAccessClientId: cfClientId,
+      cfAccessClientSecret: cfClientSecret,
+    });
+    if (!normalizedCf.ok) {
+      setCfExpanded(true);
+      setOwnAttempt(true);
+      setSubmitError(
+        gt("Enter both CF-Access-Client-Id and CF-Access-Client-Secret, or leave both empty."),
+      );
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      return;
+    }
     const pairingUrl = buildPairingUrl(hostInput, codeInput);
     setOwnAttempt(true);
     setSubmitError(null);
     setIsSubmitting(true);
     onChangeConnectionPairingUrl(pairingUrl);
-    const outcome = await onConnectPress(pairingUrl, routeFor);
+    const outcome = await onConnectPress(pairingUrl, routeFor, normalizedCf.value);
     setIsSubmitting(false);
     setSubmitError(outcome.error);
+    if (!outcome.ok && outcome.failureCause === "cloudflare_access") {
+      setCfExpanded(true);
+    }
     void Haptics.notificationAsync(
       outcome.ok
         ? Haptics.NotificationFeedbackType.Success
         : Haptics.NotificationFeedbackType.Error,
     );
     if (outcome.ok) {
+      setCfClientId("");
+      setCfClientSecret("");
       // Replacing with Home would nest it inside any sheet below; return to the opener.
       if (!navigation.canGoBack()) {
         navigation.dispatch(StackActions.replace("Home"));
@@ -288,6 +315,99 @@ function PairingForm({
                       "For machines on your local network or tailnet. The machine keeps its own provider credentials.",
                     ))}
             </Text>
+          </View>
+
+          <View collapsable={false} className="gap-2">
+            <View
+              collapsable={false}
+              className="overflow-hidden rounded-[26px] border-continuous bg-grouped-card"
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt("Advanced · Cloudflare Access")}
+                accessibilityState={{ expanded: cfExpanded }}
+                onPress={() => setCfExpanded((current) => !current)}
+                className="min-h-[48px] flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
+              >
+                <View className="min-w-0 flex-1 gap-0.5">
+                  <Text className="text-base font-t3-medium text-foreground">
+                    <T>Advanced · Cloudflare Access</T>
+                  </Text>
+                  <Text className="text-xs text-foreground-muted">
+                    {cfClientId.trim() && cfClientSecret.trim()
+                      ? gt("Service Token configured")
+                      : gt("Optional Service Token for Cloudflare Access")}
+                  </Text>
+                </View>
+                <SymbolView
+                  name="chevron.down"
+                  size={12}
+                  tintColorClassName="accent-icon-subtle"
+                  type="monochrome"
+                  style={{ transform: [{ rotate: cfExpanded ? "180deg" : "0deg" }] }}
+                />
+              </Pressable>
+
+              {cfExpanded ? (
+                <>
+                  <View className="ml-4 border-t border-border-subtle" />
+                  <PairingInputRow
+                    label={gt("Client ID")}
+                    accessibilityLabel={CF_ACCESS_CLIENT_ID_HEADER}
+                    placeholder="xxxx.access"
+                    value={cfClientId}
+                    onChangeText={(value) => {
+                      setCfClientId(value);
+                      clearError();
+                    }}
+                  />
+                  <View className="ml-4 border-t border-border-subtle" />
+                  <PairingInputRow
+                    label={gt("Secret")}
+                    accessibilityLabel={CF_ACCESS_CLIENT_SECRET_HEADER}
+                    placeholder={gt("Service token secret")}
+                    secureTextEntry={!showCfSecret}
+                    returnKeyType="go"
+                    value={cfClientSecret}
+                    onChangeText={(value) => {
+                      setCfClientSecret(value);
+                      clearError();
+                    }}
+                    onSubmitEditing={() => {
+                      if (!connectDisabled) void handleSubmit();
+                    }}
+                    trailing={
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          showCfSecret
+                            ? gt("Hide Cloudflare Access secret")
+                            : gt("Show Cloudflare Access secret")
+                        }
+                        hitSlop={8}
+                        onPress={() => setShowCfSecret((current) => !current)}
+                        className="h-9 w-9 items-center justify-center active:opacity-60"
+                      >
+                        <SymbolView
+                          name={showCfSecret ? "eye.slash" : "eye"}
+                          size={16}
+                          tintColorClassName="accent-icon-muted"
+                          type="monochrome"
+                        />
+                      </Pressable>
+                    }
+                  />
+                </>
+              ) : null}
+            </View>
+            {cfExpanded ? (
+              <Text className="px-4 text-xs leading-normal text-foreground-muted">
+                <T>
+                  Stored in secure device storage and sent only to this server's origin. Leave empty
+                  if your server is not behind Cloudflare Access.
+                </T>
+              </Text>
+            ) : null}
           </View>
 
           {hasCloudPublicConfig() ? <T3ConnectSection /> : null}
@@ -429,9 +549,12 @@ function T3ConnectSection() {
 
 function PairingInputRow({
   label,
+  accessibilityLabel,
+  trailing,
   ...inputProps
-}: Omit<AppTextInputProps, "accessibilityLabel" | "className"> & {
+}: Omit<AppTextInputProps, "className"> & {
   readonly label: string;
+  readonly trailing?: ReactNode;
 }) {
   return (
     <View collapsable={false} className="min-h-[48px] flex-row items-center gap-3 px-4">
@@ -444,13 +567,14 @@ function PairingInputRow({
       </Text>
       <AppTextInput
         {...inputProps}
-        accessibilityLabel={label}
+        accessibilityLabel={accessibilityLabel ?? label}
         autoCapitalize="none"
         autoCorrect={false}
         lineBreakModeIOS="middle"
         textAlignVertical="center"
         className="min-h-[48px] flex-1 self-stretch rounded-none border-0 bg-transparent p-0 text-base leading-[23px]"
       />
+      {trailing}
     </View>
   );
 }

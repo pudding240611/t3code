@@ -191,10 +191,28 @@ export function connectionCatalogDisplayUrl(entry: ConnectionCatalogEntry): stri
       return entry.target.httpBaseUrl;
     case "RelayConnectionTarget":
       return null;
-    case "BearerConnectionTarget":
-      return Option.isSome(entry.profile) && entry.profile.value._tag === "BearerConnectionProfile"
-        ? entry.profile.value.httpBaseUrl
+    case "BearerConnectionTarget": {
+      const routes = connectionRoutes(entry);
+      const primaryBearer =
+        routes.find(
+          (candidate) =>
+            candidate.target._tag === "BearerConnectionTarget" &&
+            Option.isSome(candidate.profile) &&
+            candidate.profile.value._tag === "BearerConnectionProfile" &&
+            candidate.profile.value.learned !== true,
+        ) ??
+        routes.find(
+          (candidate) =>
+            candidate.target._tag === "BearerConnectionTarget" &&
+            Option.isSome(candidate.profile) &&
+            candidate.profile.value._tag === "BearerConnectionProfile",
+        );
+      return primaryBearer !== undefined &&
+        Option.isSome(primaryBearer.profile) &&
+        primaryBearer.profile.value._tag === "BearerConnectionProfile"
+        ? primaryBearer.profile.value.httpBaseUrl
         : null;
+    }
     case "SshConnectionTarget":
       return Option.isSome(entry.profile) && entry.profile.value._tag === "SshConnectionProfile"
         ? `${entry.profile.value.target.username}@${entry.profile.value.target.hostname}`

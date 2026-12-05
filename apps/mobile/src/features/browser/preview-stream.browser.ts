@@ -7,9 +7,14 @@ import {
   type PreviewStreamInput,
   type PreviewStreamPointer,
   type PreviewStreamViewport,
+  type PreviewStreamWebSocketLike,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 
-import type { PreviewStreamConfiguration, PreviewStreamMessage } from "./preview-stream-document";
+import type {
+  PreviewStreamConfiguration,
+  PreviewStreamMessage,
+  PreviewStreamNativeSocketEvent,
+} from "./preview-stream-document";
 
 declare global {
   interface Window {
@@ -47,6 +52,7 @@ interface Viewer {
   readonly stop: () => void;
   readonly command: (input: PreviewStreamInput) => void;
   readonly togglePictureInPicture: () => void;
+  readonly wsEvent: (event: PreviewStreamNativeSocketEvent) => void;
 }
 
 let activeViewer: Viewer | null = null;
@@ -62,6 +68,19 @@ export function command(input: PreviewStreamInput) {
 
 export function pictureInPicture() {
   activeViewer?.togglePictureInPicture();
+}
+
+export function wsEvent(event: PreviewStreamNativeSocketEvent) {
+  activeViewer?.wsEvent(event);
+}
+
+function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes.buffer;
 }
 
 export function start(configuration: PreviewStreamConfiguration) {
@@ -155,6 +174,89 @@ export function start(configuration: PreviewStreamConfiguration) {
     input.blur();
   };
 
+  const bridgedSockets = new Map<
+    number,
+    {
+      readyState: number;
+      readonly openListeners: Array<() => void>;
+      readonly messageListeners: Array<(event: { readonly data: unknown }) => void>;
+      readonly closeListeners: Array<
+        (event: { readonly code: number; readonly reason?: string }) => void
+      >;
+      readonly errorListeners: Array<() => void>;
+    }
+  >();
+  let nextBridgedSocketId = 1;
+
+  const createBridgedWebSocket = (url: string): PreviewStreamWebSocketLike => {
+    const id = nextBridgedSocketId++;
+    const state = {
+      readyState: WebSocket.CONNECTING as number,
+      openListeners: [] as Array<() => void>,
+      messageListeners: [] as Array<(event: { readonly data: unknown }) => void>,
+      closeListeners: [] as Array<
+        (event: { readonly code: number; readonly reason?: string }) => void
+      >,
+      errorListeners: [] as Array<() => void>,
+    };
+    bridgedSockets.set(id, state);
+    post({ type: "wsOpen", id, url });
+    return {
+      binaryType: "arraybuffer",
+      get readyState() {
+        return state.readyState;
+      },
+      send(data: string) {
+        if (state.readyState !== WebSocket.OPEN) return;
+        post({ type: "wsSend", id, data });
+      },
+      close(code?: number, reason?: string) {
+        if (state.readyState >= WebSocket.CLOSING) return;
+        state.readyState = WebSocket.CLOSING;
+        post({
+          type: "wsClose",
+          id,
+          ...(code === undefined ? {} : { code }),
+          ...(reason === undefined ? {} : { reason }),
+        });
+      },
+      addEventListener(type: string, listener: (...args: any[]) => void) {
+        if (type === "open") state.openListeners.push(listener);
+        else if (type === "message") state.messageListeners.push(listener);
+        else if (type === "close") state.closeListeners.push(listener);
+        else if (type === "error") state.errorListeners.push(listener);
+      },
+    } as PreviewStreamWebSocketLike;
+  };
+
+  const handleBridgedSocketEvent = (event: PreviewStreamNativeSocketEvent) => {
+    const state = bridgedSockets.get(event.id);
+    if (!state) return;
+    switch (event.type) {
+      case "open":
+        state.readyState = WebSocket.OPEN;
+        for (const listener of state.openListeners) listener();
+        return;
+      case "text":
+        for (const listener of state.messageListeners) listener({ data: event.data });
+        return;
+      case "binary": {
+        const buffer = decodeBase64ToArrayBuffer(event.base64);
+        for (const listener of state.messageListeners) listener({ data: buffer });
+        return;
+      }
+      case "error":
+        for (const listener of state.errorListeners) listener();
+        return;
+      case "close":
+        state.readyState = WebSocket.CLOSED;
+        bridgedSockets.delete(event.id);
+        for (const listener of state.closeListeners) {
+          listener({ code: event.code, reason: event.reason ?? "" });
+        }
+    }
+  };
+
   const connect = () => {
     if (client) reportStatus("connecting");
     client?.stop();
@@ -169,6 +271,9 @@ export function start(configuration: PreviewStreamConfiguration) {
         maxWidth: cap.width,
         maxHeight: cap.height,
         interactive,
+        ...(configuration.useNativeWebSocketBridge
+          ? { createWebSocket: createBridgedWebSocket }
+          : {}),
       },
       {
         onFrame: (jpeg) => painter.paint(jpeg),
@@ -701,6 +806,7 @@ export function start(configuration: PreviewStreamConfiguration) {
       send(message);
     },
     togglePictureInPicture,
+    wsEvent: handleBridgedSocketEvent,
   };
   window.addEventListener("pagehide", stop, { once: true });
   reportStatus("connecting");

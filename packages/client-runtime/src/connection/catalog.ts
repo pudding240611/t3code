@@ -61,6 +61,9 @@ export class BearerConnectionCredential extends Schema.TaggedClass<BearerConnect
   "BearerConnectionCredential",
   {
     token: Schema.String,
+    cfAccessClientId: Schema.optionalKey(Schema.String),
+    cfAccessClientSecret: Schema.optionalKey(Schema.String),
+    cfAccessOrigin: Schema.optionalKey(Schema.String),
   },
 ) {}
 
@@ -70,6 +73,9 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
+    cfAccessClientId: Schema.optionalKey(Schema.String),
+    cfAccessClientSecret: Schema.optionalKey(Schema.String),
+    cfAccessOrigin: Schema.optionalKey(Schema.String),
   },
 ) {}
 

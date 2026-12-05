@@ -13,6 +13,8 @@ export interface PreviewStreamConfiguration {
   readonly tabId: string;
   readonly interactive: boolean;
   readonly background: string;
+  /** Route WebSocket handshakes through React Native when Cloudflare Access gateway headers are active. */
+  readonly useNativeWebSocketBridge?: boolean;
   /** Translated in React Native: the WebView cannot load the catalogs. */
   readonly labels: {
     readonly page: string;
@@ -21,6 +23,18 @@ export interface PreviewStreamConfiguration {
     readonly pictureInPictureUnavailable: string;
   };
 }
+
+export type PreviewStreamNativeSocketEvent =
+  | { readonly type: "open"; readonly id: number }
+  | { readonly type: "text"; readonly id: number; readonly data: string }
+  | { readonly type: "binary"; readonly id: number; readonly base64: string }
+  | { readonly type: "error"; readonly id: number }
+  | {
+      readonly type: "close";
+      readonly id: number;
+      readonly code: number;
+      readonly reason?: string;
+    };
 
 export type PreviewStreamMessage =
   | ({ readonly type: "control" } & PreviewStreamControl)
@@ -44,6 +58,14 @@ export type PreviewStreamMessage =
       readonly supported: boolean;
       readonly active: boolean;
       readonly detail?: string;
+    }
+  | { readonly type: "wsOpen"; readonly id: number; readonly url: string }
+  | { readonly type: "wsSend"; readonly id: number; readonly data: string }
+  | {
+      readonly type: "wsClose";
+      readonly id: number;
+      readonly code?: number;
+      readonly reason?: string;
     };
 
 export function previewStreamDocument(

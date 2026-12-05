@@ -20,6 +20,7 @@ import {
   releaseAudioSession,
 } from "../../lib/audioSession";
 import { usePlaybackAudioPlayer } from "../voice-input/usePlaybackAudioPlayer";
+import { downloadGatewayAssetToLocalUri } from "../../lib/gatewayCachedAsset";
 
 type PreviewProps = {
   readonly source: FilePreviewSource;
@@ -252,11 +253,13 @@ function VisibleFilePreview(
 ) {
   // Each mounted preview owns its source; feed streaming must not restart a fetch or player.
   const [source] = useState(props.source);
-  const refresh = useRefreshAssetUrl(
-    "environmentId" in source ? source.environmentId : null,
-    "resource" in source ? source.resource : null,
-  );
-  const resolveUri = () => ("uri" in source ? Promise.resolve(source.uri) : refresh());
+  const environmentId = "environmentId" in source ? source.environmentId : null;
+  const refresh = useRefreshAssetUrl(environmentId, "resource" in source ? source.resource : null);
+  const resolveUri = async () => {
+    const raw = "uri" in source ? source.uri : await refresh();
+    if (raw === null || environmentId === null) return raw;
+    return downloadGatewayAssetToLocalUri({ environmentId, url: raw });
+  };
   return <InlineAudio {...props} resolveUri={resolveUri} />;
 }
 

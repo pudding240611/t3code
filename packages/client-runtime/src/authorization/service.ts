@@ -23,7 +23,8 @@ import {
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
 } from "../connection/errors.ts";
-import { DpopConnectionCredential } from "../connection/catalog.ts";
+import { type ConnectionCredential, DpopConnectionCredential } from "../connection/catalog.ts";
+import { buildCloudflareAccessHeadersForTarget } from "../connection/cloudflareAccess.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
 import {
   ConnectionBlockedError,
@@ -59,6 +60,7 @@ export interface AuthorizedRemoteEnvironment {
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization;
+  readonly gatewayHeaders?: Readonly<Record<string, string>>;
   readonly descriptor?: ExecutionEnvironmentDescriptor;
 }
 
@@ -78,6 +80,7 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly gatewayHeaders?: Readonly<Record<string, string>>;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
@@ -94,6 +97,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly connectionId: string;
       readonly httpBaseUrl: string;
       readonly wsBaseUrl: string;
+      readonly gatewayHeaders?: Readonly<Record<string, string>>;
+      readonly allowGatewayHeaders?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
@@ -167,10 +172,12 @@ const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescript
   httpBaseUrl: string,
   connectionMethod: ClientConnectionMethod,
   timeoutMs?: number,
+  gatewayHeaders?: Readonly<Record<string, string>>,
 ) {
   return yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
   }).pipe(Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)));
 });
 
@@ -216,6 +223,7 @@ export const make = Effect.gen(function* () {
       readonly expectedEnvironmentId: EnvironmentId;
       readonly httpBaseUrl: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly gatewayHeaders?: Readonly<Record<string, string>>;
     }) {
       const checked = checkedDescriptors.get(input.httpBaseUrl);
       checkedDescriptors.delete(input.httpBaseUrl);
@@ -233,6 +241,7 @@ export const make = Effect.gen(function* () {
               input.connectionMethod === "direct" && isNearbyAddress(input.httpBaseUrl)
                 ? NEARBY_DESCRIPTOR_TIMEOUT_MS
                 : undefined,
+              input.gatewayHeaders,
             ).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         return yield* environmentMismatchError({
@@ -253,6 +262,7 @@ export const make = Effect.gen(function* () {
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly gatewayHeaders?: Readonly<Record<string, string>>;
     }) {
       const descriptor = yield* verifyDirectEndpoint(input);
       const socketUrl = yield* resolveRemoteWebSocketConnectionUrl({
@@ -261,6 +271,7 @@ export const make = Effect.gen(function* () {
         bearerToken: input.bearerToken,
         clientMetadata: presentation.metadata,
         connectionMethod: input.connectionMethod,
+        ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
       }).pipe(
         Effect.mapError(mapRemoteEnvironmentError),
         Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -271,6 +282,7 @@ export const make = Effect.gen(function* () {
         httpBaseUrl: input.httpBaseUrl,
         socketUrl,
         descriptor,
+        ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
         httpAuthorization: {
           _tag: "Bearer" as const,
           token: input.bearerToken,
@@ -585,22 +597,73 @@ export const make = Effect.gen(function* () {
               proofError(msg("Could not create the environment authorization proof.")),
             ),
           );
+        const gatewayHeaders =
+          connection.allowGatewayHeaders === false
+            ? undefined
+            : buildCloudflareAccessHeadersForTarget(current, connection.httpBaseUrl);
         const access = yield* exchangeRemoteDpopAccessToken({
           httpBaseUrl: connection.httpBaseUrl,
           credential: current.accessToken,
           credentialType: AuthAccessTokenType,
           dpopProof: proof,
+          ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
         }).pipe(
           Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.withSpan("environment.authorization.directRenewal"),
         );
-        const renewed = new DpopConnectionCredential({
+        const expiresAtEpochMs = (yield* Clock.currentTimeMillis) + access.expires_in * 1_000;
+        const mergeRenewed = (
+          latest: Option.Option<ConnectionCredential>,
+        ): Option.Option<ConnectionCredential> => {
+          if (
+            Option.isNone(latest) ||
+            latest.value._tag !== "DpopConnectionCredential" ||
+            latest.value.accessToken !== current.accessToken
+          ) {
+            // Preserve removal, credential-type replacement, or a newer re-paired session token
+            // without overwriting or resurrecting stale entries.
+            return latest;
+          }
+          const latestCred = latest.value;
+          return Option.some(
+            new DpopConnectionCredential({
+              accessToken: access.access_token,
+              expiresAtEpochMs,
+              ...(latestCred.cfAccessClientId === undefined
+                ? {}
+                : { cfAccessClientId: latestCred.cfAccessClientId }),
+              ...(latestCred.cfAccessClientSecret === undefined
+                ? {}
+                : { cfAccessClientSecret: latestCred.cfAccessClientSecret }),
+              ...(latestCred.cfAccessOrigin === undefined
+                ? {}
+                : { cfAccessOrigin: latestCred.cfAccessOrigin }),
+            }),
+          );
+        };
+        const updated =
+          credentials.update !== undefined
+            ? yield* credentials.update(connection.connectionId, mergeRenewed)
+            : yield* Effect.gen(function* () {
+                const latest = yield* credentials.get(connection.connectionId);
+                const next = mergeRenewed(latest);
+                if (
+                  Option.isSome(latest) &&
+                  latest.value._tag === "DpopConnectionCredential" &&
+                  Option.isSome(next)
+                ) {
+                  yield* credentials.put(connection.connectionId, next.value);
+                }
+                return next;
+              });
+        if (Option.isSome(updated) && updated.value._tag === "DpopConnectionCredential") {
+          return updated.value;
+        }
+        return new DpopConnectionCredential({
           accessToken: access.access_token,
-          expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+          expiresAtEpochMs,
         });
-        yield* credentials.put(connection.connectionId, renewed);
-        return renewed;
       }),
     );
   });
@@ -624,8 +687,15 @@ export const make = Effect.gen(function* () {
         expectedEnvironmentId: input.expectedEnvironmentId,
         httpBaseUrl: input.httpBaseUrl,
         connectionMethod: "direct",
+        ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
       });
-      const connection = { connectionId: input.connectionId, httpBaseUrl: input.httpBaseUrl };
+      const connection: DirectDpopConnection = {
+        connectionId: input.connectionId,
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.allowGatewayHeaders === undefined
+          ? {}
+          : { allowGatewayHeaders: input.allowGatewayHeaders }),
+      };
       const openSocket = (credential: DpopConnectionCredential) =>
         resolveRemoteDpopWebSocketConnectionUrl({
           wsBaseUrl: input.wsBaseUrl,
@@ -641,6 +711,7 @@ export const make = Effect.gen(function* () {
               ),
           clientMetadata: presentation.metadata,
           connectionMethod: "direct",
+          ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
         }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.result);
       let credential = yield* directDpopToken(connection);
       let socket = yield* openSocket(credential);
@@ -661,6 +732,7 @@ export const make = Effect.gen(function* () {
         httpBaseUrl: input.httpBaseUrl,
         socketUrl: socket.success,
         descriptor,
+        ...(input.gatewayHeaders === undefined ? {} : { gatewayHeaders: input.gatewayHeaders }),
         httpAuthorization: directHttpAuthorization(connection, credential),
       };
     },

@@ -16,6 +16,7 @@ import { Image } from "expo-image";
 import { AppText } from "../../components/ui/AppText";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import { assetImageCacheKey } from "../../lib/assetImageSource";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
@@ -41,6 +42,8 @@ export function usePullRequestMediaUrl(url: string) {
   const refresh = useRefreshAssetUrl(context?.environmentId ?? null, resource);
   return {
     uri: asset._tag === "Success" ? asset.url : resource ? null : url,
+    // Only trusted environment asset URLs may receive that environment's gateway headers.
+    trustedEnvironmentId: resource !== null ? (context?.environmentId ?? null) : null,
     cacheKey: context && resource ? assetImageCacheKey(context.environmentId, resource) : undefined,
     unavailable: resource !== null && asset._tag === "Failure",
     source,
@@ -68,6 +71,10 @@ export function PullRequestMedia(props: {
   if (kind === null && detectedKind !== null) setKnownKind(detectedKind);
   const name =
     props.caption || mediaReferenceFileName({ kind: "url", url: props.url }) || gt("Attachment");
+  const { uri: safeCompactThumbnailUri } = useGatewaySafeUri(
+    media.trustedEnvironmentId,
+    kind === "video" && props.compact && visible ? media.uri : null,
+  );
   if (kind === null) {
     return (
       <Pressable
@@ -95,6 +102,7 @@ export function PullRequestMedia(props: {
     return (
       <>
         <ThreadMarkdownImageView
+          environmentId={media.trustedEnvironmentId}
           uri={media.uri}
           sourceKey={props.url}
           cacheKey={media.cacheKey}
@@ -119,7 +127,7 @@ export function PullRequestMedia(props: {
         <VideoAttachmentTile
           name={name}
           sourceIdentifier={props.url}
-          thumbnailSource={visible ? media.uri : null}
+          thumbnailSource={visible ? safeCompactThumbnailUri : null}
           style={{ width: 176, height: 112, borderRadius: 16 }}
           onPress={() =>
             setVideo({
@@ -135,6 +143,7 @@ export function PullRequestMedia(props: {
       ) : (
         <MediaVideoPlayer
           uri={media.uri}
+          environmentId={media.trustedEnvironmentId}
           unavailable={media.unavailable}
           name={name}
           thumbnailKey={props.url}
@@ -157,6 +166,12 @@ export function PullRequestImageAttachment(props: {
   const media = usePullRequestMediaUrl(props.url);
   const gt = useGT();
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);
+  const { uri: safeMediaUri } = useGatewaySafeUri(
+    media.trustedEnvironmentId,
+    media.uri,
+    media.cacheKey,
+  );
+
   return (
     <>
       <Pressable
@@ -168,7 +183,7 @@ export function PullRequestImageAttachment(props: {
       >
         <View className="overflow-hidden rounded-2xl border border-border-subtle bg-grouped-card">
           <Image
-            source={media.uri ? { uri: media.uri, cacheKey: media.cacheKey } : null}
+            source={safeMediaUri ? { uri: safeMediaUri, cacheKey: media.cacheKey } : null}
             style={{ width: 174, height: 112 }}
             contentFit="contain"
             cachePolicy="memory-disk"

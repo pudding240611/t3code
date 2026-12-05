@@ -11,6 +11,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
+import { buildCloudflareAccessHeadersForTarget } from "./cloudflareAccess.ts";
+import * as ConnectionCredentialStore from "./credentialStore.ts";
 import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
@@ -22,6 +24,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
   connectionRoutes,
+  credentialConnectionId,
   routeEntry,
   routeHttpBaseUrl,
   routeKeepsItsHost,
@@ -185,13 +188,22 @@ export const make = Effect.gen(function* () {
   const sessions = yield* RpcSession.RpcSessionFactory;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const httpClient = yield* HttpClient.HttpClient;
+  const credentialsOption = yield* Effect.serviceOption(
+    ConnectionCredentialStore.ConnectionCredentialStore,
+  );
 
   // The descriptor is public, so this sends no credential to whatever
   // answers at a saved LAN address on a different network.
-  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+  const checkDescriptor = (
+    httpBaseUrl: string,
+    environmentId: string,
+    keepsItsHost: boolean,
+    gatewayHeaders?: Readonly<Record<string, string>>,
+  ) =>
     fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
       timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+      ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
     }).pipe(
       Effect.option,
       // The connect this check leads to skips its own read. Every answer, even a
@@ -209,21 +221,47 @@ export const make = Effect.gen(function* () {
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-  const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+  const checkRoute = Effect.fnUntraced(function* (
+    entry: ConnectionCatalogEntry,
+    route: ConnectionRoute,
+  ) {
     const httpBaseUrl = routeHttpBaseUrl(route);
-    if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
-    return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
+    if (httpBaseUrl === null) return "unchecked" as const;
+    let gatewayHeaders: Readonly<Record<string, string>> | undefined;
+    if (
+      route.target._tag === "BearerConnectionTarget" &&
+      Option.isSome(credentialsOption) &&
+      !(
+        Option.isSome(route.profile) &&
+        route.profile.value._tag === "BearerConnectionProfile" &&
+        route.profile.value.learned === true
+      )
+    ) {
+      const stored = yield* credentialsOption.value
+        .get(credentialConnectionId(route.target.connectionId))
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(stored)) {
+        gatewayHeaders = buildCloudflareAccessHeadersForTarget(stored.value, httpBaseUrl);
+      }
+    }
+    return yield* checkDescriptor(
+      httpBaseUrl,
+      entry.target.environmentId,
+      routeKeepsItsHost(route),
+      gatewayHeaders,
+    ).pipe(
       Effect.withSpan("ConnectionDriver.checkRoute", {
         attributes: { "connection.target.kind": route.target._tag },
       }),
     );
-  };
+  });
 
   const checkHost = (prepared: PreparedConnection) =>
     checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
       prepared.httpBaseUrl.startsWith("https:"),
+      prepared.gatewayHeaders,
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },

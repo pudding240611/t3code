@@ -1,3 +1,5 @@
+import { redactCloudflareAccessText } from "../connection/cloudflareAccess.ts";
+
 const SAFE_ERROR_LABEL =
   /^(?:Error|EvalError|RangeError|ReferenceError|SyntaxError|TypeError|URIError|AggregateError|DOMException|[A-Za-z][A-Za-z0-9]*(?:Error|Failure))$/;
 const SAFE_TRACE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -31,7 +33,9 @@ function sanitizeStackUrl(value: string): string {
 }
 
 function sanitizeStackFrame(frame: string): string {
-  return frame.replace(/(?:https?|file):\/\/[^\s)]+/g, sanitizeStackUrl);
+  return redactCloudflareAccessText(
+    frame.replace(/(?:https?|file):\/\/[^\s)]+/g, sanitizeStackUrl),
+  );
 }
 
 function readSafeStack(error: Error): string | undefined {

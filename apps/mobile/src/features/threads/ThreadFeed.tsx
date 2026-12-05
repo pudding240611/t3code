@@ -97,6 +97,8 @@ import {
   replaceComposerContextReferences,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
+import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { ComposerContextSheet } from "../../components/ComposerContextSheet";
 import { writeComposerContextClipboard } from "../../lib/composerContextClipboard";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
@@ -162,7 +164,8 @@ import { Image as ExpoImage } from "expo-image";
 import { useResolveClassNames } from "uniwind";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import { useFilePreviewGallery, FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 import {
   filePreviewSourceIdentifier,
   remoteAttachmentImageSource,
@@ -632,12 +635,17 @@ function MessageAttachmentImage(props: {
   const { resource } = previewSource;
   const sourceIdentifier = filePreviewSourceIdentifier(previewSource);
   const uri = useAssetUrl(props.environmentId, resource);
+  const { uri: safeUri } = useGatewaySafeUri(
+    props.environmentId,
+    uri,
+    assetImageCacheKey(props.environmentId, resource),
+  );
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, resource);
   const retriedImage = useRef(false);
   const { handoff } = props;
   const source =
-    uri !== null
-      ? assetImageSource(props.environmentId, resource, uri)
+    safeUri !== null
+      ? assetImageSource(props.environmentId, resource, safeUri)
       : handoff !== undefined
         ? { uri: handoff.uri }
         : null;
@@ -3273,6 +3281,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     path: string,
     signal: AbortSignal,
     reply: MarkdownLinkReply | undefined,
+    isRemoteWorkspaceProject = false,
   ): Promise<string> => {
     const relativePath = resolveWorkspaceRelativeFilePath(props.workspaceRoot, path);
     if (
@@ -3317,6 +3326,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     const lookup = async () => {
       const own = await searchRoot(workspaceRoot);
       let match = pickWorkspaceLinkMatch(relativePath, workspaceRoot, own.entries);
+      // Remote-bound projects must never fall back to searching other local projects or local agent
+      // working directories, which could silently open an unrelated local file.
+      if (isRemoteWorkspaceProject) {
+        return match ?? relativePath;
+      }
       const otherProject = match === null;
       if (otherProject) {
         const threadProjectId = appAtomRegistry.get(
@@ -3453,9 +3467,31 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
     const presentation = resolveMarkdownLinkPresentation(href);
     if (presentation.kind === "file") {
-      const path = resolveFileLinkPath(props.workspaceRoot, presentation.path);
+      const threadProjectId = appAtomRegistry.get(
+        environmentThreadShells.threadShellAtom(
+          scopeThreadRef(props.environmentId, props.threadId),
+        ),
+      )?.projectId;
+      const isRemoteWorkspaceProject =
+        threadProjectId !== undefined &&
+        appAtomRegistry.get(
+          remoteWorkspaceEnvironment.projectTarget(
+            scopeProjectRef(props.environmentId, threadProjectId),
+          ),
+        )?.kind === "webcodex";
+      const normalizedPresentationPath =
+        isRemoteWorkspaceProject && presentation.path.startsWith("/workspace/")
+          ? presentation.path.slice("/workspace/".length)
+          : presentation.path;
+      const path = resolveFileLinkPath(props.workspaceRoot, normalizedPresentationPath);
       if (path === null) return;
-      void findFileLinkTarget(presentation.path, path, request.signal, reply).then((target) => {
+      void findFileLinkTarget(
+        normalizedPresentationPath,
+        path,
+        request.signal,
+        reply,
+        isRemoteWorkspaceProject,
+      ).then((target) => {
         if (request.signal.aborted) return;
         void Haptics.selectionAsync();
         navigation.navigate("ThreadFile", {

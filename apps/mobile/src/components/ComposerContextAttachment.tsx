@@ -17,7 +17,8 @@ import {
   useLocalAttachmentPreview,
 } from "../lib/localAttachmentPreview";
 import { downloadAndShareAttachment } from "../lib/attachmentDownload";
-import { assetImageSource } from "../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../lib/assetImageSource";
+import { useGatewaySafeUri } from "../lib/gatewayCachedAsset";
 import { useAssetUrlState, useRefreshAssetUrl } from "../state/assets";
 import { AppText as Text } from "./ui/AppText";
 import { FilePreviewModal } from "./ui/FilePreviewModal";
@@ -85,9 +86,15 @@ export function ComposerContextAttachment(props: {
       );
     }
   };
+  const { uri: safeRemoteImageUri } = useGatewaySafeUri(
+    remoteEnvironmentId,
+    record.kind === "image" && remoteEnvironmentId !== null ? uri : null,
+    remoteEnvironmentId !== null ? assetImageCacheKey(remoteEnvironmentId, resource) : undefined,
+  );
+  const imageUri = remoteEnvironmentId === null ? uri : safeRemoteImageUri;
   return (
     <View className="gap-3">
-      {record.kind === "image" && uri ? (
+      {record.kind === "image" && imageUri ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt("Preview {name}", { name: record.name })}
@@ -96,8 +103,8 @@ export function ComposerContextAttachment(props: {
           <Image
             source={
               remoteEnvironmentId === null
-                ? { uri }
-                : assetImageSource(remoteEnvironmentId, resource, uri)
+                ? { uri: imageUri }
+                : assetImageSource(remoteEnvironmentId, resource, imageUri)
             }
             style={{ width: "100%", height: 280 }}
             contentFit="contain"

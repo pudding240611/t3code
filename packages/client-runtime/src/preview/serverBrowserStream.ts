@@ -201,6 +201,22 @@ export const previewStreamModifiers = (event: {
   (event.metaKey ? 4 : 0) |
   (event.shiftKey ? 8 : 0);
 
+export interface PreviewStreamWebSocketLike {
+  binaryType: string;
+  readonly readyState: number;
+  send: (data: string) => void;
+  close: (code?: number, reason?: string) => void;
+  addEventListener: {
+    (type: "open", listener: () => void): void;
+    (type: "message", listener: (event: { readonly data: unknown }) => void): void;
+    (
+      type: "close",
+      listener: (event: { readonly code: number; readonly reason: string }) => void,
+    ): void;
+    (type: "error", listener: () => void): void;
+  };
+}
+
 export interface PreviewStreamTarget {
   readonly access: DeviceHubAccess;
   readonly threadId: string;
@@ -210,6 +226,8 @@ export interface PreviewStreamTarget {
   readonly maxHeight: number;
   /** Passive viewers reduce their own access, including automatic control grants. */
   readonly interactive?: boolean;
+  /** Optional custom socket factory (e.g. mobile native bridge for Cloudflare Access Service Auth). */
+  readonly createWebSocket?: (url: string) => PreviewStreamWebSocketLike;
 }
 
 export interface PreviewStreamEvents {
@@ -250,7 +268,7 @@ export function createPreviewStreamClient(
   if (target.interactive === false) query.set("interactive", "false");
   const url = withDeviceHubQuery(`${target.access.wsBase}/ws?${query.toString()}`, target.access);
   let stopped = false;
-  let socket: WebSocket | null = null;
+  let socket: PreviewStreamWebSocketLike | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
   let control: PreviewStreamControl | null = null;
@@ -272,7 +290,9 @@ export function createPreviewStreamClient(
 
   const connect = () => {
     if (stopped) return;
-    const ws = new WebSocket(url);
+    const ws: PreviewStreamWebSocketLike = target.createWebSocket
+      ? target.createWebSocket(url)
+      : (new WebSocket(url) as unknown as PreviewStreamWebSocketLike);
     ws.binaryType = "arraybuffer";
     socket = ws;
     let opened = false;

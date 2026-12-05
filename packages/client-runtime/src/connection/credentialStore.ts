@@ -16,6 +16,12 @@ export class ConnectionCredentialStore extends Context.Service<
       connectionId: string,
       credential: ConnectionCredential,
     ) => Effect.Effect<void, ConnectionAttemptError>;
+    readonly update?: (
+      connectionId: string,
+      updater: (
+        current: Option.Option<ConnectionCredential>,
+      ) => Option.Option<ConnectionCredential>,
+    ) => Effect.Effect<Option.Option<ConnectionCredential>, ConnectionAttemptError>;
     readonly remove: (connectionId: string) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/connection/credentialStore/ConnectionCredentialStore") {}
@@ -31,6 +37,16 @@ export const layerMemory = (initial: Iterable<readonly [string, ConnectionCreden
       get: (connectionId) => Effect.sync(() => Option.fromNullishOr(stored.get(connectionId))),
       put: (connectionId, credential) =>
         Effect.sync(() => void stored.set(connectionId, credential)),
+      update: (connectionId, updater) =>
+        Effect.sync(() => {
+          const next = updater(Option.fromNullishOr(stored.get(connectionId)));
+          if (Option.isSome(next)) {
+            stored.set(connectionId, next.value);
+          } else {
+            stored.delete(connectionId);
+          }
+          return next;
+        }),
       remove: (connectionId) => Effect.sync(() => void stored.delete(connectionId)),
     });
   });

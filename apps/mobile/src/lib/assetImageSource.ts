@@ -49,5 +49,8 @@ export function assetImageSource(
   fileRevision?: string,
 ): ImageSource {
   const cacheKey = assetImageCacheKey(environmentId, resource, fileRevision);
+  // Never attach Cloudflare Access headers directly to ImageSource because native image loaders
+  // (Glide/SDWebImage) follow HTTP redirects. Gateway-authenticated images are downloaded to a
+  // local file:// URI via `useGatewaySafeUri` with `fetch(..., { redirect: "manual" })`.
   return cacheKey === undefined ? { uri } : { uri, cacheKey };
 }

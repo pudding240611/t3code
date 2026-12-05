@@ -3,10 +3,17 @@ import { msg, T, useGT, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/ui/AppSymbol";
-import { hasSavedBearerRoute, hostFreezeNotice } from "@t3tools/client-runtime/connection";
+import {
+  CF_ACCESS_CLIENT_ID_HEADER,
+  CF_ACCESS_CLIENT_SECRET_HEADER,
+  type ConnectionOnboarding,
+  hasSavedBearerRoute,
+  hostFreezeNotice,
+  normalizeCloudflareAccessInput,
+} from "@t3tools/client-runtime/connection";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
@@ -14,13 +21,14 @@ import { Platform, Pressable, View } from "react-native";
 import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanimated";
 import { m as resolveMessage } from "../../i18n/messages";
 
-import { AppText as Text } from "../../components/ui/AppText";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { Button } from "../../components/ui/Button";
 import { IconButton } from "../../components/ui/IconButton";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
+import { cloudflareAccessSummaryAtom } from "../../connection/onboarding";
 import { serverEnvironment } from "../../state/server";
 import { environmentPresentations } from "../../state/presentation";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
@@ -59,13 +67,26 @@ export function ConnectionEnvironmentRow(props: {
   readonly onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
   readonly onUpdate: (
     environmentId: EnvironmentId,
-    updates: { readonly label: string; readonly displayUrl: string },
+    updates: {
+      readonly label: string;
+      readonly displayUrl: string;
+      readonly cfAccess?: ConnectionOnboarding.CloudflareAccessUpdateInput;
+    },
   ) => Promise<AtomCommandResult<unknown, unknown>>;
 }) {
   const gt = useGT();
   const m = useMessages();
   const [label, setLabel] = useState(props.environment.environmentLabel);
   const [url, setUrl] = useState(props.environment.displayUrl);
+  const [cfExpanded, setCfExpanded] = useState(false);
+  const [cfClientId, setCfClientId] = useState("");
+  const [cfClientSecret, setCfClientSecret] = useState("");
+  const [showCfSecret, setShowCfSecret] = useState(false);
+  const [cfClearRequested, setCfClearRequested] = useState(false);
+  const cfSummaryAtom = cloudflareAccessSummaryAtom(props.environment.environmentId);
+  const cfSummaryResult = useAtomValue(cfSummaryAtom);
+  const refreshCfSummary = useAtomRefresh(cfSummaryAtom);
+  const cfSummary = AsyncResult.getOrElse(cfSummaryResult, () => null);
   const serverConfig = useAtomValue(
     serverEnvironment.configValueAtom(props.environment.environmentId),
   );
@@ -90,11 +111,34 @@ export function ConnectionEnvironmentRow(props: {
     (props.environment.connectionState === "connecting" ||
       props.environment.connectionState === "reconnecting");
   const handleSave = async () => {
+    let cfAccess: ConnectionOnboarding.CloudflareAccessUpdateInput | undefined;
+    if (cfClearRequested) {
+      cfAccess = { mode: "clear" };
+    } else if (cfClientId.trim().length > 0 || cfClientSecret.trim().length > 0) {
+      const normalized = normalizeCloudflareAccessInput({
+        cfAccessClientId: cfClientId,
+        cfAccessClientSecret: cfClientSecret,
+      });
+      if (!normalized.ok || normalized.value === undefined) {
+        Dialog.alert(
+          gt("Could not update environment"),
+          gt("Enter both CF-Access-Client-Id and CF-Access-Client-Secret, or leave both empty."),
+        );
+        return;
+      }
+      cfAccess = { mode: "set", ...normalized.value };
+    }
     const result = await props.onUpdate(props.environment.environmentId, {
       label: label.trim(),
       displayUrl: url.trim(),
+      ...(cfAccess === undefined ? {} : { cfAccess }),
     });
     if (AsyncResult.isSuccess(result)) {
+      setCfClientId("");
+      setCfClientSecret("");
+      setCfClearRequested(false);
+      setCfExpanded(false);
+      refreshCfSummary();
       props.onToggle();
       return;
     }
@@ -256,6 +300,123 @@ export function ConnectionEnvironmentRow(props: {
                 value={url}
                 onChangeText={setUrl}
               />
+
+              <View className="overflow-hidden rounded-[14px] border border-border-subtle bg-input/40">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt("Cloudflare Access Service Token")}
+                  accessibilityState={{ expanded: cfExpanded }}
+                  onPress={() => setCfExpanded((current) => !current)}
+                  className="flex-row items-center justify-between gap-2 px-3.5 py-3 active:opacity-70"
+                >
+                  <View className="min-w-0 flex-1 gap-0.5">
+                    <Text className="text-xs font-t3-bold tracking-[0.4px] uppercase text-foreground-muted">
+                      <T>Cloudflare Access</T>
+                    </Text>
+                    <Text className="text-xs text-foreground" numberOfLines={1}>
+                      {cfClearRequested
+                        ? gt("Will clear on save")
+                        : cfSummary?.configured
+                          ? gt("Configured ({clientId})", {
+                              clientId: cfSummary.maskedClientId ?? "••••",
+                            })
+                          : gt("Not configured")}
+                    </Text>
+                  </View>
+                  <SymbolView
+                    name="chevron.down"
+                    size={12}
+                    tintColorClassName="accent-icon-subtle"
+                    type="monochrome"
+                    style={{ transform: [{ rotate: cfExpanded ? "180deg" : "0deg" }] }}
+                  />
+                </Pressable>
+
+                {cfExpanded ? (
+                  <View className="gap-3 border-t border-border-subtle px-3.5 pt-3 pb-3.5">
+                    {cfClearRequested ? (
+                      <View className="flex-row items-center justify-between gap-2">
+                        <Text className="flex-1 text-xs text-foreground-muted">
+                          <T>Saved Service Token will be removed when you tap Save.</T>
+                        </Text>
+                        <Button
+                          label={gt("Undo")}
+                          tone="secondary"
+                          onPress={() => setCfClearRequested(false)}
+                        />
+                      </View>
+                    ) : (
+                      <>
+                        <ConnectionFormField
+                          label={CF_ACCESS_CLIENT_ID_HEADER}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          placeholder={cfSummary?.maskedClientId ?? "xxxx.access"}
+                          value={cfClientId}
+                          onChangeText={setCfClientId}
+                        />
+                        <View className="gap-1.5">
+                          <View className="flex-row items-center justify-between">
+                            <Text className="text-2xs font-t3-bold tracking-[0.8px] uppercase text-foreground-muted">
+                              {CF_ACCESS_CLIENT_SECRET_HEADER}
+                            </Text>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                showCfSecret
+                                  ? gt("Hide Cloudflare Access secret")
+                                  : gt("Show Cloudflare Access secret")
+                              }
+                              hitSlop={8}
+                              onPress={() => setShowCfSecret((current) => !current)}
+                              className="active:opacity-60"
+                            >
+                              <Text className="text-xs text-accent">
+                                {showCfSecret ? gt("Hide") : gt("Show")}
+                              </Text>
+                            </Pressable>
+                          </View>
+                          <AppTextInput
+                            accessibilityLabel={CF_ACCESS_CLIENT_SECRET_HEADER}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            secureTextEntry={!showCfSecret}
+                            placeholder={
+                              cfSummary?.configured
+                                ? gt("Enter new secret to replace")
+                                : gt("Service token secret")
+                            }
+                            value={cfClientSecret}
+                            onChangeText={setCfClientSecret}
+                            className="rounded-[14px] px-4 py-3.5"
+                          />
+                        </View>
+                        {cfSummary?.configured ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setCfClearRequested(true);
+                              setCfClientId("");
+                              setCfClientSecret("");
+                            }}
+                            className="self-start py-1 active:opacity-60"
+                          >
+                            <Text className="text-xs font-t3-medium text-danger-foreground">
+                              <T>Clear Service Token</T>
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </>
+                    )}
+                    <Text className="text-xs text-foreground-muted">
+                      <T>
+                        Stored in secure device storage and sent only to this server's origin.
+                        Saving reconnects the environment.
+                      </T>
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
             </>
           )}
 

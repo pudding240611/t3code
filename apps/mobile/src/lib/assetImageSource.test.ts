@@ -1,7 +1,15 @@
 import { EnvironmentId, SOURCE_CONTROL_MEDIA_ASSET, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { assetImageCacheKey, assetImageSource } from "./assetImageSource";
+import {
+  clearAllEnvironmentGatewayHeaders,
+  setEnvironmentGatewayHeaders,
+} from "./environmentGatewayHeaders";
+
+afterEach(() => {
+  clearAllEnvironmentGatewayHeaders();
+});
 
 const environmentId = EnvironmentId.make("environment-1");
 
@@ -102,5 +110,30 @@ describe("assetImageSource", () => {
       ),
     ).not.toBe(pinned);
     expect(key("https://raw.githubusercontent.com/owner/repo/main/docs/shot.png")).toBeUndefined();
+  });
+
+  it("never attaches Cloudflare Access headers directly to ImageSource (redirect-safe loader downloads locally)", () => {
+    setEnvironmentGatewayHeaders(environmentId, {
+      httpBaseUrl: "https://code.zxcz.de",
+      gatewayHeaders: {
+        "CF-Access-Client-Id": "id-123.access",
+        "CF-Access-Client-Secret": "secret-456",
+      },
+    });
+    const resource = { _tag: "attachment", attachmentId: "photo-1" } as const;
+
+    const sameOrigin = assetImageSource(
+      environmentId,
+      resource,
+      "https://code.zxcz.de/api/assets/signed/photo.png",
+    );
+    expect(sameOrigin.headers).toBeUndefined();
+
+    const external = assetImageSource(
+      environmentId,
+      resource,
+      "https://raw.githubusercontent.com/owner/repo/main/photo.png",
+    );
+    expect(external.headers).toBeUndefined();
   });
 });

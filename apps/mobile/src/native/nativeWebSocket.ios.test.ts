@@ -6,6 +6,7 @@ import { vi } from "vite-plus/test";
 vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
 
 import * as NativeWebSocket from "./nativeWebSocket.ios";
+import { createReactNativeWebSocket } from "./webSocketOptions";
 
 function setup() {
   const listeners = new Map<string, (event: never) => void>();
@@ -128,4 +129,61 @@ describe("NativeWebSocket", () => {
       });
     }),
   );
+
+  it("uses connectWithHeaders when custom handshake headers are supplied", () => {
+    const connect = vi.fn(() => 1);
+    const connectWithHeaders = vi.fn(() => 2);
+    const native = {
+      connect,
+      connectWithHeaders,
+      sendText: vi.fn(),
+      sendBinary: vi.fn(),
+      close: vi.fn(),
+      addListener: vi.fn(() => ({ remove: () => {} })),
+    } satisfies NativeWebSocket.NativeModule;
+    const sockets = new NativeWebSocket.Sockets(native);
+    const headers = {
+      "CF-Access-Client-Id": "id.access",
+      "CF-Access-Client-Secret": "secret",
+    };
+
+    const socket = new NativeWebSocket.Connection(
+      sockets,
+      "wss://code.zxcz.de/ws",
+      ["t3"],
+      headers,
+    );
+    expect(socket.url).toBe("wss://code.zxcz.de/ws");
+    expect(connectWithHeaders).toHaveBeenCalledWith("wss://code.zxcz.de/ws", ["t3"], headers);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("passes headers via the 3rd WebSocket constructor argument in RN fallback", () => {
+    const ctorSpy = vi.fn();
+    class FakeWebSocket {
+      constructor(...args: unknown[]) {
+        ctorSpy(...args);
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      close() {}
+      send() {}
+      readyState = 0;
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    try {
+      const headers = {
+        "CF-Access-Client-Id": "id.access",
+        "CF-Access-Client-Secret": "secret",
+      };
+      createReactNativeWebSocket("wss://code.zxcz.de/ws", { headers });
+      expect(ctorSpy).toHaveBeenCalledWith("wss://code.zxcz.de/ws", null, { headers });
+
+      ctorSpy.mockClear();
+      createReactNativeWebSocket("wss://code.zxcz.de/ws");
+      expect(ctorSpy).toHaveBeenCalledWith("wss://code.zxcz.de/ws");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

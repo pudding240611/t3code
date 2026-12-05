@@ -31,6 +31,7 @@ import {
   markProjectFaviconFailed,
   markProjectFaviconLoaded,
 } from "../lib/projectFaviconRequests";
+import { useGatewaySafeUri } from "../lib/gatewayCachedAsset";
 
 const EMPTY_FAVICON_URL = Atom.make<string | null>(null);
 
@@ -82,6 +83,7 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
   return (
     <ProjectFaviconImage
       key={cacheKey}
+      environmentId={props.environmentId}
       cacheKey={cacheKey}
       faviconUrl={renderableFaviconUrl}
       open={props.open}
@@ -142,6 +144,7 @@ function ProjectIconGlyphView(props: { readonly glyph: ProjectIconGlyph; readonl
 }
 
 function ProjectFaviconImage(props: {
+  readonly environmentId: EnvironmentId;
   readonly cacheKey: string | null;
   readonly faviconUrl: string | null;
   readonly open?: boolean;
@@ -173,6 +176,12 @@ function ProjectFaviconImage(props: {
         : null,
     [requestFaviconUrl, themeAppearance],
   );
+  const { uri: safeFaviconUri } = useGatewaySafeUri(
+    props.environmentId,
+    inlineFaviconUrl !== null ? null : (faviconRequest?.faviconUrl ?? null),
+    faviconRequest?.cacheKey,
+  );
+  const resolvedFaviconUri = inlineFaviconUrl ?? safeFaviconUri;
 
   const showImage = faviconRequest !== null && status === "loaded";
   const fallbackGlyph = showImage ? null : projectAutoMonogram(props.projectTitle);
@@ -197,13 +206,13 @@ function ProjectFaviconImage(props: {
         />
       )}
 
-      {faviconRequest !== null ? (
+      {faviconRequest !== null && resolvedFaviconUri !== null ? (
         <Image
           key={faviconRequest.faviconUrl}
           source={
             inlineFaviconUrl !== null
               ? { uri: inlineFaviconUrl }
-              : { uri: faviconRequest.faviconUrl, cacheKey: faviconRequest.cacheKey }
+              : { uri: resolvedFaviconUri, cacheKey: faviconRequest.cacheKey }
           }
           cachePolicy={inlineFaviconUrl !== null ? "memory" : "memory-disk"}
           recyclingKey={faviconRequest.cacheKey}

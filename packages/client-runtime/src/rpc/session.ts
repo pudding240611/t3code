@@ -48,6 +48,7 @@ import {
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "../state/serverConfigProjection.ts";
+import { sameOriginGatewayHeaders } from "../connection/cloudflareAccess.ts";
 import { environmentMismatchError } from "../connection/errors.ts";
 import { recordServerClock } from "../clock.ts";
 
@@ -251,13 +252,20 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     };
     const socketUrl = new URL(connection.socketUrl);
     socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
+    const socketUrlText = socketUrl.toString();
+    const socketHeaders = sameOriginGatewayHeaders(
+      socketUrlText,
+      connection.httpBaseUrl,
+      connection.gatewayHeaders,
+    );
     const layerSocket = Layer.effect(
       Socket.Socket,
       Effect.map(Effect.service(Socket.Socket), joinSocketFrameParts),
     ).pipe(
       Layer.provide(
-        Socket.layerWebSocket(socketUrl.toString(), {
+        Socket.layerWebSocket(socketUrlText, {
           openTimeout: SOCKET_OPEN_TIMEOUT,
+          ...(socketHeaders === undefined ? {} : { headers: socketHeaders }),
         }),
       ),
       Layer.provide(Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor)),

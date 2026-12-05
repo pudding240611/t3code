@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { fetch as expoFetch } from "expo/fetch";
 
 import { appAtomRegistry } from "../state/atom-registry";
 import { assetEnvironment } from "../state/assets";
@@ -26,6 +27,7 @@ import { attachmentEnvironment } from "../state/attachments";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { resolveOwnedComposerAttachmentFileUri } from "./composerAttachmentFiles";
 import { retainComposerAttachmentFileForPreview } from "./composerAttachmentPreviewRetention";
+import { mergeSameOriginHeaders } from "./environmentGatewayHeaders";
 import {
   isComposerImageAttachment,
   isFileBackedComposerAttachment,
@@ -234,27 +236,54 @@ async function uploadFileBytes(
         encoding: "base64",
       });
     }
-    const result = await file.upload(url, {
-      httpMethod: "POST",
-      uploadType: UploadType.BINARY_CONTENT,
-      headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
-      signal,
-      ...(onProgress
-        ? {
-            // Native events carry Int64 counts, which expo-modules-jsi delivers as BigInt despite the `number` type.
-            onProgress: ({ bytesSent, totalBytes }) => {
-              const total = Number(totalBytes);
-              if (total > 0) onProgress(Number(bytesSent) / total);
-            },
-          }
-        : {}),
-    });
-    if (result.status < 200 || result.status >= 300) {
+    const { headers, hasGatewayHeaders } = mergeSameOriginHeaders(
+      url,
+      { "Content-Type": composerAttachmentWireMimeType(attachment) },
+      environmentId,
+    );
+    let status: number;
+    if (hasGatewayHeaders) {
+      // Use expo/fetch explicitly with redirect:"manual" whenever gateway headers are attached so
+      // native uploaders and RN fetch fallback can never forward CF-Access-Client-Secret on redirect.
+      const bytes = await file.bytes();
+      const response = await expoFetch(url, {
+        method: "POST",
+        headers: headers!,
+        body: bytes,
+        signal,
+        redirect: "manual",
+      });
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(
+          `Refused redirect (${response.status}) while uploading with gateway headers.`,
+        );
+      }
+      status = response.status;
+      onProgress?.(1);
+    } else {
+      const result = await file.upload(url, {
+        httpMethod: "POST",
+        uploadType: UploadType.BINARY_CONTENT,
+        headers: headers!,
+        signal,
+        ...(onProgress
+          ? {
+              // Native events carry Int64 counts, which expo-modules-jsi delivers as BigInt despite the `number` type.
+              onProgress: ({ bytesSent, totalBytes }) => {
+                const total = Number(totalBytes);
+                if (total > 0) onProgress(Number(bytesSent) / total);
+              },
+            }
+          : {}),
+      });
+      status = result.status;
+    }
+    if (status < 200 || status >= 300) {
       throw new Error(
         m(
           msg("Upload failed for ''{name}'' ({status}).", {
             name: attachment.name,
-            status: String(result.status),
+            status: String(status),
           }),
         ),
       );

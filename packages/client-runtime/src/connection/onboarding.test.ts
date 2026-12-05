@@ -21,6 +21,7 @@ import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
+  type ConnectionCatalogEntry,
   PrimaryConnectionRegistration,
 } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
@@ -29,6 +30,7 @@ import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
+  type NetworkStatus,
   PrimaryConnectionTarget,
 } from "./model.ts";
 import * as Onboarding from "./onboarding.ts";
@@ -745,6 +747,228 @@ describe("connection onboarding", () => {
         // Saved so the first connect reuses this pairing instead of adding another.
         credential: { token: "bearer-token" },
       });
+    }),
+  );
+
+  it.effect("pairs with Cloudflare Access headers and rejects partial credentials", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+      const layer = Layer.mergeAll(
+        layerClientPresentation,
+        layerPairingHttp(calls),
+        Layer.succeed(
+          EnvironmentRegistry.EnvironmentRegistry,
+          EnvironmentRegistry.EnvironmentRegistry.of({
+            entries: yield* SubscriptionRef.make<
+              ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
+            >(new Map()),
+            networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
+            start: Effect.void,
+            register: () => Effect.succeed(true),
+            assertKnownAddress: () => Effect.void,
+            reconcilePlatform: () => Effect.void,
+            remove: () => Effect.void,
+            removeRoute: () => Effect.void,
+            reorderRoutes: () => Effect.void,
+            removeRelayEnvironments: () => Effect.void,
+            retryNow: () => Effect.void,
+            setEnabled: () => Effect.void,
+            setCompatibility: () => Effect.void,
+            state: () => Effect.die("unused"),
+            stateChanges: () => Stream.empty,
+            run: () => Effect.die("unused"),
+            runStream: () => Stream.empty,
+            followStream: () => Stream.empty,
+          }),
+        ),
+      );
+
+      const partialError = yield* Effect.flip(
+        preparePairingRegistration({
+          pairingUrl: "https://code.zxcz.de/pair#token=one-time-code",
+          cfAccessClientId: "only-id.access",
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(partialError).toBeInstanceOf(ConnectionBlockedError);
+      expect(calls).toHaveLength(0);
+
+      const registration = yield* preparePairingRegistration({
+        pairingUrl: "https://code.zxcz.de/pair#token=one-time-code",
+        cfAccessClientId: "1234567890abcdef.access",
+        cfAccessClientSecret: "super-secret-value",
+      }).pipe(Effect.provide(layer));
+
+      expect(registration.credential).toMatchObject({
+        cfAccessClientId: "1234567890abcdef.access",
+        cfAccessClientSecret: "super-secret-value",
+        cfAccessOrigin: "https://code.zxcz.de",
+      });
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        const headers = new Headers(call.init.headers);
+        expect(headers.get("CF-Access-Client-Id")).toBe("1234567890abcdef.access");
+        expect(headers.get("CF-Access-Client-Secret")).toBe("super-secret-value");
+        expect(call.init.redirect).toBe("manual");
+      }
+
+      // Plain HTTP pairing with CF Access credentials must be rejected before any request.
+      const httpError = yield* Effect.flip(
+        preparePairingRegistration({
+          pairingUrl: "http://code.zxcz.de/pair#token=one-time-code",
+          cfAccessClientId: "1234567890abcdef.access",
+          cfAccessClientSecret: "super-secret-value",
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(httpError).toBeInstanceOf(ConnectionBlockedError);
+      expect(calls).toHaveLength(2);
+    }),
+  );
+
+  it.effect(
+    "surfaces cloudflare_access failureCause when Cloudflare Access intercepts pairing",
+    () =>
+      Effect.gen(function* () {
+        const fetchFn = (() =>
+          Promise.resolve(
+            new Response(
+              "<!doctype html><html><title>Sign in ・ Cloudflare Access</title></html>",
+              {
+                status: 403,
+                headers: { "content-type": "text/html; charset=utf-8" },
+              },
+            ),
+          )) as typeof globalThis.fetch;
+
+        const stubRegistry = Layer.succeed(
+          EnvironmentRegistry.EnvironmentRegistry,
+          EnvironmentRegistry.EnvironmentRegistry.of({
+            entries: yield* SubscriptionRef.make<
+              ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
+            >(new Map()),
+            networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
+            start: Effect.void,
+            register: () => Effect.succeed(true),
+            assertKnownAddress: () => Effect.void,
+            reconcilePlatform: () => Effect.void,
+            remove: () => Effect.void,
+            removeRoute: () => Effect.void,
+            reorderRoutes: () => Effect.void,
+            removeRelayEnvironments: () => Effect.void,
+            retryNow: () => Effect.void,
+            setEnabled: () => Effect.void,
+            setCompatibility: () => Effect.void,
+            state: () => Effect.die("unused"),
+            stateChanges: () => Stream.empty,
+            run: () => Effect.die("unused"),
+            runStream: () => Stream.empty,
+            followStream: () => Stream.empty,
+          }),
+        );
+
+        const error = yield* Effect.flip(
+          preparePairingRegistration({
+            pairingUrl: "https://code.zxcz.de/pair#token=one-time-code",
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                layerClientPresentation,
+                stubRegistry,
+                RpcHttp.layerRemoteHttpClient(fetchFn),
+              ),
+            ),
+          ),
+        );
+
+        expect(error).toBeInstanceOf(ConnectionBlockedError);
+        expect(error.reason).toBe("authentication");
+        expect(error.failureCause).toBe("cloudflare_access");
+      }),
+  );
+
+  it.effect("updates and clears Cloudflare Access credentials on saved bearer environments", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("environment-cf-edit");
+      const connectionId = `bearer:${environmentId}:https://code.zxcz.de`;
+      const entry = {
+        target: new BearerConnectionTarget({
+          environmentId,
+          label: "VPS",
+          connectionId,
+        }),
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId,
+            environmentId,
+            label: "VPS",
+            httpBaseUrl: "https://code.zxcz.de/",
+            wsBaseUrl: "wss://code.zxcz.de/",
+          }),
+        ),
+        enabled: true,
+      };
+      const baseCredential = new BearerConnectionCredential({ token: "bearer-token" });
+
+      const updated = yield* prepareBearerConnectionUpdate({
+        input: {
+          environmentId,
+          label: "VPS",
+          httpBaseUrl: "https://code.zxcz.de",
+          cfAccess: {
+            mode: "set",
+            cfAccessClientId: "abcd1234efgh.access",
+            cfAccessClientSecret: "secret-1",
+          },
+        },
+        entry: Option.some(entry),
+        credential: Option.some(baseCredential),
+      });
+      expect(updated.credential).toMatchObject({
+        token: "bearer-token",
+        cfAccessClientId: "abcd1234efgh.access",
+        cfAccessClientSecret: "secret-1",
+      });
+
+      const kept = yield* prepareBearerConnectionUpdate({
+        input: {
+          environmentId,
+          label: "VPS Renamed",
+          httpBaseUrl: "https://code.zxcz.de",
+        },
+        entry: Option.some(entry),
+        credential: Option.some(updated.credential),
+      });
+      expect(kept.credential).toMatchObject({
+        token: "bearer-token",
+        cfAccessClientId: "abcd1234efgh.access",
+        cfAccessClientSecret: "secret-1",
+      });
+
+      const cleared = yield* prepareBearerConnectionUpdate({
+        input: {
+          environmentId,
+          label: "VPS Renamed",
+          httpBaseUrl: "https://code.zxcz.de",
+          cfAccess: { mode: "clear" },
+        },
+        entry: Option.some(entry),
+        credential: Option.some(updated.credential),
+      });
+      expect(cleared.credential.cfAccessClientId).toBeUndefined();
+      expect(cleared.credential.cfAccessClientSecret).toBeUndefined();
+      expect(cleared.credential.cfAccessOrigin).toBeUndefined();
+
+      const movedOrigin = yield* prepareBearerConnectionUpdate({
+        input: {
+          environmentId,
+          label: "VPS Moved",
+          httpBaseUrl: "https://other-host.example.test",
+        },
+        entry: Option.some(entry),
+        credential: Option.some(updated.credential),
+      });
+      expect(movedOrigin.credential.cfAccessClientId).toBeUndefined();
+      expect(movedOrigin.credential.cfAccessClientSecret).toBeUndefined();
+      expect(movedOrigin.credential.cfAccessOrigin).toBeUndefined();
     }),
   );
 });

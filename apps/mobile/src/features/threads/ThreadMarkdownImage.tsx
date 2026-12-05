@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import { T, useGT } from "gt-react-native";
-import { createContext, useContext, useId, useState } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useId, useState } from "react";
 import { fetch } from "expo/fetch";
 import { parse, SvgAst, type JsxAST } from "react-native-svg";
 import { Pressable, StyleSheet, View, type ViewStyle } from "react-native";
@@ -22,6 +22,8 @@ import { useAssetUrlState } from "../../state/assets";
 import { WorkspaceMutationIdContext } from "./workspaceMutationIdContext";
 import { ZoomableImagePressable } from "./ZoomableImagePressable";
 import { assetImageCacheKey } from "../../lib/assetImageSource";
+import { sameOriginHeadersForEnvironmentUrl } from "../../lib/environmentGatewayHeaders";
+import { useGatewaySafeUri } from "../../lib/gatewayCachedAsset";
 import { filePreviewSourceIdentifier } from "../../lib/filePreviewGallery";
 import {
   MARKDOWN_IMAGE_MAX_WIDTH,
@@ -39,7 +41,11 @@ class SvgLoadError extends Schema.TaggedError<SvgLoadError>()("SvgLoadError", {
   cause: Schema.Defect(),
 }) {}
 
-async function readSvgXml(uri: string, signal: AbortSignal): Promise<string> {
+async function readSvgXml(
+  uri: string,
+  environmentId: EnvironmentId | null,
+  signal: AbortSignal,
+): Promise<string> {
   if (uri.startsWith("data:image/svg+xml")) {
     const comma = uri.indexOf(",");
     if (comma < 0) throw new Error("SVG data URI has no content");
@@ -51,7 +57,11 @@ async function readSvgXml(uri: string, signal: AbortSignal): Promise<string> {
       : content;
   }
   // expo/fetch, not the runtime HttpClient: it is the one that reads file:// URIs.
-  const response = await fetch(uri, { signal });
+  const headers = sameOriginHeadersForEnvironmentUrl(environmentId, uri);
+  const response = await fetch(uri, {
+    signal,
+    ...(headers === undefined ? {} : { headers: { ...headers }, redirect: "manual" }),
+  });
   if (!response.ok && !(response.status === 0 && uri.startsWith("file://")))
     throw new Error(`SVG request failed: ${response.status}`);
   return response.text();
@@ -62,21 +72,22 @@ type SvgDocument = { readonly ast: JsxAST; readonly size: ImageSize | null };
 // Feed rows unmount as they scroll away. Only parsed documents outlive their
 // readers (for the row that scrolls back); a failed load is dropped with its last
 // reader so the next mount fetches again.
-const parsedSvgDocumentAtom = Atom.family((_uri: string) =>
+const parsedSvgDocumentAtom = Atom.family((_key: string) =>
   Atom.make<SvgDocument | null>(null).pipe(
     Atom.setIdleTTL(60_000),
     Atom.withLabel("mobile:thread-markdown-svg-parsed"),
   ),
 );
 
-const svgDocumentAtom = Atom.family((uri: string) =>
-  Atom.make((get) => {
-    const parsed = parsedSvgDocumentAtom(uri);
+const svgDocumentAtom = Atom.family((key: string) => {
+  const [environmentId, uri] = JSON.parse(key) as [EnvironmentId | null, string];
+  return Atom.make((get) => {
+    const parsed = parsedSvgDocumentAtom(key);
     const cached = get(parsed);
     if (cached !== null) return Effect.succeed(cached);
     return Effect.tryPromise({
       try: async (signal): Promise<SvgDocument> => {
-        const xml = await readSvgXml(uri, signal);
+        const xml = await readSvgXml(uri, environmentId, signal);
         signal.throwIfAborted();
         const ast = parse(xml);
         if (!ast) throw new Error("SVG has no root element");
@@ -84,12 +95,13 @@ const svgDocumentAtom = Atom.family((uri: string) =>
       },
       catch: (cause) => new SvgLoadError({ cause }),
     }).pipe(Effect.tap((document) => Effect.sync(() => get.set(parsed, document))));
-  }).pipe(Atom.withLabel("mobile:thread-markdown-svg")),
-);
+  }).pipe(Atom.withLabel("mobile:thread-markdown-svg"));
+});
 
 const noSvgDocumentAtom = Atom.make(AsyncResult.initial<SvgDocument, SvgLoadError>());
 
 export function ThreadMarkdownImageView(props: {
+  readonly environmentId?: EnvironmentId | null;
   readonly uri: string | null;
   readonly sourceKey: string;
   readonly sourceIdentifier?: string;
@@ -114,7 +126,9 @@ export function ThreadMarkdownImageView(props: {
       ? Math.min(contextWidth, measuredWidth)
       : contextWidth || measuredWidth;
   const svg = useAtomValue(
-    props.format === "svg" && props.uri !== null ? svgDocumentAtom(props.uri) : noSvgDocumentAtom,
+    props.format === "svg" && props.uri !== null
+      ? svgDocumentAtom(JSON.stringify([props.environmentId ?? null, props.uri]))
+      : noSvgDocumentAtom,
   );
   const svgDocument = AsyncResult.isSuccess(svg) ? svg.value : null;
   // Keyed by source so a new source drops the previous image's decoded dimensions.
@@ -197,6 +211,7 @@ export function ThreadMarkdownImageView(props: {
                 <ThreadMarkdownSvg ast={svgDocument?.ast ?? null} />
               ) : (
                 <ThreadMarkdownImageRequest
+                  environmentId={props.environmentId ?? null}
                   uri={props.uri}
                   cacheKey={props.cacheKey}
                   onLoad={(size) =>
@@ -226,27 +241,43 @@ export function ThreadMarkdownImageView(props: {
 }
 
 function ThreadMarkdownImageRequest(props: {
+  readonly environmentId: EnvironmentId | null;
   readonly uri: string;
   readonly cacheKey: string | undefined;
   readonly onLoad: (sourceSize: ImageSize) => void;
   readonly onError: () => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const { uri: safeUri, error: gatewayError } = useGatewaySafeUri(
+    props.environmentId,
+    props.uri,
+    props.cacheKey,
+  );
+  const onErrorEvent = useEffectEvent(props.onError);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies parent image component when redirect-safe gateway image download fails
+  useEffect(() => {
+    if (gatewayError !== null) onErrorEvent();
+  }, [gatewayError]);
 
   return (
     <>
-      <Image
-        source={{ uri: props.uri, cacheKey: props.cacheKey }}
-        contentFit="contain"
-        cachePolicy="memory-disk"
-        accessible={false}
-        onLoad={(event) => {
-          setLoaded(true);
-          props.onLoad(event.source);
-        }}
-        onError={props.onError}
-        style={{ width: "100%", height: "100%", opacity: loaded ? 1 : 0 }}
-      />
+      {safeUri !== null ? (
+        <Image
+          source={{
+            uri: safeUri,
+            cacheKey: props.cacheKey,
+          }}
+          contentFit="contain"
+          cachePolicy="memory-disk"
+          accessible={false}
+          onLoad={(event) => {
+            setLoaded(true);
+            props.onLoad(event.source);
+          }}
+          onError={props.onError}
+          style={{ width: "100%", height: "100%", opacity: loaded ? 1 : 0 }}
+        />
+      ) : null}
       {loaded ? null : <ThreadMarkdownImageLoading />}
     </>
   );
@@ -307,6 +338,7 @@ export function ThreadMarkdownImage(props: {
 
   return (
     <ThreadMarkdownImageView
+      environmentId={props.environmentId}
       uri={assetUrl._tag === "Success" ? assetUrl.url + (props.srcFragment ?? "") : null}
       cacheKey={
         assetUrl._tag === "Success"

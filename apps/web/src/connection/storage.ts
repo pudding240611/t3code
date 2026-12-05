@@ -22,6 +22,7 @@ import {
 import { TokenStore } from "@t3tools/client-runtime/authorization";
 import { msg } from "gt-react";
 import {
+  type ConnectionCredential,
   ConnectionTransientError,
   ConnectionBlockedError,
   CredentialStore,
@@ -90,6 +91,8 @@ const isQueryBatch = Schema.is(Schema.Struct({ rows: Schema.Number, bytes: Schem
 const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocumentJson);
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
+const decodeConnectionCatalogDocumentSync = Schema.decodeUnknownSync(ConnectionCatalogDocumentJson);
+const encodeConnectionCatalogDocumentSync = Schema.encodeSync(ConnectionCatalogDocumentJson);
 const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(StoredShellSnapshotJson);
 const decodeStoredThreadSnapshot = Schema.decodeUnknownEffect(StoredThreadSnapshotJson);
 const decodeStoredServerConfig = Schema.decodeUnknownEffect(StoredServerConfigJson);
@@ -309,6 +312,62 @@ function writeDatabaseValueOnConnection(
   }).pipe(Effect.withSpan("web.connectionStorage.writeDatabaseValue"));
 }
 
+function updateDatabaseCatalogValueOnConnection(
+  database: IDBDatabase,
+  transform: (raw: string | null) => { readonly nextRaw?: string; readonly corruptRaw?: string },
+) {
+  return Effect.callback<string, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(CATALOG_STORE_NAME, "readwrite");
+      const store = transaction.objectStore(CATALOG_STORE_NAME);
+      let committedRaw: string | null = null;
+      let settled = false;
+      const failOnce = (error: ConnectionTransientError) => {
+        if (settled) return;
+        settled = true;
+        resume(Effect.fail(error));
+      };
+      // Commit failures can fire abort without error; every failed write fires abort.
+      transaction.addEventListener("abort", () => {
+        failOnce(
+          catalogError("write", transaction.error ?? m(msg("Unknown IndexedDB write error"))),
+        );
+      });
+      transaction.addEventListener("complete", () => {
+        if (settled) return;
+        settled = true;
+        resume(Effect.succeed(committedRaw ?? ""));
+      });
+      const getRequest = store.get(CATALOG_KEY);
+      getRequest.addEventListener("error", () => {
+        failOnce(catalogError("read", getRequest.error ?? m(msg("Unknown IndexedDB read error"))));
+      });
+      getRequest.addEventListener("success", () => {
+        try {
+          const existing = typeof getRequest.result === "string" ? getRequest.result : null;
+          const result = transform(existing);
+          committedRaw = result.nextRaw ?? existing;
+          if (result.corruptRaw !== undefined) {
+            store.put(result.corruptRaw, `${CATALOG_KEY}:corrupt:${Date.now()}`);
+          }
+          if (result.nextRaw !== undefined) {
+            store.put(result.nextRaw, CATALOG_KEY);
+          }
+        } catch (cause) {
+          failOnce(catalogError("encode", cause));
+          try {
+            transaction.abort();
+          } catch {
+            // Transaction may already be aborting.
+          }
+        }
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("write", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.updateDatabaseCatalogValue"));
+}
+
 function removeDatabaseValueOnConnection(
   database: IDBDatabase,
   storeName: string,
@@ -513,6 +572,13 @@ const encodeCatalog = Effect.fn("web.connectionStorage.encodeCatalog")(function*
 export interface CatalogBackend {
   readonly read: Effect.Effect<string | null, ConnectionTransientError>;
   readonly write: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
+  /**
+   * Atomically reads, transforms, and writes the catalog inside a single storage transaction
+   * (used by IndexedDB so concurrent tabs on HTTPS or plain-HTTP LAN origins are strictly serialized).
+   */
+  readonly update?: (
+    transform: (raw: string | null) => { readonly nextRaw?: string; readonly corruptRaw?: string },
+  ) => Effect.Effect<string, ConnectionTransientError>;
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
 }
 
@@ -548,6 +614,8 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
       Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
     write: (raw) => writeDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, raw),
+    update: (transform) =>
+      withDatabase(database, (opened) => updateDatabaseCatalogValueOnConnection(opened, transform)),
     quarantine: (raw) =>
       writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
@@ -580,6 +648,44 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
             yield* Effect.logWarning("Discarding a corrupt web connection catalog.", {
               error: error.message,
             });
+            if (backend.update !== undefined) {
+              // Recheck inside a single IndexedDB readwrite transaction so a concurrent tab that
+              // already repaired and updated the catalog is never overwritten with an empty one.
+              let recovered = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+              yield* backend
+                .update((currentRaw) => {
+                  if (currentRaw !== null && currentRaw.trim() !== "") {
+                    try {
+                      recovered = decodeConnectionCatalogDocumentSync(currentRaw);
+                      return {};
+                    } catch {
+                      recovered = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+                      return {
+                        nextRaw: encodeConnectionCatalogDocumentSync(
+                          EMPTY_CONNECTION_CATALOG_DOCUMENT,
+                        ),
+                        corruptRaw: currentRaw,
+                      };
+                    }
+                  }
+                  recovered = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+                  return currentRaw === null
+                    ? {}
+                    : {
+                        nextRaw: encodeConnectionCatalogDocumentSync(
+                          EMPTY_CONNECTION_CATALOG_DOCUMENT,
+                        ),
+                      };
+                })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Could not persist the recovered web connection catalog.", {
+                      error: cause.message,
+                    }),
+                  ),
+                );
+              return recovered;
+            }
             if (backend.quarantine !== undefined) {
               yield* backend.quarantine(raw).pipe(
                 Effect.catch((cause) =>
@@ -606,12 +712,37 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     return catalog;
   });
 
+  const readFreshUnlocked = Effect.fn("web.connectionStorage.readFreshCatalog")(function* () {
+    yield* Ref.set(state, Option.none());
+    return yield* loadUnlocked();
+  });
+
   const read = lock.withPermits(1)(loadUnlocked());
   const update: CatalogStore["update"] = Effect.fn("web.connectionStorage.updateCatalog")(
     function* (transform) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const next = transform(yield* loadUnlocked());
+          if (backend.update !== undefined) {
+            let committed = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+            yield* backend.update((raw) => {
+              let current = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+              let corruptRaw: string | undefined;
+              if (raw !== null && raw.trim() !== "") {
+                try {
+                  current = decodeConnectionCatalogDocumentSync(raw);
+                } catch {
+                  corruptRaw = raw;
+                  current = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+                }
+              }
+              committed = transform(current);
+              const nextRaw = encodeConnectionCatalogDocumentSync(committed);
+              return corruptRaw === undefined ? { nextRaw } : { nextRaw, corruptRaw };
+            });
+            yield* Ref.set(state, Option.some(committed));
+            return;
+          }
+          const next = transform(yield* readFreshUnlocked());
           yield* backend.write(yield* encodeCatalog(next));
           yield* Ref.set(state, Option.some(next));
         }),
@@ -840,6 +971,40 @@ export const layer = Layer.effectContext(
             credential,
           }),
         })),
+      update: (connectionId, updater) =>
+        Effect.suspend(() => {
+          let updated: Option.Option<ConnectionCredential> = Option.none();
+          return catalog
+            .update((document) => {
+              const existing = Option.fromUndefinedOr(
+                document.credentials.find((entry) => entry.connectionId === connectionId)
+                  ?.credential,
+              );
+              updated = updater(existing);
+              if (Option.isNone(updated)) {
+                return {
+                  ...document,
+                  credentials: removeCatalogValue(
+                    document.credentials,
+                    (value) => value.connectionId,
+                    connectionId,
+                  ),
+                };
+              }
+              return {
+                ...document,
+                credentials: replaceCatalogValue(
+                  document.credentials,
+                  (value) => value.connectionId,
+                  {
+                    connectionId,
+                    credential: updated.value,
+                  },
+                ),
+              };
+            })
+            .pipe(Effect.map(() => updated));
+        }),
       remove: (connectionId) =>
         catalog.update((document) => ({
           ...document,

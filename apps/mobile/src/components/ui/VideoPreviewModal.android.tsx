@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { videoMimeType } from "@t3tools/shared/video";
 import { T, useGT, useMessages } from "gt-react-native";
@@ -26,6 +27,7 @@ export type { VideoPreviewSource } from "../../lib/videoPreviewSource";
 
 interface PlaybackState {
   readonly uri: string | null;
+  readonly environmentId?: EnvironmentId | null;
   readonly resolvePlaybackUri?: () => Promise<string | null>;
   readonly unavailable: boolean;
   readonly unavailableDetail?: string | undefined;
@@ -43,6 +45,7 @@ function useMediaPlayback(source: MediaVideoPreviewSource): PlaybackState {
   const uri = mediaVideoPreviewUri(source, asset._tag === "Success" ? asset.url : null);
   return {
     uri,
+    environmentId,
     ...(resource !== null
       ? { resolvePlaybackUri: async () => mediaVideoPreviewUri(source, await refreshAssetUrl()) }
       : {}),
@@ -145,6 +148,7 @@ function OpenVideoPreviewModal(props: {
         ) : (
           <MediaVideoPlayer
             uri={playback.uri}
+            environmentId={playback.environmentId}
             resolvePlaybackUri={playback.resolvePlaybackUri}
             name={props.name}
             thumbnailKey={props.thumbnailKey}

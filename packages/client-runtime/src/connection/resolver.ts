@@ -25,6 +25,7 @@ import {
   type ConnectionCatalogEntry,
   SshConnectionProfile,
 } from "./catalog.ts";
+import { buildCloudflareAccessHeadersForTarget } from "./cloudflareAccess.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   credentialMissingError,
@@ -166,6 +167,10 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         }),
       ),
     );
+    const gatewayHeaders =
+      profile.learned === true
+        ? undefined
+        : buildCloudflareAccessHeadersForTarget(credential, profile.httpBaseUrl);
     const authorized =
       credential._tag === "DpopConnectionCredential"
         ? yield* remote.authorizeDirectDpop({
@@ -173,6 +178,8 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
             connectionId: credentialConnectionId(target.connectionId),
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
+            allowGatewayHeaders: profile.learned !== true,
+            ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
           })
         : yield* remote.authorizeBearer({
             expectedEnvironmentId: target.environmentId,
@@ -180,6 +187,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
             wsBaseUrl: profile.wsBaseUrl,
             bearerToken: credential.token,
             connectionMethod: "direct",
+            ...(gatewayHeaders === undefined ? {} : { gatewayHeaders }),
           });
     return {
       ...authorized,
@@ -313,6 +321,9 @@ export const make = Effect.gen(function* () {
       authorizedDescriptor ??
       (yield* fetchRemoteEnvironmentDescriptor({
         httpBaseUrl: prepared.httpBaseUrl,
+        ...(prepared.gatewayHeaders === undefined
+          ? {}
+          : { gatewayHeaders: prepared.gatewayHeaders }),
       }).pipe(
         Effect.mapError(mapRemoteEnvironmentError),
         Effect.provideService(HttpClient.HttpClient, httpClient),

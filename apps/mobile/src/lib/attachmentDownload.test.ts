@@ -1,15 +1,22 @@
+import { EnvironmentId } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   directories: new Set<string>(),
   deleted: vi.fn(),
   download: vi.fn(),
+  write: vi.fn(),
+  fetch: vi.fn(),
   copy: vi.fn(),
   share: vi.fn(),
   shareFromSource: vi.fn(),
   available: vi.fn(),
   open: vi.fn(),
   uuid: vi.fn(),
+}));
+
+vi.mock("expo/fetch", () => ({
+  fetch: (...args: unknown[]) => mocks.fetch(...args),
 }));
 
 vi.mock("expo-file-system", () => {
@@ -56,6 +63,10 @@ vi.mock("expo-file-system", () => {
     async copy(destination: File): Promise<void> {
       await mocks.copy(this.uri, destination.uri);
     }
+
+    async write(data: Uint8Array | string): Promise<void> {
+      await mocks.write(this.uri, data);
+    }
   }
 
   return { Directory, File, Paths: { cache: "file:///cache" } };
@@ -76,6 +87,10 @@ import {
   downloadAttachmentForPreview,
   shareLocalAttachment,
 } from "./attachmentDownload";
+import {
+  clearAllEnvironmentGatewayHeaders,
+  setEnvironmentGatewayHeaders,
+} from "./environmentGatewayHeaders";
 import { isForegroundHandoffActive } from "./foreground-handoff";
 
 const NOW = 1_787_990_400_000;
@@ -109,6 +124,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearAllEnvironmentGatewayHeaders();
   vi.restoreAllMocks();
   expect(isForegroundHandoffActive()).toBe(false);
 });
@@ -342,5 +358,61 @@ describe("attachment preview files", () => {
     await task;
     expect(mocks.share).not.toHaveBeenCalled();
     expect(mocks.deleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches Cloudflare Access headers only to same-origin attachment downloads via redirect-manual expo/fetch", async () => {
+    const envId = EnvironmentId.make("env-cf-download");
+    setEnvironmentGatewayHeaders(envId, {
+      httpBaseUrl: "https://chosen-environment.example",
+      gatewayHeaders: {
+        "CF-Access-Client-Id": "client-id.access",
+        "CF-Access-Client-Secret": "client-secret",
+      },
+    });
+    mocks.fetch.mockReset();
+    mocks.fetch.mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
+    const controller = new AbortController();
+    const preview = await downloadAttachmentForPreview({
+      ...input,
+      environmentId: envId,
+      signal: controller.signal,
+    });
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.fetch).toHaveBeenCalledWith(input.url, {
+      signal: controller.signal,
+      redirect: "manual",
+      headers: {
+        "CF-Access-Client-Id": "client-id.access",
+        "CF-Access-Client-Secret": "client-secret",
+      },
+    });
+    expect(mocks.write).toHaveBeenCalledTimes(1);
+    preview?.dispose();
+
+    // A 302 redirect with gateway headers attached must be refused.
+    mocks.fetch.mockResolvedValueOnce(
+      new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } }),
+    );
+    await expect(
+      downloadAttachmentForPreview({
+        ...input,
+        environmentId: envId,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+
+    mocks.download.mockClear();
+    const externalPreview = await downloadAttachmentForPreview({
+      url: "https://third-party.example/file.pdf",
+      attachment: input.attachment,
+      environmentId: envId,
+      signal: controller.signal,
+    });
+    expect(mocks.download).toHaveBeenCalledWith(
+      "https://third-party.example/file.pdf",
+      expect.any(Object),
+      { signal: controller.signal },
+    );
+    externalPreview?.dispose();
   });
 });
