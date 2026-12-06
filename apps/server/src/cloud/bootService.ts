@@ -31,17 +31,21 @@ import {
 } from "../serviceLauncher.ts";
 import {
   ensurePinnedRuntimeInstalled,
+  isVersionExecutable,
   launcherOwnsVersionsDir,
   pinnedRuntimeCommand,
   pinnedRuntimePaths,
   pinnedRuntimeVersionsDir,
   PinnedRuntimeInstallError,
 } from "./pinnedRuntime.ts";
+import { runStagedServicePreflight } from "./servicePreflight.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_LEDGER_MARKER,
   serviceStateProtocol,
   isSupportedLauncherProtocol,
+  isExactServiceVersion,
+  PROBATION_CAPABILITY,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   SERVICE_UNIT_ENV,
@@ -52,6 +56,7 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -765,12 +770,37 @@ export class BootServiceBaseDirUnsupportedError extends Schema.TaggedError<BootS
   }
 }
 
+class BootServiceLauncherReplacementError extends Schema.TaggedError<BootServiceLauncherReplacementError>()(
+  "BootServiceLauncherReplacementError",
+  {
+    version: Schema.String,
+    reason: Schema.Literals(["not-installed", "no-probation", "preflight-failed"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "not-installed":
+        return `Run --replace-launcher using the installed t3@${this.version} executable in this zxcz Code home's runtime/versions directory.`;
+      case "no-probation":
+        return `t3@${this.version} does not support probation-v1. Install a release with probation support before replacing the launcher.`;
+      case "preflight-failed":
+        return `t3@${this.version} failed service preflight. Check that the installed runtime supports probation-v1 and can read the service database.`;
+    }
+  }
+
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+}
+
 export type BootServiceError =
   | BootServiceUnsupportedError
   | BootServiceBaseDirUnsupportedError
   | BootServiceOtherBaseDirError
   | BootServiceCommandError
   | BootServiceInstallError
+  | BootServiceLauncherReplacementError
   | BootServicePrerequisiteError
   | BootServiceUpdatePendingError
   | BootServiceDowngradeRefusedError;
@@ -780,6 +810,7 @@ export interface BootServiceStatus {
   readonly installed: boolean;
   readonly current: boolean;
   readonly installedVersion?: string;
+  readonly launcherVersion?: string;
   readonly installedBaseDir?: string;
   /** Set when the installed unit serves a different zxcz Code home than this CLI. */
   readonly otherBaseDir?: string;
@@ -788,14 +819,20 @@ export interface BootServiceStatus {
   readonly logPath: string;
 }
 
+interface BootServiceInstallOptions {
+  readonly allowDowngrade?: boolean;
+  readonly start?: boolean;
+  readonly replaceLauncher?: boolean;
+  /** The update already preflighted the target CLI, which may predate --replace-launcher. */
+  readonly stagedLauncherCapability?: typeof PROBATION_CAPABILITY;
+}
+
 export class BootService extends Context.Service<
   BootService,
   {
-    readonly install: (options?: {
-      readonly allowDowngrade?: boolean;
-      readonly start?: boolean;
-      readonly replaceLauncher?: boolean;
-    }) => Effect.Effect<BootServicePlan, BootServiceError>;
+    readonly install: (
+      options?: BootServiceInstallOptions,
+    ) => Effect.Effect<BootServicePlan, BootServiceError>;
     /**
      * Only when the unit serves this base dir: the unit name is per user, so
      * another home's service is left alone, which resolves `skipped`. From
@@ -823,6 +860,7 @@ export interface BootServiceHost {
 export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   readonly baseDir: string;
   readonly logsDir: string;
+  readonly databasePath: string;
   readonly cliVersion: string;
   readonly host?: BootServiceHost;
 }) {
@@ -1294,11 +1332,34 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const handOffRestart = (handoff: BootServiceHandoff) =>
     runSteps(handoff.prepare).pipe(Effect.andThen(stopForRestart(handoff.restart, true)));
 
-  const install = Effect.fn("cloud.boot_service.install")(function* (options?: {
-    readonly allowDowngrade?: boolean;
-    readonly start?: boolean;
-    readonly replaceLauncher?: boolean;
-  }) {
+  const requireInstalledLauncher = Effect.gen(function* () {
+    const [realVersionsDir, executable, entry, sentinel] = yield* Effect.all([
+      canonicalPath(versionsDir),
+      fs.realPath(host.execPath).pipe(Effect.option),
+      fs.realPath(runtimePaths.entryPath).pipe(Effect.option),
+      fs.readFileString(runtimePaths.sentinelPath).pipe(Effect.option),
+    ]);
+    const expected = path.join(
+      realVersionsDir,
+      input.cliVersion,
+      path.basename(runtimePaths.entryPath),
+    );
+    if (
+      !isExactServiceVersion(input.cliVersion) ||
+      Option.getOrUndefined(executable) !== expected ||
+      Option.getOrUndefined(entry) !== expected ||
+      Option.getOrUndefined(sentinel)?.trim() !== input.cliVersion
+    ) {
+      return yield* new BootServiceLauncherReplacementError({
+        version: input.cliVersion,
+        reason: "not-installed",
+      });
+    }
+  });
+
+  const install = Effect.fn("cloud.boot_service.install")(function* (
+    options?: BootServiceInstallOptions,
+  ) {
     let manager = yield* requireManager;
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
       return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });
@@ -1360,6 +1421,32 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     });
     yield* checkLedger();
     yield* refuseOtherBaseDir;
+    const explicitReplacement = options?.replaceLauncher === true;
+    if (explicitReplacement) {
+      yield* requireInstalledLauncher;
+      const capability = yield* runStagedServicePreflight({
+        runner,
+        runtime: runtimePaths,
+        targetVersion: input.cliVersion,
+        databasePath: input.databasePath,
+        launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BootServiceLauncherReplacementError({
+              version: input.cliVersion,
+              reason: "preflight-failed",
+              cause,
+            }),
+        ),
+      );
+      if (capability !== PROBATION_CAPABILITY) {
+        return yield* new BootServiceLauncherReplacementError({
+          version: input.cliVersion,
+          reason: "no-probation",
+        });
+      }
+    }
     yield* fs
       .makeDirectory(input.logsDir, { recursive: true })
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1376,7 +1463,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
     }
 
-    yield* ensurePinnedRuntimeInstalled({
+    const ensureRuntime = ensurePinnedRuntimeInstalled({
       baseDir: input.baseDir,
       version: input.cliVersion,
       fs,
@@ -1428,6 +1515,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           : new BootServiceInstallError({ cause: error }),
       ),
     );
+    if (!explicitReplacement) yield* ensureRuntime;
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1452,6 +1540,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         // systemd expands $VAR in arguments (not in the executable path).
         input.baseDir.replaceAll("$", () => "$$"),
         ...(options?.allowDowngrade === true ? ["--allow-downgrade"] : []),
+        ...(explicitReplacement ? ["--replace-launcher"] : []),
       ]);
       const unit = yield* readUnit().pipe(
         Effect.mapError((cause) => new BootServiceInstallError({ cause })),
@@ -1517,15 +1606,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             });
           }
           if (Result.isFailure(ledger)) return yield* ledger.failure;
+          if (explicitReplacement) yield* requireInstalledLauncher;
           yield* fs
             .makeDirectory(path.dirname(unitPath), { recursive: true })
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
           // Files can match the new version even when activation fails; keep that install retryable.
           yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, { mode: 0o600 });
           const launcherVersion =
-            options?.replaceLauncher === true && selected?.launcherVersion !== undefined
+            explicitReplacement ||
+            (options?.stagedLauncherCapability === PROBATION_CAPABILITY &&
+              selected?.launcherVersion !== undefined)
               ? input.cliVersion
               : selected?.launcherVersion;
+          const quarantine = explicitReplacement
+            ? (selected?.quarantine ?? {})
+            : selected?.quarantine;
           const plan = planForUnit(currentlyInstalled ? yield* readUnit() : "", launcherVersion);
           yield* Effect.tryPromise({
             try: () =>
@@ -1533,7 +1628,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 protocol: SERVICE_LAUNCHER_PROTOCOL,
                 activeVersion: input.cliVersion,
                 ...(launcherVersion === undefined ? {} : { launcherVersion }),
-                ...(selected?.quarantine === undefined ? {} : { quarantine: selected.quarantine }),
+                ...(quarantine === undefined ? {} : { quarantine }),
               }),
             catch: (cause) => new BootServiceInstallError({ cause }),
           });
@@ -1701,6 +1796,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       : undefined;
     const installedBaseDir = bootServiceBaseDirOf(unit);
     const otherBaseDir = yield* otherBaseDirOf(unit);
+    const program = serviceUnitProgramOf(unit);
+    const unitVersion =
+      installedBaseDir !== undefined &&
+      program !== undefined &&
+      isVersionExecutable(path, pinnedRuntimeVersionsDir(path, installedBaseDir), program)
+        ? path.basename(path.dirname(program))
+        : undefined;
+    const launcherVersion =
+      unitVersion !== undefined && isExactServiceVersion(unitVersion)
+        ? unitVersion
+        : state?.launcherVersion;
     // Another spelling of this home is current; repairing it would flip the unit between spellings.
     const thisHomeUnit =
       installedBaseDir !== undefined && otherBaseDir === undefined
@@ -1721,6 +1827,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       supported: true,
       installed: true,
       ...(installedVersion === undefined ? {} : { installedVersion }),
+      ...(launcherVersion === undefined ? {} : { launcherVersion }),
       ...(installedBaseDir === undefined ? {} : { installedBaseDir }),
       ...(otherBaseDir === undefined ? {} : { otherBaseDir }),
       problems,
@@ -1751,6 +1858,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 export const layer = (input: {
   readonly baseDir: string;
   readonly logsDir: string;
+  readonly databasePath: string;
   readonly cliVersion: string;
   readonly host?: BootServiceHost;
 }) => Layer.effect(BootService, make(input));

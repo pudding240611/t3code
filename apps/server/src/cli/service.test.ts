@@ -26,6 +26,11 @@ const status = {
 } as const;
 
 const newerServiceStatus = { ...status, current: false, installedVersion: "999.0.0" };
+const pinnedLauncherStatus = {
+  ...status,
+  installedVersion: packageJson.version,
+  launcherVersion: "0.0.43",
+};
 
 function makeTestService(
   serviceStatus: BootService.BootServiceStatus,
@@ -197,7 +202,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-cli-test-" });
-        const { service, installOptions } = makeTestService(status);
+        const { service, installOptions } = makeTestService(pinnedLauncherStatus);
         vi.spyOn(BootService, "layer").mockReturnValue(
           Layer.succeed(BootService.BootService, service),
         );
@@ -228,6 +233,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       }),
   );
 
+  it.effect("replaces an older launcher even when the active runtime is current", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-cli-test-" });
+      const { service, installOptions } = makeTestService(pinnedLauncherStatus);
+      vi.spyOn(BootService, "layer").mockReturnValue(
+        Layer.succeed(BootService.BootService, service),
+      );
+
+      yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        "install",
+        "--base-dir",
+        baseDir,
+        "--replace-launcher",
+      ]).pipe(
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+            Layer.fresh(TestConsole.layer),
+          ),
+        ),
+      );
+      expect(installOptions).toEqual([{ allowDowngrade: false, replaceLauncher: true }]);
+    }),
+  );
+
   it.effect.each([
     {
       label: "a missing service",
@@ -236,6 +268,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       args: [],
     },
     { label: "a newer service", status: newerServiceStatus, hint: "update", args: ["999.0.0"] },
+    {
+      label: "a service with an older launcher",
+      status: pinnedLauncherStatus,
+      hint: "service install",
+      args: ["--replace-launcher"],
+    },
     {
       label: "a stopped service",
       status: { ...status, problems: ["service-stopped"] as const },
@@ -266,6 +304,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           ]),
         ),
         Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(HostProcess.Platform, "darwin"),
         Effect.provide(
           Layer.mergeAll(
             ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
@@ -273,7 +312,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           ),
         ),
       );
-      expect(lines.join("\n")).toContain(`\`${next.command}\``);
+      const output = lines.join("\n");
+      expect(output).toContain(`\`${next.command}\``);
+      if (input.status === pinnedLauncherStatus) {
+        expect(output).toContain(`Active version: t3@${pinnedLauncherStatus.installedVersion}`);
+        expect(output).toContain(`Launcher version: t3@${pinnedLauncherStatus.launcherVersion}`);
+      }
     }),
   );
 

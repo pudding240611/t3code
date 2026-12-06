@@ -20,6 +20,8 @@ Install the `t3` CLI first ([Command line](./install.md#command-line)), then run
 - Pairing codes are never written to logs; run `t3 pair` or `t3 up` on the host to connect a device.
 - `t3 update` asks before restarting (pass `--yes` in scripts). Pin a version with `t3 update 0.0.42`, switch tracks with `--channel nightly`, or downgrade with `--allow-downgrade`.
 
+Guarded updates keep the existing launcher so it can manage probation and rollback. If `t3 service status` shows an older launcher and you want the launcher fixes from your active release, wait for the update to finish. On the service host, check that `t3 --version` matches the active version, then run `t3 service install --replace-launcher` from a host terminal. The command requires an installed release with probation support and restarts the service, interrupting active work. Run `t3 service status` again to verify both versions match.
+
 ## Local network access
 
 New services bind to localhost only. Run `t3 up --lan` (sets `T3CODE_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `t3 up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `T3CODE_HOST` overrides `T3CODE_LAN`. Hosted `app.t3.codes` always uses T3 Connect.

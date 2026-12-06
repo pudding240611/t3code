@@ -5,6 +5,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
@@ -16,12 +17,13 @@ import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceP
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
-import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+import { hostShellWord, resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
   BootService.layer({
     baseDir: config.baseDir,
     logsDir: config.logsDir,
+    databasePath: config.dbPath,
     cliVersion: packageJson.version,
   }).pipe(Layer.provide(ProcessRunner.layer), Layer.provide(FetchHttpClient.layer));
 
@@ -111,6 +113,7 @@ export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
 export const reconcileService = Effect.fn("cli.service.reconcile")(function* (options?: {
   readonly allowDowngrade?: boolean;
   readonly start?: boolean;
+  readonly replaceLauncher?: boolean;
 }) {
   const { baseDir } = yield* ServerConfig.ServerConfig;
   const service = yield* BootService.BootService;
@@ -122,7 +125,11 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
       baseDir,
     });
   }
-  if (status.installed && status.current) {
+  if (
+    status.installed &&
+    status.current &&
+    (options?.replaceLauncher !== true || status.launcherVersion === packageJson.version)
+  ) {
     return { changed: false, status } satisfies ServiceReconcileResult;
   }
   if (status.supported && !status.installed) {
@@ -179,7 +186,12 @@ function formatProtection(
 function formatServiceStatus(
   status: BootService.BootServiceStatus,
   cliVersion: string,
-  commands: { readonly install: string; readonly restart: string; readonly update: string },
+  commands: {
+    readonly install: string;
+    readonly restart: string;
+    readonly update: string;
+    readonly replaceLauncher: string;
+  },
   protection?: ServiceProtection.ServiceProtectionState,
 ): string {
   if (!status.supported) {
@@ -196,33 +208,40 @@ function formatServiceStatus(
       `  Next: Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to manage it.`,
     ].join("\n");
   }
-  const installedVersion = status.installedVersion ?? cliVersion;
+  const { installedVersion, launcherVersion } = status;
+  const newer =
+    installedVersion !== undefined && compareExactServiceVersions(installedVersion, cliVersion) > 0;
   const problems = (status.problems ?? []).map(
     (problem) => `  [${problem}] ${BootService.formatBootServiceProblem(problem, commands)}`,
   );
-  if (
-    !status.current &&
-    status.installedVersion !== undefined &&
-    compareExactServiceVersions(status.installedVersion, cliVersion) > 0
-  ) {
-    return [
-      "zxcz Code service",
-      `  Status: installed · t3@${installedVersion} (newer than this t3@${cliVersion} CLI)`,
-      `  Unit: ${status.unitPath}`,
-      `  Logs: ${status.logPath}`,
-      ...formatProtection(protection),
-      ...problems,
-      `  Next: Run \`${commands.update}\` to match it, or pass \`--allow-downgrade\` to \`${commands.install}\` explicitly.`,
-    ].join("\n");
-  }
+  const serviceStatus = status.current
+    ? "installed"
+    : newer
+      ? `installed (newer than this t3@${cliVersion} CLI)`
+      : "needs an update or repair";
   return [
     "zxcz Code service",
-    `  Status: ${status.current ? `installed · t3@${installedVersion}` : "needs an update or repair"}`,
+    `  Status: ${serviceStatus}`,
+    `  Active version: ${installedVersion === undefined ? "unknown" : `t3@${installedVersion}`}`,
+    `  Launcher version: ${launcherVersion === undefined ? "unknown" : `t3@${launcherVersion}`}`,
     `  Unit: ${status.unitPath}`,
     `  Logs: ${status.logPath}`,
     ...formatProtection(protection),
     ...problems,
-    ...(status.current ? [] : [`  Next: Run \`${commands.install}\` to repair it.`]),
+    ...(status.current
+      ? []
+      : newer
+        ? [
+            `  Next: Run \`${commands.update}\` to match it, or pass \`--allow-downgrade\` to \`${commands.install}\` explicitly.`,
+          ]
+        : [`  Next: Run \`${commands.install}\` to repair it.`]),
+    ...(installedVersion !== undefined &&
+    launcherVersion !== undefined &&
+    launcherVersion !== installedVersion
+      ? [
+          `  To refresh the launcher, run \`${commands.replaceLauncher}\` with the active version's CLI.`,
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -243,7 +262,15 @@ const serviceReconcileFlags = {
   ),
 };
 
-const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pipe(
+const serviceInstallCommand = Command.make("install", {
+  ...serviceReconcileFlags,
+  replaceLauncher: Flag.Boolean("replace-launcher").pipe(
+    Flag.withDescription(
+      "Replace the service launcher with this installed, probation-capable t3 version. Restarts the service.",
+    ),
+    Flag.withDefault(false),
+  ),
+}).pipe(
   Command.withDescription(
     "Install zxcz Code as a background service for this user. `t3 up` also chooses how your other devices reach it.",
   ),
@@ -251,7 +278,10 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
     runServiceCommand(
       flags,
       Effect.gen(function* () {
-        const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
+        const result = yield* reconcileService({
+          allowDowngrade: flags.allowDowngrade,
+          ...(flags.replaceLauncher ? { replaceLauncher: true } : {}),
+        });
         if (!result.changed) {
           yield* Console.log(
             `zxcz Code service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
@@ -346,16 +376,17 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
 );
 
 const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
-  Command.withDescription("Show whether the zxcz Code background service is installed."),
+  Command.withDescription("Show background service status, active version, and launcher version."),
   Command.withHandler((flags) =>
     runServiceCommand(
       flags,
       Effect.gen(function* () {
         const service = yield* BootService.BootService;
         const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
         const status = yield* service.status;
         const protection =
-          status.installed && (yield* HostProcess.Platform) === "linux"
+          status.installed && platform === "linux"
             ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
                 Effect.provide(ProcessRunner.layer),
               )
@@ -366,6 +397,10 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
           update: yield* resolveHostCliHint("update", flags.baseDir, [
             status.installedVersion ?? packageJson.version,
           ]),
+          replaceLauncher: `t3 service install${Option.match(flags.baseDir, {
+            onNone: () => "",
+            onSome: (dir) => ` --base-dir ${hostShellWord(platform, dir)}`,
+          })} --replace-launcher`,
         };
         yield* Console.log(formatServiceStatus(status, packageJson.version, commands, protection));
       }),

@@ -28,6 +28,7 @@ import {
   decodeServiceUnit,
   disabledServiceTask,
   parseServiceState,
+  PROBATION_CAPABILITY,
   serviceTaskIsDisabled,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -228,6 +229,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     active: boolean;
     /** systemd refuses starts until `reset-failed`, as after `StartLimitBurst` trips. */
     startLimitHit: boolean;
+    probationCapable: boolean;
     /** A Windows launcher: it holds its lock until its task ends. */
     launcher?: { readonly close: () => void };
     /** Task Scheduler's own copy of the task. */
@@ -241,12 +243,14 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     enabled: true,
     active: true,
     startLimitHit: false,
+    probationCapable: true,
   };
   const runner = ProcessRunner.ProcessRunner.of({
     run: Effect.fn("test.run_boot_service_command")(function* (
       input: ProcessRunner.ProcessRunInput,
     ) {
       const command = `${input.command} ${input.args.join(" ")}`;
+      const runtimeVersion = /versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1] ?? "1.2.3";
       commands.push(command);
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
@@ -337,20 +341,27 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 ],
               })
             : input.args[0] === "--version"
-              ? `t3 v${/versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1] ?? "1.2.3"}\n`
-              : input.command === SCHTASKS && input.args.includes("/XML")
-                ? control.task?.enabled === false
-                  ? disabledServiceTask(control.task.xml)
-                  : (control.task?.xml ?? "")
-                : input.command === "loginctl" && input.args[0] === "show-user"
-                  ? `${control.linger ?? ""}\n`
-                  : input.command === "launchctl" && input.args[0] === "print-disabled"
-                    ? `disabled services = {\n\t"${BootService.BOOT_SERVICE_LAUNCHD_LABEL}" => ${control.enabled ? "enabled" : "disabled"}\n}\n`
-                    : input.args[1] === "is-enabled"
-                      ? control.enabled
-                        ? "enabled\n"
-                        : "disabled\n"
-                      : "",
+              ? `t3 v${runtimeVersion}\n`
+              : input.args[0] === "__service-preflight"
+                ? JSON.stringify({
+                    status: "ready",
+                    version: runtimeVersion,
+                    launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+                    ...(control.probationCapable ? { capability: PROBATION_CAPABILITY } : {}),
+                  })
+                : input.command === SCHTASKS && input.args.includes("/XML")
+                  ? control.task?.enabled === false
+                    ? disabledServiceTask(control.task.xml)
+                    : (control.task?.xml ?? "")
+                  : input.command === "loginctl" && input.args[0] === "show-user"
+                    ? `${control.linger ?? ""}\n`
+                    : input.command === "launchctl" && input.args[0] === "print-disabled"
+                      ? `disabled services = {\n\t"${BootService.BOOT_SERVICE_LAUNCHD_LABEL}" => ${control.enabled ? "enabled" : "disabled"}\n}\n`
+                      : input.args[1] === "is-enabled"
+                        ? control.enabled
+                          ? "enabled\n"
+                          : "disabled\n"
+                        : "",
         stderr: "",
         code: ChildProcessSpawner.ExitCode(
           taskMissing && input.args.includes("/HRESULT")
@@ -395,6 +406,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       return yield* BootService.make({
         baseDir: serviceBaseDir,
         logsDir: path.join(serviceBaseDir, "userdata", "logs"),
+        databasePath: path.join(serviceBaseDir, "userdata", "statev2.sqlite"),
         cliVersion,
         host: { execPath: hostExecPath },
       });
@@ -578,8 +590,9 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         commands.length = 0;
         expect((yield* bad.install().pipe(Effect.flip))._tag).toBe("BootServiceInstallError");
         expect(commands).not.toContain("systemctl --user stop t3code.service");
-        const next = yield* makeService(undefined, "1.2.5");
-        const moved = yield* next.install({ start: false });
+        const entry = pinnedRuntimePaths(path, plan.baseDir, "1.2.5", "linux").entryPath;
+        const next = yield* makeService(undefined, "1.2.5", plan.baseDir, false, entry);
+        const moved = yield* next.install();
         expect(moved.program[0]).toContain("/1.2.3/");
         expect(yield* Effect.promise(() => readServiceState(statePath))).toMatchObject({
           activeVersion: "1.2.5",
@@ -587,7 +600,61 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           quarantine,
         });
         expect(yield* fs.readFileString(moved.unitPath)).toContain("/1.2.3/t3");
+
+        expect(yield* next.status).toMatchObject({
+          current: true,
+          installedVersion: "1.2.5",
+          launcherVersion: "1.2.3",
+        });
+        commands.length = 0;
+        const replaced = yield* next.install({ replaceLauncher: true });
+        expect(yield* fs.readFileString(replaced.unitPath)).toContain(
+          `ExecStart=${entry} __service-launcher`,
+        );
+        expect(yield* Effect.promise(() => readServiceState(statePath))).toMatchObject({
+          activeVersion: "1.2.5",
+          launcherVersion: "1.2.5",
+          quarantine,
+        });
+        expect(yield* next.status).toMatchObject({ current: true, launcherVersion: "1.2.5" });
+        expect(
+          commands.filter((command) => command === "systemctl --user stop t3code.service"),
+        ).toHaveLength(1);
       }),
+  );
+
+  it.effect.each([
+    "missing",
+    "incomplete",
+    "outside the install",
+    "without probation support",
+  ] as const)("keeps the service running when the replacement runtime is %s", (problem) =>
+    Effect.gen(function* () {
+      const { service, makeService, commands, control, fs, statePath } = yield* makeHarness();
+      const path = yield* Path.Path;
+      const plan = yield* service.install();
+      const unit = yield* fs.readFileString(plan.unitPath);
+      const state = yield* fs.readFileString(statePath);
+      const runtime = pinnedRuntimePaths(path, plan.baseDir, "1.2.4", "linux");
+      const executable =
+        problem === "outside the install" ? path.join(plan.baseDir, "t3") : runtime.entryPath;
+      if (problem === "outside the install") yield* fs.writeFileString(executable, "#!/bin/sh\n");
+      const next = yield* makeService(undefined, "1.2.4", plan.baseDir, false, executable);
+      if (problem === "missing") yield* fs.remove(runtime.versionDir, { recursive: true });
+      if (problem === "incomplete") yield* fs.remove(runtime.sentinelPath);
+      control.probationCapable = false;
+      commands.length = 0;
+
+      const error = yield* next.install({ replaceLauncher: true }).pipe(Effect.flip);
+
+      expect(error.message).toContain("t3@1.2.4");
+      expect(error.message).toContain(
+        problem === "without probation support" ? "probation-v1" : "runtime/versions",
+      );
+      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(yield* fs.readFileString(statePath)).toBe(state);
+      expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
+    }),
   );
 
   it.effect("enables lingering before installing and repairs stopped or disabled services", () =>
@@ -1414,11 +1481,13 @@ process.disconnect();
       const statePath = path.join(baseDir, "runtime", "service-state.json");
       const state = yield* fs.readFileString(statePath);
       const unit = yield* fs.readFileString(plan.unitPath);
-      const inside = yield* makeService(undefined, "1.2.4", baseDir, true);
+      const entry = pinnedRuntimePaths(path, baseDir, "1.2.4", "linux").entryPath;
+      const inside = yield* makeService(undefined, "1.2.4", baseDir, true, entry);
       commands.length = 0;
       invocations.length = 0;
 
-      const result = yield* inside.install({ allowDowngrade: true });
+      const installOptions = { allowDowngrade: true, replaceLauncher: true };
+      const result = yield* inside.install(installOptions);
 
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
@@ -1433,17 +1502,18 @@ process.disconnect();
         `--property=StandardOutput=append:${plan.logPath}`,
         `--property=StandardError=append:${plan.logPath}`,
         "--setenv=T3_BOOT_SERVICE_UNIT=",
-        pinnedRuntimePaths(path, baseDir, "1.2.4", "linux").entryPath,
+        entry,
         "service",
         "install",
         "--base-dir",
         path.join(home, "T3 Data 100%", "$${UNSET}", "$$literal"),
         "--allow-downgrade",
+        "--replace-launcher",
       ]);
 
       const handoff = handoffs[0]!;
       control.failCommand = `${handoff.command} ${handoff.args.join(" ")}`;
-      const error = yield* inside.install({ allowDowngrade: true }).pipe(Effect.flip);
+      const error = yield* inside.install(installOptions).pipe(Effect.flip);
       expect(error).toMatchObject({ _tag: "BootServiceCommandError", exitCode: 1 });
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);

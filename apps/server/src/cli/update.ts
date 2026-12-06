@@ -682,13 +682,14 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
         target.install({
           allowDowngrade: input.allowDowngrade,
           start: restartService,
-          replaceLauncher: targetCapability === PROBATION_CAPABILITY,
+          ...(targetCapability === undefined ? {} : { stagedLauncherCapability: targetCapability }),
         }),
       ),
       Effect.provide(
         BootService.layer({
           baseDir: input.baseDir,
           logsDir: input.logsDir,
+          databasePath: input.databasePath,
           cliVersion: targetVersion,
         }),
       ),
