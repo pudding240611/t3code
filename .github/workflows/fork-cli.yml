@@ -257,8 +257,10 @@ jobs:
 
           count=0
           while IFS=$'\t' read -r key resource_key; do
-            artifact_dir="artifacts/zxcz-code-${VERSION}-${key}"
             archive="t3-${VERSION}-${resource_key}.tar.gz"
+            # download-artifact extracts a lone pattern match directly into `path`, not a per-artifact subdirectory.
+            artifact_dir="artifacts/zxcz-code-${VERSION}-${key}"
+            [[ -d "$artifact_dir" ]] || artifact_dir="artifacts"
             if [[ ! -f "$artifact_dir/$archive" || ! -f "$artifact_dir/SHA256SUMS" ]]; then
               echo "::error::Missing $archive or SHA256SUMS in $artifact_dir."
               exit 1
