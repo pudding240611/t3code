@@ -62,6 +62,7 @@ export class McpToolExposure extends Context.Service<
         readonly mode?: McpToolExposureMode | undefined;
         readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
         readonly remoteToolVisible?: (name: string) => Effect.Effect<boolean>;
+        readonly runOutputRequested?: Effect.Effect<boolean>;
       },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
     readonly isListed: (
@@ -134,6 +135,12 @@ export const make = (
         .sort((a, b) => b.score - a.score);
       const found: SearchableTool[] = [];
       for (const { tool } of matches) {
+        if (
+          tool.name === "t3_submit_output" &&
+          !(yield* options?.runOutputRequested ?? Effect.succeed(true))
+        ) {
+          continue;
+        }
         if (
           tool.requiresPrivateMemory &&
           !(yield* options?.memoryToolVisible?.(tool.name) ?? Effect.succeed(false))

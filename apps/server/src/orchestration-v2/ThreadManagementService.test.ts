@@ -529,6 +529,7 @@ it.effect(
       const wait = { projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 };
       // Without the option the ended turn is the answer, as before.
       expect(yield* service.waitForThread(wait)).toMatchObject({ timedOut: false });
+      expect(yield* service.hasRunOutputRequest(threadId)).toBe(false);
       // A turn asked for nothing owes nothing, so the option does not hold it.
       const plainRunId = RunId.make("run:thread-management:owed:plain");
       runs = [run(plainRunId, 0, { status: "completed" }), ...runs];
@@ -552,6 +553,7 @@ it.effect(
         run(wakeRunId, 2, { status: "running" }),
         run(queuedRunId, 3, { status: "queued", outputSchema }),
       ];
+      expect(yield* service.hasRunOutputRequest(threadId)).toBe(true);
       const accepted = yield* service.submitRunOutput({
         threadId,
         commandId: CommandId.make("command:thread-management:owed"),
@@ -578,6 +580,9 @@ it.effect(
         })
         .pipe(Effect.flip);
       expect(again.message).toContain("not asked for a result");
+      expect(yield* service.hasRunOutputRequest(threadId)).toBe(false);
+      runs = [...runs.slice(0, 2), run(queuedRunId, 3, { status: "running", outputSchema })];
+      expect(yield* service.hasRunOutputRequest(threadId)).toBe(true);
     }),
 );
 

@@ -516,6 +516,9 @@ export interface ThreadManagementServiceShape {
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
+  readonly hasRunOutputRequest: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, Orchestrator.OrchestratorV2Error>;
   /** Stores what the thread's running turn returns, once it fits the schema that turn declared. */
   readonly submitRunOutput: (input: {
     readonly threadId: ThreadId;
@@ -1066,6 +1069,38 @@ const make = Effect.gen(function* () {
     return { dispatch: dispatched, projection, message, run, turnItem, delivery };
   });
 
+  const runForOutput = Effect.fn("ThreadManagementService.runForOutput")(function* (
+    threadId: ThreadId,
+    records: Pick<OrchestrationV2ThreadProjection, "runs">,
+  ) {
+    const active = latestActiveRun(records);
+    if (active === undefined || active.outputSchema !== undefined) return active;
+    // A turn that ended without its result can still owe it in a later turn.
+    const asked = records.runs
+      .filter(
+        (candidate) =>
+          candidate.outputSchema !== undefined &&
+          candidate.status !== "queued" &&
+          !cancelledBeforeStart(candidate),
+      )
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    const owing = asked?.status === "completed" && asked.output === undefined ? asked : undefined;
+    const forgotten =
+      owing !== undefined &&
+      records.runs.some((later) => later.freshContext === true && later.ordinal > owing.ordinal) &&
+      contextBoundaryOrdinal(
+        yield* orchestrator.getThreadRecords(threadId, ["runs", "turnItems"]),
+      ) > owing.ordinal;
+    return forgotten ? undefined : owing;
+  });
+
+  const hasRunOutputRequest = Effect.fn("ThreadManagementService.hasRunOutputRequest")(function* (
+    threadId: ThreadId,
+  ) {
+    const records = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+    return (yield* runForOutput(threadId, records))?.outputSchema !== undefined;
+  });
+
   const submitRunOutput: ThreadManagementServiceShape["submitRunOutput"] = Effect.fn(
     "ThreadManagementService.submitRunOutput",
   )(function* (input) {
@@ -1088,28 +1123,8 @@ const make = Effect.gen(function* () {
         ?.event.runId;
       if (runId !== undefined) return { runId };
     }
-    const active = latestActiveRun(records);
-    // A turn that ended without its result still owes it: the agent may have ended it to wait
-    // for something, and answer from the turn that woke it. Only the newest started run asked for
-    // one can owe it, and only while the agent's conversation still reaches it.
-    const asked = records.runs
-      .filter(
-        (candidate) =>
-          candidate.outputSchema !== undefined &&
-          candidate.status !== "queued" &&
-          !cancelledBeforeStart(candidate),
-      )
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    const owing = asked?.status === "completed" && asked.output === undefined ? asked : undefined;
-    const forgotten =
-      owing !== undefined &&
-      records.runs.some((later) => later.freshContext === true && later.ordinal > owing.ordinal) &&
-      contextBoundaryOrdinal(
-        yield* orchestrator.getThreadRecords(input.threadId, ["runs", "turnItems"]),
-      ) > owing.ordinal;
-    const owed = forgotten ? undefined : owing;
-    const run = active?.outputSchema !== undefined ? active : owed;
-    if (active === undefined || run?.outputSchema === undefined) {
+    const run = yield* runForOutput(input.threadId, records);
+    if (run?.outputSchema === undefined) {
       return yield* new ThreadManagementRunOutputRejectedError({
         threadId: input.threadId,
         problem: "This turn was not asked for a result. Reply in your message instead.",
@@ -2032,6 +2047,7 @@ const make = Effect.gen(function* () {
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
     listProjectThreads,
     sendToThread,
+    hasRunOutputRequest,
     submitRunOutput,
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,

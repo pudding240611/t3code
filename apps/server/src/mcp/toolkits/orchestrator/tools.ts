@@ -144,7 +144,8 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
   dependencies,
 })
   .annotate(Tool.Title, "Stop a workflow")
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromReadOnlyClients);
 
 const BackgroundWaitTool = Tool.make("t3_background_wait", {
   description:
@@ -181,7 +182,8 @@ const ScheduleTaskTool = Tool.make("schedule_task", {
 })
   .annotate(Tool.Title, "Schedule a task")
   .annotate(Tool.Destructive, true)
-  .annotate(Tool.OpenWorld, true);
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
 
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
@@ -195,7 +197,8 @@ const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   .annotate(Tool.Title, "List scheduled tasks")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true);
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
 
 const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
   description:
@@ -207,7 +210,8 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
   dependencies,
 })
   .annotate(Tool.Title, "Delete a scheduled task")
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
@@ -323,7 +327,7 @@ const ThreadWatchTool = Tool.make("t3_thread_watch", {
   .annotate(Tool.Title, "Watch a zxcz Code thread")
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToTopLevelThreads);
 
 const ThreadUnwatchTool = Tool.make("t3_thread_unwatch", {
   description: "Stop watching another zxcz Code thread from this thread.",
@@ -336,7 +340,7 @@ const ThreadUnwatchTool = Tool.make("t3_thread_unwatch", {
   .annotate(Tool.Title, "Stop watching a zxcz Code thread")
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToTopLevelThreads);
 
 const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   description:

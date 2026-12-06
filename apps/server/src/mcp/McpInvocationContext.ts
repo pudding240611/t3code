@@ -175,6 +175,7 @@ export interface McpInvocationScope {
   readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
   readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
   readonly remoteMutationVisible?: (name: string) => Effect.Effect<boolean>;
+  readonly runOutputRequested?: Effect.Effect<boolean>;
   /** Set from `t3-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
@@ -220,6 +221,22 @@ export const hiddenFromOutsideClients = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || scope.thread !== undefined;
+};
+
+/** For thread-bound tools reserved for the parent or a top-level thread. */
+export const visibleToTopLevelThreads = (): boolean =>
+  hiddenFromOutsideClients() && hiddenFromSubagents();
+
+export const hiddenWithoutPreview = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.capabilities.has("preview"));
+};
+
+export const hiddenFromReadOnlyClients = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.client?.access !== "read-only";
 };
 
 export const hasRemoteWorkspace = Effect.serviceOption(McpInvocationContext).pipe(

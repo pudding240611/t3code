@@ -21,6 +21,9 @@ export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
             ? {}
             : { memoryToolVisible: scope.memoryToolVisible }),
           remoteToolVisible: McpInvocationContext.remoteToolVisible,
+          ...(scope.runOutputRequested === undefined
+            ? {}
+            : { runOutputRequested: scope.runOutputRequested }),
         }),
       };
     }),

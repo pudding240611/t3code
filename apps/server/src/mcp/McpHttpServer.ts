@@ -205,8 +205,53 @@ const normalizeMcpHttpResponse = (
     : response;
 };
 
+const linkedPeerSchemas = new Map<string, ReturnType<typeof advertisedJsonSchema>>(
+  [ProjectToolkit.tools.t3_thread_launch, OrchestratorToolkit.tools.t3_thread_send].map(
+    (tool) => [tool.name, advertisedJsonSchema(tool, { linkedPeer: true })] as const,
+  ),
+);
+
+// Both protocol adapters project the same core list onto their wire format.
+const withLinkedPeerSchemas = <P extends McpProtocol.ProtocolAdapter>(protocol: P): P => ({
+  ...protocol,
+  installHandlers: <E>(
+    core: {
+      readonly tools: {
+        readonly list: (invocation: unknown) => Effect.Effect<ReadonlyArray<McpSchema.Tool>, E>;
+      };
+    },
+    lifecycle: Parameters<P["installHandlers"]>[1],
+    target: Parameters<P["installHandlers"]>[2],
+  ) =>
+    // @effect-diagnostics-next-line anyUnknownInErrorContext:off - The public MCP protocol type erases its handler requirements.
+    protocol.installHandlers(
+      {
+        ...core,
+        tools: {
+          ...core.tools,
+          list: Effect.fn("McpHttpServer.listTools")(function* (invocation: unknown) {
+            const tools = yield* core.tools.list(invocation);
+            const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+            if (Option.getOrUndefined(scope)?.client?.linked !== true) return tools;
+            return tools.map((tool) => {
+              const inputSchema = linkedPeerSchemas.get(tool.name);
+              return inputSchema === undefined
+                ? tool
+                : new McpSchema.Tool({ ...tool, inputSchema });
+            });
+          }),
+        },
+      },
+      lifecycle,
+      target,
+    ),
+});
+
 // The first protocol is the fallback for clients that offer an unknown version.
-const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+const mcpProtocols = [
+  withLinkedPeerSchemas(McpProtocol.v2025_06_18),
+  withLinkedPeerSchemas(McpProtocol.v2026_07_28),
+] as const;
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -325,6 +370,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
@@ -433,6 +479,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
+    // Clients with a fixed catalog need this tool when a later turn asks for output.
+    const runOutputRequested =
+      toolExposure === undefined || thread === undefined || Option.isNone(threads)
+        ? undefined
+        : threads.value.hasRunOutputRequest(thread.threadId).pipe(Effect.orElseSucceed(() => true));
     const remoteWorkspaceBound =
       limited.thread !== undefined && Option.isSome(remoteWorkspace)
         ? yield* Effect.cached(
@@ -497,6 +548,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ...(forge === undefined ? {} : { forge }),
       ...(remoteWorkspaceBound === undefined ? {} : { remoteWorkspaceBound }),
       ...(remoteMutationVisible === undefined ? {} : { remoteMutationVisible }),
+      ...(runOutputRequested === undefined ? {} : { runOutputRequested }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -722,11 +774,11 @@ const MAX_NAMED_ARGUMENTS = 5;
 const MAX_ARGUMENT_NAME_CHARS = 64;
 
 /**
- * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
+ * Rejects top-level arguments absent from the full tool schema, naming them. Nested objects stay lenient:
  * the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
-  const { properties } = advertisedJsonSchema(tool);
+  const { properties } = advertisedJsonSchema(tool, { linkedPeer: true });
   const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
   const acceptedText = [...accepted].join(", ") || "none";
   return Schema.Record(Schema.String, Schema.Unknown).check(
@@ -1940,7 +1992,10 @@ const layerDeferredListing = McpServer.visibility(
       if (mode === undefined || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
-      return exposure.isListed(providerSessionId, target, mode);
+      if (!exposure.isListed(providerSessionId, target, mode)) return false;
+      return target === "t3_submit_output"
+        ? yield* Option.getOrUndefined(scope)?.runOutputRequested ?? Effect.succeed(true)
+        : true;
     });
   }),
   { global: true },

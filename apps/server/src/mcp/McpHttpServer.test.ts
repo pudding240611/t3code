@@ -2328,6 +2328,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         ["proxyToken", scopeFor("proxyToken")],
         ["otherToken", scopeFor("otherToken")],
       ]);
+      const outputRequests = new Set([scopes.get("proxyToken")!.thread.threadId]);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
           description,
@@ -2362,6 +2363,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
+        tool("t3_submit_output", "Submits structured output."),
         oversizedTool,
         smallBudgetTool,
         disabledTool,
@@ -2378,6 +2380,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
+              t3_submit_output: reads,
               oversized_budget_tool: reads,
               small_budget_tool: reads,
               disabled_secret: reads,
@@ -2387,6 +2390,11 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
+        Layer.provide(
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasRunOutputRequest: (id) => Effect.sync(() => outputRequests.has(id)),
+          }),
+        ),
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
@@ -2514,6 +2522,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_submit_output",
       ]);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).result?.structuredContent).toEqual({
@@ -2540,6 +2549,23 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         ],
       });
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
+
+      const searchOutput = (session: typeof deferring) =>
+        session
+          .call("tool_search", { query: "t3_submit_output" })
+          .pipe(Effect.map((body) => body.result?.structuredContent));
+      expect(yield* searchOutput(deferring)).toEqual({ tools: [] });
+      expect(yield* searchOutput(proxying)).toMatchObject({
+        tools: [{ name: "t3_submit_output" }],
+      });
+      const deferredThread = scopes.get("deferringToken")!.thread.threadId;
+      outputRequests.add(deferredThread);
+      expect(yield* searchOutput(deferring)).toMatchObject({
+        tools: [{ name: "t3_submit_output" }],
+      });
+      expect(yield* deferring.listed).toContain("t3_submit_output");
+      outputRequests.delete(deferredThread);
+      expect(yield* deferring.listed).not.toContain("t3_submit_output");
 
       expect(
         (yield* proxying.call("tool_search", { query: "remind me tomorrow" })).result
@@ -2616,6 +2642,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_submit_output",
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

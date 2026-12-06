@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 
 it("drops JSON noise, merges tagged unions, and keeps null where it is required", () => {
@@ -58,4 +59,84 @@ it("advertises only string enum values, which Gemini requires", () => {
   collect(advertisedJsonSchema(ThemeToolkit.tools.t3_theme_set));
 
   expect(enumValues.filter((value) => typeof value !== "string")).toEqual([]);
+});
+
+it("keeps the minimum length of a nonempty array and the distinct prefix of a tuple", () => {
+  const item = Schema.Struct({ value: Schema.String });
+  const tool = Tool.make("arrays", {
+    parameters: Schema.Struct({
+      list: Schema.NonEmptyArray(item),
+      tuple: Schema.TupleWithRest(Schema.Tuple([Schema.Int]), [item]),
+    }),
+  });
+
+  expect(advertisedJsonSchema(tool).properties).toEqual({
+    list: {
+      type: "array",
+      items: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+      minItems: 1,
+    },
+    tuple: {
+      type: "array",
+      prefixItems: [{ type: "integer" }],
+      items: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+      minItems: 1,
+    },
+  });
+});
+
+it("merges disjoint string tags only when the multi-value branches share their constraints", () => {
+  const first = Schema.Struct({ op: Schema.Literals(["a", "b"]), value: Schema.String });
+  const tool = Tool.make("filters", {
+    parameters: Schema.Struct({
+      merged: Schema.Union([
+        first,
+        Schema.Struct({ op: Schema.Literal("c"), value: Schema.String }),
+      ]),
+      overlapping: Schema.Union([
+        first,
+        Schema.Struct({ op: Schema.Literals(["b", "c"]), value: Schema.String }),
+      ]),
+      correlated: Schema.Union([
+        first,
+        Schema.Struct({ op: Schema.Literal("c"), value: Schema.Number }),
+      ]),
+    }),
+  });
+
+  expect(advertisedJsonSchema(tool).properties).toMatchObject({
+    merged: {
+      type: "object",
+      properties: { op: { type: "string", enum: ["a", "b", "c"] }, value: { type: "string" } },
+      required: ["op", "value"],
+    },
+    overlapping: { anyOf: expect.any(Array) },
+    correlated: { anyOf: expect.any(Array) },
+  });
+  expect(advertisedJsonSchema(OrchestratorToolkit.tools.schedule_task)).toMatchObject({
+    properties: {
+      schedule: {
+        properties: {
+          filters: {
+            items: {
+              anyOf: [
+                {
+                  properties: {
+                    op: { enum: ["equals", "notEquals", "startsWith"] },
+                    value: { type: "string" },
+                  },
+                  required: ["path", "op", "value"],
+                },
+                {
+                  properties: { op: { enum: ["in"] }, value: { type: "array" } },
+                  required: ["path", "op", "value"],
+                },
+                { properties: { op: { enum: ["exists"] } }, required: ["path", "op"] },
+              ],
+            },
+          },
+        },
+      },
+    },
+  });
 });

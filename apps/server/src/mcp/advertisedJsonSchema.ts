@@ -1,3 +1,4 @@
+import * as Equal from "effect/Equal";
 import * as Predicate from "effect/Predicate";
 import { Tool } from "effect/ai";
 
@@ -25,11 +26,22 @@ const SAFE_INTEGER_BOUNDS: Record<string, number> = {
 const isNonStringEnum = (key: string, value: Json) =>
   key === "enum" && Array.isArray(value) && value.some((item) => typeof item !== "string");
 
-const tagOf = (branch: JsonObject, key: string): Json => {
+const tagsOf = (branch: JsonObject, key: string): ReadonlyArray<string> => {
   const property = Predicate.isObject(branch.properties) ? branch.properties[key] : undefined;
-  return Predicate.isObject(property) && Array.isArray(property.enum) && property.enum.length === 1
-    ? property.enum[0]
-    : undefined;
+  return Predicate.isObject(property) &&
+    property.type === "string" &&
+    Array.isArray(property.enum) &&
+    property.enum.every((value): value is string => typeof value === "string")
+    ? property.enum
+    : [];
+};
+
+const withoutTag = (
+  { properties, ...rest }: JsonObject & { properties: JsonObject },
+  tag: string,
+) => {
+  const { [tag]: _tag, ...otherProperties } = properties;
+  return { ...rest, properties: otherProperties };
 };
 
 /** One object for a tagged union of objects: each property once, the tag listing every value. */
@@ -43,12 +55,33 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   );
   if (objects.length !== branches.length) return undefined;
   const tag = Object.keys(objects[0]!.properties).find((key) => {
-    const values = objects.map((object) => tagOf(object, key));
-    return values.every((value) => value !== undefined) && new Set(values).size === values.length;
+    const tags = objects.map((object) => tagsOf(object, key));
+    const values = tags.flat();
+    return tags.every((group) => group.length > 0) && new Set(values).size === values.length;
   });
   if (tag === undefined) return undefined;
+  const values = objects.flatMap((object) => tagsOf(object, tag));
+  if (values.length > objects.length) {
+    const first = objects[0]!;
+    const common = withoutTag(first, tag);
+    if (
+      !Array.isArray(first.required) ||
+      !first.required.includes(tag) ||
+      !objects.every(
+        (object) =>
+          Equal.equals(object.properties[tag], { type: "string", enum: tagsOf(object, tag) }) &&
+          Equal.equals(withoutTag(object, tag), common),
+      )
+    ) {
+      return undefined;
+    }
+    return {
+      ...first,
+      properties: { ...first.properties, [tag]: { type: "string", enum: values } },
+    };
+  }
   const properties: JsonObject = {
-    [tag]: { type: "string", enum: objects.map((object) => tagOf(object, tag)) },
+    [tag]: { type: "string", enum: values },
   };
   for (const object of objects) {
     for (const [name, property] of Object.entries(object.properties)) {
@@ -75,8 +108,14 @@ const compact = (schema: Json, optional: boolean): Json => {
   if (Array.isArray(schema)) return schema.map((item) => compact(item, false));
   if (!Predicate.isObject(schema)) return schema;
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const redundantPrefix =
+    schema.type === "array" &&
+    Array.isArray(schema.prefixItems) &&
+    schema.prefixItems.length === 1 &&
+    Equal.equals(schema.prefixItems[0], schema.items);
   let result: JsonObject = {};
   for (const [key, value] of Object.entries(schema)) {
+    if (key === "prefixItems" && redundantPrefix) continue;
     if (key === "additionalProperties" && value === true) continue;
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
@@ -107,5 +146,24 @@ const compact = (schema: Json, optional: boolean): Json => {
  * the `null` branch of optional properties. A tagged union of objects becomes one object.
  * Decoding still uses the full schema, so each tag's own required fields still apply.
  */
-export const advertisedJsonSchema = (tool: Tool.Any) =>
-  compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+const peerParameters: Readonly<Record<string, ReadonlyArray<string>>> = {
+  t3_thread_launch: ["delegatedFrom", "workflowRun", "allowPlanFallback"],
+  t3_thread_send: ["workflowOwner"],
+};
+
+export const advertisedJsonSchema = (
+  tool: Tool.Any,
+  options?: { readonly linkedPeer: boolean },
+) => {
+  const schema = compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+  const peerFields = Object.hasOwn(peerParameters, tool.name)
+    ? peerParameters[tool.name]
+    : undefined;
+  if (options?.linkedPeer === true || peerFields === undefined) return schema;
+  return {
+    ...schema,
+    properties: Object.fromEntries(
+      Object.entries(schema.properties ?? {}).filter(([name]) => !peerFields.includes(name)),
+    ),
+  };
+};
