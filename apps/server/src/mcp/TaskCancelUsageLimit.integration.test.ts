@@ -140,16 +140,17 @@ it.effect.each([
           }),
       };
       const layerAdapters = ProviderAdapterRegistry.layerSingle(adapter);
+      const layerSettings = ServerSettings.layerTest({ autoResumeLimitedThreads: true });
       const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
         { name: "task-cancel-usage-limit" },
         layerAdapters,
-        { runEffectWorker: false },
+        { runEffectWorker: false, autoResumeLimitedThreads: true },
       );
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
         ThreadManagementService.layer.pipe(
           Layer.provide(layerOrchestrator),
-          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(layerSettings),
           Layer.provide(
             CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
           ),
@@ -167,7 +168,7 @@ it.effect.each([
                 }),
             }),
             ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-            ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+            layerSettings,
           ),
         ),
       );
@@ -186,7 +187,7 @@ it.effect.each([
             Layer.mock(ProjectService.ProjectService)({}),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-            ServerSettings.layerTest(),
+            layerSettings,
             Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
             NodeServices.layer,
             NodeCrypto.layer,
@@ -338,7 +339,8 @@ it.effect.each([
         if (cancel === "after its limit") cancelled = yield* cancelTask;
         assert.equal(cancelled, cancelStatus);
 
-        yield* TestClock.adjust("1 minute");
+        // Advance past resetAt plus the up-to-60s quotaWakeMs jitter window.
+        yield* TestClock.adjust("2 minutes");
         yield* sweep;
         const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
         assert.deepEqual(
