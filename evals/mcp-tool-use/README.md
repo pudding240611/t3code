@@ -377,6 +377,12 @@ Limits: the shell is simulated, so a CLI's output is the simulator's reading of 
 
 ## Templates
 
+For Codex, `--context` measures the complete toolkit catalog. Inspect `--dry-run` to measure the
+request itself. Codex app-server defers MCP schemas when its model metadata enables tool search.
+An older CLI can fall back to inline schemas when its catalog lacks the selected model.
+The replay simulates discovery through Code Mode's `ALL_TOOLS` catalog. Its current capture lacks
+the separate direct namespace that app-server uses for `delegate_task` and `t3_thread_wait`.
+
 `templates/` holds one trimmed capture per harness. Refresh them when a harness changes its prompt or native tools:
 
 1. Capture one T3 Code turn through CLIProxyAPI, with T3's MCP server connected.
