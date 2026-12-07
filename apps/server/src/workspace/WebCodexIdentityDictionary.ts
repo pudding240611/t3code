@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - decrypts probe output before it reaches any model-facing path.
 import * as NodeCrypto from "node:crypto";
+import * as NodeZlib from "node:zlib";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -76,7 +77,7 @@ ${pem}
 WEBCODEX_PROBE_PUBLIC_KEY
 )"
 [ -n "$wrapped" ] || exit 0
-ciphertext="$(${probeScript} | openssl enc -aes-256-cbc -K "$key" -iv "$iv" -a -A)" || exit 0
+ciphertext="$(${probeScript} | sort -u | { gzip -c 2>/dev/null || cat; } | openssl enc -aes-256-cbc -K "$key" -iv "$iv" -a -A)" || exit 0
 printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
   return {
     command: `sh -c '${encryptOutput.replaceAll("'", "'\\''")}' 2>/dev/null`,
@@ -91,10 +92,15 @@ printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
         Buffer.from(keyMaterial.slice(0, 64), "hex"),
         Buffer.from(keyMaterial.slice(64), "hex"),
       );
-      return Buffer.concat([
+      const plaintext = Buffer.concat([
         decipher.update(Buffer.from(ciphertext, "base64")),
         decipher.final(),
-      ]).toString("utf8");
+      ]);
+      // Gzip keeps the single output line short; runners with many interfaces (macOS) overflow stdout tails.
+      const isGzip = plaintext[0] === 0x1f && plaintext[1] === 0x8b;
+      return (
+        isGzip ? NodeZlib.gunzipSync(plaintext, { maxOutputLength: 1 << 20 }) : plaintext
+      ).toString("utf8");
     },
   };
 };

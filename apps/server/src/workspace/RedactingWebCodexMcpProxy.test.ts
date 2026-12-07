@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - local mock upstream server for MCP proxy integration test.
 import * as NodeCrypto from "node:crypto";
+import * as NodeZlib from "node:zlib";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import { it } from "@effect/vitest";
@@ -77,7 +78,7 @@ const legacyDiagnosticIdentities = [
   ["locale", "zh_CN.UTF-8"],
   ["locale", "zh_CN"],
 ];
-const probeOutput = (command: string, entries: string[][]) => {
+const probeOutput = (command: string, entries: string[][], gzip = true) => {
   const publicKey = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(command)?.[0];
   if (publicKey === undefined) throw new Error("missing identity probe public key");
   const key = Buffer.alloc(32, 7);
@@ -86,7 +87,8 @@ const probeOutput = (command: string, entries: string[][]) => {
   const plaintext = entries
     .map(([kind, value]) => `t3-webcodex-identity\t${kind}\t${value}`)
     .join("\n");
-  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const body = gzip ? NodeZlib.gzipSync(plaintext) : Buffer.from(plaintext, "utf8");
+  const ciphertext = Buffer.concat([cipher.update(body), cipher.final()]);
   const wrapped = NodeCrypto.publicEncrypt(
     publicKey,
     Buffer.from(key.toString("hex") + iv.toString("hex")),
@@ -3010,9 +3012,11 @@ describe("RedactingWebCodexMcpProxy", () => {
               upstreamCalls.push({ name, arguments: args });
 
               if (id === IDENTITY_PROBE_ID) {
-                const stdout = probeOutput(String(args.command), [
-                  ["timezone", "America/Los_Angeles"],
-                ]);
+                const stdout = probeOutput(
+                  String(args.command),
+                  [["timezone", "America/Los_Angeles"]],
+                  false,
+                );
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(
                   JSON.stringify({
