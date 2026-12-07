@@ -43,8 +43,10 @@ import { readLocalStorageValue, subscribeLocalStorageKey } from "./hooks/useLoca
 import { startHostEnvironmentLookup } from "./state/primaryEnvironment";
 import {
   getClientSettings,
+  isClientSettingsHydrated,
   startModelPreferencesMigration,
   subscribeClientSettings,
+  subscribeClientSettingsHydration,
 } from "./hooks/useSettings";
 import { syncBrowserChromeTheme } from "./hooks/useTheme";
 import { startThreadVisitedMigration } from "./hooks/useThreadVisitedMigration";
@@ -192,6 +194,8 @@ function startDocumentTitle(router: AppRouter): void {
         },
       }),
       desktop: isElectron,
+      hideNotificationContent:
+        !isClientSettingsHydrated() || getClientSettings().hideNotificationContent,
     });
     // Projects change whenever any project does; most changes leave the title alone.
     if (document.title !== title) document.title = title;
@@ -227,6 +231,7 @@ function startDocumentTitle(router: AppRouter): void {
   appAtomRegistry.subscribe(primaryServerConfigAtom, write, { immediate: true });
   appAtomRegistry.subscribe(environmentProjects.projectsAtom, write);
   subscribeClientSettings(write);
+  subscribeClientSettingsHydration(write);
   subscribeI18n(write);
   router.subscribe("onResolved", updateOpenThread);
   useComposerDraftStore.subscribe(updateOpenThread);

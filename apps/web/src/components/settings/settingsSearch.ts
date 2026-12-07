@@ -802,6 +802,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
+    id: "hide-notification-content",
+    title: msg("Hide notification content"),
+    to: "/settings/general",
+  },
+  {
     id: "language",
     title: msg("Language"),
     to: "/settings/general",

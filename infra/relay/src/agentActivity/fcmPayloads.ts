@@ -1,4 +1,5 @@
 import type { RelayAgentActivityAggregateState } from "@t3tools/contracts/relay";
+import { privateAgentActivityCopy } from "@t3tools/shared/agentAwareness";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import {
@@ -23,7 +24,10 @@ export function androidRecipientData(userId: string, deviceId: string, appVersio
   };
 }
 
-export function androidActivityData(aggregate: RelayAgentActivityAggregateState | null) {
+export function androidActivityData(
+  aggregate: RelayAgentActivityAggregateState | null,
+  hideNotificationContent?: boolean,
+): Record<string, string> {
   const rows = [...(aggregate?.activities ?? [])].sort(
     (a, b) => activityPhasePriority(a.phase) - activityPhasePriority(b.phase),
   );
@@ -49,6 +53,19 @@ export function androidActivityData(aggregate: RelayAgentActivityAggregateState 
         : agentActivityExpiresAt(row),
     ),
   );
+  if (hideNotificationContent) {
+    const copy = privateAgentActivityCopy(hero?.phase);
+    return {
+      active: String(activeCount > 0),
+      activity_content_hidden: "true",
+      activity_title: copy.title,
+      activity_body: copy.body,
+      activity_phase: hero?.phase ?? "",
+      activity_row_count: String(rows.length),
+      activity_path: hero?.deepLink ?? "/",
+      activity_expires_at: String(expiresAt),
+    };
+  }
   return {
     active: String(activeCount > 0),
     activity_chip: activeCount > 0 ? (attentionCount > 0 ? "Review" : "Active") : "",

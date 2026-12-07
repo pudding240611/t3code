@@ -51,6 +51,7 @@ export interface SubscriptionUsageSnapshot {
   theme?: WidgetTheme;
   url?: string;
   text?: SubscriptionUsageText;
+  privateLabel?: string;
   checkedAt: number;
   providers: Array<{
     name: string;
@@ -355,4 +356,16 @@ export function subscriptionUsageTimeline(snapshot: SubscriptionUsageSnapshot, n
       ),
     },
   }));
+}
+
+export function privateSubscriptionUsageSnapshot(
+  snapshot: SubscriptionUsageSnapshot,
+  resolve: MessageResolver = m,
+): SubscriptionUsageSnapshot {
+  return {
+    ...snapshot,
+    privateLabel: resolve(msg("Open {app}", { app: "zxcz Code" })),
+    checkedAt: 0,
+    providers: [],
+  };
 }

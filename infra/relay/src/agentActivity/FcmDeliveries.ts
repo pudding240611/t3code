@@ -36,7 +36,14 @@ export const FcmDeliveryJob = Schema.Struct({
   userId: Schema.String,
   deviceId: Schema.String,
   token: Schema.String,
-  state: Schema.NullOr(RelayAgentActivityState),
+  state: Schema.NullOr(
+    Schema.Struct({
+      environmentId: RelayAgentActivityState.fields.environmentId,
+      threadId: RelayAgentActivityState.fields.threadId,
+      phase: RelayAgentActivityState.fields.phase,
+      updatedAt: RelayAgentActivityState.fields.updatedAt,
+    }),
+  ),
   queuedAt: Schema.Number,
   replay: Schema.optional(Schema.Boolean),
 });
@@ -64,7 +71,10 @@ export function androidAlertForState(
   nowMs: number,
 ) {
   if (!shouldAlertForActivity({ ...state, preferences, nowMs })) return null;
-  const notification = notificationForActivity({ ...state, status: statusForPhase(state.phase) });
+  const notification = notificationForActivity(
+    { ...state, status: statusForPhase(state.phase) },
+    preferences.hideNotificationContent,
+  );
   return {
     alert_id: JSON.stringify([state.environmentId, state.threadId, state.phase, state.updatedAt]),
     alert_group: JSON.stringify([state.environmentId, state.threadId]),
@@ -87,10 +97,9 @@ export function androidAlertForAggregate(input: {
       ? attention
       : terminalTransitionRows({ ...input, includeUnobserved: true });
   const first = activities[0];
-  const alert = alertForActivityRows(activities);
-  if (!first || !alert) return null;
+  if (!first) return null;
   if (activities.length === 1) {
-    const notification = notificationForActivity(first);
+    const notification = notificationForActivity(first, input.preferences.hideNotificationContent);
     return {
       alert_id: JSON.stringify([first.environmentId, first.threadId, first.phase, first.updatedAt]),
       alert_group: JSON.stringify([first.environmentId, first.threadId]),
@@ -99,6 +108,8 @@ export function androidAlertForAggregate(input: {
       alert_path: notification.deepLink,
     };
   }
+  const alert = alertForActivityRows(activities, input.preferences.hideNotificationContent);
+  if (!alert) return null;
   return {
     // Stable group IDs let the native handler deduplicate across jobs, retries, and row orders.
     alert_id: JSON.stringify(
@@ -162,12 +173,18 @@ const make = Effect.gen(function* () {
         };
       }
       const now = yield* DateTime.now;
+      const state = input.state;
       yield* sender
         .send({
           userId: input.target.user_id,
           deviceId: input.target.device_id,
           token: input.target.push_token,
-          state: input.state,
+          state: state && {
+            environmentId: state.environmentId,
+            threadId: state.threadId,
+            phase: state.phase,
+            updatedAt: state.updatedAt,
+          },
           ...(input.replay ? { replay: true } : {}),
           queuedAt: now.epochMilliseconds,
         })
@@ -288,7 +305,7 @@ const make = Effect.gen(function* () {
         t3_kind: "agent_activity",
         ...androidRecipientData(job.userId, job.deviceId, target.app_version),
         updated_at: String(now.epochMilliseconds),
-        ...androidActivityData(displayedAggregate),
+        ...androidActivityData(displayedAggregate, preferences.value.hideNotificationContent),
         ...alert,
       };
       if (alert) {

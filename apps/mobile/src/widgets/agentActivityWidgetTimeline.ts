@@ -1,5 +1,6 @@
 import type { RelayAgentActivityAggregateState } from "@t3tools/contracts/relay";
 import { msg } from "gt-react-native";
+import { redactAgentActivity } from "@t3tools/shared/agentAwareness";
 
 import { m, type MessageResolver } from "../i18n/messages";
 
@@ -68,6 +69,7 @@ export function agentActivityWidgetTimeline(
   source: AgentActivityWidgetSource,
   now: number,
   resolve: MessageResolver = m,
+  hideNotificationContent = false,
 ) {
   const updatedAt = new Date(now).toISOString();
   if (source.kind !== "snapshot" || !source.aggregate) {
@@ -89,19 +91,11 @@ export function agentActivityWidgetTimeline(
     return [{ date: new Date(now), props }];
   }
 
-  const { aggregate } = source;
-  const props: AgentActivityProps = {
-    text: agentActivityText(Math.max(aggregate.activeCount, aggregate.activities.length), resolve),
-    title: aggregate.title,
-    subtitle: aggregate.subtitle,
-    activeCount: aggregate.activeCount,
-    updatedAt: aggregate.updatedAt,
-    activities: aggregate.activities,
-  };
+  const props = agentActivityProps(source.aggregate, hideNotificationContent, resolve);
   const hasInFlightRows = props.activities.some(
     (row) => row.phase !== "completed" && row.phase !== "failed",
   );
-  if (!hasInFlightRows) {
+  if (!hasInFlightRows || props.hideNotificationContent) {
     return [{ date: new Date(now), props }];
   }
   const staleProps: AgentActivityProps = {
@@ -116,4 +110,26 @@ export function agentActivityWidgetTimeline(
     { date: new Date(now), props },
     { date: new Date(now + AGENT_ACTIVITY_WIDGET_STALE_AFTER_MS), props: staleProps },
   ];
+}
+
+export function agentActivityProps(
+  aggregate: RelayAgentActivityAggregateState,
+  hideNotificationContent: boolean,
+  resolve: MessageResolver = m,
+): AgentActivityProps {
+  const props: AgentActivityProps = {
+    text: agentActivityText(Math.max(aggregate.activeCount, aggregate.activities.length), resolve),
+    title: aggregate.title,
+    subtitle: aggregate.subtitle,
+    activeCount: aggregate.activeCount,
+    updatedAt: aggregate.updatedAt,
+    activities: aggregate.activities,
+  };
+  return hideNotificationContent || aggregate.hideNotificationContent
+    ? privateAgentActivityProps(props, resolve)
+    : props;
+}
+
+export function privateAgentActivityProps(props: AgentActivityProps, resolve: MessageResolver = m) {
+  return redactAgentActivity(props, { title: "zxcz Code", body: resolve(msg("Agent activity")) });
 }

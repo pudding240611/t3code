@@ -88,6 +88,36 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
   }
 
   @Test
+  fun notificationPrivacyClearsExistingContentAndRedactsLatePushes() {
+    AgentNotifications.setHideNotificationContent(context, false)
+    AgentNotifications.receive(context, update("detailed", true))
+    assertEquals(2, manager.activeNotifications.size)
+    AgentNotifications.setHideNotificationContent(context, true)
+    assertTrue(manager.activeNotifications.isEmpty())
+
+    AgentNotifications.receive(context, update("late", true))
+    val alert = manager.activeNotifications.first { it.tag == "t3-agent-alert" }.notification
+    val ongoing = manager.activeNotifications.first { it.tag == "t3-agent-activity" }.notification
+    assertEquals("zxcz Code", alert.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals(
+      "A thread has an update",
+      alert.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    )
+    assertEquals("zxcz Code", ongoing.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals("Agent activity", ongoing.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    assertEquals(
+      "t3code-dev://threads/environment/thread",
+      shadowOf(alert.contentIntent).savedIntent.dataString
+    )
+
+    AgentNotifications.setHideNotificationContent(context, false)
+    AgentNotifications.receive(context, update("restored", true))
+    val restored = manager.activeNotifications.first { it.id == "restored".hashCode() }.notification
+    assertEquals("Test thread", restored.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals("Done: Test project", restored.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+  }
+
+  @Test
   fun missingLauncherDoesNotDiscardTheAlert() {
     shadowOf(context.packageManager).removeActivity(ComponentName(context, Activity::class.java))
     AgentNotifications.receive(context, update("no-launcher", false))

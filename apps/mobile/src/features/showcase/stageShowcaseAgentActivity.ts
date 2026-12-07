@@ -7,6 +7,8 @@ import {
   startAgentLiveActivity,
 } from "../agent-awareness/agentLiveActivity";
 import { showAndroidShowcaseAgentActivity } from "../agent-awareness/androidNotifications";
+import { loadPreferences } from "../../persistence/imperative";
+import { privateAgentActivityProps } from "../../widgets/agentActivityWidgetTimeline";
 import { showcaseAndroidActivityData } from "./showcaseAgentActivity";
 
 export async function stageShowcaseAgentActivity(
@@ -28,7 +30,12 @@ export async function stageShowcaseAgentActivity(
   if (Platform.OS !== "ios") return `unsupported platform ${Platform.OS}`;
 
   await Promise.all(getAgentLiveActivities().map((existing) => existing.end("immediate")));
+  const preferences = await loadPreferences().catch(() => null);
+  const props =
+    preferences === null || preferences.hideNotificationContent
+      ? privateAgentActivityProps(activity)
+      : activity;
   // ActivityKit needs foreground startup; the runner locks only after this scene is ready.
   // oxlint-disable-next-line t3code/no-untranslated-copy -- showcase runner failure, read by the screenshot runner
-  return startAgentLiveActivity(activity) !== null || "Live Activity did not start";
+  return startAgentLiveActivity(props) !== null || "Live Activity did not start";
 }

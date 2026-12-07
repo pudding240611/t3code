@@ -71,7 +71,7 @@ export function AgentActivityWidget(
   const rows = [...(props.activities ?? [])].sort(
     (a, b) => phasePriority(a.phase) - phasePriority(b.phase),
   );
-  const shown = rows.slice(0, accessory || small ? 2 : 4);
+  const shown = props.hideNotificationContent ? [] : rows.slice(0, accessory || small ? 2 : 4);
   const attentionCount = rows.filter(
     (row) => row.phase === "waiting_for_approval" || row.phase === "waiting_for_input",
   ).length;
@@ -181,7 +181,7 @@ export function AgentActivityWidget(
             lineLimit(1),
           ]}
         >
-          {summary || (accessory ? "zxcz Code" : "")}
+          {props.hideNotificationContent ? props.title : summary || (accessory ? "zxcz Code" : "")}
         </Text>
         <Spacer minLength={0} />
       </HStack>
@@ -191,7 +191,7 @@ export function AgentActivityWidget(
         </VStack>
       ) : (
         <Text modifiers={[font({ size: 12 }), foregroundStyle(secondaryForeground), lineLimit(2)]}>
-          {emptyMessage}
+          {props.hideNotificationContent ? props.subtitle : emptyMessage}
         </Text>
       )}
       {accessory ? null : <Spacer minLength={0} />}

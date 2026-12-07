@@ -46,6 +46,7 @@ import {
 import { requestAgentNotificationPermission } from "../agent-awareness/notificationPermissions";
 import {
   agentAwarenessNotificationsReady,
+  applyNotificationPrivacy,
   getAgentAwarenessRegistrationStatus,
   refreshAgentAwarenessRegistration,
   subscribeAgentAwarenessRegistrationStatus,
@@ -187,6 +188,45 @@ function useNotificationsReady(): boolean {
   );
 }
 
+function NotificationPrivacySetting({ disabled = false }: { readonly disabled?: boolean }) {
+  const gt = useGT();
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const [saving, setSaving] = useState(false);
+  const update = async (hideNotificationContent: boolean) => {
+    setSaving(true);
+    const result = await settleAsyncResult(() =>
+      runtime.runPromiseExit(
+        applyNotificationPrivacy({
+          hideNotificationContent,
+          savePreference: saveMobilePreferences.run(appAtomRegistry, { hideNotificationContent }),
+        }),
+      ),
+    );
+    setSaving(false);
+    if (result._tag === "Failure") {
+      reportAtomCommandResult(result, { label: "notification privacy" });
+      Dialog.alert(
+        gt("Couldn't update notification privacy"),
+        gt("Reconnect to {product} and try again to update push notifications.", {
+          product: "T3 Connect",
+        }),
+      );
+    }
+  };
+  return (
+    <SettingsSwitchRow
+      icon={{ ios: "lock", android: "lock" }}
+      label={gt("Hide notification content")}
+      subtitle={gt("Use generic text in alerts, live updates, and widgets on this device.")}
+      value={
+        AsyncResult.isSuccess(preferences) && preferences.value.hideNotificationContent === true
+      }
+      disabled={disabled || saving || !AsyncResult.isSuccess(preferences)}
+      onValueChange={(enabled) => void update(enabled)}
+    />
+  );
+}
+
 export function SettingsNotificationsRouteScreen() {
   const gt = useGT();
   if (!hasCloudPublicConfig()) {
@@ -194,11 +234,14 @@ export function SettingsNotificationsRouteScreen() {
       <SettingsScreen title={gt("Notifications")}>
         <ScrollView
           contentInsetAdjustmentBehavior="automatic"
-          contentContainerClassName="px-5 pt-4"
+          contentContainerClassName="gap-6 px-5 pt-4"
         >
           <Text className="text-base text-foreground-muted">
             {gt("Notifications require {product} in this app build.", { product: "T3 Connect" })}
           </Text>
+          <SettingsSection title={gt("Agent activity")}>
+            <NotificationPrivacySetting />
+          </SettingsSection>
         </ScrollView>
       </SettingsScreen>
     );
@@ -565,6 +608,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         }}
       >
         <SettingsSection title={gt("Agent activity")}>
+          <NotificationPrivacySetting disabled={!isLoaded} />
           <SettingsSwitchRow
             icon="bell.badge"
             label={gt("Device Notifications")}

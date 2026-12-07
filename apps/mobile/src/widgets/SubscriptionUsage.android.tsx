@@ -360,17 +360,18 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
           style={{ fontSize: 10 }}
           modifiers={[height(footer)]}
         >
-          {props.checkedAt
-            ? text.asOf.replace(
-                "{time}",
-                new Date(props.checkedAt).toLocaleString(undefined, {
-                  hour: "numeric",
-                  minute: "2-digit",
-                  month: "short",
-                  day: "numeric",
-                }),
-              )
-            : text.tapToConnect}
+          {props.privateLabel ??
+            (props.checkedAt
+              ? text.asOf.replace(
+                  "{time}",
+                  new Date(props.checkedAt).toLocaleString(undefined, {
+                    hour: "numeric",
+                    minute: "2-digit",
+                    month: "short",
+                    day: "numeric",
+                  }),
+                )
+              : text.tapToConnect)}
         </Text>
       </Column>
     </Button>

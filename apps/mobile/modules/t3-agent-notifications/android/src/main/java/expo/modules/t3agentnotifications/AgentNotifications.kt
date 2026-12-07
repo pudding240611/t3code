@@ -82,8 +82,22 @@ object AgentNotifications {
 
   @Synchronized
   fun clear(context: Context) {
+    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    val hide = prefs.getBoolean("hideNotificationContent", false)
+    prefs.edit().clear().putBoolean("hideNotificationContent", hide).apply()
+    clearPresentedNotifications(context)
+  }
+
+  @Synchronized
+  fun setHideNotificationContent(context: Context, hide: Boolean) {
+    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    val wasHidden = prefs.getBoolean("hideNotificationContent", false)
+    prefs.edit().putBoolean("hideNotificationContent", hide).apply()
+    if (hide && !wasHidden) clearPresentedNotifications(context)
+  }
+
+  private fun clearPresentedNotifications(context: Context) {
     cancelActivity(context)
-    context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().clear().apply()
     val manager = manager(context)
     manager.activeNotifications.filter {
       it.tag == ACTIVITY_TAG || it.tag == ALERT_TAG ||
@@ -180,11 +194,13 @@ object AgentNotifications {
     context: Context,
     scheme: String,
     data: Map<String, String>,
-    alertId: String
+    alertId: String,
+    hideContent: Boolean = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+      .getBoolean("hideNotificationContent", false)
   ) {
-    val title = data["alert_title"].orEmpty().take(120)
+    val title = if (hideContent) "zxcz Code" else data["alert_title"].orEmpty().take(120)
     // Grouped alerts list up to five 120-character thread titles.
-    val body = data["alert_body"].orEmpty().take(608)
+    val body = if (hideContent) "A thread has an update" else data["alert_body"].orEmpty().take(608)
     val id = alertId.hashCode()
     val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: ALERT_TAG
     val notification = base(context, ALERT_CHANNEL)
@@ -201,7 +217,10 @@ object AgentNotifications {
     if (children.size > 1) {
       val style = NotificationCompat.InboxStyle()
       children.forEach {
-        style.addLine(it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
+        style.addLine(
+          if (hideContent) body
+          else it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)
+        )
       }
       val summary = base(context, ALERT_CHANNEL)
         .setContentTitle(title)
@@ -274,7 +293,8 @@ object AgentNotifications {
   private fun singleTerminal(data: Map<String, String>): String? {
     val phase = data["activity_phase"]
     val finished = phase == "completed" || phase == "failed"
-    val single = data.containsKey("activity_line_0") && !data.containsKey("activity_line_1")
+    val single = data["activity_row_count"]?.let { it == "1" }
+      ?: (data.containsKey("activity_line_0") && !data.containsKey("activity_line_1"))
     val expiresAt = data["activity_expires_at"]
     return "${data["activity_path"]}\n$phase\n$expiresAt"
       .takeIf { finished && single && expiresAt != null }
@@ -304,7 +324,9 @@ object AgentNotifications {
       Intent(context, AgentActivityDismissReceiver::class.java),
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
-    val presentation = ActivityPresentation(data, active)
+    val hideContent = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+      .getBoolean("hideNotificationContent", false)
+    val presentation = ActivityPresentation(data, active, hideContent)
     val openThread = contentIntent(context, scheme, data["activity_path"], ACTIVITY_ID)
     // Retained results still need Android's ongoing flag to remain promoted.
     val ongoing = active || Build.VERSION.SDK_INT >= 36

@@ -1,6 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { resolveWindowTitle } from "./branding.logic";
 
 const SOUND_SECONDS = 0.6;
+
+it.each([false, true])("hides work details from window and browser tab titles (%s)", (desktop) => {
+  const input = {
+    appDisplayName: "zxcz Code",
+    projectTitle: "Private project",
+    threadTitle: "Private thread",
+    screenReader: { threadStatus: "Agent finished" },
+    desktop,
+  };
+  expect(resolveWindowTitle({ ...input, hideNotificationContent: true })).toBe("zxcz Code");
+  expect(resolveWindowTitle({ ...input, hideNotificationContent: false })).toContain(
+    "Agent finished: Private thread - Private project",
+  );
+});
 
 const audio = { currentTime: 0, started: 0 };
 
@@ -47,6 +62,25 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+it.each([false, true])(
+  "uses the device privacy preference for thread and guide alerts (%s)",
+  async (hide) => {
+    const { notificationCopy, guideNotificationCopy } = await import("./threadNotifications");
+    expect(notificationCopy("Input needed", "Private project / thread", hide)).toEqual(
+      hide
+        ? { title: "zxcz Code", body: "Input needed" }
+        : { title: "Input needed", body: "Private project / thread" },
+    );
+    expect(
+      guideNotificationCopy("Review guide failed", "Private repo: command failed", hide),
+    ).toEqual(
+      hide
+        ? { title: "zxcz Code", body: "A review guide needs your attention" }
+        : { title: "Review guide failed", body: "Private repo: command failed" },
+    );
+  },
+);
 
 describe("playNotificationSound", () => {
   it("preloads both sounds on unlock and reuses them for playback", async () => {

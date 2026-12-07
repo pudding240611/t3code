@@ -45,6 +45,29 @@ const preferences = {
   notifyOnCompletion: true,
   notifyOnFailure: true,
 };
+
+it.each([false, true])(
+  "uses device-specific content for FCM alerts and ongoing cards (%s)",
+  (hide) => {
+    const waiting = { ...state, phase: "waiting_for_input" as const };
+    const alert = FcmDeliveries.androidAlertForState(
+      waiting,
+      { ...preferences, hideNotificationContent: hide },
+      0,
+    );
+    const card = androidActivityData(aggregateFor([waiting]), hide);
+    expect(alert).toMatchObject({
+      alert_title: hide ? "zxcz Code" : state.threadTitle,
+      alert_body: hide ? "A thread needs your attention" : "Input: Project",
+      alert_path: state.deepLink,
+    });
+    expect(card.activity_path).toBe(state.deepLink);
+    expect(card.activity_body).toBe(
+      hide ? "A thread needs your attention" : "Input: Fix notifications · Project",
+    );
+    expect(card.activity_line_0).toBe(hide ? undefined : "Input\tFix notifications\tProject");
+  },
+);
 const target: LiveActivities.TargetRow = {
   user_id: "user",
   device_id: "phone",

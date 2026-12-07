@@ -23,6 +23,57 @@ export type AgentAwarenessPhase =
   | "failed"
   | "stale";
 
+export function privateAgentActivityCopy(phase: AgentAwarenessPhase | undefined) {
+  return {
+    title: "zxcz Code",
+    body:
+      phase === "waiting_for_approval" || phase === "waiting_for_input"
+        ? "A thread needs your attention"
+        : phase === "completed"
+          ? "Agent finished"
+          : phase === "failed"
+            ? "Agent failed"
+            : "Agent activity",
+  };
+}
+
+export function redactAgentActivity<Environment extends string, Thread extends string>(
+  activity: {
+    readonly activeCount: number;
+    readonly updatedAt: string;
+    readonly activities: ReadonlyArray<{
+      readonly environmentId: Environment;
+      readonly threadId: Thread;
+      readonly phase: AgentAwarenessPhase;
+      readonly updatedAt: string;
+      readonly deepLink: string;
+    }>;
+  },
+  copy = privateAgentActivityCopy(activity.activities[0]?.phase),
+) {
+  return {
+    title: copy.title,
+    subtitle: copy.body,
+    activeCount: activity.activeCount,
+    updatedAt: activity.updatedAt,
+    hideNotificationContent: true,
+    activities: activity.activities.map((row) => {
+      const label = privateAgentActivityCopy(row.phase).body;
+      return {
+        environmentId: row.environmentId,
+        threadId: row.threadId,
+        phase: row.phase,
+        updatedAt: row.updatedAt,
+        deepLink: row.deepLink,
+        threadTitle: label,
+        projectTitle: copy.title,
+        modelTitle: copy.title,
+        status: label,
+      };
+    }),
+  };
+}
+
 export interface SubagentRequestAwareness {
   readonly requestId: RuntimeRequestId;
   /** The child's own update time, which moves whenever its request changes. */
@@ -74,7 +125,7 @@ export interface AgentAwarenessState {
   readonly deepLink: string;
 }
 
-function buildAgentAwarenessDeepLink(input: {
+export function buildAgentAwarenessDeepLink(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }): string {

@@ -66,7 +66,9 @@ export function resolveWindowTitle(input: {
   /** The screen reader title: status, then thread, then project, since a screen reader reads from the start. */
   readonly screenReader?: { readonly threadStatus: string | null };
   readonly desktop: boolean;
+  readonly hideNotificationContent?: boolean;
 }): string {
+  if (input.hideNotificationContent) return input.appDisplayName;
   const threadTitle = input.threadTitle?.trim() ?? "";
   const status = input.screenReader?.threadStatus;
   if (threadTitle === "") {

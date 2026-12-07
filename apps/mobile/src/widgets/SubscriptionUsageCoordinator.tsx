@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { useLocale, useMessages } from "gt-react-native";
 import * as Linking from "expo-linking";
 import { useEffect, useEffectEvent } from "react";
@@ -9,7 +9,11 @@ import { environmentCatalog } from "../connection/catalog";
 import { environmentPresentations } from "../state/presentation";
 import { republishAgentActivityWidget } from "./publishAgentActivityWidget";
 import { publishSubscriptionUsage } from "./publishSubscriptionUsage";
-import { buildSubscriptionUsageSnapshot } from "./subscriptionUsageSnapshot";
+import {
+  buildSubscriptionUsageSnapshot,
+  privateSubscriptionUsageSnapshot,
+} from "./subscriptionUsageSnapshot";
+import { mobilePreferencesAtom } from "../state/preferences";
 import { createWidgetTheme } from "./widgetTheme";
 import type { MessageResolver } from "../i18n/messages";
 
@@ -18,14 +22,18 @@ import type { MessageResolver } from "../i18n/messages";
 const snapshotAtoms = new Map<string, ReturnType<typeof makeSnapshotAtom>>();
 
 function makeSnapshotAtom(resolve: MessageResolver) {
-  return Atom.make((get) =>
-    buildSubscriptionUsageSnapshot(
+  return Atom.make((get) => {
+    const preferences = get(mobilePreferencesAtom);
+    const snapshot = buildSubscriptionUsageSnapshot(
       get(environmentPresentations.presentationsWithProvidersAtom),
       Linking.createURL("settings/usage", { queryParams: { tab: "limits" } }),
       Platform.OS === "android" ? Infinity : 6,
       resolve,
-    ),
-  ).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
+    );
+    return !AsyncResult.isSuccess(preferences) || preferences.value.hideNotificationContent
+      ? privateSubscriptionUsageSnapshot(snapshot, resolve)
+      : snapshot;
+  }).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
 }
 
 function snapshotAtom(locale: string, resolve: MessageResolver) {

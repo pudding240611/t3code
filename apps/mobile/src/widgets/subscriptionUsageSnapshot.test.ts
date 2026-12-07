@@ -8,9 +8,28 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   buildSubscriptionUsageSnapshot,
+  privateSubscriptionUsageSnapshot,
   createWidgetRefresher,
   WIDGET_REFRESH_INTERVAL,
 } from "./subscriptionUsageSnapshot";
+
+it("replaces subscription widget details with a generic label and keeps its link", () => {
+  const url = "zxcz-code://settings/usage?tab=limits";
+  const snapshot = {
+    url,
+    checkedAt: 123,
+    providers: [
+      { name: "Codex", detail: "Private account", windows: [], expiresAt: 0, totalWindows: 0 },
+    ],
+  };
+  expect(privateSubscriptionUsageSnapshot(snapshot)).toEqual({
+    url,
+    checkedAt: 0,
+    privateLabel: "Open zxcz Code",
+    providers: [],
+  });
+  expect(snapshot.providers[0]?.detail).toBe("Private account");
+});
 
 const checkedAt = "2026-09-05T12:00:00.000Z";
 const now = Date.parse(checkedAt);

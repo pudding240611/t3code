@@ -70,6 +70,7 @@ export interface AgentActivityProps {
   readonly activeCount: number;
   readonly updatedAt: string;
   readonly activities: ReadonlyArray<AgentActivityRowProps>;
+  readonly hideNotificationContent?: boolean;
 }
 
 // Widget serialization excludes module helpers; use only imported view/modifier factories.
@@ -258,6 +259,29 @@ function AgentActivity(
       <Image assetName="T3Mark" modifiers={[resizable()]} />
     </HStack>
   );
+
+  if (props.hideNotificationContent) {
+    const label = (
+      <Text modifiers={[foregroundStyle(primaryForeground), lineLimit(2)]}>{props.subtitle}</Text>
+    );
+    const banner = (
+      <HStack modifiers={[padding({ all: 14 }), ...linkModifiers]} spacing={8}>
+        {renderLogo(13, primaryForeground)}
+        {label}
+      </HStack>
+    );
+    return {
+      banner,
+      bannerSmall: banner,
+      compactLeading: renderLogo(14, primaryForeground, linkModifiers),
+      compactTrailing: null,
+      minimal: renderLogo(11, primaryForeground, linkModifiers),
+      expandedLeading: renderLogo(15, primaryForeground, linkModifiers),
+      expandedCenter: null,
+      expandedTrailing: null,
+      expandedBottom: <HStack modifiers={[padding({ all: 8 }), ...linkModifiers]}>{label}</HStack>,
+    };
+  }
 
   return {
     banner: (

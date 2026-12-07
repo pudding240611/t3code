@@ -285,7 +285,7 @@ function SubscriptionUsage(
     >
       {providers.length === 0 ? (
         <Text modifiers={[font({ textStyle: "caption" }), foregroundStyle(secondary)]}>
-          {text.noLimits}
+          {props.privateLabel ?? text.noLimits}
         </Text>
       ) : compact ? (
         <VStack alignment="leading" spacing={accessory || dense ? 4 : 8}>
@@ -297,7 +297,7 @@ function SubscriptionUsage(
         </HStack>
       )}
       {!accessory ? <Spacer /> : null}
-      {!accessory ? (
+      {!accessory && props.privateLabel === undefined ? (
         <Text
           modifiers={[font({ textStyle: "caption2" }), foregroundStyle(secondary), lineLimit(1)]}
         >

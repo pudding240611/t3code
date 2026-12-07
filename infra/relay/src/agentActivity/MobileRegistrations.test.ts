@@ -256,27 +256,36 @@ describe("MobileRegistrations", () => {
           }),
       });
       const liveActivities = makeLiveActivities({
-        listTargets: () =>
-          Effect.succeed([
+        listTargets: () => {
+          const ios: LiveActivities.TargetRow = {
+            user_id: "dev:julius",
+            device_id: "device-1",
+            platform: "ios",
+            ios_major_version: 18,
+            app_version: "1.0.0",
+            bundle_id: null,
+            aps_environment: null,
+            push_token: "apns-device-token",
+            push_to_start_token: "push-to-start-token",
+            preferences_json: JSON.stringify(
+              registeredDevices.at(-1)?.registration.preferences ?? device.preferences,
+            ),
+            activity_push_token: null,
+            remote_start_queued_at: null,
+            remote_started_at: null,
+            ended_at: null,
+            last_aggregate_json: null,
+            last_live_activity_delivery_at: null,
+          };
+          return Effect.succeed([
+            ios,
             {
-              user_id: "dev:julius",
-              device_id: "device-1",
-              platform: "ios",
-              ios_major_version: 18,
-              app_version: "1.0.0",
-              bundle_id: null,
-              aps_environment: null,
-              push_token: "apns-device-token",
-              push_to_start_token: "push-to-start-token",
+              ...ios,
+              device_id: "other-device",
               preferences_json: JSON.stringify(device.preferences),
-              activity_push_token: null,
-              remote_start_queued_at: null,
-              remote_started_at: null,
-              ended_at: null,
-              last_aggregate_json: null,
-              last_live_activity_delivery_at: null,
             },
-          ]),
+          ]);
+        },
       });
 
       return Effect.gen(function* () {
@@ -293,6 +302,28 @@ describe("MobileRegistrations", () => {
         expect(result).toEqual({ ok: true });
         expect(registeredDevices).toHaveLength(1);
         expect(queuedJobs).toEqual([]);
+
+        const hidden = yield* registrations.registerDevice({
+          userId: "dev:julius",
+          payload: {
+            ...device,
+            preferences: { ...device.preferences, hideNotificationContent: true },
+          },
+        });
+        expect(hidden).toEqual({ ok: true, hideNotificationContent: true });
+        const privateSnapshot = yield* registrations.getAgentActivitySnapshot({
+          userId: "dev:julius",
+          deviceId: device.deviceId,
+        });
+        const detailedSnapshot = yield* registrations.getAgentActivitySnapshot({
+          userId: "dev:julius",
+          deviceId: "other-device",
+        });
+        expect(privateSnapshot.aggregate?.activities[0]).toMatchObject({
+          threadTitle: "Agent activity",
+          deepLink: "/env-1/thread-1",
+        });
+        expect(detailedSnapshot.aggregate?.activities[0]?.threadTitle).toBe("Implement APNs");
       }).pipe(Effect.provide(layerRegistrationReplay({ devices, liveActivities, queuedJobs })));
     },
   );

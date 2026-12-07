@@ -28,6 +28,7 @@ import { environmentThreadShells } from "../state/threads";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
+  notificationCopy,
   playNotificationSound,
   setNotificationBadge,
   threadNotificationTag,
@@ -142,7 +143,11 @@ export function startThreadNotifications(
         .has(threadKey({ environmentId, threadId: thread.id }))
     )
       return;
-    const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
+    const {
+      notificationMode: mode,
+      inAppNotificationsEnabled,
+      hideNotificationContent,
+    } = getClientSettings();
     const active = activeThread();
     const title =
       kind === "completion"
@@ -156,6 +161,7 @@ export function startThreadNotifications(
               : status === "request"
                 ? m(msg("Guest request"))
                 : m(msg("Input needed"));
+    const copy = notificationCopy(title, thread.title, hideNotificationContent);
     if (hasNotificationSound(mode)) {
       void playNotificationSound(kind, () =>
         hasNotificationSound(getClientSettings().notificationMode),
@@ -171,8 +177,8 @@ export function startThreadNotifications(
       const toastId: ToastId = toastManager.add({
         onRemove: (): void => forgetToast(toastKey, toastId),
         type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
-        title,
-        description: thread.title,
+        title: copy.title,
+        description: copy.body,
         data: {
           hideCopyButton: true,
           leadingIcon:
@@ -210,8 +216,8 @@ export function startThreadNotifications(
     )
       return;
     try {
-      const notification = new Notification(title, {
-        body: thread.title,
+      const notification = new Notification(copy.title, {
+        body: copy.body,
         tag: threadNotificationTag(environmentId, thread.id),
         silent: true,
         // Windows drops clicks after a toast moves into Notification Center.
@@ -423,9 +429,16 @@ export function startThreadNotifications(
   };
 
   const onSettings = () => {
+    const hideContent = getClientSettings().hideNotificationContent;
+    if (hideContent && !appliedPrivacy) {
+      clearPending();
+      closeToasts(() => true);
+    }
+    appliedPrivacy = hideContent;
     applyMode();
     syncEnvironments();
   };
+  let appliedPrivacy = getClientSettings().hideNotificationContent;
   const unsubscribeSettings = subscribeClientSettings(onSettings);
   const unsubscribeEnvironmentIds = registry.subscribe(
     environmentSummaries.environmentIdsAtom,

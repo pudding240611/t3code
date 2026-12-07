@@ -5,6 +5,7 @@ import type {
 } from "@t3tools/contracts/relay";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import { privateAgentActivityCopy } from "@t3tools/shared/agentAwareness";
 
 import type { ApnsNotificationPayload } from "./apnsDeliveryJobs.ts";
 
@@ -107,11 +108,13 @@ export function sanitizeApnsNotificationPayload(
 
 export function notificationForActivity(
   row: RelayAgentActivityAggregateRow,
+  hideNotificationContent?: boolean,
 ): ApnsNotificationPayload {
   const activity = sanitizeAgentActivityAggregateRow(row);
   return sanitizeApnsNotificationPayload({
-    title: activity.threadTitle,
-    body: `${activity.status}: ${activity.projectTitle}`,
+    ...(hideNotificationContent
+      ? privateAgentActivityCopy(activity.phase)
+      : { title: activity.threadTitle, body: `${activity.status}: ${activity.projectTitle}` }),
     environmentId: activity.environmentId,
     threadId: activity.threadId,
     deepLink: activity.deepLink,

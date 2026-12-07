@@ -327,6 +327,13 @@ describe("ClientSettings notifications", () => {
   it("requires opt-in when existing settings omit notification preferences", () => {
     expect(decodeClientSettings({}).notificationMode).toBe("off");
     expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(false);
+    expect(decodeClientSettings({}).hideNotificationContent).toBe(false);
+    expect(decodeClientSettings({ hideNotificationContent: true }).hideNotificationContent).toBe(
+      true,
+    );
+    expect(decodeClientSettingsPatch({ hideNotificationContent: false })).toEqual({
+      hideNotificationContent: false,
+    });
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
   });

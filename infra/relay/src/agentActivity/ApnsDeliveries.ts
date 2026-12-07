@@ -5,6 +5,7 @@ import type {
   RelayDeliveryKind,
   RelayDeliveryResult,
 } from "@t3tools/contracts/relay";
+import { privateAgentActivityCopy, redactAgentActivity } from "@t3tools/shared/agentAwareness";
 import {
   RelayAgentActivityAggregateState as RelayAgentActivityAggregateStateSchema,
   RelayAgentAwarenessPreferences as RelayAgentAwarenessPreferencesSchema,
@@ -165,6 +166,12 @@ function shouldUpdateLiveActivity(input: {
   if (JSON.stringify(input.previousAggregate) === JSON.stringify(input.nextAggregate)) {
     return false;
   }
+  if (
+    Boolean(input.previousAggregate.hideNotificationContent) !==
+    Boolean(input.nextAggregate.hideNotificationContent)
+  ) {
+    return true;
+  }
   if (input.previousAggregate.activeCount !== input.nextAggregate.activeCount) {
     return true;
   }
@@ -202,7 +209,10 @@ function notificationForState(input: {
   }
   const preferences = parsePreferences(input.target.preferences_json);
   if (!shouldAlertForActivity({ ...state, preferences, nowMs: input.nowMs })) return null;
-  return notificationForActivity({ ...state, status: statusForPhase(state.phase) });
+  return notificationForActivity(
+    { ...state, status: statusForPhase(state.phase) },
+    preferences?.hideNotificationContent,
+  );
 }
 
 // Suppressed Live Activity updates must not fall back to alert pushes or unchanged replays would ring.
@@ -244,7 +254,9 @@ function chooseLiveActivityDelivery(input: {
       alert: null,
     };
   }
-  const nextAggregate = input.aggregate;
+  const nextAggregate = preferences?.hideNotificationContent
+    ? redactAgentActivity(input.aggregate)
+    : input.aggregate;
   const previousAggregate = parseAggregate(input.target.last_aggregate_json);
   return shouldUpdateLiveActivity({
     previousAggregate,
@@ -648,7 +660,7 @@ const make = Effect.gen(function* () {
     });
     let deliveryTarget = input.target;
     const now = yield* DateTime.now;
-    const aggregate =
+    let aggregate =
       input.aggregate === null ? null : sanitizeAgentActivityAggregateState(input.aggregate);
     let alert = input.alert ?? null;
     const recoverTransportError = (cause: Apns.ApnsError) =>
@@ -688,8 +700,17 @@ const make = Effect.gen(function* () {
       return staleJobResult({ deviceId: input.target.device_id, kind: input.kind });
     }
     deliveryTarget = currentTarget;
+    const preferences = parsePreferences(currentTarget.preferences_json);
+    if (preferences?.hideNotificationContent && aggregate !== null) {
+      aggregate = redactAgentActivity(aggregate);
+    } else if (aggregate?.hideNotificationContent) {
+      yield* attempts.completeSourceJob({
+        sourceJobId: input.sourceJobId,
+        apnsReason: "Notification privacy preference changed.",
+      });
+      return staleJobResult({ deviceId: input.target.device_id, kind: input.kind });
+    }
     if (alert) {
-      const preferences = parsePreferences(currentTarget.preferences_json);
       const previousAggregate = parseAggregate(currentTarget.last_aggregate_json);
       alert =
         !preferences?.notificationsEnabled || !aggregate
@@ -725,7 +746,7 @@ const make = Effect.gen(function* () {
     if (
       input.kind === "live_activity_end" &&
       aggregate === null &&
-      parsePreferences(currentTarget.preferences_json)?.liveActivitiesEnabled !== false &&
+      preferences?.liveActivitiesEnabled !== false &&
       (yield* userHasContentToShow(input.target.user_id))
     ) {
       yield* attempts.completeSourceJob({
@@ -808,10 +829,6 @@ const make = Effect.gen(function* () {
       "relay.environment_id": notification.environmentId,
       "relay.thread_id": notification.threadId,
     });
-    const request = apns.makePushNotificationRequest({
-      token: input.token,
-      notification,
-    });
     const recoverTransportError = (cause: Apns.ApnsError) =>
       recoverApnsDeliveryTransportError(
         {
@@ -888,6 +905,12 @@ const make = Effect.gen(function* () {
       });
       return staleJobResult({ deviceId: input.target.device_id, kind: "push_notification" });
     }
+    const request = apns.makePushNotificationRequest({
+      token: input.token,
+      notification: preferences?.hideNotificationContent
+        ? { ...notification, ...privateAgentActivityCopy(notification.phase) }
+        : notification,
+    });
     const result = yield* apns
       .sendPushNotificationRequest({
         credentials: credentialsForTarget(config.apns, deliveryTarget),

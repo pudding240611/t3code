@@ -37,6 +37,7 @@ export const RelayAgentAwarenessPreferences = Schema.Struct({
   notifyOnInput: Schema.Boolean,
   notifyOnCompletion: Schema.Boolean,
   notifyOnFailure: Schema.Boolean,
+  hideNotificationContent: Schema.optionalKey(Schema.Boolean),
 });
 export type RelayAgentAwarenessPreferences = typeof RelayAgentAwarenessPreferences.Type;
 
@@ -149,6 +150,7 @@ export const RelayAgentActivityAggregateState = Schema.Struct({
   activeCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   updatedAt: TrimmedNonEmptyString,
   activities: Schema.Array(RelayAgentActivityAggregateRow),
+  hideNotificationContent: Schema.optionalKey(Schema.Boolean),
 });
 export type RelayAgentActivityAggregateState = typeof RelayAgentActivityAggregateState.Type;
 
@@ -964,6 +966,12 @@ export const RelayOkResponse = Schema.Struct({
 });
 export type RelayOkResponse = typeof RelayOkResponse.Type;
 
+export const RelayDeviceRegistrationResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  hideNotificationContent: Schema.optionalKey(Schema.Boolean),
+});
+export type RelayDeviceRegistrationResponse = typeof RelayDeviceRegistrationResponse.Type;
+
 export const RelayT3ChatPlan = Schema.Literals(["free", "pro", "premier"]);
 export type RelayT3ChatPlan = typeof RelayT3ChatPlan.Type;
 
@@ -1030,7 +1038,7 @@ export const RelayRegisterDeviceEndpoint = HttpApiEndpoint.post(
   {
     headers: RelayDpopRequestHeaders,
     payload: RelayDeviceRegistrationRequest,
-    success: RelayOkResponse,
+    success: RelayDeviceRegistrationResponse,
     error: RelayAuthAndInternalErrors,
   },
 ).annotate(OpenApi.Summary, "Register or update a mobile device");
@@ -1056,6 +1064,7 @@ export const RelayAgentActivitySnapshotEndpoint = HttpApiEndpoint.get(
   "/v1/mobile/agent-activity",
   {
     headers: RelayDpopRequestHeaders,
+    query: { deviceId: Schema.optionalKey(TrimmedNonEmptyString) },
     success: RelayAgentActivitySnapshotResponse,
     error: RelayAuthAndInternalErrors,
   },

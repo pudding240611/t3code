@@ -4,13 +4,16 @@ import type { SubscriptionUsageSnapshot } from "./subscriptionUsageSnapshot";
 
 let tapUrl: string | undefined;
 let listening = false;
+let publication = 0;
 
 export async function publishSubscriptionUsage(snapshot: SubscriptionUsageSnapshot) {
   if (!requireOptionalNativeModule("ExpoWidgets")) return;
+  const current = ++publication;
   const [{ default: widget }, { addUserInteractionListener }] = await Promise.all([
     import("./SubscriptionUsage"),
     import("expo-widgets"),
   ]);
+  if (current !== publication) return;
   tapUrl = snapshot.url;
   if (!listening) {
     // expo-widgets lacks Android widgetURL. Button events need a live JS runtime to open the app.

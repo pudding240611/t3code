@@ -3,6 +3,7 @@ import type {
   RelayAgentActivityAggregateState,
   RelayAgentAwarenessPreferences,
 } from "@t3tools/contracts/relay";
+import { privateAgentActivityCopy } from "@t3tools/shared/agentAwareness";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
@@ -115,9 +116,11 @@ export function terminalTransitionRows(
 
 export function alertForActivityRows(
   rows: ReadonlyArray<RelayAgentActivityAggregateRow>,
+  hideNotificationContent?: boolean,
 ): AgentActivityAlert | null {
   const first = rows[0];
   if (!first) return null;
+  if (hideNotificationContent) return privateAgentActivityCopy(first.phase);
   if (rows.length === 1) {
     return { title: first.threadTitle, body: `${first.status}: ${first.projectTitle}` };
   }
@@ -128,13 +131,19 @@ export function alertForActivityRows(
 }
 
 export function alertForAttentionTransition(input: TransitionInput): AgentActivityAlert | null {
-  return alertForActivityRows(attentionTransitionRows(input));
+  return alertForActivityRows(
+    attentionTransitionRows(input),
+    input.preferences?.hideNotificationContent,
+  );
 }
 
 export function alertForNewlyTerminal(
   input: TransitionInput & { readonly nowMs: number; readonly includeUnobserved?: boolean },
 ): AgentActivityAlert | null {
-  return alertForActivityRows(terminalTransitionRows(input));
+  return alertForActivityRows(
+    terminalTransitionRows(input),
+    input.preferences?.hideNotificationContent,
+  );
 }
 
 export function alertForTerminalAggregate(input: {
@@ -143,7 +152,9 @@ export function alertForTerminalAggregate(input: {
 }): AgentActivityAlert | null {
   const row = input.aggregate?.activities[0];
   if (!row || (row.phase !== "completed" && row.phase !== "failed")) return null;
-  return alertAllowedForPhase(input.preferences, row.phase) ? alertForActivityRows([row]) : null;
+  return alertAllowedForPhase(input.preferences, row.phase)
+    ? alertForActivityRows([row], input.preferences?.hideNotificationContent)
+    : null;
 }
 
 export function shouldAlertForActivity(input: {

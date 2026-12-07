@@ -4,11 +4,13 @@ import type { PullRequestReviewGuideResult } from "@t3tools/contracts";
 import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
 import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 
-import { getClientSettings } from "~/hooks/useSettings";
+import { getClientSettings, subscribeClientSettings } from "~/hooks/useSettings";
 import { observedPullRequestTitle, pullRequestEnvironment } from "~/state/pullRequests";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
+  guideNotificationCopy,
+  hashNotificationTag,
   playNotificationSound,
 } from "~/threadNotifications";
 
@@ -19,6 +21,7 @@ import { m } from "~/i18n/messages";
 
 const RUN_POLL_MS = 5_000;
 const UNSEEN_RUN_MS = 60_000;
+type CloseGuideAlerts = Set<() => void>;
 
 // The detail panel marks the guide tab it has on screen.
 function isGuideShown(runKey: string): boolean {
@@ -31,6 +34,17 @@ export function startGuideRunNotifications(
   router: AnyRouter,
 ): () => void {
   const running = new Map<string, () => void>();
+  const closeAlerts: CloseGuideAlerts = new Set();
+  const dismissAlerts = () => {
+    for (const close of closeAlerts) close();
+    closeAlerts.clear();
+  };
+  let hideContent = getClientSettings().hideNotificationContent;
+  const unsubscribeSettings = subscribeClientSettings(() => {
+    const next = getClientSettings().hideNotificationContent;
+    if (next && !hideContent) dismissAlerts();
+    hideContent = next;
+  });
   const sync = (watches: Readonly<Record<string, GuideRunWatch>>) => {
     for (const [key, stop] of running) {
       if (watches[key] !== undefined) continue;
@@ -39,7 +53,7 @@ export function startGuideRunNotifications(
     }
     for (const [key, watch] of Object.entries(watches)) {
       if (running.has(key)) continue;
-      const stop = watchGuideRun(registry, router, key, watch);
+      const stop = watchGuideRun(registry, router, key, watch, closeAlerts);
       // The first read can settle the run before it is recorded as running.
       if (useGuideRunStore.getState().watches[key] === watch) running.set(key, stop);
       else stop();
@@ -51,6 +65,8 @@ export function startGuideRunNotifications(
   });
   return () => {
     unsubscribe();
+    unsubscribeSettings();
+    dismissAlerts();
     for (const stop of running.values()) stop();
     running.clear();
   };
@@ -61,6 +77,7 @@ function watchGuideRun(
   router: AnyRouter,
   runKey: string,
   watch: GuideRunWatch,
+  closeAlerts: CloseGuideAlerts,
 ): () => void {
   const atom = pullRequestEnvironment.reviewGuide({
     environmentId: watch.environmentId,
@@ -110,17 +127,28 @@ function watchGuideRun(
         },
       });
     };
-    const mode = getClientSettings().notificationMode;
+    const { notificationMode: mode, hideNotificationContent } = getClientSettings();
     if (hasNotificationSound(mode)) {
       void playNotificationSound(failure === null ? "completion" : "input", () =>
         hasNotificationSound(getClientSettings().notificationMode),
       );
     }
     if (looking) {
-      const toastId = toastManager.add({
-        type: failure === null ? "success" : "error",
+      const copy = guideNotificationCopy(
         title,
-        description: failure === null ? body : `${body}: ${failure}`,
+        failure === null ? body : `${body}: ${failure}`,
+        hideNotificationContent,
+      );
+      const close = (): void => {
+        toastManager.close(toastId);
+      };
+      const toastId = toastManager.add({
+        onRemove: () => {
+          closeAlerts.delete(close);
+        },
+        type: failure === null ? "success" : "error",
+        title: copy.title,
+        description: copy.body,
         data: {
           hideCopyButton: true,
           leadingIcon:
@@ -138,6 +166,7 @@ function watchGuideRun(
           },
         },
       });
+      closeAlerts.add(close);
       return;
     }
     if (
@@ -147,8 +176,17 @@ function watchGuideRun(
     )
       return;
     try {
-      const notification = new Notification(title, { body, tag: `guide:${runKey}`, silent: true });
+      const copy = guideNotificationCopy(title, body, hideNotificationContent);
+      const notification = new Notification(copy.title, {
+        body: copy.body,
+        tag: `guide:${hashNotificationTag(runKey)}`,
+        silent: true,
+      });
+      const close = () => notification.close();
+      closeAlerts.add(close);
+      notification.addEventListener("close", () => closeAlerts.delete(close));
       notification.addEventListener("click", () => {
+        closeAlerts.delete(close);
         notification.close();
         window.focus();
         open();

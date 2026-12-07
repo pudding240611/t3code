@@ -86,8 +86,14 @@ internal fun activityPhase(data: Map<String, String>, rows: List<ActivityRow>): 
     else -> rows.firstOrNull()?.let { ActivityPhase.forStatus(it.status) }
   }
 
-internal class ActivityPresentation(data: Map<String, String>, private val active: Boolean) {
-  private val rows = activityRows(data)
+internal class ActivityPresentation(
+  data: Map<String, String>,
+  private val active: Boolean,
+  private val hideContent: Boolean = false
+) {
+  private val redactedByRelay = data["activity_content_hidden"] == "true"
+  private val privateContent = hideContent || redactedByRelay
+  private val rows = if (privateContent) emptyList() else activityRows(data)
   private val hero = rows.firstOrNull()
   val phase = activityPhase(data, rows)
   private val activeCount = data["activity_active_count"]?.toIntOrNull()?.coerceAtLeast(0)
@@ -103,6 +109,7 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
     ?: data["activity_body"].orEmpty().take(240)
 
   val summary = when {
+    privateContent -> "zxcz Code"
     hero == null -> data["activity_title"]?.takeIf { it.isNotBlank() }?.take(120)
       ?: "Agent activity"
     rows.size == 1 -> hero.title
@@ -115,6 +122,7 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
   }
 
   val chip = when {
+    privateContent -> null
     !active -> if (phase == ActivityPhase.FAILED) "Failed" else "Done"
     phase == null -> data["activity_chip"]?.takeIf { it.isNotBlank() }?.take(7) ?: "Active"
     phase == ActivityPhase.RUNNING && activeCount > 1 ->
@@ -122,7 +130,7 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
     else -> phase.chip
   }
 
-  val action = if (active) phase?.action ?: "Open" else null
+  val action = if (privateContent) null else if (active) phase?.action ?: "Open" else null
 
   fun applyTo(builder: NotificationCompat.Builder, context: Context) {
     val tint = phase?.let { ContextCompat.getColor(context, it.color) }
@@ -150,6 +158,8 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
   }
 
   private fun body(context: Context): CharSequence = when {
+    hideContent -> "Agent activity"
+    redactedByRelay -> legacyBody
     hero == null -> legacyBody
     rows.size == 1 -> statusLine(context, hero.copy(title = hero.project), "")
     else -> SpannableStringBuilder().apply {

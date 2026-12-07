@@ -241,6 +241,57 @@ function layerFor(input: {
 }
 
 describe("ApnsDeliveries", () => {
+  it.effect.each([false, true])(
+    "queues device-specific alert and Live Activity content (%s)",
+    (hide) => {
+      const queuedJobs: SignedApnsDeliveryJob[] = [];
+      const preferences_json = JSON.stringify({
+        ...JSON.parse(enabledPreferences),
+        hideNotificationContent: hide,
+      });
+      const waiting = {
+        ...state,
+        phase: "waiting_for_input" as const,
+        deepLink: "/threads/env/thread",
+      };
+      const waitingAggregate: RelayAgentActivityAggregateState = {
+        ...aggregate,
+        activities: [{ ...waiting, status: "Input" }],
+      };
+      return Effect.gen(function* () {
+        const deliveries = yield* ApnsDeliveries.ApnsDeliveries;
+        yield* deliveries.sendForTarget({
+          target: {
+            ...target,
+            activity_push_token: null,
+            push_token: "push-token",
+            preferences_json,
+          },
+          aggregate: null,
+          state: waiting,
+          nowMs: 0,
+        });
+        yield* deliveries.sendForTarget({
+          target: { ...target, preferences_json, last_aggregate_json: JSON.stringify(aggregate) },
+          aggregate: waitingAggregate,
+          nowMs: 0,
+        });
+        const expected = hide
+          ? { title: "zxcz Code", body: "A thread needs your attention" }
+          : { title: "Thread", body: "Input: Project" };
+        expect(queuedJobs[0]?.payload.notification).toMatchObject({
+          ...expected,
+          deepLink: waiting.deepLink,
+        });
+        expect(queuedJobs[1]?.payload.alert).toEqual(expected);
+        const card = queuedJobs[1]?.payload.aggregate;
+        expect(card?.activities[0]?.deepLink).toBe(waiting.deepLink);
+        expect(card?.activities[0]?.threadTitle).toBe(hide ? expected.body : "Thread");
+        expect(JSON.stringify(card).includes("gpt-5.4")).toBe(!hide);
+      }).pipe(Effect.provide(layerFor({ attempts: [], queuedJobs })));
+    },
+  );
+
   it.effect("queues bounded Live Activity aggregate payloads", () => {
     const attempts: Array<DeliveryAttempts.DeliveryAttemptInput> = [];
     const queuedJobs: Array<SignedApnsDeliveryJob> = [];
@@ -697,9 +748,18 @@ describe("ApnsDeliveries", () => {
   );
 
   it.effect.each([
-    { name: "records the APNs attempt", activityRecheckFails: false },
-    { name: "skips the job when the activity recheck fails", activityRecheckFails: true },
-  ])("processes signed push notification jobs: $name", ({ activityRecheckFails }) => {
+    { name: "records the APNs attempt", activityRecheckFails: false, hideContent: false },
+    {
+      name: "redacts a queued job when privacy is now enabled",
+      activityRecheckFails: false,
+      hideContent: true,
+    },
+    {
+      name: "skips the job when the activity recheck fails",
+      activityRecheckFails: true,
+      hideContent: false,
+    },
+  ])("processes signed push notification jobs: $name", ({ activityRecheckFails, hideContent }) => {
     const attempts: Array<DeliveryAttempts.DeliveryAttemptInput> = [];
     let apnsRequests = 0;
     const waiting = { ...state, phase: "waiting_for_input" as const };
@@ -729,6 +789,18 @@ describe("ApnsDeliveries", () => {
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
       Effect.sync(() => {
         apnsRequests += 1;
+        expect(request.body._tag).toBe("Uint8Array");
+        if (request.body._tag === "Uint8Array") {
+          const payload: unknown = JSON.parse(new TextDecoder().decode(request.body.body));
+          expect(payload).toMatchObject({
+            aps: {
+              alert: hideContent
+                ? { title: "zxcz Code", body: "A thread needs your attention" }
+                : { title: "Thread", body: "Input: Project" },
+            },
+            body: { environmentId: "env", threadId: "thread", deepLink: "/" },
+          });
+        }
         return HttpClientResponse.fromWeb(request, new Response("", { status: 200 }));
       });
 
@@ -760,6 +832,10 @@ describe("ApnsDeliveries", () => {
             {
               ...target,
               push_token: "apns-device-token",
+              preferences_json: JSON.stringify({
+                ...JSON.parse(enabledPreferences),
+                hideNotificationContent: hideContent,
+              }),
             },
           ],
           config: signingConfig,

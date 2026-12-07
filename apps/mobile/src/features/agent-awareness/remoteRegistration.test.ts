@@ -38,6 +38,7 @@ import { makeRelayDeviceRegistrationRequest } from "./registrationPayload";
 import {
   __resetAgentAwarenessRemoteRegistrationForTest,
   agentAwarenessNotificationsReady,
+  applyNotificationPrivacy,
   getAgentAwarenessRegistrationStatus,
   refreshActiveLiveActivityRemoteRegistration,
   refreshAgentAwarenessRegistration,
@@ -56,6 +57,7 @@ import { configureAndroidAgentNotifications } from "./androidNotifications";
 vi.mock("./androidNotifications", () => ({
   supportsAndroidAgentNotifications: vi.fn(() => true),
   configureAndroidAgentNotifications: vi.fn(),
+  setAndroidHideNotificationContent: vi.fn(),
   clearAndroidAgentNotifications: vi.fn(),
 }));
 
@@ -104,6 +106,7 @@ vi.mock("expo-widgets", () => ({
 
 vi.mock("../../widgets/publishAgentActivityWidget", () => ({
   publishAgentActivityWidget: publishWidgetMock,
+  setAgentActivityWidgetPrivacy: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("./agentLiveActivity", () => ({
@@ -782,11 +785,14 @@ describe("makeRelayDeviceRegistrationRequest", () => {
     },
   );
 
-  const stubAndroidDeviceRelay = () => {
+  const stubAndroidDeviceRelay = (acknowledgesPrivacy = false) => {
     vi.spyOn(Platform, "OS", "get").mockReturnValue("android");
     vi.spyOn(Platform, "Version", "get").mockReturnValue(36);
     const registrations: Array<{
-      readonly preferences: { readonly notificationsEnabled: boolean };
+      readonly preferences: {
+        readonly notificationsEnabled: boolean;
+        readonly hideNotificationContent?: boolean;
+      };
     }> = [];
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
@@ -800,13 +806,51 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         });
       }
       if (request.url.endsWith("/v1/mobile/devices")) {
-        registrations.push(await request.json());
+        const registration: (typeof registrations)[number] = await request.json();
+        registrations.push(registration);
+        if (acknowledgesPrivacy) {
+          return Response.json({
+            ok: true,
+            hideNotificationContent: registration.preferences.hideNotificationContent,
+          });
+        }
       }
       return Response.json({ ok: true });
     });
     Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test" } };
     return registrations;
   };
+
+  it.effect.each([false, true])(
+    "only saves enabled privacy after the relay confirms it (%s)",
+    (acknowledgesPrivacy) => {
+      const registrations = stubAndroidDeviceRelay(acknowledgesPrivacy);
+      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token"), "user-a");
+      return Effect.gen(function* () {
+        yield* runBackgroundOperations();
+        let saved: boolean | undefined;
+        const update = (hideNotificationContent: boolean) =>
+          applyNotificationPrivacy({
+            hideNotificationContent,
+            savePreference: Effect.sync(() => {
+              saved = hideNotificationContent;
+            }),
+          });
+        const enabling = yield* Effect.exit(update(true));
+        expect(registrations.at(-1)?.preferences.hideNotificationContent).toBe(true);
+        expect(Exit.isSuccess(enabling)).toBe(acknowledgesPrivacy);
+        expect(saved).toBe(acknowledgesPrivacy ? true : undefined);
+        if (acknowledgesPrivacy) {
+          yield* update(false);
+          expect(registrations.at(-1)?.preferences.hideNotificationContent).toBe(false);
+          expect(saved).toBe(false);
+        }
+      }).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+        Effect.provide(layerRelayTest),
+      );
+    },
+  );
 
   it.effect("does not report notifications ready when its push token lookup fails", () => {
     const registrations = stubAndroidDeviceRelay();

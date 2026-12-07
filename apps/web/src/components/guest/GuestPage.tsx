@@ -31,6 +31,8 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "~/i18n/messages";
 
 import { useDeadlinePassed } from "~/hooks/useDeadline";
+import { useClientSettings, useClientSettingsHydrated } from "~/hooks/useSettings";
+import { APP_DISPLAY_NAME } from "~/branding";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
@@ -253,6 +255,8 @@ export function GuestPage() {
 
 function GuestSession({ shareId }: { readonly shareId: string }) {
   const gt = useGT();
+  const hideNotificationContent = useClientSettings((settings) => settings.hideNotificationContent);
+  const settingsHydrated = useClientSettingsHydrated();
   const [stream, dispatch] = useReducer(applyGuestStreamEvent, null, () => ({
     ...initialGuestStreamState,
     awaitingRowIds: readAwaitingRowIds(),
@@ -289,10 +293,13 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
           onLoadEarlier: () => void loadEarlier(),
         };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sets document.title to the shared thread's title
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs the browser tab title with the device preference
   useEffect(() => {
-    if (stream.view) document.title = stream.view.title;
-  }, [stream.view]);
+    document.title =
+      settingsHydrated && !hideNotificationContent
+        ? (stream.view?.title ?? APP_DISPLAY_NAME)
+        : APP_DISPLAY_NAME;
+  }, [hideNotificationContent, settingsHydrated, stream.view?.title]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the guest EventSource stream and closes it on cleanup
   useEffect(() => {

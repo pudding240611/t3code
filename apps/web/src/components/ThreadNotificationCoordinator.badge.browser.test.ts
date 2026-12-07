@@ -11,6 +11,7 @@ import { RELEASED_COMPLETION_GRACE_MS } from "./ThreadNotificationCoordinator.lo
 const state = vi.hoisted(() => ({
   mode: "notifications",
   inApp: false,
+  hideContent: false,
   toast: vi.fn(),
   closeToast: vi.fn(),
   shells: null as unknown as { set: (id: string, value: unknown) => void },
@@ -76,6 +77,7 @@ vi.mock(import("../hooks/useSettings"), async (original) => ({
   getClientSettings: (() => ({
     notificationMode: state.mode,
     inAppNotificationsEnabled: state.inApp,
+    hideNotificationContent: state.hideContent,
   })) as never,
 }));
 vi.mock(import("../threadNotifications"), async (original) => ({
@@ -199,6 +201,7 @@ function setup() {
   stack.defer(() => testRegistry.dispose());
   state.mode = "notifications";
   state.inApp = false;
+  state.hideContent = false;
   state.settingsListeners.clear();
   registry.set(environmentIdsAtom, ["one", "two"]);
   state.shells.set("one", shell());
@@ -260,6 +263,34 @@ it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
     expect(notification.close).toHaveBeenCalled();
   },
 );
+
+it("dismisses detailed alerts when privacy is enabled and restores detail when disabled", async () => {
+  await using app = setup();
+  app.start();
+  const waiting = (pendingRequestId: string) =>
+    shell({ hasPendingUserInput: true, pendingRequestId });
+  state.shells.set("one", waiting("original"));
+  const original = TestNotification.sent[0]!;
+  expect(original.options.body).toBe("Test thread");
+
+  state.hideContent = true;
+  app.changeSettings();
+  expect(original.close).toHaveBeenCalled();
+  state.shells.set("one", waiting("private"));
+  const redacted = TestNotification.sent[1]!;
+  expect(redacted.title).toBe("zxcz Code");
+  expect(redacted.options.body).toBe("Input needed");
+  redacted.dispatchEvent(new Event("click"));
+  expect(state.navigate).toHaveBeenCalledWith({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: EnvironmentId.make("one"), threadId: "thread" },
+  });
+
+  state.hideContent = false;
+  app.changeSettings();
+  state.shells.set("one", waiting("restored"));
+  expect(TestNotification.sent[2]?.options.body).toBe("Test thread");
+});
 
 it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
   "notifies once per %s request, not again as queued runs start behind it",

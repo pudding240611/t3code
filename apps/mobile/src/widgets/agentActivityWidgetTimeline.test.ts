@@ -6,6 +6,7 @@ import type { RelayAgentActivityAggregateState } from "@t3tools/contracts/relay"
 import {
   AGENT_ACTIVITY_WIDGET_STALE_AFTER_MS,
   agentActivityWidgetTimeline,
+  agentActivityProps,
 } from "./agentActivityWidgetTimeline";
 
 const now = Date.parse("2026-10-18T10:00:00.000Z");
@@ -37,6 +38,26 @@ function aggregate(activities: ReadonlyArray<Row>): RelayAgentActivityAggregateS
 }
 
 describe("agentActivityWidgetTimeline", () => {
+  it.each([false, true])(
+    "uses the device preference for widget and locally started activity content (%s)",
+    (hide) => {
+      const source = aggregate([{ ...row("running", "Working"), threadTitle: "Private thread" }]);
+      const activity = agentActivityProps(source, hide);
+      const timeline = agentActivityWidgetTimeline(
+        { kind: "snapshot", aggregate: source },
+        now,
+        undefined,
+        hide,
+      );
+      expect(timeline[0]?.props).toEqual(activity);
+      expect(activity.subtitle).toBe(hide ? "Agent activity" : "Agent work in progress");
+      expect(activity.activities[0]?.deepLink).toBe("/threads/env-1/thread-running");
+      for (const detail of ["Private thread", "GPT-5.5", "t3code"]) {
+        expect(JSON.stringify(activity).includes(detail)).toBe(!hide);
+      }
+    },
+  );
+
   it("marks unfinished rows out of date once the widget can no longer vouch for them", () => {
     const timeline = agentActivityWidgetTimeline(
       {

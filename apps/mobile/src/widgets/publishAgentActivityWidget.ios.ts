@@ -1,6 +1,7 @@
 import { requireOptionalNativeModule } from "expo";
 
 import { m, type MessageResolver } from "../i18n/messages";
+import { loadPreferences } from "../persistence/imperative";
 import {
   agentActivityWidgetTimeline,
   type AgentActivityWidgetSource,
@@ -8,6 +9,8 @@ import {
 
 let last: { readonly source: AgentActivityWidgetSource; readonly publishedAt: number } | null =
   null;
+let hideContentOverride: boolean | undefined;
+let publication = 0;
 
 export async function publishAgentActivityWidget(
   source: AgentActivityWidgetSource,
@@ -23,12 +26,25 @@ export async function republishAgentActivityWidget(resolve: MessageResolver) {
   if (last !== null) await updateTimeline(last.source, last.publishedAt, resolve);
 }
 
+export async function setAgentActivityWidgetPrivacy(hide: boolean) {
+  hideContentOverride = hide;
+  if (last === null) await publishAgentActivityWidget({ kind: "loading" });
+  else await republishAgentActivityWidget(m);
+}
+
 async function updateTimeline(
   source: AgentActivityWidgetSource,
   publishedAt: number,
   resolve: MessageResolver,
 ) {
   if (!requireOptionalNativeModule("ExpoWidgets")) return;
+  const current = ++publication;
+  const preferences =
+    hideContentOverride === undefined ? await loadPreferences().catch(() => null) : null;
+  const hideContent =
+    hideContentOverride ?? (preferences === null || preferences.hideNotificationContent === true);
   const { default: widget } = await import("./AgentActivityWidget");
-  widget.updateTimeline(agentActivityWidgetTimeline(source, publishedAt, resolve));
+  if (current === publication) {
+    widget.updateTimeline(agentActivityWidgetTimeline(source, publishedAt, resolve, hideContent));
+  }
 }
