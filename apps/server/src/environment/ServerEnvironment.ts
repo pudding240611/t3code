@@ -128,7 +128,7 @@ const makeIdentity = Effect.gen(function* () {
         directory: serverConfig.stateDir,
         prefix: ".environment-id-",
       });
-      yield* fileSystem.writeFileString(tempPath, `${value}\n`);
+      yield* fileSystem.writeFileString(tempPath, `${value}\n`, { mode: 0o600 });
       // Publish the completed file without replacing an ID created by another process.
       yield* fileSystem.link(tempPath, destinationPath).pipe(
         Effect.catchIf(

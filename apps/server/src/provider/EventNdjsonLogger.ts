@@ -639,7 +639,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   const filePrefix = providerLogPrefix(filePath);
 
   yield* fs
-    .makeDirectory(directory, { recursive: true })
+    .makeDirectory(directory, { recursive: true, mode: 0o700 })
     .pipe(Effect.mapError((cause) => new EventNdjsonLogDirectoryError({ directory, cause })));
   const makeSink = (filePath: string) =>
     makeAsyncRotatingFileSink({

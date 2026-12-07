@@ -606,7 +606,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
       buffer = [];
       bufferBytes = 0;
       try {
-        NodeFS.appendFileSync(options.filePath, text);
+        NodeFS.appendFileSync(options.filePath, text, { mode: 0o600 });
       } catch {
         return;
       }

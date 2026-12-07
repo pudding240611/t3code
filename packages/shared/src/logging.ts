@@ -74,7 +74,7 @@ export class RotatingFileSink {
     this.throwOnError = options.throwOnError ?? false;
 
     try {
-      NodeFS.mkdirSync(NodePath.dirname(this.filePath), { recursive: true });
+      NodeFS.mkdirSync(NodePath.dirname(this.filePath), { recursive: true, mode: 0o700 });
     } catch (cause) {
       throw new RotatingFileSinkError({
         operation: "initialize",
@@ -95,7 +95,7 @@ export class RotatingFileSink {
         this.rotate();
       }
 
-      NodeFS.appendFileSync(this.filePath, buffer);
+      NodeFS.appendFileSync(this.filePath, buffer, { mode: 0o600 });
       this.currentSize += buffer.length;
     } catch (cause) {
       if (isRotatingFileSinkError(cause)) {
@@ -209,7 +209,7 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
   const directory = path.dirname(options.filePath);
   const basename = path.basename(options.filePath);
   yield* fs
-    .makeDirectory(directory, { recursive: true })
+    .makeDirectory(directory, { recursive: true, mode: 0o700 })
     .pipe(Effect.mapError(failure("initialize")));
   yield* Effect.gen(function* () {
     for (const entry of yield* fs.readDirectory(directory)) {
@@ -247,7 +247,7 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
           if (buffer.length === 0) return;
           if (currentSize > 0 && currentSize + buffer.length > options.maxBytes) yield* rotate;
           yield* fs
-            .writeFile(options.filePath, buffer, { flag: "a" })
+            .writeFile(options.filePath, buffer, { flag: "a", mode: 0o600 })
             .pipe(Effect.mapError(failure("write")));
           currentSize += buffer.length;
         }).pipe(

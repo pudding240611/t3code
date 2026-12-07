@@ -184,7 +184,7 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
   let receivedBytes = 0;
   const bodyStream = body instanceof Uint8Array ? Stream.make(body) : body;
   return yield* Effect.gen(function* () {
-    yield* fileSystem.makeDirectory(path.dirname(finalPath), { recursive: true });
+    yield* fileSystem.makeDirectory(path.dirname(finalPath), { recursive: true, mode: 0o700 });
     yield* Stream.run(
       bodyStream.pipe(
         Stream.takeWhile((chunk) => {
@@ -192,7 +192,7 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
           return receivedBytes <= claims.sizeBytes;
         }),
       ),
-      fileSystem.sink(partPath),
+      fileSystem.sink(partPath, { mode: 0o600 }),
     );
     if (receivedBytes !== claims.sizeBytes) {
       return {

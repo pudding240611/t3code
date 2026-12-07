@@ -330,7 +330,7 @@ const make = Effect.gen(function* () {
   );
 
   yield* fs
-    .makeDirectory(environmentThemesDir, { recursive: true })
+    .makeDirectory(environmentThemesDir, { recursive: true, mode: 0o700 })
     .pipe(Effect.ignoreCause({ log: true }));
 
   const watchDirectory = (directory: string) =>
@@ -407,7 +407,7 @@ const make = Effect.gen(function* () {
     // Exclusive create: a link left at the staging path is removed, never written through.
     const replace = (next: string) =>
       fs.remove(staging, { force: true }).pipe(
-        Effect.andThen(fs.writeFileString(staging, next, { flag: "wx" })),
+        Effect.andThen(fs.writeFileString(staging, next, { flag: "wx", mode: 0o600 })),
         Effect.andThen(fs.rename(staging, destination)),
         Effect.tapError(() => fs.remove(staging, { force: true }).pipe(Effect.ignore)),
       );
@@ -428,7 +428,7 @@ const make = Effect.gen(function* () {
       onSome: replace,
     }).pipe(Effect.ignore, Effect.andThen(refresh), Effect.asVoid);
 
-    yield* fs.makeDirectory(environmentThemesDir, { recursive: true }).pipe(
+    yield* fs.makeDirectory(environmentThemesDir, { recursive: true, mode: 0o700 }).pipe(
       Effect.andThen(replace(contents)),
       Effect.mapError(
         (cause) => new EnvironmentThemeRefusedError({ themeId, problem: NOT_PUBLISHED, cause }),

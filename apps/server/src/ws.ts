@@ -615,7 +615,9 @@ const persistChatAttachments = Effect.fn("ws.assets.persistChatAttachments")(fun
         sizeBytes: attachment.sizeBytes,
       };
       yield* fileSystem
-        .writeFile(path.join(config.attachmentsDir, attachmentRelativePath(persisted)!), bytes)
+        .writeFile(path.join(config.attachmentsDir, attachmentRelativePath(persisted)!), bytes, {
+          mode: 0o600,
+        })
         .pipe(
           Effect.mapError(
             (cause) =>

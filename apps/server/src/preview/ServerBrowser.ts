@@ -728,7 +728,7 @@ const make = Effect.gen(function* () {
         agentScope.wrap({ command: executable, args: [], name: "preview-browser" }),
       );
       if (launch.command === executable) return undefined;
-      await NodeFSP.mkdir(launchersDir, { recursive: true });
+      await NodeFSP.mkdir(launchersDir, { recursive: true, mode: 0o700 });
       const launcher = NodePath.join(launchersDir, NodeCrypto.randomUUID());
       await NodeFSP.writeFile(launcher, agentScopeLauncherScript(launch), { mode: 0o700 });
       return { path: launcher, release: () => NodeFSP.rm(launcher, { force: true }) };
@@ -2515,7 +2515,7 @@ const make = Effect.gen(function* () {
         const extension = mimeType.startsWith("video/mp4") ? "mp4" : "webm";
         const pendingId = `${PENDING_ATTACHMENT_THREAD_SEGMENT}-${NodeCrypto.randomUUID()}-${extension}`;
         const path = NodePath.join(config.attachmentsDir, `${pendingId}.${extension}`);
-        await NodeFSP.mkdir(config.attachmentsDir, { recursive: true });
+        await NodeFSP.mkdir(config.attachmentsDir, { recursive: true, mode: 0o700 });
         if (bytes >= RECORDING_BINARY_EXPORT_MIN_BYTES) {
           const stagedPath = `${path}.partial`;
           try {
@@ -2547,7 +2547,7 @@ const make = Effect.gen(function* () {
           }
           const data = Buffer.concat(chunks);
           if (data.byteLength !== bytes) throw new Error("The recording transfer is incomplete.");
-          await NodeFSP.writeFile(path, data);
+          await NodeFSP.writeFile(path, data, { mode: 0o600 });
         }
         return {
           id: pendingId,

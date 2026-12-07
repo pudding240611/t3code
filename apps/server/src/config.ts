@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
+import { PRIVATE_DIR_MODE, tightenStateDirPermissions } from "./filePermissions.ts";
 import { assertIsolatedTestDbPath } from "./testUtils/assertIsolatedTestDbPath.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -185,7 +186,7 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  yield* fs.makeDirectory(derivedPaths.stateDir, { recursive: true });
+  yield* fs.makeDirectory(derivedPaths.stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
   // Only before the database exists: a No_COW WAL beside an existing copy-on-write database
   // could not be reflinked into one backup folder with it. When unsure, leave the folder as is.
   if (!(yield* fs.exists(derivedPaths.dbPath).pipe(Effect.orElseSucceed(() => true)))) {
@@ -193,27 +194,45 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   }
   yield* Effect.all(
     [
-      fs.makeDirectory(derivedPaths.logsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.providerLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true }),
+      fs.makeDirectory(derivedPaths.logsDir, { recursive: true, mode: PRIVATE_DIR_MODE }),
+      fs.makeDirectory(derivedPaths.providerLogsDir, { recursive: true, mode: PRIVATE_DIR_MODE }),
+      fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true, mode: PRIVATE_DIR_MODE }),
+      fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true, mode: PRIVATE_DIR_MODE }),
       fs.makeDirectory(derivedPaths.worktreesDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true }),
+      fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), {
+        recursive: true,
+        mode: PRIVATE_DIR_MODE,
+      }),
+      fs.makeDirectory(path.dirname(derivedPaths.settingsPath), {
+        recursive: true,
+        mode: PRIVATE_DIR_MODE,
+      }),
       fs.makeDirectory(derivedPaths.providerStatusCacheDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.anonymousIdPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.serverRuntimeStatePath), { recursive: true }),
+      fs.makeDirectory(path.dirname(derivedPaths.anonymousIdPath), {
+        recursive: true,
+        mode: PRIVATE_DIR_MODE,
+      }),
+      fs.makeDirectory(path.dirname(derivedPaths.serverRuntimeStatePath), {
+        recursive: true,
+        mode: PRIVATE_DIR_MODE,
+      }),
     ],
     { concurrency: "unbounded" },
   );
   // Logs, traces and the database are written with the process umask; keep them owner-only.
   yield* fs
-    .chmod(derivedPaths.stateDir, 0o700)
+    .chmod(derivedPaths.stateDir, PRIVATE_DIR_MODE)
     .pipe(
       Effect.catch((cause) =>
         Effect.logWarning("Could not restrict state directory permissions.", { cause }),
       ),
     );
+  const tightened = yield* tightenStateDirPermissions(derivedPaths.stateDir);
+  if (tightened.failures > 0) {
+    yield* Effect.logWarning("Could not restrict permissions on some state directory entries.", {
+      failures: tightened.failures,
+    });
+  }
 
   const swept = sweepStalePendingAttachments({
     attachmentsDir: derivedPaths.attachmentsDir,

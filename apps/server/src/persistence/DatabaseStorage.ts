@@ -152,7 +152,9 @@ const make = Effect.gen(function* () {
     });
     const result = yield* maintenance.pruneEventStore(betweenPages);
     const completedAt = yield* Clock.currentTimeMillis;
-    yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
+    yield* fs
+      .writeFileString(compactedAtPath, String(completedAt), { mode: 0o600 })
+      .pipe(Effect.ignore);
     if (
       result.deletedEventCount > 0 ||
       result.deletedReceiptCount > 0 ||
@@ -227,7 +229,7 @@ const make = Effect.gen(function* () {
     const requestedAt = yield* Clock.currentTimeMillis;
     // One step: a request interrupted between them would repair on some unrelated later exit.
     yield* Effect.uninterruptible(
-      fs.writeFileString(reclaimFiles.request, String(requestedAt)).pipe(
+      fs.writeFileString(reclaimFiles.request, String(requestedAt), { mode: 0o600 }).pipe(
         // Reply before stopping: the restart closes this connection.
         Effect.andThen(restart.pipe(Effect.delay("500 millis"), Effect.forkDetach)),
       ),

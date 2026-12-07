@@ -67,7 +67,7 @@ const make = Effect.gen(function* () {
   };
   const owner = identity(process.pid);
   if (owner === undefined) return yield* Effect.die(new Error("Cannot identify provider owner"));
-  NodeFS.mkdirSync(directory, { recursive: true });
+  NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
 
   const writeRecord = (processes: (typeof OwnershipRecord.Type)["processes"]) => {
     const instanceId = NodeCrypto.randomUUID();
@@ -83,6 +83,7 @@ const make = Effect.gen(function* () {
         owner: { pid: owner.pid, startTime: owner.startTime },
         processes,
       } satisfies typeof OwnershipRecord.Type),
+      { mode: 0o600 },
     );
     NodeFS.renameSync(pendingPath, recordPath);
     return () => NodeFS.rmSync(recordPath, { force: true });

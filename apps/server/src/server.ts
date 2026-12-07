@@ -61,6 +61,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ServerConfig from "./config.ts";
+import { applyRestrictiveUmask } from "./filePermissions.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import {
@@ -1689,9 +1690,13 @@ const layerMakeServer = Layer.unwrap(
   }),
 ).pipe(Layer.provide(ProcessRunner.layer));
 
-export const runServer = Layer.launch(
-  // For the layers above whose spawner requirement is not met by one of them.
-  layerMakeServer.pipe(
-    Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
+export const runServer = applyRestrictiveUmask().pipe(
+  Effect.andThen(
+    Layer.launch(
+      // For the layers above whose spawner requirement is not met by one of them.
+      layerMakeServer.pipe(
+        Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
+      ),
+    ),
   ),
 );
