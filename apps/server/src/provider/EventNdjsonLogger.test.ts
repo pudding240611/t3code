@@ -637,4 +637,74 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         }
       }),
   );
+
+  it.effect(
+    "scrubs secrets from provider events while keeping valid JSON, UUIDs, and git SHAs",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-scrub-"));
+        const basePath = NodePath.join(tempDir, "events.log");
+        const threadId = ThreadId.make("scrub-thread");
+        const uuid = "9db3ea44-556b-4f2f-a0e0-4c0e21b64be0";
+        const gitSha = "e750cdb251ae38dda5aca09518de5b1234567890";
+        const ghp = "ghp_" + "1234567890abcdefABCDEF1234567890abcd";
+        const jwt =
+          "eyJ" +
+          "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        const pem =
+          "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n-----END PRIVATE KEY-----";
+        try {
+          const store = yield* makeEventNdjsonLogStore(basePath, { batchWindowMs: 0 });
+          const logger = store.logger("native");
+          yield* logger.write(
+            {
+              type: "tool.output",
+              threadId,
+              id: uuid,
+              commit: gitSha,
+              headers: {
+                Authorization: "Bearer super-secret-bearer-token-99",
+                "CF-Access-Client-Secret": "cf-secret-xyz",
+                Cookie: "sid=cookie-secret-abc",
+              },
+              output: `token=${ghp} jwt=${jwt} url=https://api.example.com/cb?access_token=acc99&sig=sig88&page=3\n${pem}`,
+            },
+            threadId,
+          );
+          yield* store.close();
+
+          const raw = NodeFS.readFileSync(ownedLogPath(basePath, threadId), "utf8").trim();
+          const line = parseLogLine(raw);
+          const parsed = decodeUnknownJson(line.payload) as {
+            id: string;
+            commit: string;
+            headers: Record<string, string>;
+            output: string;
+          };
+
+          for (const secret of [
+            ghp,
+            jwt,
+            "super-secret-bearer-token-99",
+            "cf-secret-xyz",
+            "cookie-secret-abc",
+            "acc99",
+            "sig88",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==",
+          ]) {
+            assert.notInclude(raw, secret);
+          }
+
+          assert.equal(parsed.id, uuid);
+          assert.equal(parsed.commit, gitSha);
+          assert.equal(parsed.headers.Authorization, "[redacted-secret]");
+          assert.equal(parsed.headers["CF-Access-Client-Secret"], "[redacted-secret]");
+          assert.equal(parsed.headers.Cookie, "[redacted-secret]");
+          assert.include(parsed.output, "page=3");
+          assert.include(parsed.output, "[redacted-secret]");
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
 });

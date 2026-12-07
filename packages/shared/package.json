@@ -103,6 +103,10 @@
       "types": "./src/observability.ts",
       "import": "./src/observability.ts"
     },
+    "./secretScrubber": {
+      "types": "./src/secretScrubber.ts",
+      "import": "./src/secretScrubber.ts"
+    },
     "./otelEnvironment": {
       "types": "./src/otelEnvironment.ts",
       "import": "./src/otelEnvironment.ts"

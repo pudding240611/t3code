@@ -518,6 +518,81 @@ describe("observability", () => {
       }),
     );
 
+    it.effect(
+      "scrubs secret query params, sensitive headers, tokens, and PEM keys from trace records",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-scrub-" });
+          const tracePath = path.join(tempDir, "server.trace.ndjson");
+          const sink = yield* makeTraceSink({
+            filePath: tracePath,
+            maxBytes: 1024 * 1024,
+            maxFiles: 2,
+            batchWindowMs: 10_000,
+          });
+          const delegates: Array<Tracer.NativeSpan> = [];
+          const tracer = yield* makeLocalFileTracer({
+            filePath: tracePath,
+            maxBytes: 1024 * 1024,
+            maxFiles: 2,
+            batchWindowMs: 10_000,
+            sink,
+            delegate: Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                delegates.push(span);
+                return span;
+              },
+            }),
+          });
+
+          const uuid = "9db3ea44-556b-4f2f-a0e0-4c0e21b64be0";
+          const gitSha = "e750cdb251ae38dda5aca09518de5b1234567890";
+          const token = "sk-proj-" + "secretValue1234567890abcdef";
+          const pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----";
+
+          yield* Effect.annotateCurrentSpan({
+            "url.full":
+              "https://api.example.com/oauth?token=tok1&access_token=acc2&key=k3&sig=s4&code=c5&password=p6&page=1",
+            "url.query": "access_token=acc2&sig=s4&page=1",
+            "http.request.header.authorization": "Bearer super-secret-auth-123",
+            "http.request.header.cookie": ["sid=cookie-secret-456"],
+            "http.request.header.cf-access-client-secret": "cf-secret-789",
+            "custom.detail": `token=${token} commit=${gitSha} id=${uuid} pem=${pem}`,
+          }).pipe(Effect.withSpan("HTTP.scrub"), Effect.provideService(Tracer.Tracer, tracer));
+          yield* sink.close();
+
+          const written = yield* fileSystem.readFileString(tracePath);
+          const records = yield* readTraceRecords(tracePath);
+          assert.lengthOf(records, 1);
+
+          for (const leaked of [
+            "tok1",
+            "acc2",
+            "k3",
+            "s4",
+            "c5",
+            "p6",
+            "super-secret-auth-123",
+            "cookie-secret-456",
+            "cf-secret-789",
+            token,
+            "MIIEowIBAAKCAQEA1234567890abcdef",
+          ]) {
+            assert.notInclude(written, leaked);
+            assert.notInclude(JSON.stringify(Object.fromEntries(delegates[0]!.attributes)), leaked);
+          }
+
+          assert.include(written, "page=1");
+          assert.include(written, uuid);
+          assert.include(written, gitSha);
+          assert.include(written, "[redacted-secret]");
+        }),
+    );
+
     it.effect("drops only the invalid trace record when serialization fails", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

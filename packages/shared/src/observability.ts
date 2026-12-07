@@ -17,6 +17,12 @@ import * as Tracer from "effect/Tracer";
 import { OtlpResource, OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import { makeAsyncRotatingFileSink } from "./logging.ts";
+import {
+  isSensitiveHeaderAttribute,
+  REDACTED_SECRET,
+  scrubSecrets,
+  scrubUrlQuerySecrets,
+} from "./secretScrubber.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
 export type OtlpProtocol = typeof OtlpProtocol.Type;
@@ -419,7 +425,46 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
 const URL_CREDENTIAL_PARAMS = /(^|[?&"\s])(wsTicket|dpop)=[^&#"\\\s]*/g;
 
 const redactUrlCredentials = (text: string) =>
-  text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>");
+  scrubSecrets(text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>"));
+
+const redactUrlQuery = (query: string) =>
+  scrubUrlQuerySecrets(query.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>"));
+
+function redactSpanAttributeValue(key: string, value: unknown): unknown {
+  if (isSensitiveHeaderAttribute(key)) {
+    if (typeof value === "string") {
+      return value.trim().length === 0 ? value : REDACTED_SECRET;
+    }
+    if (Array.isArray(value)) {
+      return value.map((entry) =>
+        typeof entry === "string" && entry.trim().length > 0 ? REDACTED_SECRET : entry,
+      );
+    }
+    return value === null || value === undefined ? value : REDACTED_SECRET;
+  }
+  if (key === "url.query" && typeof value === "string") {
+    return redactUrlQuery(value);
+  }
+  if (typeof value === "string") {
+    return redactUrlCredentials(value);
+  }
+  return value;
+}
+
+function redactSpanAttributes(
+  attributes: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!attributes) return {};
+  let next: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(attributes)) {
+    const redacted = redactSpanAttributeValue(key, value);
+    if (redacted !== value) {
+      next ??= { ...attributes };
+      next[key] = redacted;
+    }
+  }
+  return next ?? attributes;
+}
 
 export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: TraceSinkOptions) {
   const sink = yield* makeAsyncRotatingFileSink({
@@ -673,20 +718,13 @@ class LocalFileSpan implements Tracer.Span {
   }
 
   attribute(key: string, value: unknown): void {
-    const recorded =
-      (key === "url.full" || key === "url.query") && typeof value === "string"
-        ? redactUrlCredentials(value)
-        : value;
+    const recorded = redactSpanAttributeValue(key, value);
     this.attributes.set(key, recorded);
     this.delegate.attribute(key, recorded);
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
-    const cause = attributes?.["effect.cause"];
-    const nextAttributes =
-      typeof cause === "string"
-        ? { ...attributes, "effect.cause": redactUrlCredentials(cause) }
-        : (attributes ?? {});
+    const nextAttributes = redactSpanAttributes(attributes);
     this.events.push([name, startTime, nextAttributes]);
     this.delegate.event(name, startTime, nextAttributes);
   }

@@ -8,6 +8,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import { errorTag } from "@t3tools/shared/observability";
+import { scrubSecrets } from "@t3tools/shared/secretScrubber";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -759,6 +760,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
         payload = yield* serializeEvent(summarizeProviderEvent(event));
         if (payload === undefined) return;
       }
+      payload = scrubSecrets(payload);
 
       const observedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
       const line = `[${observedAt}] ${resolveStreamLabel(stream)}: ${payload}\n`;
