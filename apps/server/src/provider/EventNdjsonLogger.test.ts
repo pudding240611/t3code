@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
+  deleteProviderEventLogsForThread,
   makeEventNdjsonLogStore,
   type PendingRecord,
   writeBatchedMessages,
@@ -702,6 +703,58 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
           assert.equal(parsed.headers.Cookie, "[redacted-secret]");
           assert.include(parsed.output, "page=3");
           assert.include(parsed.output, "[redacted-secret]");
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "deletes all rotated provider event log files for a thread using the logger segment encoding",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-delete-"));
+        const basePath = NodePath.join(tempDir, "events.log");
+        const shortThread = ThreadId.make("Thread:Alpha/1");
+        const siblingThread = ThreadId.make("Thread:Alpha/10");
+        const longThread = ThreadId.make(`delegated-${"a".repeat(90)}-child`);
+        try {
+          const store = yield* makeEventNdjsonLogStore(basePath, { batchWindowMs: 0 });
+          const logger = store.logger("native");
+          yield* logger.write({ seq: 1 }, shortThread);
+          yield* logger.write({ seq: 2 }, siblingThread);
+          yield* logger.write({ seq: 3 }, longThread);
+          yield* logger.write({ seq: 4 }, null);
+          yield* store.close();
+
+          const beforeFiles = NodeFS.readdirSync(tempDir).toSorted();
+          const shortLog = beforeFiles.find((name) => name === "events.thread-alpha-1.log");
+          const longLog = beforeFiles.find((name) => name.startsWith("events.delegated-"));
+          assert.isDefined(shortLog);
+          assert.isDefined(longLog);
+
+          NodeFS.writeFileSync(NodePath.join(tempDir, `${shortLog!}.1`), "rotated-1\n");
+          NodeFS.writeFileSync(NodePath.join(tempDir, `${shortLog!}.2`), "rotated-2\n");
+          NodeFS.writeFileSync(NodePath.join(tempDir, `${longLog!}.1`), "long-rotated-1\n");
+
+          const deletedShort = yield* Effect.promise(() =>
+            deleteProviderEventLogsForThread({
+              providerEventLogPath: basePath,
+              threadId: shortThread,
+            }),
+          );
+          const deletedLong = yield* Effect.promise(() =>
+            deleteProviderEventLogsForThread({
+              providerEventLogPath: basePath,
+              threadId: longThread,
+            }),
+          );
+
+          assert.equal(deletedShort, 3);
+          assert.equal(deletedLong, 2);
+
+          const remaining = NodeFS.readdirSync(tempDir).toSorted();
+          assert.deepEqual(remaining, ["events._global.log", "events.thread-alpha-10.log"]);
         } finally {
           NodeFS.rmSync(tempDir, { recursive: true, force: true });
         }

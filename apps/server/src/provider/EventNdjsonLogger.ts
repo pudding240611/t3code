@@ -181,6 +181,31 @@ function providerLogPath(directory: string, prefix: string, threadSegment: strin
   return NodePath.join(directory, `${prefix}${threadSegment}.log`);
 }
 
+export async function deleteProviderEventLogsForThread(input: {
+  readonly providerEventLogPath: string;
+  readonly threadId: ThreadId;
+}): Promise<number> {
+  const threadSegment = resolveThreadSegment(input.threadId);
+  if (threadSegment === GLOBAL_THREAD_SEGMENT) return 0;
+  const directory = NodePath.dirname(input.providerEventLogPath);
+  const baseName = `${providerLogPrefix(input.providerEventLogPath)}${threadSegment}.log`;
+  let entries: ReadonlyArray<NodeFS.Dirent>;
+  try {
+    entries = await NodeFS.promises.readdir(directory, { withFileTypes: true });
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return 0;
+    throw cause;
+  }
+  let deleted = 0;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    if (entry.name !== baseName && !entry.name.startsWith(`${baseName}.`)) continue;
+    await NodeFS.promises.rm(NodePath.join(directory, entry.name), { force: true });
+    deleted += 1;
+  }
+  return deleted;
+}
+
 export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unknown): boolean {
   if (stream === "orchestration" || typeof event !== "object" || event === null) {
     return true;

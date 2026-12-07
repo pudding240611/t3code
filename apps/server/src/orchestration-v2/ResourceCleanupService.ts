@@ -10,13 +10,21 @@ import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../atta
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
+import { deleteProviderEventLogsForThread } from "../provider/EventNdjsonLogger.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 
 export class ResourceCleanupError extends Schema.TaggedError<ResourceCleanupError>()(
   "ResourceCleanupError",
   {
-    operation: Schema.Literals(["terminal", "preview", "device", "attachment", "scheduled-tasks"]),
+    operation: Schema.Literals([
+      "terminal",
+      "preview",
+      "device",
+      "attachment",
+      "scheduled-tasks",
+      "provider-event-logs",
+    ]),
     threadId: Schema.optional(Schema.String),
     attachmentId: Schema.optional(Schema.String),
     cause: Schema.Defect(),
@@ -32,6 +40,9 @@ export class ResourceCleanupService extends Context.Reference<{
   readonly cleanupAttachments: (
     attachmentIds: ReadonlyArray<string>,
   ) => Effect.Effect<void, ResourceCleanupError>;
+  readonly cleanupProviderEventLogs: (
+    threadId: ThreadId,
+  ) => Effect.Effect<void, ResourceCleanupError>;
 }>("t3/orchestration-v2/ResourceCleanupService", {
   defaultValue: () => ({
     cleanupScheduledTasks: () => Effect.void,
@@ -39,6 +50,7 @@ export class ResourceCleanupService extends Context.Reference<{
     cleanupPreviews: () => Effect.void,
     cleanupDevices: () => Effect.void,
     cleanupAttachments: () => Effect.void,
+    cleanupProviderEventLogs: () => Effect.void,
   }),
 }) {}
 
@@ -132,6 +144,19 @@ export const layer = Layer.effect(
           { discard: true, concurrency: 4 },
         );
       }),
+      cleanupProviderEventLogs: Effect.fn("ResourceCleanupService.cleanupProviderEventLogs")(
+        function (threadId: ThreadId) {
+          return Effect.tryPromise({
+            try: () =>
+              deleteProviderEventLogsForThread({
+                providerEventLogPath: config.providerEventLogPath,
+                threadId,
+              }),
+            catch: (cause) =>
+              new ResourceCleanupError({ operation: "provider-event-logs", threadId, cause }),
+          }).pipe(Effect.asVoid);
+        },
+      ),
     };
   }),
 );

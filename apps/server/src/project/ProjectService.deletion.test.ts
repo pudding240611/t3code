@@ -10,8 +10,10 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -28,6 +30,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { makeEventNdjsonLogStore } from "../provider/EventNdjsonLogger.ts";
 import * as ProjectSettingsOverrideSweep from "../provider/ProjectSettingsOverrideSweep.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
@@ -569,5 +572,121 @@ it.effect.each([
             : { [projectId]: { worktreeCleanup, providerInstances: {} } }),
         });
       }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect(
+  "purges child thread provider event logs and project cross-project memories on project deletion",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const deletedProjectId = ProjectId.make("project:purge-target");
+      const survivingProjectId = ProjectId.make("project:purge-keep");
+      const deletedThreadId = ThreadId.make("thread:purge-child/1");
+      const survivingThreadId = ThreadId.make("thread:purge-keep/1");
+
+      yield* seedProject(deletedProjectId);
+      yield* seedProject(survivingProjectId);
+
+      // Seed provider event logs for both threads plus rotated backup for the deleted thread.
+      const store = yield* makeEventNdjsonLogStore(config.providerEventLogPath, {
+        batchWindowMs: 0,
+      });
+      yield* store.logger("native").write({ note: "delete-me" }, deletedThreadId);
+      yield* store.logger("native").write({ note: "keep-me" }, survivingThreadId);
+      yield* store.close();
+      const deletedLogPath = path.join(config.providerLogsDir, "events.thread-purge-child-1.log");
+      const deletedRotatedPath = `${deletedLogPath}.1`;
+      const survivingLogPath = path.join(config.providerLogsDir, "events.thread-purge-keep-1.log");
+      yield* fs.writeFileString(deletedRotatedPath, "rotated\n");
+
+      // Seed project memories (with a supersedes_id chain), terms, topics, settings,
+      // plus a global memory and another project's memory that must survive.
+      yield* sql`
+        INSERT INTO cross_project_memories (
+          memory_id, scope, project_id, kind, title, content, status, pinned, confidence,
+          revision, lineage_id, supersedes_id, fingerprint, created_at, updated_at, source_kind
+        ) VALUES
+          ('mem-del-1', 'project', ${deletedProjectId}, 'decision', 'Old choice', 'Old content',
+           'archived', 0, 'medium', 1, 'lin-1', NULL, 'fp-1', '2026-01-01T00:00:00.000Z',
+           '2026-01-01T00:00:00.000Z', 'user'),
+          ('mem-del-2', 'project', ${deletedProjectId}, 'decision', 'New choice', 'New content',
+           'active', 0, 'high', 2, 'lin-1', 'mem-del-1', 'fp-2', '2026-01-02T00:00:00.000Z',
+           '2026-01-02T00:00:00.000Z', 'user'),
+          ('mem-keep-proj', 'project', ${survivingProjectId}, 'lesson', 'Keep project', 'Keep content',
+           'active', 0, 'medium', 1, 'lin-2', NULL, 'fp-3', '2026-01-01T00:00:00.000Z',
+           '2026-01-01T00:00:00.000Z', 'user'),
+          ('mem-keep-global', 'global', NULL, 'preference', 'Keep global', 'Global content',
+           'active', 0, 'high', 1, 'lin-3', NULL, 'fp-4', '2026-01-01T00:00:00.000Z',
+           '2026-01-01T00:00:00.000Z', 'user')
+      `;
+      yield* sql`
+        INSERT INTO cross_project_memory_terms (memory_id, term, scope_key, status, in_title, in_body)
+        VALUES
+          ('mem-del-2', 'choice', ${`P:${deletedProjectId}`}, 'active', 1, 0),
+          ('mem-keep-proj', 'keep', ${`P:${survivingProjectId}`}, 'active', 1, 0)
+      `;
+      yield* sql`
+        INSERT INTO cross_project_memory_topics (memory_id, topic)
+        VALUES ('mem-del-2', 'architecture'), ('mem-keep-proj', 'testing')
+      `;
+      yield* sql`
+        INSERT INTO cross_project_memory_project_settings (project_id, recall_mode, allow_agent_writes, revision)
+        VALUES
+          (${deletedProjectId}, 'project-only', 1, 1),
+          (${survivingProjectId}, 'project-and-global', 1, 1)
+      `;
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        yield* eventSink.write({
+          events: [
+            nativeThreadCreated(deletedProjectId, deletedThreadId),
+            nativeThreadCreated(survivingProjectId, survivingThreadId),
+          ],
+        });
+        const service = yield* ProjectService.make;
+        yield* service.delete({
+          commandId: CommandId.make("command:purge-project-data"),
+          projectId: deletedProjectId,
+          force: true,
+        });
+      }).pipe(Effect.provide(layerServices));
+
+      assert.isFalse(yield* fs.exists(deletedLogPath));
+      assert.isFalse(yield* fs.exists(deletedRotatedPath));
+      assert.isTrue(yield* fs.exists(survivingLogPath));
+
+      const remainingMemories = yield* sql<{ readonly memory_id: string }>`
+        SELECT memory_id FROM cross_project_memories ORDER BY memory_id ASC
+      `;
+      assert.deepEqual(
+        remainingMemories.map((row) => row.memory_id),
+        ["mem-keep-global", "mem-keep-proj"],
+      );
+      const remainingTerms = yield* sql<{ readonly memory_id: string }>`
+        SELECT memory_id FROM cross_project_memory_terms ORDER BY memory_id ASC
+      `;
+      assert.deepEqual(
+        remainingTerms.map((row) => row.memory_id),
+        ["mem-keep-proj"],
+      );
+      const remainingTopics = yield* sql<{ readonly memory_id: string }>`
+        SELECT memory_id FROM cross_project_memory_topics ORDER BY memory_id ASC
+      `;
+      assert.deepEqual(
+        remainingTopics.map((row) => row.memory_id),
+        ["mem-keep-proj"],
+      );
+      const remainingSettings = yield* sql<{ readonly project_id: string }>`
+        SELECT project_id FROM cross_project_memory_project_settings ORDER BY project_id ASC
+      `;
+      assert.deepEqual(
+        remainingSettings.map((row) => row.project_id),
+        [survivingProjectId],
+      );
     }).pipe(Effect.provide(layerDatabase)),
 );

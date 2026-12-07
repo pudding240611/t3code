@@ -24,7 +24,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../config.ts";
+import { purgeProjectMemories } from "../memory/CrossProjectMemory.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -40,6 +43,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { deleteProviderEventLogsForThread } from "../provider/EventNdjsonLogger.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -202,6 +206,8 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
@@ -757,6 +763,19 @@ export const make = Effect.gen(function* () {
         committed.receipt.error ?? "Thread deletion was previously rejected.",
       );
     }
+    yield* Effect.tryPromise(() =>
+      deleteProviderEventLogsForThread({
+        providerEventLogPath: serverConfig.providerEventLogPath,
+        threadId,
+      }),
+    ).pipe(
+      Effect.asVoid,
+      Effect.catchCause((cause) =>
+        Effect.logWarning(`Failed to remove provider event logs for deleted thread ${threadId}.`, {
+          cause,
+        }),
+      ),
+    );
   });
 
   const deleteChildThreads = Effect.fn("ProjectService.deleteChildThreads")(function* (
@@ -812,6 +831,14 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const purgeDeletedProjectMemories = (projectId: ProjectId) =>
+    purgeProjectMemories(projectId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.catchCause((cause) =>
+        Effect.logWarning(`Failed to purge memories for deleted project ${projectId}.`, { cause }),
+      ),
+    );
+
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
@@ -829,6 +856,7 @@ export const make = Effect.gen(function* () {
       if (isFirstDelete) {
         yield* clearProjectSettingsOverrides(projectId);
       }
+      yield* purgeDeletedProjectMemories(projectId);
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
       return yield* readCommitted(projectId);
     },

@@ -36,6 +36,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -94,6 +95,7 @@ function layerExecutorFor(input: {
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
+  readonly purgeDeletedThread?: ProjectionMaintenance.ProjectionMaintenanceV2["Service"]["purgeDeletedThread"];
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
   const layerDependencies = Layer.mergeAll(
@@ -177,7 +179,9 @@ function layerExecutorFor(input: {
         layerDependencies,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-        Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+        Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)(
+          input.purgeDeletedThread ? { purgeDeletedThread: input.purgeDeletedThread } : {},
+        ),
         ServerSettings.layerTest(
           input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
         ),
@@ -840,4 +844,37 @@ it.effect.each([3, 4])(
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
     }),
+);
+
+it.effect("thread-content.purge cleans up provider event logs before purging content", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const baseLayer = layerExecutorFor({
+      events,
+      purgeDeletedThread: (id) =>
+        Ref.update(events, (current) => [...current, `purge:${id}`]).pipe(Effect.as(1)),
+    });
+    const layer = baseLayer.pipe(
+      Layer.provide(
+        Layer.succeed(ResourceCleanupService.ResourceCleanupService, {
+          cleanupScheduledTasks: () => Effect.void,
+          cleanupTerminals: () => Effect.void,
+          cleanupPreviews: () => Effect.void,
+          cleanupDevices: () => Effect.void,
+          cleanupAttachments: () => Effect.void,
+          cleanupProviderEventLogs: (id) =>
+            Ref.update(events, (current) => [...current, `logs:${id}`]),
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        request: { type: "thread-content.purge" },
+      });
+    }).pipe(Effect.provide(layer));
+    assert.deepEqual(yield* Ref.get(events), [`logs:${threadId}`, `purge:${threadId}`]);
+  }),
 );

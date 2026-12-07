@@ -1206,4 +1206,31 @@ const make = Effect.gen(function* () {
   });
 });
 
+export const purgeProjectMemories = Effect.fn("CrossProjectMemory.purgeProjectMemories")(function* (
+  projectId: ProjectId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      // Clear self-referential supersedes_id links before deleting so SQLite FK checks pass.
+      yield* sql`
+          UPDATE cross_project_memories
+          SET supersedes_id = NULL
+          WHERE project_id = ${projectId}
+            OR supersedes_id IN (
+              SELECT memory_id FROM cross_project_memories WHERE project_id = ${projectId}
+            )
+        `;
+      yield* sql`
+          DELETE FROM cross_project_memories
+          WHERE project_id = ${projectId}
+        `;
+      yield* sql`
+          DELETE FROM cross_project_memory_project_settings
+          WHERE project_id = ${projectId}
+        `;
+    }),
+  );
+});
+
 export const layer = Layer.effect(CrossProjectMemory, make);
