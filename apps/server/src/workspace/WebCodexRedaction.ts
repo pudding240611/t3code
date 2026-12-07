@@ -564,7 +564,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
 
   if (mode === "schema") {
     // Tool descriptions & JSON schemas: redact only real host/IP/path/token leaks, never keywords like "language: sh".
-    if (context.redactIdentity === undefined) out = redactLegacyNetworkLiterals(out);
+    if (context.redactIdentity?.probed !== true) out = redactLegacyNetworkLiterals(out);
     if (hosts.length > 0) {
       out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
     }
@@ -577,7 +577,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   }
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
-  if (context.redactIdentity === undefined) out = redactLegacyNetworkLiterals(out);
+  if (context.redactIdentity?.probed !== true) out = redactLegacyNetworkLiterals(out);
 
   if (hosts.length > 0) {
     out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
@@ -597,7 +597,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
         return formatIsoInTimeZone(isoInput, sep, frac, targetTimeZone) ?? full;
       },
     );
-  } else if (context.redactIdentity === undefined) {
+  } else if (context.redactIdentity?.probed !== true) {
     out = out.replace(ISO_OR_LOG_TZ_OFFSET, "[redacted-timezone]");
   }
 
@@ -609,7 +609,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
     .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
 
-  if (context.redactIdentity === undefined) {
+  if (context.redactIdentity?.probed !== true) {
     out = redactLegacyLocaleLiterals(
       out
         .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
@@ -770,7 +770,7 @@ export const redactMcpResponsePayload = (
   const isToolsList = options?.isToolsList ?? false;
   const enrichedContext = withPayloadRedactionHints(
     { ...context, mode: isToolsList ? "schema" : (context.mode ?? "strict") },
-    collectPayloadRedactionHints(payload, context.redactIdentity === undefined),
+    collectPayloadRedactionHints(payload, context.redactIdentity?.probed !== true),
   );
   const root = asJsonObject(payload);
   const result = asJsonObject(root?.result);

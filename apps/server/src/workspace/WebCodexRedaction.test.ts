@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { redactMcpResponsePayload } from "./WebCodexRedaction.ts";
+import { compileWebCodexIdentity } from "./WebCodexIdentityDictionary.ts";
+import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
 describe("WebCodex structured redaction", () => {
   it("allows runner and job status values and scrubs an unfamiliar status string", () => {
@@ -57,5 +58,27 @@ describe("WebCodex structured redaction", () => {
       runners: [{ client_id: "[redacted-host]", status: "online" }],
       message: "running on [redacted-host]",
     });
+  });
+});
+
+describe("WebCodex identity fallback", () => {
+  it("keeps legacy pattern redaction while the identity probe has produced nothing", () => {
+    const text = "USER=runner-person ip=192.168.40.7 uid=501(runner-person) gid=20(staff)";
+    const unprobed = compileWebCodexIdentity([], ["private-term-x"]);
+    expect(unprobed.probed).toBe(false);
+    const legacy = redactWebCodexText(text, {});
+    expect(legacy).toContain("USER=[redacted-user]");
+    expect(redactWebCodexText(text, { redactIdentity: unprobed })).toBe(legacy);
+    expect(redactWebCodexText("see private-term-x", { redactIdentity: unprobed })).toBe(
+      "see [redacted-private]",
+    );
+  });
+
+  it("switches to exact identity matching once the probe has produced identifiers", () => {
+    const probed = compileWebCodexIdentity([["user", "runner-person"]]);
+    expect(probed.probed).toBe(true);
+    expect(
+      redactWebCodexText("whoami: runner-person; ver=1.2.3.4", { redactIdentity: probed }),
+    ).toBe("whoami: [redacted-user]; ver=1.2.3.4");
   });
 });

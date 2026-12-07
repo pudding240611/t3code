@@ -120,7 +120,10 @@ const PLACEHOLDERS = {
 
 type IdentityKind = keyof typeof PLACEHOLDERS;
 type IdentityEntry = readonly [IdentityKind, string];
-export type RedactWebCodexIdentity = (text: string) => string;
+export type RedactWebCodexIdentity = ((text: string) => string) & {
+  // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
+  readonly probed: boolean;
+};
 
 const GENERIC_IDENTITIES = new Set([
   "root",
@@ -250,7 +253,9 @@ export const compileWebCodexIdentity = (
       }
     }
   }
-  if (replacements.size === 0) return stripProbeOutput;
+  const probed = entries.length > 0;
+  if (replacements.size === 0)
+    return Object.assign((text: string) => stripProbeOutput(text), { probed });
   const token = "[\\p{L}\\p{N}_-]";
   const alternatives = [...replacements.keys()]
     .toSorted((a, b) => b.length - a.length)
@@ -260,11 +265,14 @@ export const compileWebCodexIdentity = (
       return `(?<!${boundary})(?<!${token}\\.)${RegExp.escape(value)}(?!${boundary}|\\.${token})`;
     });
   const pattern = new RegExp(`\\[redacted-(?:[a-z-]+)\\]|${alternatives.join("|")}`, "giu");
-  return (text) =>
-    stripProbeOutput(text).replace(pattern, (match) => {
-      const kind = replacements.get(match.toLowerCase());
-      return kind === undefined ? match : PLACEHOLDERS[kind];
-    });
+  return Object.assign(
+    (text: string) =>
+      stripProbeOutput(text).replace(pattern, (match) => {
+        const kind = replacements.get(match.toLowerCase());
+        return kind === undefined ? match : PLACEHOLDERS[kind];
+      }),
+    { probed },
+  );
 };
 
 export interface WebCodexIdentityCache {
