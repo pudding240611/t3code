@@ -60,7 +60,12 @@ import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
+import {
+  type HostBadge,
+  hostBadgeForOrigin,
+  localInlineImageUrl,
+  toolActivityFaviconUrl,
+} from "@t3tools/shared/favicon";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines, withTokenStarts } from "../../lib/highlights";
@@ -1580,7 +1585,31 @@ function ToolActivityIconView(props: {
     return <WorkLogIcon icon={props.fallback} color={props.fallbackColor} />;
   }
   if (props.icon._tag === "website") {
-    const source = toolActivityFaviconUrl(props.icon, props.themeAppearance, 32);
+    const source = toolActivityFaviconUrl(props.icon, props.themeAppearance);
+    if (source) {
+      return (
+        <ToolActivityImage
+          key={source}
+          source={source}
+          fallback={props.fallback}
+          color={props.fallbackColor}
+          themeAppearance={props.themeAppearance}
+        />
+      );
+    }
+    const badge = hostBadgeForOrigin(props.icon.pageUrl);
+    return badge ? (
+      <HostBadgePill badge={badge} themeAppearance={props.themeAppearance} />
+    ) : (
+      <WorkLogIcon icon={props.fallback} color={props.fallbackColor} />
+    );
+  }
+  if (props.icon._tag === "themed-logo") {
+    const source = localInlineImageUrl(
+      props.themeAppearance === "dark"
+        ? (props.icon.logoUrlDark ?? props.icon.logoUrl)
+        : props.icon.logoUrl,
+    );
     return source ? (
       <ToolActivityImage
         key={source}
@@ -1591,21 +1620,6 @@ function ToolActivityIconView(props: {
       />
     ) : (
       <WorkLogIcon icon={props.fallback} color={props.fallbackColor} />
-    );
-  }
-  if (props.icon._tag === "themed-logo") {
-    const source =
-      props.themeAppearance === "dark"
-        ? (props.icon.logoUrlDark ?? props.icon.logoUrl)
-        : props.icon.logoUrl;
-    return (
-      <ToolActivityImage
-        key={source}
-        source={source}
-        fallback={props.fallback}
-        color={props.fallbackColor}
-        themeAppearance={props.themeAppearance}
-      />
     );
   }
   return (
@@ -1640,6 +1654,37 @@ function NativeAppToolActivityIcon(props: {
     />
   ) : (
     <WorkLogIcon icon={props.fallback} color={props.color} />
+  );
+}
+
+const HOST_BADGE_MOBILE_TONES = [
+  { bg: "rgba(14, 165, 233, 0.16)", lightFg: "#0369a1", darkFg: "#7dd3fc" },
+  { bg: "rgba(16, 185, 129, 0.16)", lightFg: "#047857", darkFg: "#6ee7b7" },
+  { bg: "rgba(245, 158, 11, 0.16)", lightFg: "#b45309", darkFg: "#fcd34d" },
+  { bg: "rgba(139, 92, 246, 0.16)", lightFg: "#6d28d9", darkFg: "#c4b5fd" },
+  { bg: "rgba(244, 63, 94, 0.16)", lightFg: "#be123c", darkFg: "#fda4af" },
+  { bg: "rgba(6, 182, 212, 0.16)", lightFg: "#0e7490", darkFg: "#67e8f9" },
+  { bg: "rgba(99, 102, 241, 0.16)", lightFg: "#4338ca", darkFg: "#a5b4fc" },
+  { bg: "rgba(249, 115, 22, 0.16)", lightFg: "#c2410c", darkFg: "#fdba74" },
+] as const;
+
+function HostBadgePill(props: {
+  readonly badge: HostBadge;
+  readonly themeAppearance: "light" | "dark";
+}) {
+  const palette = HOST_BADGE_MOBILE_TONES[props.badge.tone];
+  return (
+    <View
+      className="h-4 w-4 items-center justify-center rounded-[3px]"
+      style={{ backgroundColor: palette.bg }}
+    >
+      <Text
+        className="text-[9px] font-semibold"
+        style={{ color: props.themeAppearance === "dark" ? palette.darkFg : palette.lightFg }}
+      >
+        {props.badge.letter}
+      </Text>
+    </View>
   );
 }
 

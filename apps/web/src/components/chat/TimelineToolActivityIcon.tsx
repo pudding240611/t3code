@@ -1,6 +1,10 @@
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { type ToolActivityIcon } from "@t3tools/contracts";
-import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
+import {
+  hostBadgeForOrigin,
+  localInlineImageUrl,
+  toolActivityFaviconUrl,
+} from "@t3tools/shared/favicon";
 import { getProjectFaviconCacheKey } from "@t3tools/shared/projectFavicon";
 import { use, useState } from "react";
 import { ZxczCodeMark } from "../ZxczCodeMark";
@@ -25,6 +29,7 @@ import {
 } from "lucide-react";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { cn } from "~/lib/utils";
+import { HostBadgeIcon } from "./HostBadgeIcon";
 import { TimelineRowCtx } from "./timelineRowContext";
 
 export const failedToolIconClassName = "text-tool-error-icon/40";
@@ -88,7 +93,32 @@ export function ToolActivityIconView(props: {
     return <WorkEntryIcon name={props.fallbackName} className={fallbackClassName} />;
   }
   if (props.icon._tag === "website") {
-    const src = toolActivityFaviconUrl(props.icon, resolvedTheme, 32);
+    const src = toolActivityFaviconUrl(props.icon, resolvedTheme);
+    if (src) {
+      return (
+        <ToolActivityImageIcon
+          key={src}
+          cacheKey={src}
+          src={src}
+          fallbackName={props.fallbackName}
+          className={props.className}
+          muted={props.muted}
+        />
+      );
+    }
+    const badge = hostBadgeForOrigin(props.icon.pageUrl);
+    return badge ? (
+      <HostBadgeIcon badge={badge} className={fallbackClassName} />
+    ) : (
+      <WorkEntryIcon name={props.fallbackName} className={fallbackClassName} />
+    );
+  }
+  if (props.icon._tag === "themed-logo") {
+    const src = localInlineImageUrl(
+      resolvedTheme === "dark"
+        ? (props.icon.logoUrlDark ?? props.icon.logoUrl)
+        : props.icon.logoUrl,
+    );
     return src ? (
       <ToolActivityImageIcon
         key={src}
@@ -100,22 +130,6 @@ export function ToolActivityIconView(props: {
       />
     ) : (
       <WorkEntryIcon name={props.fallbackName} className={fallbackClassName} />
-    );
-  }
-  if (props.icon._tag === "themed-logo") {
-    const src =
-      resolvedTheme === "dark"
-        ? (props.icon.logoUrlDark ?? props.icon.logoUrl)
-        : props.icon.logoUrl;
-    return (
-      <ToolActivityImageIcon
-        key={src}
-        cacheKey={src}
-        src={src}
-        fallbackName={props.fallbackName}
-        className={props.className}
-        muted={props.muted}
-      />
     );
   }
   return (

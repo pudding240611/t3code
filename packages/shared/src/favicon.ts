@@ -1,47 +1,59 @@
 import { isPublicFaviconHost } from "./hostClassification.ts";
 
-function faviconUrlForPage(rawUrl: string | null | undefined, _size = 32): string | null {
-  if (!rawUrl || rawUrl.length > 4096) return null;
-  try {
-    const pageUrl = new URL(rawUrl);
-    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return null;
-    return new URL("/favicon.ico", pageUrl.origin).href;
-  } catch {
-    return null;
-  }
+export type HostBadgeTone = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+export interface HostBadge {
+  readonly letter: string;
+  readonly tone: HostBadgeTone;
+  readonly hostname: string;
 }
 
-const THEMED_FAVICON_BY_HOSTNAME: Readonly<
-  Record<string, Readonly<{ light: string; dark: string }>>
-> = {
-  "github.com": {
-    light: "https://github.githubassets.com/favicons/favicon.svg",
-    dark: "https://github.githubassets.com/favicons/favicon-dark.svg",
-  },
-};
+const HOST_BADGE_TONE_COUNT = 8;
+const MAX_INLINE_IMAGE_URL_LENGTH = 128 * 1024;
 
-function themedFaviconUrlForPage(
-  rawUrl: string | null | undefined,
-  appearance: "light" | "dark",
-): string | null {
-  if (!rawUrl || rawUrl.length > 4096) return null;
-  try {
-    const pageUrl = new URL(rawUrl);
-    if (pageUrl.protocol !== "http:" && pageUrl.protocol !== "https:") return null;
-    return THEMED_FAVICON_BY_HOSTNAME[pageUrl.hostname.toLowerCase()]?.[appearance] ?? null;
-  } catch {
-    return null;
+function hashHostname(hostname: string): HostBadgeTone {
+  let hash = 2_166_136_261;
+  for (let index = 0; index < hostname.length; index += 1) {
+    hash ^= hostname.charCodeAt(index);
+    hash = Math.imul(hash, 16_777_619);
   }
+  return ((hash >>> 0) % HOST_BADGE_TONE_COUNT) as HostBadgeTone;
 }
 
-/** Accepts image URLs supplied by a trusted provider event. */
-function explicitFaviconUrl(rawUrl: string | null | undefined): string | null {
+function normalizeDisplayHostname(rawHostname: string): string {
+  const lower = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
+  return lower.startsWith("www.") && lower.length > 4 ? lower.slice(4) : lower;
+}
+
+/** Deterministic local badge derived from a public hostname; performs no network request. */
+export function hostBadgeForOrigin(rawUrl: string | null | undefined): HostBadge | null {
   if (!rawUrl || rawUrl.length > 4096) return null;
   try {
     const url = new URL(rawUrl);
-    return url.protocol === "http:" || url.protocol === "https:" || url.protocol === "data:"
-      ? url.href
-      : null;
+    if (!url.hostname) return null;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!isPublicFaviconHost(url.hostname)) return null;
+    const hostname = normalizeDisplayHostname(url.hostname);
+    const match = /[a-z0-9]/i.exec(hostname);
+    if (!match) return null;
+    return {
+      letter: match[0].toUpperCase(),
+      tone: hashHostname(hostname),
+      hostname,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Accepts only inline data:image/ URLs so rendering never issues an outbound network request. */
+export function localInlineImageUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || rawUrl.length > MAX_INLINE_IMAGE_URL_LENGTH) return null;
+  const trimmed = rawUrl.trim();
+  if (!/^data:image\//i.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "data:" ? url.href : null;
   } catch {
     return null;
   }
@@ -54,32 +66,9 @@ export function toolActivityFaviconUrl(
     readonly faviconUrlDark?: string | undefined;
   },
   appearance: "light" | "dark",
-  size = 32,
 ): string | null {
   if (appearance === "dark") {
-    return (
-      explicitFaviconUrl(icon.faviconUrlDark) ??
-      themedFaviconUrlForPage(icon.pageUrl, "dark") ??
-      explicitFaviconUrl(icon.faviconUrl) ??
-      faviconUrlForPage(icon.pageUrl, size)
-    );
+    return localInlineImageUrl(icon.faviconUrlDark) ?? localInlineImageUrl(icon.faviconUrl);
   }
-  return (
-    explicitFaviconUrl(icon.faviconUrl) ??
-    themedFaviconUrlForPage(icon.pageUrl, "light") ??
-    faviconUrlForPage(icon.pageUrl, size)
-  );
-}
-
-export function faviconUrlForOrigin(rawUrl: string | null | undefined, size = 32): string | null {
-  if (!rawUrl) return null;
-  try {
-    const url = new URL(rawUrl);
-    if (!url.hostname) return null;
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    if (!isPublicFaviconHost(url.hostname)) return null;
-    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(url.hostname)}&sz=${size}`;
-  } catch {
-    return null;
-  }
+  return localInlineImageUrl(icon.faviconUrl);
 }
