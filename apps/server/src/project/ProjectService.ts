@@ -763,12 +763,19 @@ export const make = Effect.gen(function* () {
         committed.receipt.error ?? "Thread deletion was previously rejected.",
       );
     }
-    yield* Effect.tryPromise(() =>
-      deleteProviderEventLogsForThread({
-        providerEventLogPath: serverConfig.providerEventLogPath,
-        threadId,
-      }),
-    ).pipe(
+    yield* Effect.tryPromise({
+      try: () =>
+        deleteProviderEventLogsForThread({
+          providerEventLogPath: serverConfig.providerEventLogPath,
+          threadId,
+        }),
+      catch: (cause) =>
+        new ProjectOperationError({
+          operation: "delete-thread",
+          projectId: input.projectId,
+          cause,
+        }),
+    }).pipe(
       Effect.asVoid,
       Effect.catchCause((cause) =>
         Effect.logWarning(`Failed to remove provider event logs for deleted thread ${threadId}.`, {
