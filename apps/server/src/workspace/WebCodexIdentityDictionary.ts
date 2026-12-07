@@ -21,14 +21,6 @@ const probeScript = `emit() {
   emit host "$(hostname -f)"
   emit user "$(id -un)"
   emit host-path "$HOME"
-  emit git-name "$(git config --global --get user.name)"
-  emit email "$(git config --global --get user.email)"
-  emit git-name "$(git config --get user.name)"
-  emit email "$(git config --get user.email)"
-  git log -200 --format='%an%x09%ae' 2>/dev/null | sort -u | head -20 | while IFS="$(printf '\\t')" read -r name email; do
-    emit git-name "$name"
-    emit email "$email"
-  done
   emit locale "$LANG"
   emit locale "$(printf '%s' "$LANG" | cut -d. -f1)"
   emit timezone "$TZ"
