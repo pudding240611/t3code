@@ -19,6 +19,10 @@ Credential fields in Settings (provider env vars, source control tokens, usage k
 - zxcz Code reads secrets on demand (e.g. when starting a provider). If 1Password is locked, unlock it on the server and click **Refresh** in **Settings → Providers**.
 - Removing a secret provider clears fields referencing it in zxcz Code without touching 1Password.
 
+## Provider environment variables
+
+Provider processes inherit their own authentication variables and ordinary host settings such as PATH. Add credentials or an SSH agent socket in the provider instance's **Environment variables** to pass them explicitly. Settings hides saved override values. Enter a new value to replace one, or remove the variable to stop passing it.
+
 ## When an agent asks for a secret
 
 When an agent calls `request_secret`, zxcz Code displays a private card in the thread (web, desktop, and mobile) instead of asking you to paste into chat.

@@ -766,7 +766,11 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
         textGeneration: TextGeneration.TextGeneration.of({
           generateCommitMessage: () => Effect.die("unused"),
-          generatePrContent: () => Effect.die("unused"),
+          generatePrContent: (input) =>
+            Effect.sync(() => {
+              calls.push(input.modelSelection);
+              return { title: "Generated title", body: "" };
+            }),
           generateBranchName: () => Effect.die("unused"),
           generateReviewGuide: () => Effect.die("unused"),
           generateTranscriptionPostProcessing: () => Effect.die("unused"),
@@ -810,11 +814,41 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         ),
       ),
     );
-    const generated = yield* service
+    const title = yield* service
       .generateThreadTitle({
         cwd: "/tmp",
         message: "hello",
         linkedContext: "",
+        modelSelection: selection,
+        projectId,
+      })
+      .pipe(Effect.exit);
+    if (
+      primaryState === "ready" ||
+      primaryState === "pending" ||
+      primaryState === "model cannot generate text"
+    ) {
+      expect(title).toEqual(Exit.succeed({ title: "Generated title" }));
+      expect(calls.splice(0)).toEqual([
+        primaryState === "model cannot generate text"
+          ? {
+              instanceId: primary,
+              model: DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[ProviderDriverKind.make("codex")],
+            }
+          : selection,
+      ]);
+    } else {
+      expect(Exit.isFailure(title)).toBe(true);
+      expect(calls).toEqual([]);
+    }
+    const generated = yield* service
+      .generatePrContent({
+        cwd: "/tmp",
+        headBranch: "test",
+        baseBranch: "main",
+        commitSummary: "",
+        diffSummary: "",
+        diffPatch: "",
         modelSelection:
           primaryState === "disabled, thread default model cannot generate text"
             ? threadDefault
@@ -827,7 +861,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       expect(calls).toEqual([]);
       return;
     }
-    expect(generated).toEqual(Exit.succeed({ title: "Generated title" }));
+    expect(generated).toEqual(Exit.succeed({ title: "Generated title", body: "" }));
     expect(calls).toEqual([
       primaryState === "ready" ||
       primaryState === "pending" ||

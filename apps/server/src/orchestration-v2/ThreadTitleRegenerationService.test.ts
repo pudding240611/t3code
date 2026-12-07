@@ -641,6 +641,7 @@ describe("ThreadTitleRegenerationService", () => {
 
           const call = harness.generateThreadTitle.mock.calls[index]?.[0];
           assert.equal(call?.previousTitle, "Seed title");
+          assert.deepEqual(call?.modelSelection, modelSelection);
           assert.equal(call?.cwd, testCase.cwd);
           assert.include(call?.message, "USER:\nInvestigate the flaky login test");
           const projection = yield* threads.getThreadProjection(threadId);
@@ -933,6 +934,10 @@ describe("ThreadTitleRegenerationService", () => {
         yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "regenerate" } });
 
         assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
+        assert.deepEqual(
+          harness.generateThreadTitle.mock.calls[0]?.[0]?.modelSelection,
+          modelSelection,
+        );
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Seed title");
         assert.isNotOk(projection.thread.titleRegeneration);

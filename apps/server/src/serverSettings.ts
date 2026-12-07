@@ -148,14 +148,58 @@ export interface SettingsClient {
   readonly httpUsageLimitSources?: boolean;
 }
 
+function mapProviderEnvironments(
+  settings: ServerSettings,
+  map: (
+    instanceId: string,
+    environment: NonNullable<ProviderInstanceConfig["environment"]>,
+  ) => NonNullable<ProviderInstanceConfig["environment"]>,
+): ServerSettings {
+  return {
+    ...settings,
+    providerInstances: Object.fromEntries(
+      Object.entries(settings.providerInstances).map(([instanceId, instance]) => [
+        instanceId,
+        instance.environment === undefined
+          ? instance
+          : { ...instance, environment: map(instanceId, instance.environment) },
+      ]),
+    ),
+  };
+}
+
+function withEchoedProviderEnvironment(current: ServerSettings, next: ServerSettings) {
+  return mapProviderEnvironments(next, (id, environment) => {
+    const saved = current.providerInstances[ProviderInstanceId.make(id)];
+    const byName = Map.groupBy(
+      saved?.driver === next.providerInstances[ProviderInstanceId.make(id)]?.driver
+        ? (saved?.environment ?? [])
+        : [],
+      (row) => row.name,
+    );
+    return environment.flatMap((row) => {
+      const previous = byName.get(row.name)?.shift();
+      if (row.value !== "" || row.valueRedacted !== true) return [row];
+      if (row.sensitive) {
+        return previous !== undefined && isSecretReference(previous.value) ? [previous] : [row];
+      }
+      return previous?.sensitive === false ? [previous] : [];
+    });
+  });
+}
+
 export function redactServerSettingsForClient(
   settings: ServerSettings,
   client: SettingsClient,
 ): ServerSettings {
-  const redacted = mapSettingsSecrets(settings, (secret) =>
-    secret.sensitive
-      ? { value: "", redacted: secret.redacted || secret.value.length > 0 }
-      : { value: secret.value, redacted: false },
+  const redacted = mapProviderEnvironments(
+    mapSettingsSecrets(settings, (secret) =>
+      secret.sensitive
+        ? { value: "", redacted: secret.redacted || secret.value.length > 0 }
+        : { value: secret.value, redacted: false },
+    ),
+    (_instanceId, environment) =>
+      environment.map((row) => ({ ...row, value: "", valueRedacted: true })),
   );
   // Older clients decode secret fields as strings and fail on a reference, so they see a saved secret.
   const shaped = client.secretReferences
@@ -1448,7 +1492,10 @@ const make = Effect.gen(function* () {
         }
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
-        const proposed = withEchoedSecretReferences(current, yield* update(current));
+        const proposed = withEchoedSecretReferences(
+          current,
+          withEchoedProviderEnvironment(current, yield* update(current)),
+        );
         const updated = withoutRedirectedSecrets(
           current,
           yield* reconcileQuotaLinks(current, proposed, settingsPath),

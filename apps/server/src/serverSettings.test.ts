@@ -1567,7 +1567,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.notInclude(JSON.stringify(client), value);
           assert.notInclude(disk, value);
         }
-        assert.include(JSON.stringify(client), "https://example.test");
+        assert.include(JSON.stringify(saved), "https://example.test");
+        assert.notInclude(JSON.stringify(client), "https://example.test");
         assert.include(JSON.stringify(client), "me@example.test");
         const echoed = yield* service.updateSettings({
           providerInstances: client.providerInstances,
@@ -1644,10 +1645,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           },
         });
         assert.isTrue(Option.isNone(yield* store.get(secretNames[1]!)));
+        assert.deepEqual(referenced.providerInstances[instanceId]?.environment, [
+          { name: "API_TOKEN", value: secret, sensitive: true },
+        ]);
+        const maskedReference = ServerSettingsModule.redactServerSettingsForClient(referenced, {
+          secretReferences: true,
+        }).providerInstances[instanceId]!;
+        assert.deepEqual(maskedReference.environment, [
+          { name: "API_TOKEN", value: "", sensitive: true, valueRedacted: true },
+        ]);
+        const echoedReference = yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: maskedReference,
+        });
         assert.deepEqual(
-          ServerSettingsModule.redactServerSettingsForClient(referenced, { secretReferences: true })
-            .providerInstances[instanceId]?.environment,
-          [{ name: "API_TOKEN", value: secret, sensitive: true }],
+          echoedReference.providerInstances[instanceId]?.environment,
+          referenced.providerInstances[instanceId]?.environment,
         );
         yield* service.updateSettings({
           providerInstances: {},
@@ -1662,6 +1676,47 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.isTrue(Option.isNone(yield* store.get(name)));
         }
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
+  it.effect("masks plain provider overrides and preserves them across client saves", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("plain-overrides");
+      const variable = {
+        name: "PRIVATE_URL",
+        value: "https://private.example.test",
+        sensitive: false,
+      };
+      const saved = yield* service.updateProviderInstance({
+        operation: "upsert",
+        instanceId,
+        instance: { driver: ProviderDriverKind.make("codex"), config: {}, environment: [variable] },
+      });
+      const client = ServerSettingsModule.redactServerSettingsForClient(saved, {})
+        .providerInstances[instanceId]!;
+      assert.deepEqual(client.environment, [{ ...variable, value: "", valueRedacted: true }]);
+      const echoed = yield* service.updateProviderInstance({
+        operation: "upsert",
+        instanceId,
+        instance: { ...client, displayName: "Renamed" },
+      });
+      assert.deepEqual(echoed.providerInstances[instanceId]?.environment, [variable]);
+      const replaced = yield* service.updateSettings({
+        providerInstances: {
+          ...echoed.providerInstances,
+          [instanceId]: { ...client, environment: [{ ...variable, value: "replacement" }] },
+        },
+      });
+      assert.deepEqual(replaced.providerInstances[instanceId]?.environment, [
+        { ...variable, value: "replacement" },
+      ]);
+      const cleared = yield* service.updateProviderInstance({
+        operation: "upsert",
+        instanceId,
+        instance: { ...client, environment: [] },
+      });
+      assert.deepEqual(cleared.providerInstances[instanceId]?.environment, []);
+    }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
   it.effect("moves saved provider credentials to the secret store when settings load", () =>

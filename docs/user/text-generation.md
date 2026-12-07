@@ -1,6 +1,8 @@
 # Text generation models
 
-zxcz Code uses an LLM for lightweight background text tasks: thread titles, branch names, commit messages, PR titles/descriptions, and voice transcript cleanup. Configure the default in **Settings → Threads → Text generation model** (overridable separately in **Settings → Source control & issues** and **Settings → Voice**).
+zxcz Code generates thread titles with the thread’s model. Commit messages generated from a thread use the same selection unless you choose a writer in **Settings → Source control & issues**. When the selected model cannot generate text, zxcz Code can use another model on the same provider instance. If generation is unavailable, the existing title stays or you can enter a commit message yourself.
+
+Configure the default for branch names, pull request text, commits outside threads, and voice transcript cleanup in **Settings → Threads → Text generation model**. You can choose dedicated models in **Settings → Source control & issues** and **Settings → Voice**.
 
 By default, a coding agent handles these tasks by starting a session per request. Adding a dedicated **text generator** API is usually much faster and cheaper.
 
@@ -12,7 +14,7 @@ Open **Settings → Providers → Text generators → Add generator** (stored pe
 - **OpenRouter**: Enter an OpenRouter API key to use any model it serves.
 - **Custom (OpenAI-compatible)**: Enter a base URL (e.g. Ollama at `http://localhost:11434/v1` or LM Studio—`localhost` resolves on the environment's server).
 
-Click **Test** beside a model picker to verify the key works, or **Show models** to refresh the catalog. Disabling or removing a generator falls back to the environment's default text generation model.
+Click **Test** beside a model picker to verify the key works, or **Show models** to refresh the catalog. If a commit writer is unavailable, enter a commit message or choose an available writer.
 
 ## Limitations
 

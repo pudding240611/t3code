@@ -42,6 +42,7 @@ import {
   ProviderDriverKind,
   SourceControlProviderError,
   type SourceControlWritingStyleSettings,
+  type ServerSettings as ServerSettingsValue,
   type ThreadId,
   type ThreadPullRequestKey,
   type VcsCreateWorktreeInput,
@@ -131,6 +132,8 @@ export type GitBranchPullRequest = NonNullable<VcsStatusResult["pr"]> & {
 
 interface SourceControlTextGenerationSettings {
   readonly modelSelection: ModelSelection;
+  readonly commitModelSelection?: ModelSelection | null | undefined;
+  readonly commitProjectId?: ProjectId | undefined;
   readonly projectId: ProjectId | null;
   readonly style: SourceControlWritingStyleSettings;
 }
@@ -2631,6 +2634,19 @@ export const make = Effect.gen(function* () {
         };
       }
 
+      const modelSelection =
+        input.settings.commitModelSelection === undefined
+          ? input.settings.modelSelection
+          : input.settings.commitModelSelection;
+      const manualCommitMessage = (cause?: unknown) =>
+        new GitManagerError({
+          operation: "generateCommitMessage",
+          cwd: input.cwd,
+          detail: "Could not generate a commit message. Enter a commit message and try again.",
+          cause,
+        });
+      if (modelSelection === null) return yield* manualCommitMessage();
+
       const policy = yield* resolveStylePolicy(input.cwd, input.settings);
 
       const generated = yield* textGeneration
@@ -2641,10 +2657,11 @@ export const make = Effect.gen(function* () {
           stagedPatch: limitContext(context.stagedPatch, 50_000),
           ...(input.includeBranch ? { includeBranch: true } : {}),
           ...(policy ? { policy } : {}),
-          modelSelection: input.settings.modelSelection,
-          projectId: input.settings.projectId,
+          modelSelection,
+          projectId: input.settings.commitProjectId ?? input.settings.projectId,
         })
         .pipe(
+          Effect.mapError(manualCommitMessage),
           Effect.map((result) =>
             sanitizeCommitMessage(result, policy?.kind === "conventional_commits"),
           ),
@@ -4265,11 +4282,21 @@ export const make = Effect.gen(function* () {
         let commitMessageForStep = input.commitMessage;
         let preResolvedCommitSuggestion: CommitAndBranchSuggestion | undefined = undefined;
 
+        const thread =
+          wantsCommit && !input.commitMessage?.trim() && input.threadId !== undefined
+            ? yield* threads.getThreadShell(input.threadId).pipe(Effect.orElseSucceed(() => null))
+            : null;
+        const commitSelection = (settings: ServerSettingsValue) =>
+          !wantsCommit || input.threadId === undefined
+            ? undefined
+            : (settings.sourceControlWriterModelSelection ?? thread?.modelSelection ?? null);
         const textGenerationSettings = yield* projectSettingsFor(input).pipe(
           Effect.flatMap(({ settings, projectId }) =>
             settings.sourceControlWriterModelSelection === null
               ? Effect.succeed({
                   modelSelection: settings.textGenerationModelSelection,
+                  commitModelSelection: commitSelection(settings),
+                  commitProjectId: thread?.projectId,
                   projectId,
                   style: settings.sourceControlWritingStyle,
                 })
@@ -4280,6 +4307,8 @@ export const make = Effect.gen(function* () {
                       providers,
                       projectId,
                     ),
+                    commitModelSelection: commitSelection(settings),
+                    commitProjectId: thread?.projectId,
                     projectId,
                     style: settings.sourceControlWritingStyle,
                   })),

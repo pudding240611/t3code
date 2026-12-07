@@ -28,7 +28,7 @@ Credentials stay in the agent's own store; changing a shared login stops running
 - **Models & options**: Reported automatically by the agent in the model picker. Add unlisted model IDs under **Custom models**.
 - **Commands & skills**: Agent slash commands appear under **Provider** in `/`; `$`-prefixed commands appear in the `$` skill menu.
 - **Native sessions**: When supported by the agent, expand its provider card, choose a project, and select **List sessions** to import existing sessions into zxcz Code threads.
-- **Text generation**: Select an ACP model in **Settings → Threads → Text generation model** to generate titles, commit messages, and PR descriptions.
+- **Text generation**: Thread titles and commit messages use the thread’s ACP instance when it supports text generation. Choose a separate commit or PR writer in **Settings → Source control & issues**.
 
 ## Permissions and terminals
 

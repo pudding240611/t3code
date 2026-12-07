@@ -8,10 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
-import {
-  resolveReviewGuideModelSelection,
-  resolveSourceControlWriterModelSelection,
-} from "@t3tools/shared/serverSettings";
+import { resolveReviewGuideModelSelection } from "@t3tools/shared/serverSettings";
 import { msg, T, useGT, useMessages } from "gt-react";
 
 import {
@@ -144,17 +141,7 @@ export function SourceControlWritingSettingsSection() {
     projectEffectiveTextGenerationProviders,
   );
   const usesDedicatedModel = settings.sourceControlWriterModelSelection !== null;
-  const activeSelection = resolveAppModelSelectionState(
-    {
-      ...settings,
-      textGenerationModelSelection: resolveSourceControlWriterModelSelection(
-        settings,
-        projectEffectiveTextGenerationProviders,
-        target?.projectId ?? null,
-      ),
-    },
-    projectEffectiveTextGenerationProviders,
-  );
+  const activeSelection = settings.sourceControlWriterModelSelection ?? defaultModelSelection;
   const canEnableDedicatedModel = writerEntries.some(
     (entry) =>
       entry.instanceId === defaultModelSelection.instanceId && entry.enabled && entry.isAvailable,
@@ -543,7 +530,7 @@ export function SourceControlWritingSettingsSection() {
           settingKeys={["sourceControlWriterModelSelection"]}
           {...setting("source-control-writer-model")}
           description={gt(
-            "Model for commit messages, pull request text, and branch or bookmark names. When disabled, use the text generation model configured for this environment.",
+            "Model for commit messages, pull request text, and branch or bookmark names. When disabled, commits in a thread use its model. Other actions use the environment’s text generation model.",
           )}
           control={
             !hasServerTargets ? (

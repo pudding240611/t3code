@@ -110,7 +110,7 @@ export function TextGeneratorsSettings({
           <SettingsRow
             title={gt("No text generators yet")}
             description={gt(
-              "Add a model API to write thread titles, commit messages, and other short text without starting a coding agent.",
+              "Add a model API to write commit messages and other short text without starting a coding agent.",
             )}
           />
         ) : null}
@@ -221,8 +221,8 @@ export function TextGeneratorsSettings({
             </AlertDialogTitle>
             <AlertDialogDescription>
               <T>
-                This deletes the API key stored on <Var>{environmentLabel}</Var>. Anything set to
-                use this generator falls back to the text generation model.
+                This deletes the API key stored on <Var>{environmentLabel}</Var>. Choose another
+                model for any setting that uses this generator.
               </T>
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -250,7 +250,7 @@ const STEPS = [msg("Connect", { $context: "wizard step" }), msg("Use it")] as co
 
 /** Text tasks a generator can write, in the order the settings pages show them. */
 const TASKS = [
-  { key: "textGenerationModelSelection", label: msg("Thread titles and other generated text") },
+  { key: "textGenerationModelSelection", label: msg("Default generated text") },
   {
     key: "sourceControlWriterModelSelection",
     label: msg("Commit messages, pull requests, and branch names"),
@@ -354,7 +354,7 @@ function TextGeneratorWizard({
               : gt("Add a text generator")
           }
           description={gt(
-            "Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment.",
+            "Writes commit messages and other short text without starting a coding agent. Your API key is stored on this environment.",
           )}
         >
           <WizardSteps

@@ -598,9 +598,13 @@ export function ProviderEnvironmentSection(props: {
                       }
                       onCommit={(value) => updateVariable(variable.id, { value })}
                       autoComplete="off"
-                      placeholder={gt("value", {
-                        $context: "placeholder for an environment variable value",
-                      })}
+                      placeholder={
+                        variable.valueRedacted
+                          ? gt("Saved value")
+                          : gt("value", {
+                              $context: "placeholder for an environment variable value",
+                            })
+                      }
                       spellCheck={false}
                       aria-label={gt("Environment variable value {number}", { number: index + 1 })}
                     />,
@@ -610,11 +614,9 @@ export function ProviderEnvironmentSection(props: {
             );
           })}
           <p className="text-xs text-muted-foreground">
-            {rows.some((row) => row.valueRedacted === true)
-              ? gt(
-                  "Sensitive values are stored separately and never returned to the app. Enter a new value to rename a saved one or make it plain text.",
-                )
-              : gt("Sensitive values are stored separately and never returned to the app.")}
+            {gt(
+              "Saved values are hidden. Enter a new value to edit a saved variable. Sensitive values are stored separately on the server.",
+            )}
           </p>
         </div>
       ) : null}

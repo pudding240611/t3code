@@ -3,9 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import {
+  DEFAULT_MODEL_BY_PROVIDER,
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   isProviderAvailable,
   isProviderTextGenerationCapable,
   resolveProjectProviderInstanceEnabled,
+  resolveTextGenerationSelectionEnabled,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
@@ -86,6 +89,28 @@ export const make = Effect.gen(function* () {
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
+    const staysOnInstance =
+      operation === "generateThreadTitle" || operation === "generateCommitMessage";
+    const unavailable = () =>
+      new TextGenerationError({
+        operation,
+        detail: "The selected provider instance cannot generate this text.",
+      });
+    if (staysOnInstance && projectId != null) {
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation,
+              detail: "Could not read project settings.",
+              cause,
+            }),
+        ),
+      );
+      if (!resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId)) {
+        return yield* unavailable();
+      }
+    }
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     // A review guide reaches a text generator only through a fallback; it needs an agent instead.
     const textGeneratorId = selection.instanceId;
@@ -95,6 +120,37 @@ export const make = Effect.gen(function* () {
       return yield* invoke(
         TextGenerationOperations.fromRunner("TextGenerator", textGenerator),
         selection,
+      );
+    }
+    if (staysOnInstance) {
+      const instance = yield* registry.getInstance(selection.instanceId);
+      if (instance === undefined) return yield* unavailable();
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      if (
+        snapshot.enabled === false ||
+        !isProviderAvailable(snapshot) ||
+        !isProviderTextGenerationCapable(snapshot) ||
+        (snapshot.status === "error" &&
+          (!snapshot.installed || snapshot.auth.status === "unauthenticated"))
+      ) {
+        return yield* unavailable();
+      }
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const usable = (model: string) =>
+        snapshot.models.find((candidate) => candidate.slug === model)?.supportsTextGeneration !==
+          false && !exhaustedUsageWindow(snapshot, now, model);
+      const defaultModel =
+        DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[instance.driverKind] ??
+        DEFAULT_MODEL_BY_PROVIDER[instance.driverKind];
+      const resolved = usable(selection.model)
+        ? selection
+        : defaultModel !== undefined && usable(defaultModel)
+          ? { instanceId: selection.instanceId, model: defaultModel }
+          : null;
+      if (resolved === null) return yield* unavailable();
+      return yield* installationGate.execute(
+        selection.instanceId,
+        invoke(instance.textGeneration, resolved),
       );
     }
     const snapshots = yield* registry.listInstances.pipe(
