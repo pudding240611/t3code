@@ -5,6 +5,7 @@ import type {
 import {
   CommandId,
   type EnvironmentId,
+  isDelegatedAppThread,
   isRuntimeModeAbove,
   OrchestratorMcpFailure,
   type ProjectId,
@@ -172,6 +173,40 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
     caller,
     limits: { runtimeMode: caller.runtimeMode, interactionMode: caller.interactionMode },
   } satisfies Caller;
+});
+
+type ThreadReadCaller = Pick<
+  OrchestrationV2ThreadShell,
+  "id" | "projectId" | "lineage" | "delegatedFrom" | "createdBy"
+>;
+
+export const hasProjectScopedReads = (
+  scope: McpInvocationContext.McpInvocationScope,
+  caller: ThreadReadCaller | undefined,
+): caller is ThreadReadCaller =>
+  caller !== undefined &&
+  (scope.thread?.subagent === true ||
+    isDelegatedAppThread(caller) ||
+    (caller.createdBy === "agent" && caller.lineage.parentThreadId !== null));
+
+export const subagentThreadReadScope = Effect.fn("mcp.subagentThreadReadScope")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  caller: ThreadReadCaller | undefined,
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds">,
+) {
+  if (!hasProjectScopedReads(scope, caller)) return undefined;
+  const descendants = yield* threads
+    .listThreadDescendantIds(caller.id)
+    .pipe(Effect.mapError(unavailable));
+  const threadIds = new Set(descendants);
+  if (caller.lineage.parentThreadId !== null) threadIds.add(caller.lineage.parentThreadId);
+  const projectId = caller.projectId;
+  return {
+    projectId,
+    threadIds,
+    allows: (thread: { readonly id: ThreadId; readonly projectId: ProjectId }) =>
+      thread.projectId === projectId || threadIds.has(thread.id),
+  };
 });
 
 export const assertTargetWithinLimits = (

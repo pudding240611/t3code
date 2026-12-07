@@ -84,6 +84,7 @@ const SearchRequest = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
   /** Threads the caller already lists, left out before the hit limit. */
   excludedThreadIds: TokenList,
+  readScope: Schema.optionalKey(Schema.Struct({ projectId: ProjectId, threadIds: TokenList })),
   privateAudience: Schema.optionalKey(Schema.Boolean),
 });
 const SearchRow = Schema.Struct({
@@ -169,7 +170,10 @@ function accentInsensitiveGlob(token: string): string {
 function buildMessageSearch(
   query: string,
   hasIndex: boolean,
-): Omit<typeof SearchRequest.Type, "projectId" | "excludedThreadIds" | "privateAudience"> | null {
+): Omit<
+  typeof SearchRequest.Type,
+  "projectId" | "excludedThreadIds" | "privateAudience" | "readScope"
+> | null {
   const { long, short, words, exact } = messageSearchTokens(query);
   if (long.length === 0) return null;
   // Two-character CJK words are too short for trigrams.
@@ -234,6 +238,15 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
 // Both paths narrow ASCII tokens with Latin-1 and Extended-A/B/Additional accent variants.
 // Without FTS5 trigrams, or for two-character CJK words, scan the same eligible messages;
 // accented queries and non-Latin case can still miss: "fermée"/"fermee", "ОШИБКА"/"ошибка".
+const mcpSearchScope = (
+  sql: SqlClient.SqlClient,
+  readScope: (typeof SearchRequest.Encoded)["readScope"],
+) =>
+  readScope === undefined
+    ? sql`json_extract(threads.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'`
+    : sql`(threads.project_id = ${readScope.projectId}
+          OR threads.thread_id IN (SELECT value FROM json_each(${readScope.threadIds})))`;
+
 export const messageHitsQuery = (
   sql: SqlClient.SqlClient,
   {
@@ -244,6 +257,7 @@ export const messageHitsQuery = (
     projectId,
     excludedThreadIds,
     privateAudience = true,
+    readScope,
   }: typeof SearchRequest.Encoded,
 ) => sql`
     WITH eligible AS MATERIALIZED (
@@ -256,8 +270,7 @@ export const messageHitsQuery = (
         AND projects.deleted_at IS NULL
         AND (${projectId} IS NULL OR threads.project_id = ${projectId})
         AND threads.thread_id NOT IN (SELECT value FROM json_each(${excludedThreadIds}))
-        AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
-          IS NOT 'subagent'
+        AND ${mcpSearchScope(sql, readScope)}
         AND ${visibleThread(sql, "threads.thread_id", privateAudience)}
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
     )
@@ -274,7 +287,7 @@ export const messageHitsQuery = (
             messages.created_at AS "messageCreatedAt"
           FROM orchestration_v2_projection_messages AS messages
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
-          WHERE ${indexedMessageCondition(sql)}
+          WHERE ${indexedMessageCondition(sql, "messages", readScope !== undefined)}
             -- A scan reads every message it passes, so it stops at the newest ones.
             AND messages.rowid > ${
               privateAudience
@@ -397,7 +410,10 @@ export class ThreadSearch extends Context.Service<
      * palette ranks them, then message matches for the remaining threads.
      */
     readonly searchThreads: (
-      input: OrchestrationSearchThreadsInput & { readonly projectId?: ProjectId | undefined },
+      input: OrchestrationSearchThreadsInput & {
+        readonly projectId?: ProjectId | undefined;
+        readonly readScope?: (typeof SearchRequest.Type)["readScope"];
+      },
     ) => Effect.Effect<{ readonly matches: ReadonlyArray<ThreadSearchHit> }, ThreadSearchError>;
     /**
      * The settled threads before `before` that clients omitting older settled threads should
@@ -460,9 +476,10 @@ export const make = Effect.gen(function* () {
     Request: Schema.Struct({
       projectId: Schema.NullOr(ProjectId),
       privateAudience: Schema.Boolean,
+      readScope: SearchRequest.fields.readScope,
     }),
     Result: TitleCandidateRow,
-    execute: ({ projectId, privateAudience }) => sql`
+    execute: ({ projectId, privateAudience, readScope }) => sql`
       SELECT
         threads.payload_json AS thread,
         projects.title AS "projectTitle",
@@ -473,8 +490,7 @@ export const make = Effect.gen(function* () {
       WHERE threads.deleted_at IS NULL
         AND threads.archived_at IS NULL
         AND projects.deleted_at IS NULL
-        AND json_extract(threads.payload_json, '$.lineage.relationshipToParent')
-          IS NOT 'subagent'
+        AND ${mcpSearchScope(sql, readScope)}
         AND ${visibleThread(sql, "threads.thread_id", privateAudience)}
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
         AND (${projectId} IS NULL OR threads.project_id = ${projectId})
@@ -561,6 +577,7 @@ export const make = Effect.gen(function* () {
       readonly projectId: ProjectId | null;
       /** Threads the caller already lists, which must not use up the limit. */
       readonly excludedThreadIds?: ReadonlySet<ThreadId>;
+      readonly readScope?: (typeof SearchRequest.Type)["readScope"];
       /** Off for an agent's search, which has no use for the user's picks. */
       readonly picks?: boolean;
     },
@@ -587,7 +604,11 @@ export const make = Effect.gen(function* () {
         const index = yield* sql`
           SELECT 1 FROM sqlite_master WHERE name = 'orchestration_v2_message_search'
         `;
-        const messageSearch = buildMessageSearch(input.query, index.length > 0);
+        // The shared index omits subagents, whose finished answers may be rewritten.
+        const messageSearch = buildMessageSearch(
+          input.query,
+          index.length > 0 && input.readScope === undefined,
+        );
         return messageSearch === null
           ? []
           : yield* searchRows({
@@ -595,6 +616,7 @@ export const make = Effect.gen(function* () {
               projectId: input.projectId,
               privateAudience: yield* PrivateThreadAudience,
               excludedThreadIds: [...(input.excludedThreadIds ?? [])],
+              ...(input.readScope === undefined ? {} : { readScope: input.readScope }),
             });
       }),
     );
@@ -674,6 +696,7 @@ export const make = Effect.gen(function* () {
       titleCandidates({
         projectId: input.projectId ?? null,
         privateAudience: yield* PrivateThreadAudience,
+        ...(input.readScope === undefined ? {} : { readScope: input.readScope }),
       }),
     );
     const subjectById = new Map(
@@ -713,6 +736,7 @@ export const make = Effect.gen(function* () {
       limit: 50,
       projectId: input.projectId ?? null,
       excludedThreadIds: shown,
+      ...(input.readScope === undefined ? {} : { readScope: input.readScope }),
       picks: false,
     });
     const messageHits = matches

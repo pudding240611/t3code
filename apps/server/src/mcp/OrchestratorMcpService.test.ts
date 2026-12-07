@@ -5993,6 +5993,19 @@ describe("OrchestratorMcpService thread list", () => {
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: () =>
+            Effect.succeed(
+              idleThreadProjection({
+                ...shells[0]!,
+                createdBy: "agent",
+                lineage: {
+                  parentThreadId: shells[2]!.id,
+                  relationshipToParent: "subagent",
+                  rootThreadId: shells[2]!.id,
+                },
+              }),
+            ),
+          listThreadDescendantIds: () => Effect.succeed([shells[4]!.id]),
           listProjectThreads: (input) =>
             Effect.succeed(
               shells.filter(
@@ -6040,6 +6053,32 @@ describe("OrchestratorMcpService thread list", () => {
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       ),
     ),
+  );
+
+  it.effect("filters delegated thread lists before paging even with allProjects", () =>
+    Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const scope = {
+        ...client,
+        client: undefined,
+        thread: {
+          threadId: shells[0]!.id,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: "delegated-thread-list",
+        },
+      };
+      const result = yield* mcp.listThreads(scope, { allProjects: true, limit: 20 });
+      assert.strictEqual(result.total, 5);
+      assert.deepEqual(
+        result.threads.map((thread) => thread.threadId),
+        [shells[0]!.id, shells[1]!.id, shells[2]!.id, shells[3]!.id, shells[4]!.id],
+      );
+      const otherProject = yield* mcp.listThreads(scope, { projectId: shells[4]!.projectId });
+      assert.deepEqual(
+        otherProject.threads.map((thread) => thread.threadId),
+        [shells[4]!.id],
+      );
+    }).pipe(Effect.provide(service)),
   );
 
   it.effect("lists snoozed threads across every project with allProjects", () =>

@@ -1454,6 +1454,50 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
     }),
   );
 
+  it.effect("scopes delegated title and message search before ranking", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const own = ProjectId.make("project:own");
+      const other = ProjectId.make("project:other");
+      const caller = ThreadId.make("thread:delegated");
+      const parent = ThreadId.make("thread:parent");
+      const child = ThreadId.make("thread:child");
+      const grandchild = ThreadId.make("thread:grandchild");
+      const unrelated = ThreadId.make("thread:unrelated");
+      yield* createProject(own);
+      yield* createProject(other);
+      yield* Effect.forEach(
+        [
+          thread(parent, other, { title: "Privacy parent" }),
+          thread(caller, own, { subagentOf: parent, title: "Privacy caller" }),
+          thread(child, other, { subagentOf: caller, title: "Privacy child" }),
+          thread(grandchild, other, { subagentOf: child, title: "Grandchild" }),
+          message(grandchild, "grandchild-message", "user", "check privacy"),
+          thread(unrelated, other, { title: "Privacy unrelated" }),
+          message(unrelated, "unrelated-message", "user", "privacy privacy"),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      const descendants = yield* projections.listThreadDescendantIds(caller);
+      assert.sameMembers([...descendants], [child, grandchild]);
+      const { matches } = yield* search.searchThreads({
+        query: "privacy",
+        readScope: { projectId: own, threadIds: [...descendants, parent] },
+      });
+      assert.sameDeepMembers(
+        matches.map(({ threadId, source }) => [threadId, source]),
+        [
+          [caller, "title"],
+          [parent, "title"],
+          [child, "title"],
+          [grandchild, "user"],
+        ],
+      );
+    }),
+  );
+
   it.effect("ranks title matches like the palette, then message matches, within one project", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;

@@ -392,15 +392,15 @@ it.effect("lists tools and measures the payload for each caller's context", () =
     }).toMatchInlineSnapshot(`
       {
         "subagent": {
-          "bytes": 44377,
+          "bytes": 44638,
           "tools": 73,
         },
         "thread": {
-          "bytes": 59112,
+          "bytes": 59373,
           "tools": 92,
         },
         "withoutPreview": {
-          "bytes": 49734,
+          "bytes": 49995,
           "tools": 78,
         },
       }

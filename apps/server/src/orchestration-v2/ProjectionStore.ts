@@ -588,6 +588,9 @@ export interface ProjectionStoreV2Shape {
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
+  readonly listThreadDescendantIds: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
@@ -7028,6 +7031,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const listThreadDescendantIds: ProjectionStoreV2Shape["listThreadDescendantIds"] = (threadId) =>
+      sql<{ readonly id: ThreadId }>`
+        WITH RECURSIVE descendants(id) AS (
+          SELECT ${threadId}
+          UNION
+          SELECT child.thread_id
+          FROM orchestration_v2_projection_threads AS child
+          JOIN descendants ON
+            CASE WHEN json_valid(child.payload_json)
+              THEN json_extract(child.payload_json, '$.lineage.parentThreadId')
+            END = descendants.id
+        )
+        SELECT id FROM descendants WHERE id <> ${threadId}
+      `.pipe(
+        Effect.map((rows) => rows.map(({ id }) => id)),
+        Effect.mapError(controlReadError(threadId)),
+      );
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
       threadId,
     ) =>
@@ -10298,6 +10318,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
+      listThreadDescendantIds: readOnReader(listThreadDescendantIds),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       hasUnstartedWorktreePreparationFailure: readOnReader(hasUnstartedWorktreePreparationFailure),

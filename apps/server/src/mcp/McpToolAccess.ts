@@ -39,6 +39,7 @@ import {
   assertTargetWithinLimits,
   type Caller,
   loadCaller,
+  hasProjectScopedReads,
   readCaller,
   unavailable,
 } from "./threadAccess.ts";
@@ -65,6 +66,7 @@ let declare: <P, A, E, R>(
  */
 type RemoteCheck<P> = (
   params: P,
+  target: EnvironmentId,
 ) => Effect.Effect<unknown, OrchestratorMcpFailure, Effect.Services<typeof writingCaller>>;
 let remoteCheckOf: <Handler>(declaration: Declaration<Handler>) => RemoteCheck<never> | undefined;
 
@@ -157,6 +159,28 @@ export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>)
   declare(
     (params: P) => handle(params),
     () => Effect.void,
+  );
+
+export const readsWithinProject = <P, A, E, R>(
+  handle: (params: P) => Effect.Effect<A, E, R>,
+  remoteThreadId?: (params: P) => ThreadId,
+) =>
+  declare(handle, (params, target) =>
+    loadCaller().pipe(
+      Effect.flatMap(({ scope, caller }) => {
+        if (!hasProjectScopedReads(scope, caller)) return Effect.void;
+        const parent = caller.delegatedFrom;
+        if (parent?.environmentId === target && remoteThreadId?.(params) === parent.threadId) {
+          return Effect.void;
+        }
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Delegated threads can only read their parent thread in another environment.",
+          }),
+        );
+      }),
+    ),
   );
 
 export const readsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
@@ -509,7 +533,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
-        yield* (remote as RemoteCheck<typeof params>)(params);
+        yield* (remote as RemoteCheck<typeof params>)(params, target);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...params,

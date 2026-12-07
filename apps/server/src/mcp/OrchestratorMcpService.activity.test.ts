@@ -59,7 +59,7 @@ const codexDriver = ProviderDriverKind.make("codex");
 const customCodexInstanceId = ProviderInstanceId.make("codex-custom-workspace");
 const parentInstanceId = ProviderInstanceId.make("codex");
 
-const makeScope = (): McpInvocationContext.McpInvocationScope => ({
+const makeScope = (): McpInvocationContext.McpThreadInvocationScope => ({
   environmentId,
   requestNamespace: "provider-session-mcp-orchestrator-detail",
   thread: {
@@ -975,6 +975,7 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
 });
 
 it("readThread and sendToThread reach threads in other projects", async () => {
+  let descendants: ReadonlyArray<ThreadId> = [];
   let parentShell: OrchestrationV2ThreadShell | null = null;
   let parentRuns: ReadonlyArray<unknown> = [
     makeRun({ id: RunId.make("run-parent-live"), ordinal: 1, status: "running" }),
@@ -1041,6 +1042,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          listThreadDescendantIds: () => Effect.sync(() => descendants),
           getThreadRecords: (threadId) => {
             if (threadId === parentThreadId) return Effect.succeed(parentProjection);
             if (threadId === foreignThreadId) return Effect.succeed(foreignProjection(threadId));
@@ -1111,6 +1113,16 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     expect(foreign.thread.threadId).toBe(foreignThreadId);
     expect(foreign.thread.projectId).toBe(foreignProjectId);
     expect(foreign.items.map((item) => item.text)).toEqual(["Foreign thread said hello"]);
+
+    const topLevel = makeScope();
+    const delegated = { ...topLevel, thread: { ...topLevel.thread, subagent: true } };
+    const denied = yield* service
+      .readThread(delegated, { threadId: foreignThreadId })
+      .pipe(Effect.flip);
+    expect(denied.code).toBe("thread_not_found");
+    descendants = [foreignThreadId];
+    const related = yield* service.readThread(delegated, { threadId: foreignThreadId });
+    expect(related.items.map((item) => item.text)).toEqual(["Foreign thread said hello"]);
 
     const sent = yield* service.sendToThread(makeScope(), {
       threadId: foreignThreadId,

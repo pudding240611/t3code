@@ -148,7 +148,12 @@ import {
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
-import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
+import {
+  assertTargetWithinLimits,
+  isLiveCallerShell,
+  subagentThreadReadScope,
+  threadNotFound,
+} from "./threadAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -1641,6 +1646,13 @@ const make = Effect.gen(function* () {
     const shell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
+    const readScope = yield* subagentThreadReadScope(scope, parent?.thread, threadManagement);
+    if (readScope !== undefined && (shell === null || !readScope.allows(shell))) {
+      return yield* failure(
+        "thread_not_found",
+        "The thread is not available to this delegated thread.",
+      );
+    }
     if (shell === null || shell.deletedAt !== null) {
       return yield* threadNotFound(
         threadManagement,
@@ -1664,7 +1676,7 @@ const make = Effect.gen(function* () {
           "contextTransfers",
         ])
         .pipe(Effect.mapError(threadManagementFailure));
-      return { parent, target, shell, runCount: target.runs.length } as const;
+      return { parent, target, shell, readScope, runCount: target.runs.length } as const;
     }
     // Long threads hold thousands of runs; the read shows only the recent and active ones.
     const [records, runCount] = yield* Effect.all([
@@ -1681,7 +1693,7 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError(threadManagementFailure));
     const target = { ...records, providerTurns, contextTransfers: [] };
-    return { parent, target, shell, runCount } as const;
+    return { parent, target, shell, readScope, runCount } as const;
   });
 
   const loadProviders = providerRegistry.getProviders;
@@ -3722,6 +3734,7 @@ const make = Effect.gen(function* () {
     ),
     listThreads: Effect.fn("OrchestratorMcpService.listThreads")(function* (scope, input) {
       const { parent } = yield* loadCaller(scope, []);
+      const readScope = yield* subagentThreadReadScope(scope, parent?.thread, threadManagement);
       const projectId = input.allProjects
         ? null
         : yield* resolveProjectTarget(
@@ -3729,14 +3742,17 @@ const make = Effect.gen(function* () {
             input.projectId,
             "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a zxcz Code thread.",
           );
-      if (!input.allProjects && input.projectId !== undefined) {
+      if (readScope === undefined && !input.allProjects && input.projectId !== undefined) {
         yield* requireProject(input.projectId);
       }
       const listFailure = (error: unknown) =>
         failure("orchestration_error", `Unable to list threads: ${errorMessage(error)}`);
       const projectThreads = yield* threadManagement
         .listProjectThreads({
-          projectId: projectId ?? undefined,
+          projectId:
+            readScope !== undefined && input.projectId === undefined
+              ? undefined
+              : (projectId ?? undefined),
           includeSubagents: input.includeSubagents !== false,
         })
         .pipe(Effect.mapError(listFailure));
@@ -3761,6 +3777,7 @@ const make = Effect.gen(function* () {
             )
           : null;
       const candidates = projectThreads
+        .filter((thread) => readScope?.allows(thread) ?? true)
         .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
         .filter(
           (thread) =>
@@ -3817,7 +3834,7 @@ const make = Effect.gen(function* () {
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
       const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
-      const { parent, target, shell, runCount } = yield* loadReadableThread(
+      const { parent, target, shell, readScope, runCount } = yield* loadReadableThread(
         scope,
         input.threadId,
         runLimit,
@@ -3837,8 +3854,23 @@ const make = Effect.gen(function* () {
           ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
         })
         .pipe(Effect.mapError(threadManagementFailure));
+      const sources = new Set([target.thread.id]);
+      if (readScope !== undefined) {
+        const inheritedSources = new Set(timeline.items.map((row) => row.sourceThreadId));
+        inheritedSources.delete(target.thread.id);
+        for (const id of inheritedSources) {
+          const source = yield* threadManagement
+            .getThreadShell(id)
+            .pipe(Effect.mapError(threadManagementFailure));
+          if (source !== null && readScope.allows(source)) sources.add(id);
+        }
+      }
+      const visibleItems =
+        readScope === undefined
+          ? timeline.items
+          : timeline.items.filter((row) => sources.has(row.sourceThreadId));
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
-      for (const row of timeline.items) {
+      for (const row of visibleItems) {
         if (row.item.type !== "user_message" && row.item.type !== "assistant_message") continue;
         const ids = messageIdsByThread.get(row.sourceThreadId) ?? [];
         ids.push(row.item.messageId);
@@ -3871,7 +3903,7 @@ const make = Effect.gen(function* () {
         .map((run) => threadRun(target, run));
       const { items, start } = timelineItemsWithinBudget(
         { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
-        timeline.items.map((row) => ({
+        visibleItems.map((row) => ({
           row,
           maxChars,
           messagesByThreadId,
@@ -3879,7 +3911,7 @@ const make = Effect.gen(function* () {
         })),
         newestFirst,
       );
-      const page = timeline.items.slice(start, start + items.length);
+      const page = visibleItems.slice(start, start + items.length);
       const returnedRunIds = new Set(
         page.filter((row) => row.sourceThreadId === target.thread.id).map((row) => row.item.runId),
       );
@@ -3934,9 +3966,12 @@ const make = Effect.gen(function* () {
         thread,
         recentRuns,
         items,
-        nextPosition: items.at(-1)?.position ?? null,
-        hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
-        earlierPosition: timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null,
+        nextPosition: items.at(-1)?.position ?? timeline.items.at(-1)?.position ?? null,
+        hasMore: timeline.hasMore || (!newestFirst && items.length < visibleItems.length),
+        earlierPosition:
+          timeline.hasEarlier || start > 0
+            ? (items[0]?.position ?? timeline.items[0]?.position ?? null)
+            : null,
       } satisfies OrchestratorMcpThreadReadResult;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {

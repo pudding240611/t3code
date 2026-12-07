@@ -19,6 +19,7 @@ import {
   newCommandId,
   readCaller,
   readThread,
+  subagentThreadReadScope,
   unavailable,
 } from "../../threadAccess.ts";
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
@@ -145,13 +146,21 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       };
     }),
   ),
-  t3_thread_search: McpToolAccess.reads((input) =>
+  t3_thread_search: McpToolAccess.readsWithinProject((input) =>
     Effect.gen(function* () {
-      const { caller } = yield* readCaller();
-      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const { caller, scope, threads } = yield* readCaller();
+      const readScope = yield* subagentThreadReadScope(scope, caller, threads);
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const { matches } = yield* threadSearch
-        .searchThreads({ ...input, projectId: input.projectId ?? caller?.projectId })
+        .searchThreads({
+          ...input,
+          projectId: input.projectId ?? (readScope === undefined ? caller?.projectId : undefined),
+          ...(readScope === undefined
+            ? {}
+            : {
+                readScope: { projectId: readScope.projectId, threadIds: [...readScope.threadIds] },
+              }),
+        })
         .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.mapError(unavailable));
       return {
         currentThreadId: scope.thread?.threadId ?? null,

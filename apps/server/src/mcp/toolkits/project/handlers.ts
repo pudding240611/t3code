@@ -46,7 +46,13 @@ import {
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
-import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
+import {
+  hasProjectScopedReads,
+  newCommandId,
+  readCaller,
+  resolveProjectId,
+  unavailable,
+} from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
@@ -190,11 +196,6 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
   const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
   return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
-});
-
-const access = Effect.gen(function* () {
-  yield* readCaller();
-  return yield* Project.ProjectService;
 });
 
 /** Settings, not the project record, hold the default model and actions that new threads use. */
@@ -544,9 +545,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     // The launched thread carries the caller's link, if it has one.
     "stamped",
   ),
-  t3_project_list: McpToolAccess.reads((input) =>
+  t3_project_list: McpToolAccess.readsWithinProject((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
+      const { scope, caller } = yield* readCaller();
+      const projects = yield* Project.ProjectService;
+      if (hasProjectScopedReads(scope, caller)) {
+        const own = input.cursor
+          ? Option.none()
+          : yield* projects.getById(caller.projectId).pipe(Effect.mapError(unavailable));
+        const withSettings = yield* withSavedProjectSettings;
+        return { projects: Option.isSome(own) ? [withSettings(own.value)] : [], nextCursor: null };
+      }
       // Identities are resolved: linked environments find this side's project by repository.
       const page = yield* projects
         .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
@@ -554,10 +563,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       return { ...page, projects: page.projects.map(yield* withSavedProjectSettings) };
     }),
   ),
-  t3_project_read: McpToolAccess.reads((input) =>
+  t3_project_read: McpToolAccess.readsWithinProject((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
-      const result = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
+      const { scope, caller } = yield* readCaller();
+      const projects = yield* Project.ProjectService;
+      const result =
+        hasProjectScopedReads(scope, caller) && input.projectId !== caller.projectId
+          ? Option.none()
+          : yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
       if (Option.isNone(result))
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
