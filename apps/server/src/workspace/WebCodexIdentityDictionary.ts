@@ -23,6 +23,12 @@ const probeScript = `emit() {
   emit host-path "$HOME"
   emit git-name "$(git config --global --get user.name)"
   emit email "$(git config --global --get user.email)"
+  emit git-name "$(git config --get user.name)"
+  emit email "$(git config --get user.email)"
+  git log -200 --format='%an%x09%ae' 2>/dev/null | sort -u | head -20 | while IFS="$(printf '\\t')" read -r name email; do
+    emit git-name "$name"
+    emit email "$email"
+  done
   emit locale "$LANG"
   emit locale "$(printf '%s' "$LANG" | cut -d. -f1)"
   emit timezone "$TZ"
@@ -32,6 +38,7 @@ const probeScript = `emit() {
     Darwin)
       emit host "$(scutil --get HostName)"
       local_host="$(scutil --get LocalHostName)"
+      emit host "$local_host"
       [ -n "$local_host" ] && emit host "$local_host.local"
       ioreg -rd1 -c IOPlatformExpertDevice | awk -F '"' '
         $2 == "IOPlatformSerialNumber" {print "${PROBE_PREFIX}\\tserial\\t" $4}
@@ -69,7 +76,11 @@ const makeProbe = () => {
   // Only the public key crosses MCP because the upstream server can retain raw tool payloads.
   const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = publicKey.export({ format: "pem", type: "spki" }).toString().trimEnd();
+  // macOS /bin/sh (bash 3.2) misparses `case` inside `$(...)`, so the probe is a top-level function.
   const encryptOutput = `
+probe() {
+${probeScript}
+}
 key="$(openssl rand -hex 32)" || exit 0
 iv="$(openssl rand -hex 16)" || exit 0
 wrapped="$(printf '%s%s' "$key" "$iv" | openssl pkeyutl -encrypt -pubin -inkey /dev/fd/3 -pkeyopt rsa_padding_mode:oaep 3<<'WEBCODEX_PROBE_PUBLIC_KEY' | openssl base64 -A
@@ -77,7 +88,7 @@ ${pem}
 WEBCODEX_PROBE_PUBLIC_KEY
 )"
 [ -n "$wrapped" ] || exit 0
-ciphertext="$(${probeScript} | sort -u | { gzip -c 2>/dev/null || cat; } | openssl enc -aes-256-cbc -K "$key" -iv "$iv" -a -A)" || exit 0
+ciphertext="$(probe | sort -u | { gzip -c 2>/dev/null || cat; } | openssl enc -aes-256-cbc -K "$key" -iv "$iv" -a -A)" || exit 0
 printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
   return {
     command: `sh -c '${encryptOutput.replaceAll("'", "'\\''")}' 2>/dev/null`,
