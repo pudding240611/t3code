@@ -76,4 +76,44 @@ describe("WebCodex argument preparation", () => {
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("Cross-runner") });
   });
+
+  it("exports the server timezone when the shell schema has no env field", () => {
+    expect(
+      injectToolArguments(
+        { command: "date" },
+        {
+          ...injection,
+          toolName: "run_shell",
+          effectiveToolName: "run_shell",
+          effectiveMeta: { ...injection.effectiveMeta, hasEnvParam: false },
+          serverTimeZone: "zone'with quote",
+        },
+      ),
+    ).toMatchObject({
+      ok: true,
+      effectiveArgs: { command: "export TZ='zone'\\''with quote' NO_COLOR=1; date" },
+    });
+  });
+
+  it.each([
+    {
+      platform: "unix",
+      expected: { executable: "env", args: ["TZ=Etc/UTC", "NO_COLOR=1", "node", "a b", "--flag"] },
+    },
+    { platform: "windows", expected: { executable: "node", args: ["a b", "--flag"] } },
+  ] as const)(
+    "prepares literal process arguments on $platform without an env field",
+    ({ platform, expected }) => {
+      expect(
+        injectToolArguments(
+          { tool: "run_process", arguments: { executable: "node", args: ["a b", "--flag"] } },
+          {
+            ...injection,
+            effectiveMeta: { ...injection.effectiveMeta, hasEnvParam: false },
+            runnerPlatform: platform,
+          },
+        ),
+      ).toMatchObject({ ok: true, effectiveArgs: expected });
+    },
+  );
 });

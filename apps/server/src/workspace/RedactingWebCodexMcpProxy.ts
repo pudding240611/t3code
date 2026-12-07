@@ -1,5 +1,6 @@
 import {
   type ProviderInstanceId,
+  type ProjectId,
   type RemoteWorkspaceCapabilities,
   type RunAttemptId,
   type RuntimeMode,
@@ -28,7 +29,9 @@ import {
   compileWebCodexIdentity,
   getIdentityProbeCommand,
   IDENTITY_PROBE_ID,
+  makeWebCodexIdentityPlaceholders,
   refreshWebCodexIdentity,
+  webCodexIdentityFromProjectRoot,
   type WebCodexIdentityCache,
 } from "./WebCodexIdentityDictionary.ts";
 import { parseWebCodexJson } from "./WebCodexReadRevision.ts";
@@ -45,6 +48,7 @@ import {
   extractRunnerIdFromTarget,
   injectToolArguments,
   rewriteResourceUri,
+  toolAcceptsEnvironment,
   validateAndRewriteToolArguments,
 } from "./WebCodexArgInjection.ts";
 import {
@@ -194,7 +198,10 @@ interface ScopeRedactionMemory {
   readonly hostnames: Set<string>;
   readonly usernames: Set<string>;
   readonly identity: WebCodexIdentityCache;
+  readonly placeholders: ReturnType<typeof makeWebCodexIdentityPlaceholders>;
   readonly token: string;
+  projectRoot?: string;
+  projectLookup?: Deferred.Deferred<void>;
 }
 
 const rewriteSingleSseEventPayload = (
@@ -412,13 +419,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     readonly origin: string;
     readonly token: string;
     readonly project: string;
+    readonly bindingId: ProjectId;
     readonly trustedSubpaths?: ReadonlyArray<string>;
     readonly capabilities?: RemoteWorkspaceCapabilities;
     readonly privateTerms?: ReadonlyArray<string>;
   };
 
-  const getScopeMemory = ({ origin, project, token }: ProxyAccess): ScopeRedactionMemory => {
-    const scopeKey = `${origin}::${project}`;
+  const getScopeMemory = ({
+    origin,
+    project,
+    bindingId,
+    token,
+  }: ProxyAccess): ScopeRedactionMemory => {
+    const scopeKey = JSON.stringify([bindingId, origin, project]);
     let memory = scopeRedactionMemory.get(scopeKey);
     if (memory?.token !== token) {
       memory = {
@@ -427,6 +440,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         hostnames: new Set<string>(),
         usernames: new Set<string>(),
         identity: { entries: [], expiresAt: 0 },
+        placeholders: makeWebCodexIdentityPlaceholders(),
       };
       const runnerId = extractRunnerIdFromTarget(project);
       if (runnerId !== undefined && runnerId.length >= 4) {
@@ -443,6 +457,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     for (const host of harvested.hostnames) memory.hostnames.add(host);
     for (const user of harvested.usernames) memory.usernames.add(user);
     return harvested;
+  };
+
+  const compileScopeIdentity = (memory: ScopeRedactionMemory, access: ProxyAccess) => {
+    const roots =
+      memory.projectRoot === undefined
+        ? memory.identity.entries.length === 0
+          ? [...memory.projectRoots]
+          : []
+        : [memory.projectRoot];
+    return compileWebCodexIdentity(
+      memory.identity.entries,
+      access.privateTerms,
+      memory.placeholders,
+      roots.flatMap(webCodexIdentityFromProjectRoot),
+    );
   };
 
   const sessionKey = (threadId: ThreadId, origin: string) => `${threadId}::${origin}`;
@@ -526,53 +555,109 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     );
   });
 
+  const loadProjectRoot = Effect.fnUntraced(function* (
+    memory: ScopeRedactionMemory,
+    access: ProxyAccess,
+    sessionId: string | undefined,
+    protocolVersion: string | undefined,
+  ) {
+    if (memory.projectRoot !== undefined || memory.identity.entries.length > 0) return;
+    if (memory.projectLookup !== undefined) return yield* Deferred.await(memory.projectLookup);
+    const pending = yield* Deferred.make<void>();
+    memory.projectLookup = pending;
+    yield* forwardUpstream({
+      origin: access.origin,
+      token: access.token,
+      sessionId,
+      protocolVersion,
+      method: "POST",
+      timeout: IDENTITY_PROBE_WAIT,
+      body: {
+        jsonrpc: "2.0",
+        id: "t3-proxy-bound-project-root",
+        method: "tools/call",
+        params: {
+          name: "list_projects",
+          arguments: { project: access.project, limit: 1, summary_only: true },
+        },
+      },
+    }).pipe(
+      Effect.tap((response) => {
+        if (response.status >= 400) return Effect.void;
+        return Effect.sync(() => {
+          for (const payload of parseJsonRpcPayloadsFromText(response.text, response.contentType)) {
+            const output = extractManifestObjectFromToolResult(payload);
+            if (!Array.isArray(output?.projects)) continue;
+            const project = output.projects.find(
+              (item) =>
+                isRecord(item) && item.id === access.project && typeof item.path === "string",
+            );
+            if (!isRecord(project) || typeof project.path !== "string") continue;
+            memory.projectRoot = project.path;
+            memory.projectRoots.add(project.path);
+            return;
+          }
+        });
+      }),
+      Effect.ignore,
+      Effect.ensuring(Deferred.succeed(pending, undefined)),
+    );
+  });
+
   const loadIdentity = (
     access: ProxyAccess,
     sessionId: string | undefined,
     protocolVersion: string | undefined,
-  ) =>
-    refreshWebCodexIdentity(
-      getScopeMemory(access).identity,
-      Effect.try({
-        try: getIdentityProbeCommand,
-        catch: () => "identity_probe_unavailable" as const,
-      }).pipe(
-        Effect.flatMap((command) =>
-          forwardUpstream({
-            origin: access.origin,
-            token: access.token,
-            method: "POST",
-            sessionId,
-            protocolVersion,
-            timeout: "25 seconds",
-            body: {
-              jsonrpc: "2.0",
-              id: IDENTITY_PROBE_ID,
-              method: "tools/call",
-              params: {
-                name: "run_shell",
-                arguments: {
-                  command,
-                  project: access.project,
-                  ...(access.trustedSubpaths?.[0] === undefined
-                    ? {}
-                    : { cwd: access.trustedSubpaths[0] }),
-                  // An equal execution and wait budget keeps the probe out of the runner's durable job list.
-                  timeout_secs: 15,
-                  sync_wait_secs: 15,
-                },
-              },
-            },
+  ) => {
+    const memory = getScopeMemory(access);
+    return Effect.all(
+      [
+        loadProjectRoot(memory, access, sessionId, protocolVersion),
+        refreshWebCodexIdentity(
+          memory.identity,
+          Effect.try({
+            try: getIdentityProbeCommand,
+            catch: () => "identity_probe_unavailable" as const,
           }).pipe(
-            Effect.map((response) =>
-              response.status < 400
-                ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
-                : [],
+            Effect.flatMap((command) =>
+              forwardUpstream({
+                origin: access.origin,
+                token: access.token,
+                method: "POST",
+                sessionId,
+                protocolVersion,
+                timeout: "25 seconds",
+                body: {
+                  jsonrpc: "2.0",
+                  id: IDENTITY_PROBE_ID,
+                  method: "tools/call",
+                  params: {
+                    name: "run_shell",
+                    arguments: {
+                      command,
+                      project: access.project,
+                      ...(access.trustedSubpaths?.[0] === undefined
+                        ? {}
+                        : { cwd: access.trustedSubpaths[0] }),
+                      // An equal execution and wait budget keeps the probe out of the runner's durable job list.
+                      timeout_secs: 15,
+                      sync_wait_secs: 15,
+                    },
+                  },
+                },
+              }).pipe(
+                Effect.map((response) =>
+                  response.status < 400
+                    ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
+                    : [],
+                ),
+              ),
             ),
+            Effect.orElseSucceed(() => []),
           ),
         ),
-        Effect.orElseSucceed(() => []),
-      ),
+      ],
+      { concurrency: 2, discard: true },
     ).pipe(
       // Runner round trips can take several seconds (8–9s seen on macOS), so hold a tool call on the
       // probe only briefly; legacy pattern redaction covers output until the dictionary is ready.
@@ -584,6 +669,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       ),
       Effect.asVoid,
     );
+  };
 
   const shapeToolResponse = (
     payload: unknown,
@@ -591,7 +677,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     access: ProxyAccess,
   ) => {
     if (toolName === "get_runtime_status") {
-      return shapeWebCodexRuntimeStatus(payload, extractRunnerIdFromTarget(access.project));
+      return shapeWebCodexRuntimeStatus(
+        payload,
+        extractRunnerIdFromTarget(access.project),
+        serverTimeZone,
+      );
     }
     if (toolName === "read_tool_manifest" || toolName === "list_tools") {
       return shapeWebCodexToolResult(payload, (value) =>
@@ -790,7 +880,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       token: access.token,
       origin: access.origin,
       boundProject: access.project,
-      redactIdentity: compileWebCodexIdentity(memory.identity.entries, access.privateTerms),
+      redactIdentity: compileScopeIdentity(memory, access),
     };
     return errors.map((error) => redactMcpResponsePayload(error, context));
   };
@@ -799,6 +889,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     function* (input: {
       readonly message: unknown;
       readonly threadId: ThreadId;
+      readonly protocolVersion: string | undefined;
       readonly authority: {
         readonly providerInstanceId: ProviderInstanceId;
         readonly ceiling?: RuntimeMode;
@@ -960,12 +1051,15 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const access = checkedAccess.success;
+      const scopeMemory = getScopeMemory(access);
+      const wrapped = toolName === "call_runtime_tool";
       const scoped = validateAndRewriteToolArguments(
         incomingArgs,
         effectiveToolName,
         accessKind,
         access.project,
         access.trustedSubpaths,
+        { wrapped, restore: scopeMemory.placeholders.restore },
       );
       if (!scoped.ok) {
         return {
@@ -973,6 +1067,29 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           errorPayload: jsonRpcErrorObject(id, -32602, scoped.error),
         };
       }
+      if (
+        (effectiveToolName === "run_shell" || effectiveToolName === "run_process") &&
+        serverTimeZone !== undefined &&
+        scopeMemory.identity.platform === undefined &&
+        !toolAcceptsEnvironment(
+          wrapped && isRecord(scoped.args.arguments) ? scoped.args.arguments : scoped.args,
+          effectiveCachedMeta,
+        )
+      ) {
+        yield* loadIdentity(
+          access,
+          sessionIds.get(sessionKey(input.threadId, access.origin)),
+          input.protocolVersion,
+        );
+      }
+      const root = scopeMemory.projectRoot;
+      const runnerPlatform =
+        scopeMemory.identity.platform ??
+        (root?.startsWith("/")
+          ? "unix"
+          : /^[A-Za-z]:[\\/]/.test(root ?? "")
+            ? "windows"
+            : undefined);
       const injected = injectToolArguments(scoped.args, {
         toolName,
         effectiveToolName,
@@ -981,6 +1098,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         effectiveMeta: effectiveCachedMeta,
         promoted: PROMOTED_CODING_TOOL_SET.has(effectiveToolName),
         serverTimeZone,
+        runnerPlatform,
       });
       if (!injected.ok) {
         return {
@@ -1107,10 +1225,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         knownHostnames: [...scopeMemory.hostnames],
         knownUsernames: [...scopeMemory.usernames],
         mode: "strict",
-        redactIdentity: compileWebCodexIdentity(
-          scopeMemory.identity.entries,
-          access.success.privateTerms,
-        ),
       };
       if (forwarded.success.contentType.includes("text/event-stream")) {
         const payloads = parseJsonRpcPayloadsFromText(
@@ -1127,6 +1241,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               knownHostnames: [...scopeMemory.hostnames],
               knownUsernames: [...scopeMemory.usernames],
               knownRunnerClientIds: hints.runnerClientIds,
+              redactIdentity: compileScopeIdentity(scopeMemory, access.success),
             },
             false,
             access.success.origin,
@@ -1147,17 +1262,24 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           projectRoots: [...scopeMemory.projectRoots],
           knownHostnames: [...scopeMemory.hostnames],
           knownUsernames: [...scopeMemory.usernames],
+          redactIdentity: compileScopeIdentity(scopeMemory, access.success),
         });
         return HttpServerResponse.jsonUnsafe(redactedJson, {
           status: forwarded.success.status,
           headers: { "cache-control": "no-store" },
         });
       }
-      return HttpServerResponse.text(redactWebCodexText(forwarded.success.text, redactionCtx), {
-        status: forwarded.success.status,
-        contentType: "application/json",
-        headers: { "cache-control": "no-store" },
-      });
+      return HttpServerResponse.text(
+        redactWebCodexText(forwarded.success.text, {
+          ...redactionCtx,
+          redactIdentity: compileScopeIdentity(scopeMemory, access.success),
+        }),
+        {
+          status: forwarded.success.status,
+          contentType: "application/json",
+          headers: { "cache-control": "no-store" },
+        },
+      );
     }
 
     if (request.method !== "POST") {
@@ -1199,6 +1321,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         message: msg,
         threadId,
         authority,
+        protocolVersion,
       });
       if (!prepared.ok) {
         if (!isRecord(msg) || expectsJsonRpcResponse(msg)) {
@@ -1209,6 +1332,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           resolvedAccess !== undefined &&
           (resolvedAccess.project !== prepared.access.project ||
             resolvedAccess.origin !== prepared.access.origin ||
+            resolvedAccess.bindingId !== prepared.access.bindingId ||
             resolvedAccess.token !== prepared.access.token)
         ) {
           if (isRecord(msg) && expectsJsonRpcResponse(msg)) {
@@ -1317,6 +1441,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       );
       if (needsIdentity) {
         scopeMemory.identity.expiresAt = 0;
+        delete scopeMemory.projectLookup;
         yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion);
       }
       upstream = yield* forwardUpstream({
@@ -1400,10 +1525,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
     const jobTracker = getSessionJobTracker(key, activeUpstreamSession);
     const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
-    const redactIdentity = compileWebCodexIdentity(
-      scopeMemory.identity.entries,
-      resolvedAccess.privateTerms,
-    );
+    let redactIdentity: ReturnType<typeof compileScopeIdentity> | undefined;
     const buildRedactionContext = (
       mode: "code" | "schema" | "strict" = isToolsList
         ? "schema"
@@ -1421,7 +1543,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       knownUsernames: [...scopeMemory.usernames],
       mode,
       stripScopeMetadata: false,
-      redactIdentity,
+      redactIdentity: (redactIdentity ??= compileScopeIdentity(scopeMemory, resolvedAccess)),
     });
 
     const tryAutoWaitPendingRunProcess = Effect.fn(

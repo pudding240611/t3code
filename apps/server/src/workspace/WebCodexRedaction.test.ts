@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { compileWebCodexIdentity } from "./WebCodexIdentityDictionary.ts";
+import {
+  compileWebCodexIdentity,
+  makeWebCodexIdentityPlaceholders,
+  webCodexIdentityFromProjectRoot,
+} from "./WebCodexIdentityDictionary.ts";
 import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
 describe("WebCodex structured redaction", () => {
@@ -70,7 +74,7 @@ describe("WebCodex identity fallback", () => {
     expect(legacy).toContain("USER=[redacted-user]");
     expect(redactWebCodexText(text, { redactIdentity: unprobed })).toBe(legacy);
     expect(redactWebCodexText("see private-term-x", { redactIdentity: unprobed })).toBe(
-      "see [redacted-private]",
+      "see [redacted-private-1]",
     );
   });
 
@@ -80,8 +84,37 @@ describe("WebCodex identity fallback", () => {
       ["host", "serv"],
     ]);
     expect(probed("Stop one existing WebCodex Job on serv")).toBe(
-      "Stop one existing WebCodex Job on [redacted-host]",
+      "Stop one existing WebCodex Job on [redacted-host-1]",
     );
+  });
+
+  it("redacts a generic username when the bound project root identifies it", () => {
+    const redactIdentity = compileWebCodexIdentity(
+      [],
+      [],
+      undefined,
+      webCodexIdentityFromProjectRoot("/home/dev/repo"),
+    );
+    expect(redactIdentity.probed).toBe(false);
+    expect(redactWebCodexText("dev\n/home/dev/other", { redactIdentity })).toBe(
+      "[redacted-user-1]\n[redacted-host-path-1]/other",
+    );
+  });
+
+  it("keeps placeholders stable across probe refreshes and restores each original spelling", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const entries = [
+      ["host", "a-host.example.test"],
+      ["ip", "192.0.2.42"],
+    ] as const;
+    const text = "A-HOST.example.test a-host.example.test 192.0.2.42";
+    const first = compileWebCodexIdentity(entries, [], placeholders);
+    const redacted = first(text);
+    expect(redacted).toBe("[redacted-host-1] [redacted-host-2] [redacted-ip-1]");
+    const refreshed = compileWebCodexIdentity(entries.toReversed(), [], placeholders);
+    expect(refreshed(text)).toBe(redacted);
+    expect(placeholders.restore(redacted)).toBe(text);
+    expect(makeWebCodexIdentityPlaceholders().restore(redacted)).toBeUndefined();
   });
 
   it("switches to exact identity matching once the probe has produced identifiers", () => {
@@ -89,6 +122,20 @@ describe("WebCodex identity fallback", () => {
     expect(probed.probed).toBe(true);
     expect(
       redactWebCodexText("whoami: runner-person; ver=1.2.3.4", { redactIdentity: probed }),
-    ).toBe("whoami: [redacted-user]; ver=1.2.3.4");
+    ).toBe("whoami: [redacted-user-1]; ver=1.2.3.4");
   });
+
+  it.each(["code", "schema", "diagnostic", "strict"] as const)(
+    "preserves unrelated home paths after the probe in %s mode",
+    (mode) => {
+      const redactIdentity = compileWebCodexIdentity([["host-path", "/home/runner-person"]]);
+      expect(
+        redactWebCodexText("/home/alice/project /home/runner-person/project", {
+          mode,
+          projectLeaf: "project",
+          redactIdentity,
+        }),
+      ).toBe("/home/alice/project [redacted-host-path-1]/project");
+    },
+  );
 });

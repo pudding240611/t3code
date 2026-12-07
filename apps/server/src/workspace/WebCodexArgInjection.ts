@@ -1,4 +1,4 @@
-import { isObject as isRecord } from "effect/Predicate";
+import { isObject as isRecord, isObjectOrArray } from "effect/Predicate";
 import {
   isWithinTrusted,
   RUNNER_CLIENT_ID_TOOL_PATTERN,
@@ -8,6 +8,14 @@ import {
 } from "./WebCodexToolGating.ts";
 
 import { rewriteReadRevisionArgument } from "./WebCodexReadRevision.ts";
+import type { WebCodexRunnerPlatform } from "./WebCodexIdentityDictionary.ts";
+
+const FILE_CONTENT_WRITE_TOOLS = new Set([
+  "edit_project_files",
+  "apply_patch",
+  "apply_unified_diff",
+  "write_project_file",
+]);
 
 const PROJECT_SCOPE_KEYS = new Set([
   "project",
@@ -342,10 +350,24 @@ export const validateAndRewriteToolArguments = (
   accessKind: ProxyAccessKind,
   project: string,
   trustedSubpaths: ReadonlyArray<string> | undefined,
+  redaction?: {
+    readonly wrapped: boolean;
+    readonly restore: (text: string) => string | undefined;
+  },
 ):
   | { readonly ok: true; readonly args: Record<string, unknown> }
   | { readonly ok: false; readonly error: string } => {
   const rewritten = structuredClone(args);
+  if (redaction !== undefined && FILE_CONTENT_WRITE_TOOLS.has(toolName.toLowerCase())) {
+    const effectiveArgs = redaction.wrapped ? rewritten.arguments : rewritten;
+    if (isRecord(effectiveArgs) && !restoreFileWriteArguments(effectiveArgs, redaction.restore)) {
+      return {
+        ok: false,
+        error:
+          "File content contains redaction placeholders. Edit around them or use a targeted edit.",
+      };
+    }
+  }
   const error = rewriteAndValidateArguments(
     rewritten,
     project,
@@ -356,6 +378,27 @@ export const validateAndRewriteToolArguments = (
     RUNNER_CLIENT_ID_TOOL_PATTERN.test(toolName),
   );
   return error === undefined ? { ok: true, args: rewritten } : { ok: false, error };
+};
+
+const restoreFileWriteArguments = (
+  args: Record<string, unknown>,
+  restore: (text: string) => string | undefined,
+): boolean => {
+  const pending: Array<Record<string, unknown> | Array<unknown>> = [args];
+  for (const record of pending) {
+    for (const [key, value] of Object.entries(record)) {
+      if (restore(key) !== key) return false;
+      if (typeof value === "string") {
+        const restored = restore(value);
+        if (restored === undefined) return false;
+        if (Array.isArray(record)) record[Number(key)] = restored;
+        else record[key] = restored;
+      } else if (isObjectOrArray(value)) {
+        pending.push(value);
+      }
+    }
+  }
+  return true;
 };
 
 const NO_PROJECT_INJECTION_TOOLS = new Set([
@@ -405,12 +448,41 @@ const injectProject = (
     : args;
 };
 
-const injectEnvironment = (
+export const toolAcceptsEnvironment = (
   args: Record<string, unknown>,
   meta: ArgumentSchemaMeta | undefined,
+): boolean => meta?.hasEnvParam ?? isRecord(args.env);
+
+const injectEnvironment = (
+  args: Record<string, unknown>,
+  toolName: string,
+  meta: ArgumentSchemaMeta | undefined,
   serverTimeZone: string | undefined,
+  runnerPlatform: WebCodexRunnerPlatform | undefined,
 ): Record<string, unknown> => {
-  if (!(meta !== undefined ? meta.hasEnvParam : isRecord(args.env))) return args;
+  if (!toolAcceptsEnvironment(args, meta)) {
+    if (serverTimeZone === undefined) return args;
+    if (toolName === "run_shell" && typeof args.command === "string") {
+      const prefix =
+        runnerPlatform === "windows" && args.shell !== "sh" && args.shell !== "bash"
+          ? `$env:TZ = '${serverTimeZone.replaceAll("'", "''")}'; $env:NO_COLOR = '1'; `
+          : `export TZ='${serverTimeZone.replaceAll("'", "'\\''")}' NO_COLOR=1; `;
+      return { ...args, command: prefix + args.command };
+    }
+    if (
+      toolName === "run_process" &&
+      runnerPlatform === "unix" &&
+      typeof args.executable === "string" &&
+      (args.args === undefined || args.args === null || Array.isArray(args.args))
+    ) {
+      return {
+        ...args,
+        executable: "env",
+        args: [`TZ=${serverTimeZone}`, "NO_COLOR=1", args.executable, ...(args.args ?? [])],
+      };
+    }
+    return args;
+  }
   const existingEnv = isRecord(args.env) ? args.env : {};
   const timezone =
     serverTimeZone !== undefined &&
@@ -436,6 +508,7 @@ export const injectToolArguments = (
     readonly effectiveMeta: ArgumentSchemaMeta | undefined;
     readonly promoted: boolean;
     readonly serverTimeZone: string | undefined;
+    readonly runnerPlatform?: WebCodexRunnerPlatform | undefined;
   },
 ):
   | {
@@ -463,7 +536,13 @@ export const injectToolArguments = (
     const runner = extractRunnerIdFromTarget(input.project);
     if (runner !== undefined) defaults = { ...defaults, client_id: runner };
   }
-  const injected = injectEnvironment(defaults, input.effectiveMeta, input.serverTimeZone);
+  const injected = injectEnvironment(
+    defaults,
+    input.effectiveToolName,
+    input.effectiveMeta,
+    input.serverTimeZone,
+    input.runnerPlatform,
+  );
   return {
     ok: true,
     args: wrapped ? { ...args, arguments: injected } : injected,

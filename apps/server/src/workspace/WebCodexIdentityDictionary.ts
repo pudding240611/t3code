@@ -16,6 +16,7 @@ const probeScript = `emit() {
   [ -n "$2" ] && printf '${PROBE_PREFIX}\\t%s\\t%s\\n' "$1" "$2"
 }
 {
+  emit platform "$(uname -s)"
   emit host "$(hostname)"
   emit host "$(hostname -s)"
   emit host "$(hostname -f)"
@@ -111,30 +112,69 @@ printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
 let probe: ReturnType<typeof makeProbe> | undefined;
 export const getIdentityProbeCommand = (): string => (probe ??= makeProbe()).command;
 
-const PLACEHOLDERS = {
-  host: "[redacted-host]",
-  user: "[redacted-user]",
-  "host-path": "[redacted-host-path]",
-  "git-name": "[redacted-git-name]",
-  email: "[redacted-email]",
-  serial: "[redacted-serial]",
-  "platform-uuid": "[redacted-platform-uuid]",
-  model: "[redacted-model]",
-  chip: "[redacted-chip]",
-  build: "[redacted-build]",
-  "machine-id": "[redacted-machine-id]",
-  ip: "[redacted-ip]",
-  mac: "[redacted-mac]",
-  locale: "[redacted-locale]",
-  timezone: "[redacted-timezone]",
-  private: "[redacted-private]",
+const IDENTITY_KINDS = {
+  host: true,
+  user: true,
+  "host-path": true,
+  "git-name": true,
+  email: true,
+  serial: true,
+  "platform-uuid": true,
+  model: true,
+  chip: true,
+  build: true,
+  "machine-id": true,
+  ip: true,
+  mac: true,
+  locale: true,
+  timezone: true,
+  private: true,
 } as const;
 
-type IdentityKind = keyof typeof PLACEHOLDERS;
+type IdentityKind = keyof typeof IDENTITY_KINDS;
 type IdentityEntry = readonly [IdentityKind, string];
+export type WebCodexRunnerPlatform = "unix" | "windows";
 export type RedactWebCodexIdentity = ((text: string) => string) & {
   // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
   readonly probed: boolean;
+  readonly pathPlaceholder: (path: string) => string;
+};
+
+const REDACTION_PLACEHOLDER = /\[redacted-[a-z][a-z0-9-]*\]/gi;
+const UNRESOLVED_PLACEHOLDER = new RegExp(`${REDACTION_PLACEHOLDER.source}|⟦redacted⟧`, "i");
+
+export const makeWebCodexIdentityPlaceholders = () => {
+  const values = new Map<string, string>();
+  const placeholders = new Map<string, string>();
+  const counts = new Map<IdentityKind, number>();
+  return {
+    forValue: (kind: IdentityKind, value: string): string => {
+      const existing = placeholders.get(value);
+      if (existing !== undefined) return existing;
+      const index = (counts.get(kind) ?? 0) + 1;
+      counts.set(kind, index);
+      const placeholder = `[redacted-${kind}-${index}]`;
+      placeholders.set(value, placeholder);
+      values.set(placeholder, value);
+      return placeholder;
+    },
+    restore: (text: string): string | undefined => {
+      const restored = text.replace(REDACTION_PLACEHOLDER, (match) => values.get(match) ?? match);
+      return UNRESOLVED_PLACEHOLDER.test(restored) ? undefined : restored;
+    },
+  };
+};
+
+export const webCodexIdentityFromProjectRoot = (root: string): ReadonlyArray<IdentityEntry> => {
+  const account = /^((?:\/(?:Users|home)\/|[A-Za-z]:[\\/]Users[\\/])([^/\\]+))(?=[/\\]|$)/i.exec(
+    root,
+  );
+  return account?.[1] !== undefined && account[2] !== undefined
+    ? [
+        ["host-path", account[1]],
+        ["user", account[2]],
+      ]
+    : [];
 };
 
 const GENERIC_IDENTITIES = new Set([
@@ -177,7 +217,7 @@ const GENERIC_IDENTITIES = new Set([
 ]);
 const LOOPBACK_LITERAL = /^(?:127\.|::1$|0:0:0:0:0:0:0:1$)/i;
 
-const collectProbeEntries = (payloads: ReadonlyArray<unknown>): IdentityEntry[] => {
+const collectProbeIdentity = (payloads: ReadonlyArray<unknown>) => {
   const text: string[] = [];
   for (const payload of payloads) {
     if (!isRecord(payload) || payload.id !== IDENTITY_PROBE_ID || !isRecord(payload.result))
@@ -203,6 +243,7 @@ const collectProbeEntries = (payloads: ReadonlyArray<unknown>): IdentityEntry[] 
   }
   const entries: IdentityEntry[] = [];
   const seen = new Set<string>();
+  let platform: WebCodexRunnerPlatform | undefined;
   for (const block of text) {
     const encrypted = block
       .split(/\r?\n/)
@@ -219,20 +260,24 @@ const collectProbeEntries = (payloads: ReadonlyArray<unknown>): IdentityEntry[] 
     for (const line of plaintext.split(/\r?\n/)) {
       if (!line.startsWith(`${PROBE_PREFIX}\t`)) continue;
       const kindEnd = line.indexOf("\t", PROBE_PREFIX.length + 1);
+      if (kindEnd < 0) continue;
       const kind = line.slice(PROBE_PREFIX.length + 1, kindEnd);
-      const raw = line.slice(kindEnd + 1);
-      if (kindEnd < 0 || !Object.hasOwn(PLACEHOLDERS, kind)) continue;
-      const value = raw.trim();
+      const value = line.slice(kindEnd + 1).trim();
+      if (kind === "platform") {
+        if (/^(?:windows|mingw|msys|cygwin)/i.test(value)) platform = "windows";
+        else if (/^(?:darwin|linux|freebsd|openbsd|netbsd|sunos)$/i.test(value)) platform = "unix";
+        continue;
+      }
+      if (!Object.hasOwn(IDENTITY_KINDS, kind) || entries.length >= 256) continue;
       if (value.length < 3 || value.length > 512 || GENERIC_IDENTITIES.has(value.toLowerCase()))
         continue;
       if (LOOPBACK_LITERAL.test(value)) continue;
       if (seen.has(value)) continue;
       seen.add(value);
       entries.push([kind as IdentityKind, value]);
-      if (entries.length >= 256) return entries;
     }
   }
-  return entries;
+  return { entries, platform };
 };
 
 const PROBE_OUTPUT_LINE = new RegExp(
@@ -244,14 +289,18 @@ const stripProbeOutput = (text: string) => text.replace(PROBE_OUTPUT_LINE, "");
 export const compileWebCodexIdentity = (
   entries: ReadonlyArray<IdentityEntry>,
   privateTerms: ReadonlyArray<string> = [],
+  placeholders = makeWebCodexIdentityPlaceholders(),
+  provisional: ReadonlyArray<IdentityEntry> = [],
 ): RedactWebCodexIdentity => {
   const replacements = new Map<string, IdentityKind>();
+  const probedEntries = entries.filter(([, value]) => !GENERIC_IDENTITIES.has(value.toLowerCase()));
+  const probeKinds = new Set(probedEntries.map(([kind]) => kind));
   for (const [kind, value] of [
-    ...entries,
+    ...probedEntries,
+    ...provisional.filter(([kind]) => !probeKinds.has(kind)),
     ...privateTerms.map((value): IdentityEntry => ["private", value.trim()]),
   ]) {
     if (value.length === 0 || value === "127.0.0.1" || value === "::1") continue;
-    if (kind !== "private" && GENERIC_IDENTITIES.has(value.toLowerCase())) continue;
     const emailLocalPart =
       kind === "email" || kind === "private" ? /^([^@\s]+)@[^@\s]+$/.exec(value)?.[1] : undefined;
     const values =
@@ -262,15 +311,20 @@ export const compileWebCodexIdentity = (
         : [value];
     if (kind === "ip" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) values.push(`::ffff:${value}`);
     for (const literal of values) {
-      for (const variant of [literal, encodeURIComponent(literal.toWellFormed())]) {
+      for (const variant of [
+        literal,
+        encodeURIComponent(literal.toWellFormed()),
+        JSON.stringify(literal).slice(1, -1),
+      ]) {
         const key = variant.toLowerCase();
         if (!replacements.has(key)) replacements.set(key, kind);
       }
     }
   }
   const probed = entries.length > 0;
+  const pathPlaceholder = (path: string) => placeholders.forValue("host-path", path);
   if (replacements.size === 0)
-    return Object.assign((text: string) => stripProbeOutput(text), { probed });
+    return Object.assign((text: string) => stripProbeOutput(text), { probed, pathPlaceholder });
   const token = "[\\p{L}\\p{N}_-]";
   const alternatives = [...replacements.keys()]
     .toSorted((a, b) => b.length - a.length)
@@ -279,19 +333,20 @@ export const compileWebCodexIdentity = (
         replacements.get(value) === "ip" && value.includes(":") ? "[\\p{L}\\p{N}_:-]" : token;
       return `(?<!${boundary})(?<!${token}\\.)${RegExp.escape(value)}(?!${boundary}|\\.${token})`;
     });
-  const pattern = new RegExp(`\\[redacted-(?:[a-z-]+)\\]|${alternatives.join("|")}`, "giu");
+  const pattern = new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
   return Object.assign(
     (text: string) =>
       stripProbeOutput(text).replace(pattern, (match) => {
         const kind = replacements.get(match.toLowerCase());
-        return kind === undefined ? match : PLACEHOLDERS[kind];
+        return kind === undefined ? match : placeholders.forValue(kind, match);
       }),
-    { probed },
+    { probed, pathPlaceholder },
   );
 };
 
 export interface WebCodexIdentityCache {
   entries: ReadonlyArray<IdentityEntry>;
+  platform?: WebCodexRunnerPlatform;
   expiresAt: number;
   inFlight?: Deferred.Deferred<void>;
 }
@@ -306,8 +361,9 @@ export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   const pending = yield* Deferred.make<void>();
   cache.inFlight = pending;
   yield* Effect.gen(function* () {
-    const entries = collectProbeEntries(yield* probe);
+    const { entries, platform } = collectProbeIdentity(yield* probe);
     if (entries.length > 0) cache.entries = entries;
+    if (platform !== undefined) cache.platform = platform;
     cache.expiresAt =
       (yield* Clock.currentTimeMillis) + (entries.length > 0 ? REFRESH_MS : RETRY_MS);
   }).pipe(

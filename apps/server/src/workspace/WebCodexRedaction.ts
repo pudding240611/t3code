@@ -320,6 +320,7 @@ const foldProjectRootPaths = (
   text: string,
   projectRoots: ReadonlyArray<string> | undefined,
   projectLeaf?: string,
+  placeholderForRoot?: (root: string) => string,
 ): string => {
   let output = text;
   if (projectRoots !== undefined && projectRoots.length > 0) {
@@ -330,10 +331,17 @@ const foldProjectRootPaths = (
     for (const root of sorted) {
       const isWindows = /^[A-Za-z]:\\/.test(root);
       const sepPattern = isWindows ? "[\\\\/]" : "/";
-      const withChild = new RegExp(`${escapeRegExp(root)}${sepPattern}`, "g");
-      output = output.replace(withChild, "/workspace/");
-      const exactRoot = new RegExp(`${escapeRegExp(root)}(?=$|[\\s:"'<>),;\\]])`, "g");
-      output = output.replace(exactRoot, "/workspace");
+      const rootPattern = new RegExp(
+        `${escapeRegExp(root)}(?:(${sepPattern})|(?=$|[\\s:"'<>),;\\]]))`,
+        "g",
+      );
+      output = output.replace(rootPattern, (_match, separator: string | undefined) =>
+        placeholderForRoot === undefined
+          ? separator === undefined
+            ? "/workspace"
+            : "/workspace/"
+          : placeholderForRoot(root) + (separator ?? ""),
+      );
     }
   }
   // If we know the bound project leaf (e.g. "lottery"), also fold /Users/<user>/.../lottery -> /workspace.
@@ -513,7 +521,11 @@ const formatIsoInTimeZone = (
   }
 };
 
-export const redactWebCodexText = (text: string, context: WebCodexRedactionContext): string => {
+export const redactWebCodexText = (
+  text: string,
+  context: WebCodexRedactionContext,
+  pathReference = false,
+): string => {
   const mode = context.mode ?? "strict";
   // Strip ANSI escape sequences BEFORE secret/origin redaction in diagnostic/strict modes so
   // color codes inserted mid-token can never split a secret past matching and reassemble it.
@@ -526,13 +538,21 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     context.boundProject,
   );
 
-  out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+  const probed = context.redactIdentity?.probed === true;
+  out = foldProjectRootPaths(
+    out,
+    context.projectRoots,
+    probed || (mode === "code" && context.redactIdentity !== undefined)
+      ? undefined
+      : context.projectLeaf,
+    mode === "code" && !pathReference ? context.redactIdentity?.pathPlaceholder : undefined,
+  );
   if (context.redactIdentity !== undefined) {
-    out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
     const withoutAnsi = out.replace(ANSI_ESCAPE_SEQUENCE, "");
     const redacted = context.redactIdentity(withoutAnsi);
     if (redacted !== withoutAnsi) out = redacted;
   }
+  if (!probed) out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
 
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
@@ -556,28 +576,28 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     if (shortHosts.length > 0) {
       out = redactShortHostsInEndpointPositions(out, shortHosts);
     }
-    out = out
-      .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
-      .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
-    return out;
+    if (!probed && context.redactIdentity !== undefined) {
+      out = redactLegacyTimeZoneLiterals(redactLegacyNetworkLiterals(out), context.serverTimeZone);
+    }
+    return out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
   }
 
   if (mode === "schema") {
     // Tool descriptions & JSON schemas: redact only real host/IP/path/token leaks, never keywords like "language: sh".
-    if (context.redactIdentity?.probed !== true) out = redactLegacyNetworkLiterals(out);
+    if (!probed) {
+      out = redactLegacyTimeZoneLiterals(redactLegacyNetworkLiterals(out), context.serverTimeZone);
+    }
     if (hosts.length > 0) {
       out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
     }
     if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
       out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
     }
-    return out
-      .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
-      .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+    return out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
   }
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
-  if (context.redactIdentity?.probed !== true) out = redactLegacyNetworkLiterals(out);
+  if (!probed) out = redactLegacyNetworkLiterals(out);
 
   if (hosts.length > 0) {
     out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
@@ -597,7 +617,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
         return formatIsoInTimeZone(isoInput, sep, frac, targetTimeZone) ?? full;
       },
     );
-  } else if (context.redactIdentity?.probed !== true) {
+  } else if (!probed) {
     out = out.replace(ISO_OR_LOG_TZ_OFFSET, "[redacted-timezone]");
   }
 
@@ -606,16 +626,17 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(KERNEL_CHIP_RELEASE, "[redacted-kernel]")
     .replace(ID_COMMAND_OUTPUT, "uid=[redacted-user] gid=[redacted-group]")
     .replace(LS_LONG_LINE, "$1[redacted-user] [redacted-group]$4")
-    .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
-    .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+    .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
 
-  if (context.redactIdentity?.probed !== true) {
-    out = redactLegacyLocaleLiterals(
+  if (!probed) {
+    out = redactLegacyTimeZoneLiterals(
       out
         .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
         .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]"),
       context.serverTimeZone,
-    );
+    )
+      .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
+      .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]");
   }
 
   if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
@@ -631,7 +652,7 @@ const redactLegacyNetworkLiterals = (text: string): string =>
     .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
     .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]");
 
-const redactLegacyLocaleLiterals = (text: string, serverTimeZone: string | undefined): string =>
+const redactLegacyTimeZoneLiterals = (text: string, serverTimeZone: string | undefined): string =>
   text
     .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
       if (
@@ -649,9 +670,7 @@ const redactLegacyLocaleLiterals = (text: string, serverTimeZone: string | undef
       serverTimeZone !== undefined && tz === serverTimeZone ? tz : "[redacted-timezone]",
     )
     .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
-    .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]")
-    .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
-    .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]");
+    .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]");
 
 const asJsonObject = (value: unknown): JsonObject | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -823,7 +842,7 @@ const redactValueRecursive = (
         if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
       }
     }
-    return redactWebCodexText(value, context);
+    return redactWebCodexText(value, context, parentKey === "path");
   }
   if (typeof value === "number" && context.redactIdentity !== undefined) {
     const text = String(value);
@@ -859,6 +878,10 @@ const redactValueRecursive = (
         ? key
         : (context.redactIdentity?.(key) ?? key);
     if (envelope && key === "id") {
+      next[key] = child;
+      continue;
+    }
+    if (key === "serverTimeZone" && typeof child === "string" && child === context.serverTimeZone) {
       next[key] = child;
       continue;
     }

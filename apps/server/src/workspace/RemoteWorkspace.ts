@@ -332,6 +332,7 @@ export class RemoteWorkspace extends Context.Service<
         readonly origin: string;
         readonly token: string;
         readonly project: string;
+        readonly bindingId: ProjectId;
         readonly trustedSubpaths?: ReadonlyArray<string>;
         readonly capabilities?: RemoteWorkspaceCapabilities;
         readonly privateTerms?: ReadonlyArray<string>;
@@ -1823,6 +1824,7 @@ const make = Effect.gen(function* () {
       origin: config.origin,
       token: config.token,
       project,
+      bindingId: thread.projectId,
       ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
       capabilities,
       ...(privateTerms === undefined ? {} : { privateTerms }),

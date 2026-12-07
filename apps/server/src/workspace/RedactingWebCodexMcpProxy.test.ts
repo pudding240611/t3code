@@ -6,6 +6,7 @@ import type * as NodeNet from "node:net";
 import { it } from "@effect/vitest";
 import {
   EnvironmentId,
+  ProjectId,
   ProviderInstanceId,
   type RemoteWorkspaceCapabilities,
   RunAttemptId,
@@ -24,6 +25,7 @@ import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedactio
 
 const TEST_PAT = "wc_pat_test_secret_token_99887766";
 const BOUND_PROJECT = "agent:mac-runner-1:repo-a";
+const BINDING_ID = ProjectId.make("local-proxy-project");
 const THREAD_ID = ThreadId.make("thread-proxy-1");
 const PROVIDER_INSTANCE_ID = ProviderInstanceId.make("provider-inst-1");
 const ATTEMPT_ID = RunAttemptId.make("attempt-1");
@@ -47,6 +49,7 @@ const PRIVATE_IDENTITIES = {
   localPart: "example.owner5550100",
 };
 const probeIdentities = [
+  ["platform", "Darwin"],
   ["host", PRIVATE_IDENTITIES.host],
   ["host", PRIVATE_IDENTITIES.fqdn],
   ["user", PRIVATE_IDENTITIES.user],
@@ -72,6 +75,7 @@ const probeIdentities = [
   ["ip", "::1"],
 ];
 const legacyDiagnosticIdentities = [
+  ["host-path", "/Users/alice"],
   ...["203.0.113.42", "192.168.1.88", "100.73.34.20", "2001:db8::42"].map((ip) => ["ip", ip]),
   ["mac", "aa:bb:cc:dd:ee:ff"],
   ...["Asia/Shanghai", "UTC+8", "CST"].map((tz) => ["timezone", tz]),
@@ -97,6 +101,12 @@ const probeOutput = (command: string, entries: string[][], gzip = true) => {
 };
 
 const SOURCE_FIXTURE = 'export const settings = { locale: "en_US", path: ".env.local" };\n';
+const PRIVATE_SOURCE_FIXTURE =
+  `const endpoint = "http://${PRIVATE_IDENTITIES.ip}:5173";\n` +
+  `const root = "${PRIVATE_IDENTITIES.home}/work/app";\n` +
+  'const timezone = "Asia/Shanghai";\nconst otherRoot = "/home/alice/project";\n';
+const FIRST_CALL_PROJECT = "agent:unprobed-runner:repo-first-call";
+const WINDOWS_PROJECT = "agent:runner-with-opaque-id:repo-windows";
 
 const seededRunnerFixture = (seed: number) => {
   let state = seed;
@@ -317,6 +327,14 @@ describe("RedactingWebCodexMcpProxy", () => {
           const toolName = params?.name ?? "";
 
           if (id === IDENTITY_PROBE_ID) {
+            if (
+              params?.arguments?.project === FIRST_CALL_PROJECT ||
+              params?.arguments?.project === WINDOWS_PROJECT
+            ) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }));
+              return;
+            }
             const defaultRunner = params?.arguments?.project === BOUND_PROJECT;
             const stdout = probeOutput(
               String(params?.arguments?.command),
@@ -335,7 +353,48 @@ describe("RedactingWebCodexMcpProxy", () => {
             return;
           }
 
-          if (toolName === "run_shell" && params?.arguments?.command === "identity-fixture") {
+          const project = params?.arguments?.project;
+          if (
+            toolName === "list_projects" &&
+            (project === FIRST_CALL_PROJECT || project === WINDOWS_PROJECT)
+          ) {
+            const path =
+              project === WINDOWS_PROJECT
+                ? "C:\\Users\\runner-operator\\development\\repo-windows"
+                : "/Users/first-operator/development/repo-first-call";
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  structuredContent: {
+                    output: {
+                      projects: [{ id: project, path }],
+                    },
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (id === "first-whoami" && toolName === "run_shell") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { structuredContent: { output: { stdout: "first-operator\n" } } },
+              }),
+            );
+            return;
+          }
+
+          if (
+            toolName === "run_shell" &&
+            String(params?.arguments?.command).endsWith("identity-fixture")
+          ) {
             const output = {
               stdout: [
                 `Linux ${PRIVATE_IDENTITIES.host} 6.6 Ubuntu`,
@@ -518,6 +577,22 @@ describe("RedactingWebCodexMcpProxy", () => {
             return;
           }
 
+          if (toolName === "read_files" && id === "round-trip-read") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  structuredContent: {
+                    files: [{ path: "config.ts", text: PRIVATE_SOURCE_FIXTURE }],
+                  },
+                },
+              }),
+            );
+            return;
+          }
+
           if (toolName === "read_files") {
             res.writeHead(200, { "content-type": "application/json" });
             res.end(
@@ -580,6 +655,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                   ],
                   structuredContent: {
                     client_id: "mac-runner-1",
+                    project_root: "/Users/alice/projects/repo-a",
                     window_title: "/Users/alice/projects/repo-a/src/app.ts - Editor",
                     tz_check: "TZ=UTC TZ=Asia/Shanghai LANG=zh_CN.UTF-8",
                   },
@@ -788,16 +864,19 @@ describe("RedactingWebCodexMcpProxy", () => {
     await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
   });
 
-  const runProxyRequest = (input: {
-    readonly body: unknown;
-    readonly runtimeMode?: RuntimeMode;
-    readonly interactionMode?: "default" | "plan";
-    readonly trustedSubpaths?: ReadonlyArray<string>;
-    readonly capabilities?: RemoteWorkspaceCapabilities;
-    readonly callerKind?: "thread" | "outside";
-    readonly privateTerms?: ReadonlyArray<string>;
-    readonly project?: string;
-  }) =>
+  const withProxy = <A, E, R>(
+    input: {
+      readonly body: unknown;
+      readonly runtimeMode?: RuntimeMode;
+      readonly interactionMode?: "default" | "plan";
+      readonly trustedSubpaths?: ReadonlyArray<string>;
+      readonly capabilities?: RemoteWorkspaceCapabilities;
+      readonly callerKind?: "thread" | "outside";
+      readonly privateTerms?: ReadonlyArray<string>;
+      readonly project?: string;
+    },
+    use: (call: (body: unknown) => ReturnType<typeof callProxy>) => Effect.Effect<A, E, R>,
+  ) =>
     Effect.gen(function* () {
       const runtimeMode = input.runtimeMode ?? "full-access";
       const interactionMode = input.interactionMode ?? "default";
@@ -836,6 +915,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               origin: upstreamOrigin,
               token: TEST_PAT,
               project: input.project ?? BOUND_PROJECT,
+              bindingId: BINDING_ID,
               ...(input.privateTerms === undefined ? {} : { privateTerms: input.privateTerms }),
               ...(input.trustedSubpaths === undefined
                 ? {}
@@ -850,17 +930,6 @@ describe("RedactingWebCodexMcpProxy", () => {
         RedactingWebCodexMcpProxy,
         makeProxy({ serverTimeZone: "America/Los_Angeles" }),
       ).pipe(Layer.provide(Layer.mergeAll(stubRemoteWorkspace, FetchHttpClient.layer)));
-
-      const request = HttpServerRequest.fromWeb(
-        new Request("http://127.0.0.1/mcp/webcodex", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json, text/event-stream",
-          },
-          body: JSON.stringify(input.body),
-        }),
-      );
 
       const TEST_ISSUED_AT = 1_700_000_000_000;
 
@@ -892,14 +961,31 @@ describe("RedactingWebCodexMcpProxy", () => {
               client: undefined,
             };
 
-      const response = yield* Effect.gen(function* () {
+      return yield* Effect.gen(function* () {
         const proxy = yield* RedactingWebCodexMcpProxy;
-        return yield* proxy.handleHttpRequest(request);
-      }).pipe(
-        Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-        Effect.provide(layer),
-      );
+        return yield* use((body) => callProxy(proxy, invocation, body));
+      }).pipe(Effect.provide(layer));
+    });
 
+  const callProxy = (
+    proxy: RedactingWebCodexMcpProxy["Service"],
+    invocation: McpInvocationContext.McpInvocationScope,
+    body: unknown,
+  ) =>
+    Effect.gen(function* () {
+      const request = HttpServerRequest.fromWeb(
+        new Request("http://127.0.0.1/mcp/webcodex", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+      const response = yield* proxy
+        .handleHttpRequest(request)
+        .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
       const bodyText =
         response.body._tag === "Uint8Array"
           ? new TextDecoder().decode(response.body.body)
@@ -917,6 +1003,204 @@ describe("RedactingWebCodexMcpProxy", () => {
             : undefined,
       };
     });
+
+  const runProxyRequest = (input: Parameters<typeof withProxy>[0]) =>
+    withProxy(input, (call) => call(input.body));
+
+  const toolCall = (id: string, name: string, args: Record<string, unknown>) => ({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: args },
+  });
+
+  it.live("restores source text for file writes in the same binding", () =>
+    withProxy({ body: undefined }, (call) =>
+      Effect.gen(function* () {
+        const file = yield* call(
+          toolCall("round-trip-read", "read_files", { paths: ["config.ts"] }),
+        );
+        const result = file.json?.result as {
+          structuredContent: { files: Array<{ text: string }> };
+        };
+        const fixture = result.structuredContent.files[0]!.text;
+        expect(fixture).toBe(
+          PRIVATE_SOURCE_FIXTURE.replace(PRIVATE_IDENTITIES.ip, "[redacted-ip-1]")
+            .replace(PRIVATE_IDENTITIES.home, "[redacted-host-path-1]")
+            .replace("Asia/Shanghai", "[redacted-timezone-1]"),
+        );
+
+        const changed = fixture.replace(":5173", ":5174");
+        const realChange = PRIVATE_SOURCE_FIXTURE.replace(":5173", ":5174");
+        const changes = [
+          {
+            path: "config.ts",
+            edits: [{ old_text: fixture, new_text: changed }],
+          },
+          { kind: "create", path: "created.ts", content: changed },
+        ];
+        yield* call(toolCall("edit-content", "edit_project_files", { changes }));
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "edit_project_files",
+            arguments: {
+              changes: [
+                {
+                  path: "config.ts",
+                  edits: [{ old_text: PRIVATE_SOURCE_FIXTURE, new_text: realChange }],
+                },
+                { kind: "create", path: "created.ts", content: realChange },
+              ],
+            },
+          },
+        });
+
+        const patch = (text: string) =>
+          "*** Begin Patch\n*** Add File: config-copy.ts\n" +
+          text
+            .trimEnd()
+            .split("\n")
+            .map((line) => `+${line}\n`)
+            .join("") +
+          "*** End Patch";
+        yield* call(toolCall("patch-content", "apply_patch", { patch: patch(changed) }));
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "call_runtime_tool",
+            arguments: {
+              tool: "apply_patch",
+              arguments: { patch: patch(realChange) },
+            },
+          },
+        });
+        const unifiedDiff = (text: string) =>
+          "diff --git a/config-copy.ts b/config-copy.ts\n" +
+          "new file mode 100644\n--- /dev/null\n+++ b/config-copy.ts\n@@ -0,0 +1,4 @@\n" +
+          text
+            .trimEnd()
+            .split("\n")
+            .map((line) => `+${line}\n`)
+            .join("");
+        yield* call(
+          toolCall("diff-content", "call_runtime_tool", {
+            tool: "apply_unified_diff",
+            arguments: { diff: unifiedDiff(changed) },
+          }),
+        );
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "call_runtime_tool",
+            arguments: {
+              tool: "apply_unified_diff",
+              arguments: { diff: unifiedDiff(realChange) },
+            },
+          },
+        });
+        yield* call(
+          toolCall("write-content", "call_runtime_tool", {
+            tool: "write_project_file",
+            arguments: { path: "config-copy.ts", content: changed },
+          }),
+        );
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "call_runtime_tool",
+            arguments: {
+              tool: "write_project_file",
+              arguments: { content: realChange },
+            },
+          },
+        });
+
+        yield* call(
+          toolCall("shell-placeholder", "run_shell", { command: "echo [redacted-ip-1]" }),
+        );
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "run_shell",
+            arguments: {
+              command: "export TZ='America/Los_Angeles' NO_COLOR=1; echo [redacted-ip-1]",
+            },
+          },
+        });
+        yield* call(
+          toolCall("process-placeholder", "run_process", {
+            executable: "printf",
+            args: ["%s", "[redacted-ip-1]"],
+          }),
+        );
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "run_process",
+            arguments: {
+              args: ["TZ=America/Los_Angeles", "NO_COLOR=1", "printf", "%s", "[redacted-ip-1]"],
+            },
+          },
+        });
+      }),
+    ),
+  );
+
+  it.live("rejects file writes with unresolved redaction placeholders before forwarding", () =>
+    Effect.gen(function* () {
+      const before = upstreamRequests.length;
+      for (const content of ["[redacted-ip]", "[redacted-ip-99]"]) {
+        const result = yield* runProxyRequest({
+          body: toolCall("blocked-write", "edit_project_files", {
+            changes: [{ path: "config.ts", content }],
+          }),
+        });
+        expect(result.json).toMatchObject({
+          error: {
+            code: -32602,
+            message: expect.stringMatching(
+              /content contains redaction placeholders.*targeted edit/i,
+            ),
+          },
+        });
+      }
+      expect(upstreamRequests).toHaveLength(before);
+    }),
+  );
+
+  it.live(
+    "redacts the first whoami reply using the bound project root before the probe lands",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* runProxyRequest({
+          project: FIRST_CALL_PROJECT,
+          body: toolCall("first-whoami", "run_shell", { command: "whoami" }),
+        });
+        expect(result.json).toMatchObject({
+          result: { structuredContent: { output: { stdout: "[redacted-user-1]\n" } } },
+        });
+        expect(result.text).not.toContain("first-operator");
+      }),
+  );
+
+  it.live("uses the runner platform for process calls without an env field", () =>
+    Effect.gen(function* () {
+      const args = { executable: "node", args: ["one arg", "[redacted-ip-1]"] };
+      for (const project of [BOUND_PROJECT, WINDOWS_PROJECT]) {
+        yield* runProxyRequest({
+          project,
+          body: toolCall("run-process-platform", "run_process", args),
+        });
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: {
+            name: "run_process",
+            arguments:
+              project === WINDOWS_PROJECT
+                ? args
+                : {
+                    executable: "env",
+                    args: ["TZ=America/Los_Angeles", "NO_COLOR=1", "node", ...args.args],
+                  },
+          },
+        });
+      }
+    }),
+  );
 
   it.live(
     "dynamically exposes upstream tools including new tools while stripping admin tools and redacting descriptions",
@@ -986,6 +1270,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 origin: upstreamOrigin,
                 token: TEST_PAT,
                 project: BOUND_PROJECT,
+                bindingId: BINDING_ID,
               }),
           }),
         );
@@ -1084,11 +1369,11 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect(serialized).toContain("2026-12-03T22:32:05-08:00");
         expect(serialized).toContain("127.0.0.1");
         expect(serialized).toContain("/workspace/src/app.ts:42");
-        expect(serialized).toContain("[redacted-host-path]");
-        expect(serialized).toContain("[redacted-ip]");
-        expect(serialized).toContain("[redacted-mac]");
-        expect(serialized).toContain("[redacted-timezone]");
-        expect(serialized).toContain("[redacted-locale]");
+        expect(serialized).toContain("[redacted-host-path-1]");
+        expect(serialized).toContain("[redacted-ip-1]");
+        expect(serialized).toContain("[redacted-mac-1]");
+        expect(serialized).toContain("[redacted-timezone-1]");
+        expect(serialized).toContain("[redacted-locale-1]");
 
         const structured = (res.json?.result as { structuredContent?: Record<string, unknown> })
           ?.structuredContent;
@@ -1131,6 +1416,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 origin: upstreamOrigin,
                 token: TEST_PAT,
                 project: "agent:source-runner:repo-a",
+                bindingId: BINDING_ID,
               }),
           }),
         );
@@ -1344,24 +1630,25 @@ describe("RedactingWebCodexMcpProxy", () => {
             );
           }
           for (const literal of [
-            "[redacted-host]",
-            "[redacted-user]",
-            "[redacted-serial]",
-            "[redacted-platform-uuid]",
-            "[redacted-chip]",
-            "[redacted-model]",
-            "[redacted-build]",
-            "[redacted-machine-id]",
-            "[redacted-email]",
-            "[redacted-git-name]",
-            "[redacted-ip]",
-            "[redacted-mac]",
-            "[redacted-host-path] alice",
-            "server observe root admin user localhost [redacted-private] db",
+            "[redacted-host-1]",
+            "[redacted-user-1]",
+            "[redacted-serial-1]",
+            "[redacted-platform-uuid-1]",
+            "[redacted-chip-1]",
+            "[redacted-model-1]",
+            "[redacted-build-1]",
+            "[redacted-machine-id-1]",
+            "[redacted-email-1]",
+            "[redacted-git-name-1]",
+            "[redacted-ip-1]",
+            "[redacted-mac-1]",
+            "[redacted-host-path-1]",
+            "/home/alice/project alice",
+            "server observe root admin user localhost [redacted-private-1] db",
             "1.2.3.4 192.168.1.1/24 8.8.8.8 127.0.0.1 ::1",
             "fe80::200 aa:bb:cc:dd:ee:ff LANG=zh_CN.UTF-8 TZ=America/Los_Angeles",
-            "https://[redacted-host]/[redacted-email]?name=[redacted-git-name]",
-            "[redacted-private] ([redacted-private])",
+            "https://[redacted-host-2]/[redacted-email-3]?name=[redacted-git-name-2]",
+            "[redacted-private-2] ([redacted-private-3])",
           ])
             expect(response.text).toContain(literal);
           expect(response.text).not.toContain("custom private phrase");
@@ -1377,7 +1664,7 @@ describe("RedactingWebCodexMcpProxy", () => {
           },
         });
         expect(failure.json).toMatchObject({
-          error: { message: "Error: host [redacted-host] owned by [redacted-user]" },
+          error: { message: "Error: host [redacted-host-1] owned by [redacted-user-1]" },
         });
       }),
   );
@@ -1783,8 +2070,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
         const textBlock = compResult.content.find((block) => block.type === "text");
         expect(textBlock?.text).toContain("TZ=UTC");
-        expect(textBlock?.text).toContain("TZ=[redacted-timezone]");
-        expect(textBlock?.text).toContain("LANG=[redacted-locale]");
+        expect(textBlock?.text).toContain("TZ=[redacted-timezone-1]");
+        expect(textBlock?.text).toContain("LANG=[redacted-locale-1]");
         expect(textBlock?.text).toContain("/workspace/src/app.ts");
         expect(textBlock?.text).not.toContain("mac-runner-1");
         expect(textBlock?.text).not.toContain("Asia/Shanghai");
@@ -2325,6 +2612,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                   origin: promoOrigin,
                   token: TEST_PAT,
                   project: BOUND_PROJECT,
+                  bindingId: BINDING_ID,
                   ...(trustedSubpaths === undefined ? {} : { trustedSubpaths }),
                   ...(capabilities === undefined ? {} : { capabilities }),
                 });
@@ -3501,6 +3789,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 origin: stage1Origin,
                 token: TEST_PAT,
                 project: BOUND_PROJECT,
+                bindingId: BINDING_ID,
               }),
           });
           const proxyLayer = Layer.effect(
@@ -3738,7 +4027,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             );
             expect(failResult.structuredContent.output.stderr_tail).toContain("tz=Asia/Shanghai");
             expect(failResult.structuredContent.output.stderr_tail).toContain(
-              "hostTz=[redacted-timezone]",
+              "hostTz=[redacted-timezone-1]",
             );
             expect(failResult.structuredContent.output.job_attention?.items).toHaveLength(1);
 
@@ -3859,6 +4148,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 structuredContent: {
                   output: {
                     focus: { client_id: "[redacted-host]", status: "online", connected: true },
+                    serverTimeZone: "Asia/Shanghai",
                   },
                 },
               },

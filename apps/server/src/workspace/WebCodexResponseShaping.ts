@@ -25,7 +25,7 @@ export const CODE_CONTENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const PLACEHOLDER_CONTENT_TEXT =
-  /^(?:(?:webcodex|\[redacted-[a-z-]+\]) tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
+  /^(?:(?:webcodex|\[redacted-[a-z-]+(?:-\d+)?\]) tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
 
 const LARGE_BINARY_FIELD_KEYS = new Set([
   "data",
@@ -603,11 +603,16 @@ export const mergeObservedTerminalJobIntoRunProcessPayload = (
 const runnerId = (runner: Record<string, unknown>) =>
   runner.client_id ?? runner.runner_id ?? runner.agent_id ?? runner.runner ?? runner.id;
 
-const shapeRuntimeStatus = (value: unknown, boundRunner: string | undefined): unknown => {
+const shapeRuntimeStatus = (
+  value: unknown,
+  boundRunner: string | undefined,
+  serverTimeZone: string | undefined,
+): unknown => {
   if (!isRecord(value)) return undefined;
   const output = isRecord(value.output) ? value.output : value;
+  const timezone = serverTimeZone === undefined ? {} : { serverTimeZone };
   if (value.success === false)
-    return { success: false, error: "The bound runner status is unavailable." };
+    return { success: false, error: "The bound runner status is unavailable.", ...timezone };
   const safeRunner = (runner: unknown) => {
     if (boundRunner === undefined || !isRecord(runner) || runnerId(runner) !== boundRunner)
       return [];
@@ -630,8 +635,8 @@ const shapeRuntimeStatus = (value: unknown, boundRunner: string | undefined): un
   const [focus] = safeRunner(output.focus);
   const status =
     focus === undefined
-      ? { runners: isRecord(runners) ? { clients: visible } : visible }
-      : { focus };
+      ? { runners: isRecord(runners) ? { clients: visible } : visible, ...timezone }
+      : { focus, ...timezone };
   return output === value
     ? status
     : {
@@ -694,4 +699,8 @@ export const shapeWebCodexToolResult = (
 export const shapeWebCodexRuntimeStatus = (
   payload: unknown,
   boundRunner: string | undefined,
-): unknown => shapeWebCodexToolResult(payload, (value) => shapeRuntimeStatus(value, boundRunner));
+  serverTimeZone?: string,
+): unknown =>
+  shapeWebCodexToolResult(payload, (value) =>
+    shapeRuntimeStatus(value, boundRunner, serverTimeZone),
+  );
