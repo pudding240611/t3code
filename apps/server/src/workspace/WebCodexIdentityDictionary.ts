@@ -49,6 +49,7 @@ const probeScript = `emit() {
       done
       ip -o address show | awk '$2 != "lo" && ($3 == "inet" || $3 == "inet6") {
         split($4, address, "/"); print "${PROBE_PREFIX}\\tip\\t" address[1]
+        for (i = 5; i < NF; i++) if ($i == "brd") print "${PROBE_PREFIX}\\tip\\t" $(i + 1)
       }'
       ;;
   esac
@@ -56,6 +57,8 @@ const probeScript = `emit() {
     /^[^[:space:]]/ {loopback = ($1 ~ /^lo[0-9]*:?$/)}
     !loopback && ($1 == "inet" || $1 == "inet6") {
       sub(/^addr:/, "", $2); sub(/%.*/, "", $2); print "${PROBE_PREFIX}\\tip\\t" $2
+      for (i = 3; i < NF; i++) if ($i == "broadcast") print "${PROBE_PREFIX}\\tip\\t" $(i + 1)
+      for (i = 3; i <= NF; i++) if ($i ~ /^Bcast:/) { sub(/^Bcast:/, "", $i); print "${PROBE_PREFIX}\\tip\\t" $i }
     }
     !loopback && ($1 == "ether" || $1 == "hwaddr") {print "${PROBE_PREFIX}\\tmac\\t" $2}
   '
@@ -153,6 +156,8 @@ const GENERIC_IDENTITIES = new Set([
   "home",
   "t3code",
   "codex",
+  // Service accounts named after the product would otherwise rewrite tool descriptions.
+  "webcodex",
   "utc",
   "etc/utc",
   "gmt",
@@ -237,6 +242,7 @@ export const compileWebCodexIdentity = (
     ...privateTerms.map((value): IdentityEntry => ["private", value.trim()]),
   ]) {
     if (value.length === 0 || value === "127.0.0.1" || value === "::1") continue;
+    if (kind !== "private" && GENERIC_IDENTITIES.has(value.toLowerCase())) continue;
     const emailLocalPart =
       kind === "email" || kind === "private" ? /^([^@\s]+)@[^@\s]+$/.exec(value)?.[1] : undefined;
     const values =
@@ -286,7 +292,7 @@ export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   probe: Effect.Effect<ReadonlyArray<unknown>>,
 ) {
   const now = yield* Clock.currentTimeMillis;
-  if (cache.inFlight !== undefined) return yield* Deferred.await(cache.inFlight);
+  if (cache.inFlight !== undefined) return;
   if (cache.expiresAt > now) return;
   const pending = yield* Deferred.make<void>();
   cache.inFlight = pending;

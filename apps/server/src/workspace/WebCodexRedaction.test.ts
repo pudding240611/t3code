@@ -74,6 +74,16 @@ describe("WebCodex identity fallback", () => {
     );
   });
 
+  it("does not treat a product-named service account as a private identity", () => {
+    const probed = compileWebCodexIdentity([
+      ["user", "webcodex"],
+      ["host", "serv"],
+    ]);
+    expect(probed("Stop one existing WebCodex Job on serv")).toBe(
+      "Stop one existing WebCodex Job on [redacted-host]",
+    );
+  });
+
   it("switches to exact identity matching once the probe has produced identifiers", () => {
     const probed = compileWebCodexIdentity([["user", "runner-person"]]);
     expect(probed.probed).toBe(true);

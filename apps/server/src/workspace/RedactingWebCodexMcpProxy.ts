@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import {
@@ -81,6 +82,7 @@ const isRecord: (value: unknown) => value is Record<string, unknown> = isObject;
 
 const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const PROXY_TIMEOUT = "140 seconds";
+const IDENTITY_PROBE_WAIT = "2 seconds";
 const MANIFEST_FETCH_TIMEOUT = "4 seconds";
 const TRANSIENT_MANIFEST_NEGATIVE_TTL_MS = 30_000;
 const RUN_PROCESS_AUTO_WAIT_SECS = 20;
@@ -542,7 +544,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             method: "POST",
             sessionId,
             protocolVersion,
-            timeout: "5 seconds",
+            timeout: "25 seconds",
             body: {
               jsonrpc: "2.0",
               id: IDENTITY_PROBE_ID,
@@ -556,8 +558,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                     ? {}
                     : { cwd: access.trustedSubpaths[0] }),
                   // An equal execution and wait budget keeps the probe out of the runner's durable job list.
-                  timeout_secs: 4,
-                  sync_wait_secs: 4,
+                  timeout_secs: 15,
+                  sync_wait_secs: 15,
                 },
               },
             },
@@ -571,6 +573,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         ),
         Effect.orElseSucceed(() => []),
       ),
+    ).pipe(
+      // Runner round trips can take several seconds (8–9s seen on macOS), so hold a tool call on the
+      // probe only briefly; legacy pattern redaction covers output until the dictionary is ready.
+      Effect.forkDetach,
+      Effect.flatMap((fiber) =>
+        Fiber.join(fiber).pipe(
+          Effect.timeoutOrElse({ duration: IDENTITY_PROBE_WAIT, orElse: () => Effect.void }),
+        ),
+      ),
+      Effect.asVoid,
     );
 
   const shapeToolResponse = (

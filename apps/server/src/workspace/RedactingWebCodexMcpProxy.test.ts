@@ -30,7 +30,7 @@ const ATTEMPT_ID = RunAttemptId.make("attempt-1");
 const PRIVATE_IDENTITIES = {
   host: "serv",
   fqdn: "serv.example.test",
-  user: "webcodex",
+  user: "runner-operator",
   home: "/var/lib/webcodex-runtime",
   serial: "ABC123D456",
   uuid: "5DA72725-EAE4-48FF-BA4C-31DB42BA5BD3",
