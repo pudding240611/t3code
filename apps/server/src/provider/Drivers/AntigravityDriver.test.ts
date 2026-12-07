@@ -249,12 +249,6 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     { name: "PATH", value: instancePath },
     { name: "T3_ACP_ANTIGRAVITY", value: "1" },
     { name: "T3_ACP_REQUEST_LOG_PATH", value: requestLog },
-    { name: "GEMINI_API_KEY", value: "must-not-be-used" },
-    { name: "google_api_key", value: "must-not-be-used" },
-    { name: "GOOGLE_APPLICATION_CREDENTIALS", value: "/must-not-be-used.json" },
-    { name: "GOOGLE_GENAI_USE_VERTEXAI", value: "true" },
-    { name: "GEMINI_HOME", value: "/must-not-be-used" },
-    { name: "BROWSER", value: "must-not-run" },
     ...(options.environment ?? []),
   ];
   const driver = {
@@ -263,6 +257,15 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       AntigravityDriver.create(input).pipe(
         Effect.provide(layerInstallation),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
+        Effect.provideService(HostProcess.Environment, {
+          ...baseEnv,
+          GEMINI_API_KEY: "must-not-be-used",
+          google_api_key: "must-not-be-used",
+          GOOGLE_APPLICATION_CREDENTIALS: "/must-not-be-used.json",
+          GOOGLE_GENAI_USE_VERTEXAI: "true",
+          GEMINI_HOME: "/must-not-be-used",
+          BROWSER: "must-not-run",
+        }),
       ),
   };
   const instanceRegistry =
@@ -624,6 +627,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           environment: [
             { name: "T3CODE_THREAD_ID", value: "thread-antigravity-ambient" },
             { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:9/ambient" },
+            { name: "GEMINI_API_KEY", value: "instance-gemini-key" },
             { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer ambient-token" },
             { name: "T3_ACP_MCP_NODE", value: "/ambient/node" },
             { name: "T3_ACP_MCP_ENTRYPOINT", value: "/ambient/entrypoint.mjs" },
@@ -671,6 +675,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(agentLaunches).toHaveLength(2);
         expect(agentLaunches[1]?.environment).toMatchObject({
+          GEMINI_API_KEY: "instance-gemini-key",
           T3CODE_THREAD_ID: threadId,
           T3_ACP_MCP_ENDPOINT: endpoint,
           T3_ACP_MCP_AUTHORIZATION: "Bearer antigravity-thread-token",

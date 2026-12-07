@@ -1692,8 +1692,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         instanceId,
         instance: { driver: ProviderDriverKind.make("codex"), config: {}, environment: [variable] },
       });
-      const client = ServerSettingsModule.redactServerSettingsForClient(saved, {})
-        .providerInstances[instanceId]!;
+      const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+        secretReferences: false,
+      }).providerInstances[instanceId]!;
       assert.deepEqual(client.environment, [{ ...variable, value: "", valueRedacted: true }]);
       const echoed = yield* service.updateProviderInstance({
         operation: "upsert",

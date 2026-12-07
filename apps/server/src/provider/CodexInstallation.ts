@@ -200,7 +200,8 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
-  const environment = scrubProviderHostEnvironment("codex", yield* HostProcess.Environment);
+  const environment = yield* HostProcess.Environment;
+  const commandEnvironment = scrubProviderHostEnvironment("codex");
   const arch = yield* HostProcess.Architecture;
   const asset =
     options.releaseAsset === undefined
@@ -417,12 +418,12 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     command: string,
     args: ReadonlyArray<string>,
   ) {
-    const resolved = yield* resolveSpawnCommand(command, args, { env: environment }).pipe(
+    const resolved = yield* resolveSpawnCommand(command, args, { env: commandEnvironment }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
     );
     const child = yield* spawner.spawn(
       ChildProcess.make(resolved.command, resolved.args, {
-        env: environment,
+        env: commandEnvironment,
         extendEnv: false,
         shell: resolved.shell,
       }),

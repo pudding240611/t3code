@@ -368,8 +368,8 @@ export const either = <P, A, E, R, A2, E2, R2>(
   return declare(
     (params: P): Effect.Effect<A | A2, E | E2, R | R2> =>
       useFirst(params) ? checkedHandler(first)(params) : checkedHandler(second)(params),
-    (params) =>
-      remotes[useFirst(params) ? 0 : 1]?.(params) ??
+    (params, target) =>
+      remotes[useFirst(params) ? 0 : 1]?.(params, target) ??
       Effect.fail(
         new OrchestratorMcpFailure({
           code: "invalid_request",

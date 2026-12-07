@@ -90,56 +90,58 @@ describe("mergeProviderInstanceEnvironment", () => {
   );
 
   it.effect.each([
-    ["codex", "OPENAI_API_KEY"],
-    ["claudeAgent", "ANTHROPIC_AUTH_TOKEN"],
-    ["antigravity", "GEMINI_API_KEY"],
-    ["copilot", "COPILOT_GITHUB_TOKEN"],
-    ["cursor", "CURSOR_API_KEY"],
-    ["opencode", "OPENCODE_API_KEY"],
-    ["grok", "XAI_API_KEY"],
-    ["pi", "PI_CODING_AGENT_DIR"],
-    ["kiro", "KIRO_API_KEY"],
-    ["muse", "MUSE_API_KEY"],
-    ["fx", "FX_API_KEY"],
-  ])("only inherits %s credentials and accepts explicit overrides", (driver, ownVariable) =>
-    Effect.gen(function* () {
-      const base = {
-        PATH: "/bin",
-        [ownVariable]: "provider-value",
-        SSH_AUTH_SOCK: "/host/socket",
-        GH_TOKEN: "host-token",
-        github_token: "host-token",
-        CF_ACCESS_CLIENT_ID: "cloudflare-client",
-        CF_ACCESS_CLIENT_SECRET: "cloudflare-secret",
-        AWS_ACCESS_KEY_ID: "aws-client",
-        AWS_SECRET_ACCESS_KEY: "aws-secret",
-        OTHER_SERVICE_TOKEN: "generic-token",
-        OTHER_SECRET: "generic-secret",
-        OTHER_API_KEY: "generic-key",
-        NAS_CPA_API_KEY: "gateway-key",
-        ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
-      };
-      expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
-        PATH: "/bin",
-        [ownVariable]: "provider-value",
-      });
-      expect(
-        yield* mergeProviderInstanceEnvironment(
-          driver,
-          [
-            { name: ownVariable, value: "override", sensitive: true },
-            { name: "SSH_AUTH_SOCK", value: "/opted-in/socket", sensitive: false },
-            { name: "GH_TOKEN", value: "opted-in", sensitive: true },
-          ],
-          base,
-        ),
-      ).toEqual({
-        PATH: "/bin",
-        [ownVariable]: "override",
-        SSH_AUTH_SOCK: "/opted-in/socket",
-        GH_TOKEN: "opted-in",
-      });
-    }),
+    { driver: "codex", ownVariable: "OPENAI_API_KEY" },
+    { driver: "claudeAgent", ownVariable: "ANTHROPIC_AUTH_TOKEN" },
+    { driver: "antigravity", ownVariable: "GEMINI_API_KEY" },
+    { driver: "copilot", ownVariable: "COPILOT_GITHUB_TOKEN" },
+    { driver: "cursor", ownVariable: "CURSOR_API_KEY" },
+    { driver: "opencode", ownVariable: "OPENCODE_API_KEY" },
+    { driver: "grok", ownVariable: "XAI_API_KEY" },
+    { driver: "pi", ownVariable: "PI_CODING_AGENT_DIR" },
+    { driver: "kiro", ownVariable: "KIRO_API_KEY" },
+    { driver: "muse", ownVariable: "MUSE_API_KEY" },
+    { driver: "fx", ownVariable: "FX_API_KEY" },
+  ])(
+    "only inherits $driver credentials and accepts explicit overrides",
+    ({ driver, ownVariable }) =>
+      Effect.gen(function* () {
+        const base = {
+          PATH: "/bin",
+          [ownVariable]: "provider-value",
+          SSH_AUTH_SOCK: "/host/socket",
+          GH_TOKEN: "host-token",
+          github_token: "host-token",
+          CF_ACCESS_CLIENT_ID: "cloudflare-client",
+          CF_ACCESS_CLIENT_SECRET: "cloudflare-secret",
+          AWS_ACCESS_KEY_ID: "aws-client",
+          AWS_SECRET_ACCESS_KEY: "aws-secret",
+          OTHER_SERVICE_TOKEN: "generic-token",
+          OTHER_SECRET: "generic-secret",
+          OTHER_API_KEY: "generic-key",
+          NAS_CPA_API_KEY: "gateway-key",
+          ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
+        };
+        expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
+          PATH: "/bin",
+          [ownVariable]: "provider-value",
+        });
+        expect(
+          yield* mergeProviderInstanceEnvironment(
+            driver,
+            [
+              { name: ownVariable, value: "override", sensitive: true },
+              { name: "SSH_AUTH_SOCK", value: "/opted-in/socket", sensitive: false },
+              { name: "GH_TOKEN", value: "opted-in", sensitive: true },
+            ],
+            base,
+          ),
+        ).toEqual({
+          PATH: "/bin",
+          [ownVariable]: "override",
+          SSH_AUTH_SOCK: "/opted-in/socket",
+          GH_TOKEN: "opted-in",
+        });
+      }),
   );
 
   const appDir = "/tmp/.mount_T3-CodXXXX";

@@ -175,7 +175,16 @@ export const AntigravityDriver: ProviderDriver<
       gcpLocation: settings.gcpLocation,
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
-    const processEnvironment = yield* mergeProviderInstanceEnvironment("antigravity", environment);
+    const processEnvironment = yield* mergeProviderInstanceEnvironment(
+      "antigravity",
+      environment,
+      yield* HostProcess.Environment,
+    );
+    const authEnvironment = environment?.filter(({ name }) =>
+      /^(?:GEMINI_API_KEY|GOOGLE_.*|GCLOUD_PROJECT|CLOUDSDK_CORE_PROJECT|AGY_ACP_CCPA_PROJECT|AGY_ACP_ENABLE_OAUTH)$/i.test(
+        name,
+      ),
+    );
     const userHome = resolveAntigravityUserHome(
       yield* HostProcess.Platform,
       processEnvironment,
@@ -324,7 +333,7 @@ export const AntigravityDriver: ProviderDriver<
         executable,
         spawn: {
           ...spawn,
-          env: yield* applyProviderInstanceEnvironment(environment, spawn.env ?? {}),
+          env: yield* applyProviderInstanceEnvironment(authEnvironment, spawn.env ?? {}),
         },
       };
     });

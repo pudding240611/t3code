@@ -18159,10 +18159,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       },
     ),
-    listThreadDescendantIds: (threadId) =>
+    listThreadDescendantIds: Effect.fn("OrchestratorV2.listThreadDescendantIds")((threadId) =>
       projectionStore
         .listThreadDescendantIds(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+    ),
     listAppOwnedChildThreadIds: Effect.fn("OrchestratorV2.listAppOwnedChildThreadIds")(
       function (threadId) {
         return projectionStore
