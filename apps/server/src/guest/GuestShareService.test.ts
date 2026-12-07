@@ -31,6 +31,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import sharp from "sharp";
 
 import {
   createAttachmentId,
@@ -59,6 +60,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as GuestShareService from "./GuestShareService.ts";
+import type { GuestUpload } from "./guestAttachments.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const adapter = {
@@ -836,23 +838,6 @@ it.effect("ends a running command's output once the owner stops sharing", () =>
 const PNG = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13);
 const MIB = 1024 * 1024;
 
-/** Files as the multipart parser leaves them: on disk, with the browser's name and type. */
-const uploadsOf = Effect.fn(function* (
-  files: ReadonlyArray<{
-    readonly name: string;
-    readonly contentType: string;
-    readonly bytes: Uint8Array;
-  }>,
-) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const directory = yield* fileSystem.makeTempDirectoryScoped();
-  return yield* Effect.forEach(files, (file, index) => {
-    const path = `${directory}/${index}`;
-    return fileSystem
-      .writeFile(path, file.bytes)
-      .pipe(Effect.as({ name: file.name, contentType: file.contentType, path }));
-  });
-});
 const png = (name: string, sizeBytes = PNG.length) => {
   const bytes = new Uint8Array(sizeBytes);
   bytes.set(PNG);
@@ -900,7 +885,7 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
     ] as const;
     for (const [reason, files] of refused) {
       const error = yield* Effect.flip(
-        guestShares.submit(session, { shareId, text: "Look" }, yield* uploadsOf(files)),
+        guestShares.submit(session, { shareId, text: "Look" }, files),
       );
       assert.equal(error.reason, reason);
     }
@@ -908,24 +893,31 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
     assert.deepEqual(yield* storedFiles, before);
     assert.deepEqual(yield* waitingMessages, []);
 
-    yield* guestShares.submit(
-      session,
-      { shareId, text: "" },
-      yield* uploadsOf([
-        png("screen.png"),
-        // A direction override would make this name read as a PDF.
-        {
-          name: "notes\u202Efdp.html",
-          contentType: "text/html",
-          bytes: new TextEncoder().encode("<b>"),
-        },
-        {
-          name: "notes.rtf",
-          contentType: "application/rtf",
-          bytes: new TextEncoder().encode(String.raw`{\rtf1 Available}`),
-        },
-      ]),
+    const clean = yield* Effect.promise(() =>
+      sharp({ create: { width: 2, height: 2, channels: 3, background: "#ffffff" } })
+        .png()
+        .toBuffer(),
     );
+    const withMetadata = yield* Effect.promise(() =>
+      sharp(clean)
+        .png()
+        .withExif({ IFD0: { Make: "Private Camera" } })
+        .toBuffer(),
+    );
+    yield* guestShares.submit(session, { shareId, text: "" }, [
+      { ...png("screen.png"), bytes: withMetadata },
+      // A direction override would make this name read as a PDF.
+      {
+        name: "notes\u202Efdp.html",
+        contentType: "text/html",
+        bytes: new TextEncoder().encode("<b>"),
+      },
+      {
+        name: "notes.rtf",
+        contentType: "application/rtf",
+        bytes: new TextEncoder().encode(String.raw`{\rtf1 Available}`),
+      },
+    ]);
     const [message] = yield* waitingMessages;
     assert.deepEqual(
       message?.attachments?.map(({ type, name, mimeType, sizeBytes }) => ({
@@ -935,35 +927,29 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
         sizeBytes,
       })),
       [
-        { type: "image", name: "screen.png", mimeType: "image/png", sizeBytes: PNG.length },
+        { type: "image", name: "screen.png", mimeType: "image/png", sizeBytes: clean.length },
         { type: "file", name: "notes_fdp.html", mimeType: "text/html", sizeBytes: 3 },
         { type: "file", name: "notes.rtf", mimeType: "application/rtf", sizeBytes: 17 },
       ],
     );
     // Agents read a guest's documents through the same extracted text as the owner's uploads.
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const image = resolveAttachmentPath({ attachmentsDir, attachment: message!.attachments![0]! });
+    assert.deepEqual(Buffer.from(yield* fs.readFile(image!)), clean);
     const document = resolveAttachmentPath({
       attachmentsDir,
       attachment: message!.attachments![2]!,
     });
-    assert.equal(
-      yield* (yield* FileSystem.FileSystem).readFileString(`${document}.txt`),
-      "Available",
-    );
+    assert.equal(yield* fs.readFileString(`${document}.txt`), "Available");
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
 it.effect("caps the bytes of files waiting in one share", () =>
   Effect.gen(function* () {
     const { guestShares, session, shareId } = yield* joinedGuest;
-    const submit = (sizeBytes: number, ...more: Parameters<typeof uploadsOf>[0]) =>
-      Effect.gen(function* () {
-        return guestShares.submit(
-          session,
-          { shareId, text: "Look" },
-          yield* uploadsOf([png("big.png", sizeBytes), ...more]),
-        );
-      }).pipe(Effect.flatten);
+    const submit = (sizeBytes: number, ...more: ReadonlyArray<GuestUpload>) =>
+      guestShares.submit(session, { shareId, text: "Look" }, [png("big.png", sizeBytes), ...more]);
     yield* submit(9 * MIB);
     yield* submit(9 * MIB);
     const before = yield* storedFiles;
@@ -987,16 +973,8 @@ it.effect("deletes a waiting message's files when the owner dismisses it or stop
   Effect.gen(function* () {
     const { orchestrator, guestShares, session, shareId } = yield* joinedGuest;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    yield* guestShares.submit(
-      session,
-      { shareId, text: "First" },
-      yield* uploadsOf([png("a.png")]),
-    );
-    yield* guestShares.submit(
-      session,
-      { shareId, text: "Second" },
-      yield* uploadsOf([png("b.png")]),
-    );
+    yield* guestShares.submit(session, { shareId, text: "First" }, [png("a.png")]);
+    yield* guestShares.submit(session, { shareId, text: "Second" }, [png("b.png")]);
     const [first, second] = yield* waitingMessages;
     const fileOf = (message: typeof first) => message!.attachments![0]!.id;
     const stored = yield* storedFiles;
@@ -1034,11 +1012,7 @@ it.effect.each(["thread.archive", "thread.delete"] as const)(
       const { orchestrator, guestShares, session, shareId } = yield* joinedGuest;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const before = yield* storedFiles;
-      yield* guestShares.submit(
-        session,
-        { shareId, text: "Look" },
-        yield* uploadsOf([png("a.png")]),
-      );
+      yield* guestShares.submit(session, { shareId, text: "Look" }, [png("a.png")]);
       assert.equal((yield* storedFiles).length, before.length + 1);
       yield* orchestrator.dispatch({
         type,
@@ -1053,11 +1027,7 @@ it.effect.each(["thread.archive", "thread.delete"] as const)(
 it.effect("sends a guest's files as the guest's message and keeps them the guest's to load", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, session, shareId } = yield* joinedGuest;
-    yield* guestShares.submit(
-      session,
-      { shareId, text: "See this" },
-      yield* uploadsOf([png("a.png")]),
-    );
+    yield* guestShares.submit(session, { shareId, text: "See this" }, [png("a.png")]);
     const [message] = yield* waitingMessages;
     const pending = message!.attachments!;
     // Served while it waits.
@@ -1121,11 +1091,9 @@ it.effect("serves the shared thread's files to its guest, never another thread's
     // Another thread's guest attaches a file.
     const other = yield* shareThreadFor(ThreadId.make("thread:other-share"));
     const otherGuest = yield* guestShares.redeem({ credential: other.credential, name: "Eve" });
-    yield* guestShares.submit(
-      otherGuest.token,
-      { shareId: otherGuest.shareId, text: "Mine" },
-      yield* uploadsOf([png("eve.png")]),
-    );
+    yield* guestShares.submit(otherGuest.token, { shareId: otherGuest.shareId, text: "Mine" }, [
+      png("eve.png"),
+    ]);
     const { thread: otherThread } = yield* orchestrator.getThreadRecords(
       ThreadId.make("thread:other-share"),
       [],

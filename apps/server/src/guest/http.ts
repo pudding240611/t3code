@@ -24,6 +24,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse, Multipart } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
@@ -129,8 +130,7 @@ const redeemRoute = HttpRouter.add(
   }),
 );
 
-// The parser stops a request with too many parts or bytes before it reaches the disk; the
-// service checks the exact limits and types.
+// The parser bounds the data held in memory before the service checks exact limits and types.
 const UPLOAD_LIMITS = Multipart.limitsServices({
   maxParts: GUEST_MESSAGE_MAX_ATTACHMENTS + 4,
   maxFileSize: GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
@@ -146,7 +146,28 @@ export const readSubmission = Effect.gen(function* () {
     const body = yield* readJson.pipe(Effect.flatMap(decodeSubmit), Effect.option);
     return body._tag === "None" ? null : { fields: body.value, uploads: [] };
   }
-  const parts = yield* request.multipart.pipe(
+  const uploads: GuestUpload[] = [];
+  const formFields = new Map<string, unknown>();
+  yield* Stream.runForEach(request.multipartStream, (part) =>
+    Effect.gen(function* () {
+      if (Multipart.isFile(part)) {
+        if (part.key === "file" && part.name !== "") {
+          uploads.push({
+            name: part.name,
+            contentType: part.contentType,
+            bytes: yield* part.contentEffect,
+          });
+          return;
+        }
+        yield* Stream.runDrain(part.content);
+        if (part.name !== "" && (part.key === "shareId" || part.key === "text")) {
+          formFields.set(part.key, null);
+        }
+      } else if (part.key === "shareId" || part.key === "text") {
+        formFields.set(part.key, formFields.has(part.key) ? null : part.value);
+      }
+    }),
+  ).pipe(
     Effect.provideContext(UPLOAD_LIMITS),
     Effect.mapError(
       (error) =>
@@ -160,21 +181,13 @@ export const readSubmission = Effect.gen(function* () {
         }),
     ),
   );
-  const text = parts.text ?? "";
+  const text = formFields.has("text") ? formFields.get("text") : "";
   const fields = yield* decodeSubmit({
-    shareId: parts.shareId,
+    shareId: formFields.get("shareId"),
     // Form data sends every line break as CRLF; the textarea gave the guest LF.
     text: typeof text === "string" ? text.replaceAll("\r\n", "\n") : text,
   }).pipe(Effect.option);
   if (fields._tag === "None") return null;
-  const files = parts.file;
-  const uploads: ReadonlyArray<GuestUpload> = Array.isArray(files)
-    ? files.filter(Multipart.isPersistedFile).map(({ name, contentType, path }) => ({
-        name,
-        contentType,
-        path,
-      }))
-    : [];
   return { fields: fields.value, uploads };
 });
 
@@ -193,11 +206,7 @@ const submitRoute = HttpRouter.add(
     if (submission === null || submission.fields.shareId !== shareId) return yield* badRequest;
     yield* guestShares.submit(session, submission.fields, submission.uploads);
     return HttpServerResponse.empty({ status: 204, headers: NO_STORE });
-  }).pipe(
-    Effect.catchTags({ GuestShareAccessError: errorResponse }),
-    // The parser's temporary files are removed once the response is ready.
-    Effect.scoped,
-  ),
+  }).pipe(Effect.catchTags({ GuestShareAccessError: errorResponse })),
 );
 
 const streamRoute = HttpRouter.add(

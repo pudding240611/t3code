@@ -24,7 +24,13 @@ import {
 } from "./composerAttachmentFiles";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
-import { fitComposerImage, renderPhoto } from "./composerImageFit";
+import {
+  fitComposerImage,
+  isHeifImage,
+  jpegImageName,
+  removeRenderedPhoto,
+  renderPhoto,
+} from "./composerImageFit";
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { uuidv4 } from "./uuid";
 import { writeFileAtomically } from "./atomic-file";
@@ -361,6 +367,23 @@ export async function pickComposerFiles(input: {
     // SAF can return blank display names, but the wire contract rejects them; fill before persisting.
     const name = file.name.trim().length > 0 ? file.name : "file";
     try {
+      if (isHeifImage(file.mimeType ?? "", name)) {
+        const jpegName = jpegImageName(name);
+        const rendered = await renderPhoto(file.uri);
+        try {
+          const fileUri = await persistComposerAttachmentFile(
+            rendered.uri,
+            jpegName,
+            PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+          );
+          attachments.push(
+            await ownedComposerImageAttachment({ fileUri, name: jpegName, mimeType: "image/jpeg" }),
+          );
+        } finally {
+          await removeRenderedPhoto(rendered.uri);
+        }
+        continue;
+      }
       const mimeType = imageMimeType({ name, mimeType: file.mimeType ?? "" });
       const attachment = await createComposerFileAttachment({
         uri: file.uri,
@@ -571,7 +594,7 @@ export async function pickComposerMedia(input: {
         image = {
           base64: rendered.base64,
           mimeType: "image/jpeg",
-          name: /\.jpe?g$/i.test(name) ? name : `${name.replace(/\.[^.]+$/, "")}.jpg`,
+          name: jpegImageName(name),
           uri: rendered.uri,
         };
       }
@@ -619,6 +642,7 @@ function mimeTypeFromUri(uri: string): string {
     case "webp":
       return "image/webp";
     case "heic":
+    case "heif":
       return "image/heic";
     default:
       return "image/png";

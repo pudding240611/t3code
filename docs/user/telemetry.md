@@ -2,6 +2,9 @@
 
 zxcz Code servers can send lightweight product usage events and relay connection traces. Prompts, responses, file contents, and credentials are never included (unless you explicitly approve an [agent feedback](#agent-feedback) card with conversation text attached).
 
+On upload, zxcz Code removes metadata such as GPS location and camera details from JPEG, PNG, WebP, and GIF chat attachments while preserving image orientation.
+Original HEIC or HEIF files uploaded as generic files can still contain metadata.
+
 The iOS and Android apps send no crash reports, connection traces, or product analytics. You can view startup crash logs on your device under **Settings → About zxcz Code → Diagnostics** and copy a report if you want to share it yourself. Install a new native build to remove crash reporting from an older installation. Update your paired server to have it honor the mobile app's opt-out from client usage events.
 
 ## Product usage events

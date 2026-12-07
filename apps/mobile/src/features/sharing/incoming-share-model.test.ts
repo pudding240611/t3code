@@ -16,6 +16,20 @@ import {
 
 const nativeImage = vi.hoisted(() => ({
   resize: vi.fn(),
+  delete: vi.fn(),
+}));
+
+vi.mock("expo-file-system", () => ({
+  File: class {
+    readonly uri: string;
+    readonly exists = true;
+    constructor(uri: string) {
+      this.uri = uri;
+    }
+    delete() {
+      nativeImage.delete(this.uri);
+    }
+  },
 }));
 
 vi.mock("expo-image-manipulator", () => ({
@@ -41,6 +55,38 @@ vi.mock("expo-image-manipulator", () => ({
 }));
 
 describe("incoming native shares", () => {
+  it.each([
+    { shareType: "image", mimeType: "image/heic", extension: "heic" },
+    { shareType: "file", mimeType: "application/octet-stream", extension: "heif" },
+  ] as const)(
+    "transcodes a shared $extension $shareType to a JPEG",
+    async ({ shareType, mimeType, extension }) => {
+      nativeImage.delete.mockClear();
+      const draft = await buildIncomingShareDraft({
+        id: "share-heif",
+        createdAt: "2026-07-15T10:00:00.000Z",
+        payloads: [{ shareType, mimeType, value: `file:///shared/photo.${extension}` }],
+        resolvedPayloads: [],
+        fileReader: {
+          readBase64: vi.fn(),
+          removeOwnedFile: vi.fn(),
+        },
+      });
+
+      expect(draft.warnings).toEqual([]);
+      expect(draft.attachments).toEqual([
+        expect.objectContaining({
+          type: "image",
+          name: "photo.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 3,
+          dataUrl: "data:image/jpeg;base64,YWJj",
+        }),
+      ]);
+      expect(nativeImage.delete).toHaveBeenCalledWith("file:///cache/resized.png");
+    },
+  );
+
   it("converts shared text, URLs, and images into a durable composer draft", async () => {
     const image: SharePayload = {
       shareType: "image",

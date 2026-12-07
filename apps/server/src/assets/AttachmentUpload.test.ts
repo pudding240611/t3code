@@ -7,19 +7,23 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ChatAttachmentId } from "@t3tools/contracts";
+import { ChatAttachmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import sharp from "sharp";
 
+import { pendingAttachmentSizePath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { base64UrlEncode } from "../auth/utils.ts";
 import * as ServerConfig from "../config.ts";
+import { layerAttachmentUploadRoute } from "../http.ts";
 import {
   claimPendingAttachments,
   releaseClaimedAttachments,
@@ -28,6 +32,7 @@ import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   deletePendingAttachment,
   issueAttachmentUploadUrl,
+  persistChatAttachments,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./AttachmentUpload.ts";
@@ -61,7 +66,115 @@ const encodeLegacyAttachmentUploadClaims = Schema.encodeEffect(
   Schema.fromJsonString(LegacyAttachmentUploadClaims),
 );
 
+const jpegWithMetadata = (make: string, background = "#f00000") =>
+  sharp({ create: { width: 3, height: 2, channels: 3, background } })
+    .jpeg()
+    .withExif({ IFD0: { Make: make }, IFD3: { GPSLatitudeRef: "N" } })
+    .toBuffer();
+
 describe("AttachmentUpload", () => {
+  it.live("sanitizes the signed HTTP upload before writing and claims it at its stored size", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const context = yield* Effect.context<
+        Effect.Services<ReturnType<typeof storeAttachmentUpload>> | AssetSigner.AssetSigner
+      >();
+      const { handler } = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(layerAttachmentUploadRoute, { disableLogger: true }),
+        ),
+        ({ dispose }) => Effect.promise(dispose),
+      );
+      const raw = yield* Effect.promise(() => jpegWithMetadata("Private Camera"));
+      const retry = yield* Effect.promise(() => jpegWithMetadata("Another Camera"));
+      const differentPixels = yield* Effect.promise(() =>
+        jpegWithMetadata("Another Camera", "#0000f0"),
+      );
+      expect(retry.length).toBe(raw.length);
+      expect(differentPixels.length).toBe(raw.length);
+
+      for (const input of [
+        { name: "photo.jpg", mimeType: "image/jpeg" },
+        { type: "file", name: "photo.bin", mimeType: "application/octet-stream" },
+      ] as const) {
+        const issued = yield* issueAttachmentUploadUrl({ ...input, sizeBytes: raw.length });
+        const post = (body: Buffer) =>
+          Effect.promise(() =>
+            handler(
+              new Request(`http://localhost${issued.relativeUrl}`, {
+                method: "POST",
+                body: new Uint8Array(body),
+              }),
+              context,
+            ),
+          );
+        expect((yield* post(raw.subarray(0, -1))).status).toBe(400);
+        expect((yield* post(raw)).status).toBe(204);
+        expect((yield* post(retry)).status).toBe(204);
+        expect((yield* post(differentPixels)).status).toBe(409);
+
+        const pendingPath = NodePath.join(
+          attachmentsDir,
+          `${issued.attachmentId}${NodePath.extname(input.name)}`,
+        );
+        const stored = yield* fs.readFile(pendingPath);
+        expect(stored.byteLength).toBeLessThan(raw.length);
+        expect((yield* Effect.promise(() => sharp(stored).metadata())).exif).toBeUndefined();
+        const claim = (sizeBytes: number) =>
+          claimPendingAttachments({
+            threadId: "image-thread",
+            attachments: [
+              {
+                ...input,
+                type: "type" in input ? input.type : "image",
+                id: ChatAttachmentId.make(issued.attachmentId),
+                sizeBytes,
+              },
+            ],
+          });
+        const claimed = yield* claim(raw.length);
+        expect(claimed.attachments[0]?.sizeBytes).toBe(stored.byteLength);
+        expect(yield* fs.readFile(claimed.claimedPaths[0]!)).toEqual(stored);
+        expect((yield* Effect.flip(claim(stored.byteLength))).message).toContain(
+          "stored size does not match",
+        );
+        yield* deletePendingAttachment(issued.attachmentId);
+        expect(yield* fs.exists(pendingAttachmentSizePath(pendingPath))).toBe(false);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("uses the stripped bytes for the inline RPC attachment id and size", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const persist = Effect.fnUntraced(function* (make: string) {
+        const raw = yield* Effect.promise(() => jpegWithMetadata(make));
+        const [attachment] = yield* persistChatAttachments({
+          threadId: ThreadId.make("inline-images"),
+          messageId: MessageId.make("image-message"),
+          attachments: [
+            {
+              type: "image",
+              name: "photo.jpg",
+              mimeType: "image/jpeg",
+              sizeBytes: raw.length,
+              dataUrl: `data:image/jpeg;base64,${raw.toString("base64")}`,
+            },
+          ],
+        });
+        expect(attachment!.sizeBytes).toBeLessThan(raw.length);
+        return attachment!;
+      });
+      const attachment = yield* persist("Private Camera");
+      expect(yield* persist("Another Camera")).toEqual(attachment);
+      const bytes = yield* fs.readFile(NodePath.join(attachmentsDir, `${attachment.id}.jpg`));
+      expect(bytes.byteLength).toBe(attachment.sizeBytes);
+      expect((yield* Effect.promise(() => sharp(bytes).metadata())).exif).toBeUndefined();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.each([false, true])(
     "persists and replays immutable uploads (hard links unsupported: %s)",
     (unsupported) =>
@@ -289,10 +402,15 @@ describe("AttachmentUpload", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("removes partial streamed uploads when the upload is interrupted", () =>
+  it.effect.each(["file", "image"] as const)("cleans up interrupted %s uploads", (type) =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      const issued = yield* issueAttachmentUploadUrl(uploadInput);
+      const bytes = new Uint8Array(16);
+      const issued = yield* issueAttachmentUploadUrl(
+        type === "file"
+          ? { type, mimeType: "application/octet-stream", name: "payload.bin", sizeBytes: 20 }
+          : { ...uploadInput, sizeBytes: 20 },
+      );
       const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
       const claims = yield* validateAttachmentUploadToken(token);
       if (!claims) {
@@ -300,7 +418,7 @@ describe("AttachmentUpload", () => {
       }
 
       const nextChunkRequested = yield* Deferred.make<void>();
-      const body = Stream.make(new Uint8Array([1, 2, 3])).pipe(
+      const body = Stream.make(bytes).pipe(
         Stream.concat(
           Stream.fromEffect(
             Deferred.succeed(nextChunkRequested, undefined).pipe(Effect.andThen(Effect.never)),
@@ -312,7 +430,7 @@ describe("AttachmentUpload", () => {
       yield* Deferred.await(nextChunkRequested);
       expect(
         NodeFS.readdirSync(config.attachmentsDir).filter((entry) => entry.endsWith(".part")),
-      ).toHaveLength(1);
+      ).toHaveLength(type === "file" ? 1 : 0);
 
       yield* Fiber.interrupt(upload);
       expect(NodeFS.readdirSync(config.attachmentsDir)).toEqual([]);

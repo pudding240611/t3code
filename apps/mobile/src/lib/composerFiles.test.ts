@@ -209,6 +209,36 @@ describe("composer file attachments", () => {
     );
 
     it.each([
+      { name: "photo.HEIC", mimeType: "image/heic" },
+      { name: "photo.heif", mimeType: "application/octet-stream" },
+    ])("renders $name chosen in the file picker to JPEG", async ({ name, mimeType }) => {
+      mocks.pickFile.mockResolvedValue({
+        canceled: false,
+        assets: [{ uri: photo.uri, name, mimeType, size: 20 }],
+      });
+      sizeOtherFilesAs(20);
+
+      const result = await pickComposerFiles({ existingCount: 0 });
+
+      expect(mocks.manipulate).toHaveBeenCalledWith(photo.uri);
+      expect(result).toEqual({
+        files: [
+          {
+            id: "attachment-id",
+            type: "image",
+            name: "photo.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: 4,
+            fileUri: `${STORED}-photo.jpg`,
+            previewUri: `${STORED}-photo.jpg`,
+          },
+        ],
+        error: null,
+      });
+      expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
+    });
+
+    it.each([
       { extension: "png", mimeType: "image/png", base64: "iVBORw0KGgo=" },
       { extension: "gif", mimeType: "image/gif", base64: "R0lGODlh" },
       { extension: "webp", mimeType: "image/webp", base64: "UklGRgQAAABXRUJQ" },
@@ -554,7 +584,6 @@ describe("composer file attachments", () => {
 
     it.each([
       { name: "diagram.svg", mimeType: "image/svg+xml" },
-      { name: "photo.heic", mimeType: "image/heic" },
       { name: "photo.tiff", mimeType: "image/tiff" },
       { name: "photo.png", mimeType: "application/pdf" },
       { name: "unknown.bin", mimeType: "application/octet-stream" },

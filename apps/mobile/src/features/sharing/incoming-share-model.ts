@@ -16,7 +16,13 @@ import { msg } from "gt-react-native";
 import { m } from "../../i18n/messages";
 
 import { DraftComposerAttachmentSchema } from "../../lib/composer-image-schema";
-import { fitComposerImage } from "../../lib/composerImageFit";
+import {
+  fitComposerImage,
+  isHeifImage,
+  jpegImageName,
+  removeRenderedPhoto,
+  renderPhoto,
+} from "../../lib/composerImageFit";
 import type { DraftComposerAttachment } from "../../lib/composerImages";
 import { estimateBase64ByteSize } from "../../lib/base64";
 
@@ -315,17 +321,20 @@ export async function buildIncomingShareDraft(input: {
       continue;
     }
 
-    const mimeType = (
-      resolved?.contentMimeType ??
-      payload.mimeType ??
-      (payload.shareType === "image" ? "image/png" : "application/octet-stream")
+    const reportedMimeType = resolved?.contentMimeType ?? payload.mimeType;
+    const sourceMimeType = (
+      reportedMimeType ?? (payload.shareType === "image" ? "image/png" : "application/octet-stream")
     ).toLowerCase();
-    if (payload.shareType !== "image") {
-      const sharedFileName =
-        typeof payload.originalName === "string" && payload.originalName.trim().length > 0
-          ? payload.originalName
-          : undefined;
-      const name = resolved?.originalName ?? sharedFileName ?? fallbackName(uri, index, mimeType);
+    const sharedFileName =
+      typeof payload.originalName === "string" && payload.originalName.trim().length > 0
+        ? payload.originalName
+        : undefined;
+    const sourceName =
+      resolved?.originalName ?? sharedFileName ?? fallbackName(uri, index, sourceMimeType);
+    const heif = isHeifImage(reportedMimeType ?? "", sourceName);
+    const mimeType = heif ? "image/jpeg" : sourceMimeType;
+    const name = heif ? jpegImageName(sourceName) : sourceName;
+    if (payload.shareType !== "image" && !heif) {
       if (!uri) {
         warnings.push(m(msg("One shared file could not be read.")));
         continue;
@@ -440,17 +449,21 @@ export async function buildIncomingShareDraft(input: {
       continue;
     }
 
-    const name = resolved?.originalName ?? fallbackName(uri, index, mimeType);
     let persistedImageUri: string | undefined;
     let retainedImageUri: string | undefined;
+    let renderedHeifUri: string | undefined;
     try {
-      const sharedBase64 = await input.fileReader.readBase64(uri);
+      const rendered = heif ? await renderPhoto(uri) : null;
+      renderedHeifUri = rendered?.uri;
+      const sharedBase64 = rendered?.base64 ?? (await input.fileReader.readBase64(uri));
       // Use already-read bytes because native image loaders may not read the provider's file.
-      const fitted = await fitComposerImage({
-        uri: `data:${mimeType};base64,${sharedBase64}`,
-        mimeType,
-        base64: sharedBase64,
-      });
+      const fitted =
+        rendered ??
+        (await fitComposerImage({
+          uri: `data:${mimeType};base64,${sharedBase64}`,
+          mimeType,
+          base64: sharedBase64,
+        }));
       const base64 = fitted?.base64 ?? sharedBase64;
       const decodedSize = estimateBase64ByteSize(base64);
       if (decodedSize <= 0 || decodedSize > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
@@ -494,6 +507,7 @@ export async function buildIncomingShareDraft(input: {
     } catch {
       warnings.push(m(msg("Could not read ''{name}''.", { name })));
     } finally {
+      if (renderedHeifUri !== undefined) await removeRenderedPhoto(renderedHeifUri);
       await releaseOwnedFiles(
         input.fileReader,
         [uri, payload.value, persistedImageUri].filter(

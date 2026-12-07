@@ -8,11 +8,10 @@ import { markdownDestinationHostPath } from "@t3tools/shared/markdownLinks";
 import { chatMarkdownImageSources } from "@t3tools/shared/markdownPipeline";
 import { isAbsolutePath, isNetworkPath } from "@t3tools/shared/path";
 
-/** A file from a guest's message request, saved by the multipart parser to a temporary path. */
 export interface GuestUpload {
   readonly name: string;
   readonly contentType: string;
-  readonly path: string;
+  readonly bytes: Uint8Array;
 }
 
 /** What the server learned about an upload before deciding what it may become. */

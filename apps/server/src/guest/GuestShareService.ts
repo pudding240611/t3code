@@ -37,6 +37,7 @@ import * as Stream from "effect/Stream";
 
 import { base64UrlDecodeUtf8, base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
+import { mayHaveImageMetadata, stripImageMetadata } from "../assets/imageMetadata.ts";
 import {
   attachmentFileExtension,
   createAttachmentId,
@@ -425,20 +426,11 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     uploads: ReadonlyArray<GuestUpload>,
   ) {
-    const inspected = yield* Effect.forEach(uploads, (upload) =>
-      Effect.gen(function* () {
-        const info = yield* fileSystem.stat(upload.path);
-        const file = yield* fileSystem.open(upload.path, { flag: "r" });
-        const header = Option.getOrElse(
-          yield* file.readAlloc(GUEST_UPLOAD_HEADER_BYTES),
-          () => new Uint8Array(),
-        );
-        return { ...upload, sizeBytes: Number(info.size), header };
-      }).pipe(
-        Effect.scoped,
-        Effect.mapError(() => uploadFailed),
-      ),
-    );
+    const inspected = uploads.map((upload) => ({
+      ...upload,
+      sizeBytes: upload.bytes.byteLength,
+      header: upload.bytes.subarray(0, GUEST_UPLOAD_HEADER_BYTES),
+    }));
     const classified = classifyGuestUploads(inspected);
     if (!classified.ok) return yield* new GuestShareAccessError({ reason: classified.reason });
     const stored: Array<ChatAttachment> = [];
@@ -451,12 +443,25 @@ const make = Effect.gen(function* () {
             draft.type === "file" ? attachmentFileExtension(draft.name) : undefined,
           );
           if (id === null) return yield* uploadFailed;
-          const attachment: ChatAttachment = { ...draft, id: ChatAttachmentId.make(id) };
+          const upload = inspected[index]!;
+          const bytes =
+            draft.type === "image" ||
+            mayHaveImageMetadata(upload.header, draft.mimeType, attachmentFileExtension(draft.name))
+              ? yield* stripImageMetadata(upload.bytes)
+              : upload.bytes;
+          const attachment: ChatAttachment = {
+            ...draft,
+            id: ChatAttachmentId.make(id),
+            sizeBytes: bytes.byteLength,
+          };
           const path = resolveAttachmentPath({ attachmentsDir, attachment });
           if (path === null) return yield* uploadFailed;
           yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
-          yield* fileSystem.copyFile(uploads[index]!.path, path);
-          stored.push(attachment);
+          yield* fileSystem.writeFile(path, bytes, { mode: 0o600 }).pipe(
+            Effect.onError(() => fileSystem.remove(path, { force: true }).pipe(Effect.ignore)),
+            Effect.andThen(Effect.sync(() => stored.push(attachment))),
+            Effect.uninterruptible,
+          );
           yield* documents.ensure(path);
         }).pipe(Effect.mapError(() => uploadFailed)),
       { discard: true },

@@ -10,6 +10,7 @@ import { isSvgAttachment } from "@t3tools/shared/image";
 
 import {
   parseThreadSegmentFromAttachmentId,
+  pendingAttachmentSizePath,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
   planAttachmentClaim,
   resolveAttachmentPath,
@@ -102,7 +103,19 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
               message: `Attachment '${attachment.name}' cannot be sent: ${claim.reason}.`,
             });
           }
-          const info = yield* fileSystem.stat(claim.currentPath).pipe(
+          const sizes = yield* Effect.gen(function* () {
+            const stored = Number((yield* fileSystem.stat(claim.currentPath)).size);
+            const original = yield* fileSystem
+              .readFileString(pendingAttachmentSizePath(claim.currentPath))
+              .pipe(
+                Effect.map(Number),
+                Effect.catchIf(
+                  (error) => error.reason._tag === "NotFound",
+                  () => Effect.succeed(stored),
+                ),
+              );
+            return { original, stored };
+          }).pipe(
             Effect.mapError(
               (cause) =>
                 new AttachmentClaimError({
@@ -111,7 +124,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
                 }),
             ),
           );
-          if (Number(info.size) !== attachment.sizeBytes) {
+          if (sizes.original !== attachment.sizeBytes) {
             return yield* new AttachmentClaimError({
               message: `Attachment '${attachment.name}' cannot be sent: stored size does not match.`,
             });
@@ -119,6 +132,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           const normalized: ChatAttachment = {
             ...attachment,
             id: ChatAttachmentId.make(claim.finalId),
+            sizeBytes: sizes.stored,
             name:
               attachment.type === "file" &&
               isSvgAttachment(attachment) &&

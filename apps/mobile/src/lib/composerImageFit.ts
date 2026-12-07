@@ -7,10 +7,33 @@ import {
   IMAGE_DIMENSIONS_HEADER_BYTES,
   readImageDimensions,
 } from "@t3tools/shared/imageDimensions";
+import { GENERIC_MIME_TYPES } from "@t3tools/shared/image";
 import { estimateBase64ByteSize } from "./base64";
 
 const PHOTO_JPEG_QUALITY = 0.85;
 const MAX_BYTE_LIMIT_SHRINKS = 3;
+
+export function isHeifImage(mimeType: string, name: string): boolean {
+  const mime = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return (
+    /^image\/hei[cf]$/.test(mime) ||
+    ((mime === "" || GENERIC_MIME_TYPES.has(mime)) && /\.hei[cf]$/i.test(name))
+  );
+}
+
+export function jpegImageName(name: string): string {
+  return /\.jpe?g$/i.test(name) ? name : `${name.replace(/\.[^.]+$/, "")}.jpg`;
+}
+
+export async function removeRenderedPhoto(uri: string): Promise<void> {
+  try {
+    const { File } = await import("expo-file-system");
+    const file = new File(uri);
+    if (file.exists) file.delete();
+  } catch (error) {
+    console.warn("[composer-images] could not remove temporary render", error);
+  }
+}
 
 function shrinkToByteLimit(
   size: { readonly width: number; readonly height: number },
@@ -54,13 +77,7 @@ export async function renderPhoto(
           ? shrinkToByteLimit(image, estimateBase64ByteSize(saved.base64))
           : null;
       if (size === null) return { base64: saved.base64, uri: saved.uri };
-      try {
-        const { File } = await import("expo-file-system");
-        const discarded = new File(saved.uri);
-        if (discarded.exists) discarded.delete();
-      } catch (error) {
-        console.warn("[composer-images] could not remove discarded render", error);
-      }
+      await removeRenderedPhoto(saved.uri);
     }
   } finally {
     image.release();

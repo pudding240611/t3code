@@ -100,6 +100,7 @@
     "effect-acp": "workspace:*",
     "effect-codex-app-server": "workspace:*",
     "graphql": "16.14.1",
+    "sharp": "0.35.5",
     "vite-plus": "catalog:"
   },
   "engines": {
