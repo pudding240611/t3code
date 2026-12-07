@@ -28,7 +28,7 @@ const READ_ONLY_TOOL_PATTERN =
   /^(?:read_|get_|list_|search_|find_|grep_|glob_|stat_|cat_|head_|tail_|view_|inspect_|review_|diff$|git_status|git_diff|git_log|git_show|git_branch$|observe_|wait_for_job_terminal$|job_status|project_info|list_files|file_tree|tree$|load_skill)/i;
 
 export const RUNNER_CLIENT_ID_TOOL_PATTERN =
-  /^(?:observe_computer|control_computer|save_computer_snapshot|observe_browser|control_browser|plugin_tool)$/i;
+  /^(?:observe_computer|control_computer|save_computer_snapshot|observe_browser|control_browser|plugin_tool|get_runtime_status)$/i;
 
 const FILE_EDIT_TOOL_PATTERN =
   /^(?:edit_|write_|create_file|patch_|apply_patch|apply_diff|replace_|rename_|move_|delete_file|mkdir|update_file|insert_|append_file)/i;

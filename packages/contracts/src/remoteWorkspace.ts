@@ -102,6 +102,21 @@ export function remoteWorkspaceCapabilitiesEqual(
   );
 }
 
+export const REMOTE_WORKSPACE_PRIVATE_TERMS_MAX_LENGTH = 4096;
+
+export const RemoteWorkspacePrivateTerms = Schema.Array(Schema.String).check(
+  Schema.makeFilter(
+    (terms) => terms.join("\n").length <= REMOTE_WORKSPACE_PRIVATE_TERMS_MAX_LENGTH,
+    {
+      expected: "private terms totaling at most 4096 characters",
+    },
+  ),
+);
+
+export const normalizeRemoteWorkspacePrivateTerms = (terms: ReadonlyArray<string>): string[] => [
+  ...new Set(terms.map((term) => term.trim()).filter(Boolean)),
+];
+
 export const RemoteWorkspaceStatus = Schema.Struct({
   configured: Schema.Boolean,
   endpoint: Schema.NullOr(Schema.String),
@@ -113,6 +128,7 @@ export const RemoteWorkspaceStatus = Schema.Struct({
   ),
   modes: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceMode)),
   capabilities: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspaceCapabilities)),
+  privateTerms: Schema.optionalKey(Schema.Record(ProjectId, RemoteWorkspacePrivateTerms)),
 });
 export type RemoteWorkspaceStatus = typeof RemoteWorkspaceStatus.Type;
 
@@ -134,6 +150,7 @@ export const RemoteWorkspaceSetProjectBindingInput = Schema.Struct({
   trustedSubpaths: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
   mode: Schema.optionalKey(RemoteWorkspaceMode),
   capabilities: Schema.optionalKey(RemoteWorkspaceCapabilities),
+  privateTerms: Schema.optionalKey(RemoteWorkspacePrivateTerms),
 });
 export type RemoteWorkspaceSetProjectBindingInput =
   typeof RemoteWorkspaceSetProjectBindingInput.Type;

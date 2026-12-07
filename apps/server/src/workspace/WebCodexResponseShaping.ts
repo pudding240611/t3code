@@ -25,7 +25,7 @@ export const CODE_CONTENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const PLACEHOLDER_CONTENT_TEXT =
-  /^(?:webcodex tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
+  /^(?:(?:webcodex|\[redacted-[a-z-]+\]) tool completed(?:\s+successfully)?\.?|ok|success|done\.?)$/i;
 
 const LARGE_BINARY_FIELD_KEYS = new Set([
   "data",
@@ -599,3 +599,99 @@ export const mergeObservedTerminalJobIntoRunProcessPayload = (
     },
   };
 };
+
+const runnerId = (runner: Record<string, unknown>) =>
+  runner.client_id ?? runner.runner_id ?? runner.agent_id ?? runner.runner ?? runner.id;
+
+const shapeRuntimeStatus = (value: unknown, boundRunner: string | undefined): unknown => {
+  if (!isRecord(value)) return undefined;
+  const output = isRecord(value.output) ? value.output : value;
+  if (value.success === false)
+    return { success: false, error: "The bound runner status is unavailable." };
+  const safeRunner = (runner: unknown) => {
+    if (boundRunner === undefined || !isRecord(runner) || runnerId(runner) !== boundRunner)
+      return [];
+    return [
+      {
+        client_id: "[redacted-host]",
+        ...(typeof runner.status === "string" ? { status: runner.status } : {}),
+        ...(typeof runner.online === "boolean" ? { online: runner.online } : {}),
+        ...(typeof runner.connected === "boolean" ? { connected: runner.connected } : {}),
+      },
+    ];
+  };
+  const runners = output.runners;
+  const clients = Array.isArray(runners)
+    ? runners
+    : isRecord(runners) && Array.isArray(runners.clients)
+      ? runners.clients
+      : [];
+  const visible = clients.flatMap(safeRunner);
+  const [focus] = safeRunner(output.focus);
+  const status =
+    focus === undefined
+      ? { runners: isRecord(runners) ? { clients: visible } : visible }
+      : { focus };
+  return output === value
+    ? status
+    : {
+        ...(typeof value.success === "boolean" ? { success: value.success } : {}),
+        output: status,
+      };
+};
+
+export const shapeWebCodexToolResult = (
+  payload: unknown,
+  transform: (value: unknown) => unknown,
+): unknown => {
+  if (!isRecord(payload) || payload.jsonrpc !== "2.0") {
+    return { error: "WebCodex returned no structured tool result." };
+  }
+  if (isRecord(payload.error)) {
+    return {
+      jsonrpc: "2.0",
+      id: payload.id,
+      error: {
+        code: payload.error.code,
+        message: "WebCodex could not read the requested tool data.",
+      },
+    };
+  }
+  if (!isRecord(payload.result) || payload.result.isError === true) {
+    return {
+      jsonrpc: "2.0",
+      id: payload.id,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: "WebCodex could not read the requested tool data." }],
+      },
+    };
+  }
+  const result = payload.result;
+  const structured = result.structuredContent;
+  let shaped = structured === undefined ? undefined : transform(structured);
+  if (shaped === undefined && Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+      try {
+        shaped = transform(JSON.parse(block.text));
+        if (shaped !== undefined) break;
+      } catch {
+        // Free-form summaries can repeat fields removed from the structured response.
+      }
+    }
+  }
+  return {
+    jsonrpc: "2.0",
+    id: payload.id,
+    result: {
+      ...(shaped === undefined ? {} : { structuredContent: shaped }),
+      content: [],
+    },
+  };
+};
+
+export const shapeWebCodexRuntimeStatus = (
+  payload: unknown,
+  boundRunner: string | undefined,
+): unknown => shapeWebCodexToolResult(payload, (value) => shapeRuntimeStatus(value, boundRunner));

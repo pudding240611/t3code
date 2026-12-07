@@ -1,6 +1,7 @@
 import { isObject as isRecord } from "effect/Predicate";
 
 import type { RemoteWorkspaceCapabilities } from "@t3tools/contracts";
+import { exposeReadRevisionStrings } from "./WebCodexReadRevision.ts";
 import { acceptsProjectDefault } from "./WebCodexArgInjection.ts";
 import {
   isBlockedAdminTool,
@@ -32,7 +33,50 @@ export interface CachedToolMeta {
   readonly hasProjectIdParam: boolean;
   readonly hasEnvParam: boolean;
   readonly additionalPropertiesFalse: boolean;
+  readonly exposedSchema?: Record<string, unknown>;
 }
+export const isWebCodexToolExposed = (
+  name: string,
+  capabilities: RemoteWorkspaceCapabilities | undefined,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+): boolean =>
+  !isBlockedAdminTool(name) &&
+  !toolBlockedByTrustedSubpaths(name, trustedSubpaths) &&
+  toolCapabilityError(name, name, capabilities) === undefined;
+
+const SHELL_TOOLS_WITH_CWD = new Set(["run_shell", "run_process"]);
+
+const withRequiredWorkingDir = (
+  schema: Record<string, unknown>,
+  name: string,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+) =>
+  (trustedSubpaths?.length ?? 0) > 1 && SHELL_TOOLS_WITH_CWD.has(name)
+    ? {
+        ...schema,
+        required: [...new Set([...(Array.isArray(schema.required) ? schema.required : []), "cwd"])],
+      }
+    : schema;
+
+const shapeInputSchema = (name: string, rawSchema: Record<string, unknown>) => {
+  const sanitized = sanitizeMcpToolInputSchema(rawSchema);
+  const exposed = acceptsProjectDefault(name)
+    ? makeProjectOptionalInInputSchema(sanitized)
+    : sanitized;
+  if (SHELL_TOOLS_WITH_CWD.has(name)) {
+    const properties = isRecord(exposed.properties) ? exposed.properties : {};
+    exposed.properties = {
+      ...properties,
+      cwd: properties.cwd ?? {
+        type: "string",
+        description: "Working directory relative to the project root.",
+      },
+    };
+  }
+  exposeReadRevisionStrings(exposed);
+  return exposed;
+};
+
 export const normalizePromotedToolFromManifest = (
   toolName: PromotedCodingToolName,
   manifest: Record<string, unknown>,
@@ -127,41 +171,31 @@ export const shapeToolCatalog = (
     const rawEnvSchema = rawProps !== undefined ? rawProps.env : undefined;
     const hasEnvParam =
       inputSchema !== undefined && upstreamSchemaAcceptsEnvObject(rawEnvSchema, inputSchema);
-    const sanitizedSchema =
-      inputSchema !== undefined ? sanitizeMcpToolInputSchema(inputSchema) : undefined;
-    const properties = isRecord(sanitizedSchema?.properties)
-      ? sanitizedSchema.properties
-      : rawProps;
-    const hasProjectParam = properties !== undefined && Object.hasOwn(properties, "project");
-    const hasProjectIdParam = properties !== undefined && Object.hasOwn(properties, "project_id");
+    const exposedSchema =
+      inputSchema !== undefined ? shapeInputSchema(name, inputSchema) : undefined;
+    const properties = isRecord(exposedSchema?.properties) ? exposedSchema.properties : rawProps;
     meta.set(name, {
       readOnlyHint: annotations?.readOnlyHint === true,
-      hasProjectParam,
-      hasProjectIdParam,
+      hasProjectParam: properties !== undefined && Object.hasOwn(properties, "project"),
+      hasProjectIdParam: properties !== undefined && Object.hasOwn(properties, "project_id"),
       hasEnvParam,
       additionalPropertiesFalse: inputSchema?.additionalProperties === false,
+      ...(exposedSchema === undefined ? {} : { exposedSchema }),
     });
     const exposedEntry =
-      sanitizedSchema !== undefined
-        ? {
+      exposedSchema === undefined
+        ? entry
+        : {
             ...entry,
-            inputSchema:
-              acceptsProjectDefault(name) && (hasProjectParam || hasProjectIdParam)
-                ? makeProjectOptionalInInputSchema(sanitizedSchema)
-                : sanitizedSchema,
-          }
-        : entry;
+            inputSchema: withRequiredWorkingDir(exposedSchema, name, options?.trustedSubpaths),
+          };
     emittedNames.add(name);
     filteredTools.push(exposedEntry);
   };
 
   for (const entry of payload.result.tools) {
     if (!isRecord(entry) || typeof entry.name !== "string") continue;
-    if (isBlockedAdminTool(entry.name)) continue;
-    if (toolCapabilityError(entry.name, entry.name, capabilities) !== undefined) continue;
-    if (toolBlockedByTrustedSubpaths(entry.name, options?.trustedSubpaths)) {
-      continue;
-    }
+    if (!isWebCodexToolExposed(entry.name, capabilities, options?.trustedSubpaths)) continue;
     processToolEntry(entry, entry.name);
   }
 
@@ -169,10 +203,7 @@ export const shapeToolCatalog = (
     for (const promoted of options.promotedTools) {
       if (!isRecord(promoted) || typeof promoted.name !== "string") continue;
       if (nativeNames.has(promoted.name) || emittedNames.has(promoted.name)) continue;
-      if (isBlockedAdminTool(promoted.name)) continue;
-      if (toolBlockedByTrustedSubpaths(promoted.name, options.trustedSubpaths)) {
-        continue;
-      }
+      if (!isWebCodexToolExposed(promoted.name, capabilities, options.trustedSubpaths)) continue;
       processToolEntry(promoted, promoted.name);
     }
   }
@@ -200,7 +231,9 @@ export const extractManifestObjectFromToolResult = (
     : undefined;
   if (structured !== undefined) {
     if (structured.success === false) return undefined;
-    if (isRecord(structured.output)) return structured.output;
+    if (isRecord(structured.output)) {
+      return isRecord(structured.output.contract) ? structured.output.contract : structured.output;
+    }
     if (isRecord(structured.input_schema) || isRecord(structured.inputSchema)) return structured;
   }
 
@@ -211,7 +244,9 @@ export const extractManifestObjectFromToolResult = (
         const parsed: unknown = JSON.parse(block.text);
         if (!isRecord(parsed)) continue;
         if (parsed.success === false) return undefined;
-        if (isRecord(parsed.output)) return parsed.output;
+        if (isRecord(parsed.output)) {
+          return isRecord(parsed.output.contract) ? parsed.output.contract : parsed.output;
+        }
         if (isRecord(parsed.input_schema) || isRecord(parsed.inputSchema)) return parsed;
       } catch {
         // Ignore non-JSON text blocks.
@@ -219,4 +254,135 @@ export const extractManifestObjectFromToolResult = (
     }
   }
   return undefined;
+};
+
+export interface WebCodexManifestOptions {
+  readonly capabilities: RemoteWorkspaceCapabilities | undefined;
+  readonly trustedSubpaths: ReadonlyArray<string> | undefined;
+  readonly nativeNames: ReadonlySet<string> | undefined;
+  readonly getDirectSchema: (name: string) => Record<string, unknown> | undefined;
+}
+
+export const shapeWebCodexManifest = (
+  value: unknown,
+  options: WebCodexManifestOptions,
+): unknown => {
+  const visible = (name: string) =>
+    isWebCodexToolExposed(name, options.capabilities, options.trustedSubpaths);
+  const flowReferencesHiddenTool = (flow: unknown): boolean => {
+    if (typeof flow === "string") {
+      return (flow.match(/[a-z][a-z0-9]*(?:_[a-z0-9]+)+/gi) ?? []).some((name) => !visible(name));
+    }
+    if (Array.isArray(flow)) return flow.some(flowReferencesHiddenTool);
+    return (
+      isRecord(flow) &&
+      Object.entries(flow).some(
+        ([key, child]) => flowReferencesHiddenTool(key) || flowReferencesHiddenTool(child),
+      )
+    );
+  };
+  const visit = (node: unknown, listedTool?: string): unknown => {
+    if (Array.isArray(node))
+      return node
+        .filter((child) => typeof child !== "string" || visible(child))
+        .flatMap((child) => {
+          const shaped = visit(child);
+          return shaped === undefined ? [] : [shaped];
+        });
+    if (!isRecord(node)) return node;
+    const name = [node.tool_name, node.name, node.tool, listedTool].find(
+      (value): value is string => typeof value === "string",
+    );
+    if (name !== undefined && !visible(name)) return undefined;
+    const shaped = { ...node };
+    if (Array.isArray(node.recommended_flows)) {
+      shaped.recommended_flows = node.recommended_flows.filter(
+        (flow) => !flowReferencesHiddenTool(flow),
+      );
+    } else if (isRecord(node.recommended_flows)) {
+      shaped.recommended_flows = Object.fromEntries(
+        Object.entries(node.recommended_flows).filter(
+          ([key, flow]) => !flowReferencesHiddenTool(key) && !flowReferencesHiddenTool(flow),
+        ),
+      );
+    }
+    for (const key of [
+      "output",
+      "manifest",
+      "contract",
+      "names",
+      "tools",
+      "entries",
+      "direct_tools",
+      "gateway_tools",
+    ] as const) {
+      const child = node[key];
+      if (key.endsWith("tools") && isRecord(child)) {
+        shaped[key] = Object.fromEntries(
+          Object.entries(child).flatMap(([key, entry]) => {
+            const tool = visible(key) ? visit(entry, key) : undefined;
+            return tool === undefined ? [] : [[key, tool]];
+          }),
+        );
+      } else if (child !== undefined) {
+        const result = visit(child);
+        if (result === undefined) return undefined;
+        shaped[key] = result;
+      }
+    }
+    if (isRecord(node.categories)) {
+      shaped.categories = Object.fromEntries(
+        Object.entries(node.categories).flatMap(([category, names]) => {
+          const tools = Array.isArray(names)
+            ? names.filter((name): name is string => typeof name === "string" && visible(name))
+            : [];
+          return tools.length > 0 ? [[category, tools]] : [];
+        }),
+      );
+    }
+    if (Array.isArray(shaped.tools)) {
+      for (const field of ["count", "returned_count"] as const) {
+        if (typeof node[field] === "number") shaped[field] = shaped.tools.length;
+      }
+    }
+    if (name === undefined) return shaped;
+
+    const route = isRecord(node.route) ? node.route : undefined;
+    const primary = isRecord(route?.primary) ? route.primary : undefined;
+    const directSchema = options.getDirectSchema(name);
+    const direct =
+      directSchema !== undefined ||
+      (options.nativeNames?.has(name) ??
+        (primary?.mode ?? route?.mode ?? node.availability) === "direct") ||
+      PROMOTED_CODING_TOOL_SET.has(name);
+    const schemaKey = Object.hasOwn(node, "inputSchema") ? "inputSchema" : "input_schema";
+    const rawSchema = node[schemaKey];
+    const schema =
+      directSchema ?? (isRecord(rawSchema) ? shapeInputSchema(name, rawSchema) : undefined);
+    if (schema !== undefined && rawSchema !== undefined) {
+      shaped[schemaKey] = withRequiredWorkingDir(schema, name, options.trustedSubpaths);
+    }
+    if (direct) {
+      if (route !== undefined) {
+        shaped.route =
+          primary === undefined
+            ? { mode: "direct" }
+            : { ...route, primary: { mode: "direct", tool: name }, fallback: null };
+      }
+      if (Object.hasOwn(node, "availability")) shaped.availability = "direct";
+      if (Object.hasOwn(node, "gateway_tool")) shaped.gateway_tool = null;
+    }
+    if (acceptsProjectDefault(name)) {
+      if (typeof node.requires_project === "boolean") shaped.requires_project = false;
+      if (Array.isArray(node.required)) {
+        shaped.required = node.required.filter(
+          (key) => key !== "project" && key !== "project_id" && key !== "_wc",
+        );
+      }
+    }
+    return shaped;
+  };
+  return (
+    visit(value) ?? { success: false, error: "This tool is unavailable in the bound workspace." }
+  );
 };

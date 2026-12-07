@@ -7,6 +7,8 @@ import {
   type ProxyAccessKind,
 } from "./WebCodexToolGating.ts";
 
+import { rewriteReadRevisionArgument } from "./WebCodexReadRevision.ts";
+
 const PROJECT_SCOPE_KEYS = new Set([
   "project",
   "project_id",
@@ -232,6 +234,14 @@ const rewriteAndValidateArguments = (
   const obj = value as Record<string, unknown>;
   for (const [rawKey, child] of Object.entries(obj)) {
     const key = rawKey.toLowerCase();
+    if (key === "expected_read_revision" || key === "read_revision") {
+      if (child === null) continue;
+      const revision = rewriteReadRevisionArgument(child);
+      if (revision === undefined)
+        return `"${rawKey}" must be an exact nonnegative integer revision.`;
+      obj[rawKey] = revision;
+      continue;
+    }
     if (PROJECT_SCOPE_KEYS.has(key) && typeof child === "string") {
       // Avoid rewriting empty `project: ""` deep inside free-form plugin/edit payloads.
       if (child.trim().length === 0 && depth > 1) {
@@ -445,7 +455,15 @@ export const injectToolArguments = (
   );
   const scoped = trustedSubpathDefault(withProject, input.effectiveToolName, input.trustedSubpaths);
   if (!scoped.ok) return scoped;
-  const injected = injectEnvironment(scoped.args, input.effectiveMeta, input.serverTimeZone);
+  let defaults = scoped.args;
+  if (input.effectiveToolName === "read_files" && defaults.max_result_bytes === undefined) {
+    defaults = { ...defaults, max_result_bytes: 24 * 1024 };
+  }
+  if (input.effectiveToolName === "get_runtime_status" && defaults.client_id === undefined) {
+    const runner = extractRunnerIdFromTarget(input.project);
+    if (runner !== undefined) defaults = { ...defaults, client_id: runner };
+  }
+  const injected = injectEnvironment(defaults, input.effectiveMeta, input.serverTimeZone);
   return {
     ok: true,
     args: wrapped ? { ...args, arguments: injected } : injected,

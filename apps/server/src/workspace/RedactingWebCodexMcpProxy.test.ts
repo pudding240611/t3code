@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - local mock upstream server for MCP proxy integration test.
+import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import { it } from "@effect/vitest";
@@ -17,6 +18,7 @@ import { afterAll, beforeAll, describe, expect } from "vite-plus/test";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RedactingWebCodexMcpProxy, make as makeProxy } from "./RedactingWebCodexMcpProxy.ts";
 import { RemoteWorkspace, RemoteWorkspaceError } from "./RemoteWorkspace.ts";
+import { IDENTITY_PROBE_ID } from "./WebCodexIdentityDictionary.ts";
 import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
 const TEST_PAT = "wc_pat_test_secret_token_99887766";
@@ -24,6 +26,73 @@ const BOUND_PROJECT = "agent:mac-runner-1:repo-a";
 const THREAD_ID = ThreadId.make("thread-proxy-1");
 const PROVIDER_INSTANCE_ID = ProviderInstanceId.make("provider-inst-1");
 const ATTEMPT_ID = RunAttemptId.make("attempt-1");
+
+const PRIVATE_IDENTITIES = {
+  host: "serv",
+  fqdn: "serv.example.test",
+  user: "webcodex",
+  home: "/var/lib/webcodex-runtime",
+  serial: "ABC123D456",
+  uuid: "5DA72725-EAE4-48FF-BA4C-31DB42BA5BD3",
+  chip: "Apple M2 Max",
+  model: "Mac14,6",
+  build: "24F74",
+  machineId: "e9710a3d45184937bcb69231ce98f2b4",
+  ip: "10.253.19.45",
+  ipv6: "2001:db8::cafe",
+  mac: "ba:ad:ca:fe:21:01",
+  gitName: "Example Operator",
+  email: "example.owner5550100@example.test",
+  localPart: "example.owner5550100",
+};
+const probeIdentities = [
+  ["host", PRIVATE_IDENTITIES.host],
+  ["host", PRIVATE_IDENTITIES.fqdn],
+  ["user", PRIVATE_IDENTITIES.user],
+  ["host-path", PRIVATE_IDENTITIES.home],
+  ["serial", PRIVATE_IDENTITIES.serial],
+  ["platform-uuid", PRIVATE_IDENTITIES.uuid],
+  ["chip", PRIVATE_IDENTITIES.chip],
+  ["model", PRIVATE_IDENTITIES.model],
+  ["build", PRIVATE_IDENTITIES.build],
+  ["machine-id", PRIVATE_IDENTITIES.machineId],
+  ["ip", PRIVATE_IDENTITIES.ip],
+  ["ip", PRIVATE_IDENTITIES.ipv6],
+  ["mac", PRIVATE_IDENTITIES.mac],
+  ["git-name", PRIVATE_IDENTITIES.gitName],
+  ["email", PRIVATE_IDENTITIES.email],
+  ["host", "db"],
+  ["user", "root"],
+  ["user", "admin"],
+  ["user", "user"],
+  ["host", "localhost"],
+  ["user", "staff"],
+  ["ip", "127.0.0.1"],
+  ["ip", "::1"],
+];
+const legacyDiagnosticIdentities = [
+  ...["203.0.113.42", "192.168.1.88", "100.73.34.20", "2001:db8::42"].map((ip) => ["ip", ip]),
+  ["mac", "aa:bb:cc:dd:ee:ff"],
+  ...["Asia/Shanghai", "UTC+8", "CST"].map((tz) => ["timezone", tz]),
+  ["locale", "zh_CN.UTF-8"],
+  ["locale", "zh_CN"],
+];
+const probeOutput = (command: string, entries: string[][]) => {
+  const publicKey = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(command)?.[0];
+  if (publicKey === undefined) throw new Error("missing identity probe public key");
+  const key = Buffer.alloc(32, 7);
+  const iv = Buffer.alloc(16, 3);
+  const cipher = NodeCrypto.createCipheriv("aes-256-cbc", key, iv);
+  const plaintext = entries
+    .map(([kind, value]) => `t3-webcodex-identity\t${kind}\t${value}`)
+    .join("\n");
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const wrapped = NodeCrypto.publicEncrypt(
+    publicKey,
+    Buffer.from(key.toString("hex") + iv.toString("hex")),
+  );
+  return `t3-webcodex-identity-encrypted\t${wrapped.toString("base64")}\t${ciphertext.toString("base64")}`;
+};
 
 const SOURCE_FIXTURE = 'export const settings = { locale: "en_US", path: ".env.local" };\n';
 
@@ -58,7 +127,7 @@ const seededRunnerFixture = (seed: number) => {
     runners: [
       {
         status: "online",
-        client_id: clientId,
+        client_id: "mac-runner-1",
         hostname,
         username,
         home,
@@ -244,6 +313,167 @@ describe("RedactingWebCodexMcpProxy", () => {
             | { name?: string; arguments?: Record<string, unknown> }
             | undefined;
           const toolName = params?.name ?? "";
+
+          if (id === IDENTITY_PROBE_ID) {
+            const defaultRunner = params?.arguments?.project === BOUND_PROJECT;
+            const stdout = probeOutput(
+              String(params?.arguments?.command),
+              defaultRunner ? [...probeIdentities, ...legacyDiagnosticIdentities] : probeIdentities,
+            );
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  structuredContent: { output: { stdout_tail: stdout } },
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "run_shell" && params?.arguments?.command === "identity-fixture") {
+            const output = {
+              stdout: [
+                `Linux ${PRIVATE_IDENTITIES.host} 6.6 Ubuntu`,
+                `whoami: ${PRIVATE_IDENTITIES.user}`,
+                Object.values(PRIVATE_IDENTITIES).join(" "),
+                "/home/alice/project alice",
+                "server observe root admin user localhost staff db",
+                "1.2.3.4 192.168.1.1/24 8.8.8.8 127.0.0.1 ::1",
+                "fe80::200 aa:bb:cc:dd:ee:ff LANG=zh_CN.UTF-8 TZ=America/Los_Angeles",
+                "custom private phrase (x)",
+                "t3-webcodex-identity\tuser\tmust-not-appear",
+              ].join("\n"),
+              uri: `https://${PRIVATE_IDENTITIES.fqdn}/${encodeURIComponent(PRIVATE_IDENTITIES.email)}?name=${encodeURIComponent(PRIVATE_IDENTITIES.gitName)}`,
+              [PRIVATE_IDENTITIES.serial]: { detail: PRIVATE_IDENTITIES.chip },
+            };
+            const payload = JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(output) }],
+                structuredContent: { output },
+              },
+            });
+            if (id === "identity-sse") {
+              res.writeHead(200, { "content-type": "text/event-stream" });
+              res.end(`data: ${payload}\n\n: ${PRIVATE_IDENTITIES.host}\n\n`);
+            } else {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(payload);
+            }
+            return;
+          }
+
+          if (toolName === "read_tool_manifest") {
+            const gateway = {
+              primary: { mode: "gateway", tool: "call_runtime_tool", target: "apply_patch" },
+              fallback: null,
+            };
+            const patchSchema = {
+              type: "object",
+              required: ["project", "patch"],
+              properties: {
+                project: { type: "string" },
+                patch: { type: "string" },
+              },
+            };
+            const output =
+              params?.arguments?.tool_name === "apply_patch"
+                ? {
+                    tool_name: "apply_patch",
+                    route: gateway,
+                    contract: {
+                      name: "apply_patch",
+                      availability: "gateway",
+                      gateway_tool: "call_runtime_tool",
+                      input_schema: patchSchema,
+                    },
+                  }
+                : {
+                    tools: [
+                      {
+                        name: "apply_patch",
+                        requires_project: true,
+                        route: { mode: "gateway", via: "call_runtime_tool" },
+                      },
+                      { name: "list_runners" },
+                      { name: "plugin_tool" },
+                      { name: "observe_browser" },
+                    ],
+                    categories: {
+                      core: ["apply_patch", "list_runners"],
+                      automation: ["plugin_tool", "observe_browser"],
+                    },
+                    recommended_flows: [
+                      { name: "runner_discovery", tools: ["list_runners"] },
+                      { name: "edit", tools: ["apply_patch"] },
+                    ],
+                  };
+            const payload = JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ success: true, output }) }],
+              },
+            });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(`data: ${payload}\n\n`);
+            return;
+          }
+
+          if (toolName === "identity_error") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: `Error: host ${PRIVATE_IDENTITIES.host} owned by ${PRIVATE_IDENTITIES.user}`,
+                },
+              }),
+            );
+            return;
+          }
+
+          if (toolName === "read_files" && id === "revision") {
+            const output = {
+              items: [{ path: "src/config.ts", read_revision: JSON.rawJSON("1983656013213804") }],
+              suggested_call: {
+                arguments: { expected_read_revision: JSON.rawJSON("9007199254740993") },
+              },
+            };
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify(output) }],
+                  structuredContent: { output },
+                },
+              }),
+            );
+            return;
+          }
+
+          const editTool =
+            toolName === "edit_project_files" ||
+            (toolName === "call_runtime_tool" && params?.arguments?.tool === "edit_project_files");
+          if (editTool && (id === "write-revision" || id === "write-revision-wrapped")) {
+            const revisions = Array.from(
+              raw.matchAll(/"expected_read_revision":(\d+)/g),
+              (match) => match[1],
+            );
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent: { revisions } } }),
+            );
+            return;
+          }
 
           if (toolName === "work_on_project") {
             res.writeHead(200, { "content-type": "application/json" });
@@ -563,6 +793,8 @@ describe("RedactingWebCodexMcpProxy", () => {
     readonly trustedSubpaths?: ReadonlyArray<string>;
     readonly capabilities?: RemoteWorkspaceCapabilities;
     readonly callerKind?: "thread" | "outside";
+    readonly privateTerms?: ReadonlyArray<string>;
+    readonly project?: string;
   }) =>
     Effect.gen(function* () {
       const runtimeMode = input.runtimeMode ?? "full-access";
@@ -601,7 +833,8 @@ describe("RedactingWebCodexMcpProxy", () => {
             return Effect.succeed({
               origin: upstreamOrigin,
               token: TEST_PAT,
-              project: BOUND_PROJECT,
+              project: input.project ?? BOUND_PROJECT,
+              ...(input.privateTerms === undefined ? {} : { privateTerms: input.privateTerms }),
               ...(input.trustedSubpaths === undefined
                 ? {}
                 : { trustedSubpaths: input.trustedSubpaths }),
@@ -815,6 +1048,11 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
 
         expect(res.status).toBe(200);
+        expect(
+          upstreamRequests.filter(
+            ({ body }) => (body as { id?: unknown } | undefined)?.id === IDENTITY_PROBE_ID,
+          ),
+        ).toHaveLength(1);
         const sent = upstreamRequests.at(-1)?.body as {
           params?: { arguments?: { project?: string; env?: Record<string, string> } };
         };
@@ -890,7 +1128,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               Effect.succeed({
                 origin: upstreamOrigin,
                 token: TEST_PAT,
-                project: BOUND_PROJECT,
+                project: "agent:source-runner:repo-a",
               }),
           }),
         );
@@ -1079,6 +1317,186 @@ describe("RedactingWebCodexMcpProxy", () => {
             structuredContent: { files: [{ path: "fixtures/redaction.ts", text: SOURCE_FIXTURE }] },
           },
         });
+      }),
+  );
+
+  it.live(
+    "redacts probed identities and project terms in JSON, SSE, URIs and errors without masking unrelated shell output",
+    () =>
+      Effect.gen(function* () {
+        const privateTerms = ["custom private phrase", "staff", "x"];
+        for (const id of ["identity-json", "identity-sse"]) {
+          const response = yield* runProxyRequest({
+            project: "agent:other-runner:repo-b",
+            privateTerms,
+            body: {
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name: "run_shell", arguments: { command: "identity-fixture" } },
+            },
+          });
+          for (const value of Object.values(PRIVATE_IDENTITIES)) {
+            expect(response.text.replaceAll("webcodex-resource:", ""), value).not.toMatch(
+              value === "serv" ? /\bserv\b/ : new RegExp(RegExp.escape(value), "i"),
+            );
+          }
+          for (const literal of [
+            "[redacted-host]",
+            "[redacted-user]",
+            "[redacted-serial]",
+            "[redacted-platform-uuid]",
+            "[redacted-chip]",
+            "[redacted-model]",
+            "[redacted-build]",
+            "[redacted-machine-id]",
+            "[redacted-email]",
+            "[redacted-git-name]",
+            "[redacted-ip]",
+            "[redacted-mac]",
+            "[redacted-host-path] alice",
+            "server observe root admin user localhost [redacted-private] db",
+            "1.2.3.4 192.168.1.1/24 8.8.8.8 127.0.0.1 ::1",
+            "fe80::200 aa:bb:cc:dd:ee:ff LANG=zh_CN.UTF-8 TZ=America/Los_Angeles",
+            "https://[redacted-host]/[redacted-email]?name=[redacted-git-name]",
+            "[redacted-private] ([redacted-private])",
+          ])
+            expect(response.text).toContain(literal);
+          expect(response.text).not.toContain("custom private phrase");
+          expect(response.text).not.toContain("t3-webcodex-identity");
+          expect(response.text).not.toContain("staff");
+        }
+        const failure = yield* runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "node-error",
+            method: "tools/call",
+            params: { name: "identity_error", arguments: {} },
+          },
+        });
+        expect(failure.json).toMatchObject({
+          error: { message: "Error: host [redacted-host] owned by [redacted-user]" },
+        });
+      }),
+  );
+
+  it.live("shapes the manifest tool across full and sparse upstream projections", () =>
+    Effect.gen(function* () {
+      const manifest = (args: Record<string, unknown>) =>
+        runProxyRequest({
+          body: {
+            jsonrpc: "2.0",
+            id: "manifest-sse",
+            method: "tools/call",
+            params: { name: "read_tool_manifest", arguments: args },
+          },
+        });
+      const filtered = yield* manifest({});
+      expect(filtered.contentType).toContain("text/event-stream");
+      expect(filtered.text).toContain('"requires_project":false');
+      expect(filtered.text).toContain('"route":{"mode":"direct"}');
+      expect(filtered.text).toContain('"categories":{"core":["apply_patch"]}');
+      expect(filtered.text).toContain('"name":"edit"');
+      for (const hidden of ["list_runners", "plugin_tool", "observe_browser", "runner_discovery"]) {
+        expect(filtered.text).not.toContain(hidden);
+      }
+      const exact = yield* manifest({ tool_name: "apply_patch" });
+      expect(exact.text).toContain('"primary":{"mode":"direct","tool":"apply_patch"}');
+      expect(exact.text).toContain('"availability":"direct","gateway_tool":null');
+      expect(exact.text).toContain('"required":["patch"]');
+      const before = upstreamRequests.length;
+      const disabled = yield* manifest({ tool_name: "plugin_tool" });
+      expect(disabled.json).toMatchObject({ error: { code: -32602 } });
+      expect(upstreamRequests).toHaveLength(before);
+    }),
+  );
+
+  it.live(
+    "pages read_files at 24 KiB by default and forwards exact read revisions in direct and gateway edits",
+    () =>
+      Effect.gen(function* () {
+        const read = () => ({
+          jsonrpc: "2.0",
+          id: "revision",
+          method: "tools/call",
+          params: { name: "read_files", arguments: { items: [{ path: "src/config.ts" }] } },
+        });
+        const result = yield* runProxyRequest({ body: read() });
+        expect(result.json).toMatchObject({
+          result: {
+            structuredContent: {
+              output: {
+                items: [{ read_revision: "1983656013213804" }],
+                suggested_call: { arguments: { expected_read_revision: "9007199254740993" } },
+              },
+            },
+          },
+        });
+        expect(result.text).not.toContain('read_revision":1983656013213804');
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: { arguments: { max_result_bytes: 24576 } },
+        });
+
+        const explicitlySized = read();
+        yield* runProxyRequest({
+          body: {
+            ...explicitlySized,
+            params: {
+              ...explicitlySized.params,
+              arguments: { ...explicitlySized.params.arguments, max_result_bytes: 1024 },
+            },
+          },
+        });
+        expect(upstreamRequests.at(-1)?.body).toMatchObject({
+          params: { arguments: { max_result_bytes: 1024 } },
+        });
+
+        const arguments_ = {
+          changes: [
+            {
+              kind: "write",
+              path: "src/config.ts",
+              expected_read_revision: "1983656013213804",
+              content: "",
+            },
+            { kind: "write", path: "src/next.ts", expected_read_revision: 42, content: "" },
+            {
+              kind: "write",
+              path: "src/wide.ts",
+              expected_read_revision: "9007199254740993",
+              content: "",
+            },
+            {
+              kind: "write",
+              path: "src/exponent.ts",
+              expected_read_revision: JSON.rawJSON("1.983656013213804e+15"),
+              content: "",
+            },
+          ],
+        };
+        const expected = {
+          result: {
+            structuredContent: {
+              revisions: ["1983656013213804", "42", "9007199254740993", "1983656013213804"],
+            },
+          },
+        };
+        for (const wrapped of [false, true]) {
+          const response = yield* runProxyRequest({
+            body: {
+              jsonrpc: "2.0",
+              method: "tools/call",
+              id: wrapped ? "write-revision-wrapped" : "write-revision",
+              params: wrapped
+                ? {
+                    name: "call_runtime_tool",
+                    arguments: { tool: "edit_project_files", arguments: arguments_ },
+                  }
+                : { name: "edit_project_files", arguments: arguments_ },
+            },
+          });
+          expect(response.json).toMatchObject(expected);
+        }
       }),
   );
 
@@ -2591,6 +3009,23 @@ describe("RedactingWebCodexMcpProxy", () => {
               const args = payload.params?.arguments ?? {};
               upstreamCalls.push({ name, arguments: args });
 
+              if (id === IDENTITY_PROBE_ID) {
+                const stdout = probeOutput(String(args.command), [
+                  ["timezone", "America/Los_Angeles"],
+                ]);
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: { output: { stdout_tail: stdout } },
+                    },
+                  }),
+                );
+                return;
+              }
+
               if (name === "read_tool_manifest") {
                 const targetTool = args.tool_name;
                 if (targetTool === "edit_project_files") {
@@ -2824,13 +3259,34 @@ describe("RedactingWebCodexMcpProxy", () => {
               if (name === "get_runtime_status") {
                 const statusPayload = {
                   success: true,
-                  output: {
-                    runners: [
-                      { client_id: "seattle-vps", status: "online" },
-                      { client_id: "macbook-pro", status: "stale" },
-                      { client_id: "run-process.local", status: "stale" },
-                    ],
-                  },
+                  output:
+                    args.compact === false
+                      ? {
+                          runners: {
+                            count: 4,
+                            online_count: 1,
+                            clients: [
+                              {
+                                client_id: "mac-runner-1",
+                                status: "online",
+                                connection_instance: "bound-instance",
+                              },
+                              {
+                                client_id: "seattle-vps",
+                                status: "offline",
+                                arch: "amd64",
+                                heartbeat: "foreign-heartbeat",
+                                connection_instance: "vps-instance",
+                              },
+                              { client_id: "macbook-pro", status: "stale" },
+                              { client_id: "run-process.local", status: "stale" },
+                            ],
+                          },
+                          server: { pid: 12131 },
+                          quic: { listen: "0.0.0.0:8123" },
+                          sqlite: { bytes: 42, wal_bytes: 21 },
+                        }
+                      : { focus: { client_id: args.client_id, status: "online", connected: true } },
                 };
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(
@@ -3358,8 +3814,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             expect(reviewOut.next_call.arguments.project).toBe("workspace");
             expect(reviewOut.other_ref).toBe("[remote project]");
 
-            // 6. get_runtime_status redacts client_id on ALL runner records (including stale/offline foreign runners)
-            //    without polluting global learned hostnames or breaking subsequent tools/list names.
+            // Runtime status contains only the bound runner and its status.
             const statusRes = yield* callOnProxy({
               jsonrpc: "2.0",
               id: "status",
@@ -3372,15 +3827,46 @@ describe("RedactingWebCodexMcpProxy", () => {
             const statusRunners = (
               statusRes.json.result as {
                 structuredContent: {
-                  output: { runners: Array<{ client_id: string }> };
+                  output: { runners: { clients: Array<{ client_id: string }> } };
                 };
               }
-            ).structuredContent.output.runners;
-            expect(statusRunners.map((r) => r.client_id)).toEqual([
-              "[redacted-host]",
-              "[redacted-host]",
-              "[redacted-host]",
-            ]);
+            ).structuredContent.output.runners.clients;
+            expect(statusRunners).toEqual([{ client_id: "[redacted-host]", status: "online" }]);
+            for (const privateField of [
+              "connection_instance",
+              "heartbeat",
+              "arch",
+              "pid",
+              "quic",
+              "sqlite",
+              "wal_bytes",
+            ]) {
+              expect(statusRaw).not.toContain(privateField);
+            }
+
+            const compactStatus = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "compact-status",
+              method: "tools/call",
+              params: { name: "get_runtime_status", arguments: { client_id: "[redacted-host]" } },
+            });
+            expect(compactStatus.json).toMatchObject({
+              result: {
+                structuredContent: {
+                  output: {
+                    focus: { client_id: "[redacted-host]", status: "online", connected: true },
+                  },
+                },
+              },
+            });
+            expect(upstreamCalls.at(-1)?.arguments).toEqual({ client_id: "mac-runner-1" });
+            const foreignStatus = yield* callOnProxy({
+              jsonrpc: "2.0",
+              id: "foreign-status",
+              method: "tools/call",
+              params: { name: "get_runtime_status", arguments: { client_id: "seattle-vps" } },
+            });
+            expect(foreignStatus.json).toMatchObject({ error: { code: -32602 } });
 
             // Subsequent tools/list must still advertise run-process intact even after seeing
             // client_id: "run-process.local" inside both structuredContent and JSON content[].text.

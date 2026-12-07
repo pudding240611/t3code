@@ -9672,6 +9672,8 @@
   "6f55121ffd51f47a": "Permite invocar plugins nativos do WebCodex instalados no Runner.",
   "36c98b77d418d25b": "MCP local",
   "79de383815b00b48": "Permite chamar servidores MCP locais do Runner pelo gateway WebCodex.",
+  "64e3558bb2af6944": "Termos privados",
+  "c6c0db5f3d6d5688": "Digite um termo por linha para ocultá-lo nos resultados das ferramentas do WebCodex.",
   "a5f12954bead0f15": "Subdiretórios confiáveis (opcional)",
   "63e3cc3ee592662f": "Informe caminhos relativos de subdiretórios dentro do projeto vinculado, sem barras iniciais ou segmentos pai.",
   "c873395ac8b193fb": "Deixe em branco para permitir toda a raiz do projeto vinculado ou liste diretórios relativos separados por vírgulas.",

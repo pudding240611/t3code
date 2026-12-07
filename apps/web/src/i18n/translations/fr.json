@@ -9673,6 +9673,8 @@
   "6f55121ffd51f47a": "Autorise l’invocation de plugins WebCodex natifs installés sur le Runner.",
   "36c98b77d418d25b": "MCP local",
   "79de383815b00b48": "Autorise l’appel aux serveurs MCP locaux du Runner via la passerelle WebCodex.",
+  "64e3558bb2af6944": "Termes privés",
+  "c6c0db5f3d6d5688": "Saisissez un terme par ligne pour le masquer dans les résultats des outils WebCodex.",
   "a5f12954bead0f15": "Sous-répertoires de confiance (facultatif)",
   "63e3cc3ee592662f": "Saisissez des chemins de sous-répertoires relatifs dans le projet lié, sans barre oblique initiale ni segment parent.",
   "c873395ac8b193fb": "Laissez vide pour autoriser toute la racine du projet lié, ou indiquez des répertoires relatifs séparés par des virgules.",

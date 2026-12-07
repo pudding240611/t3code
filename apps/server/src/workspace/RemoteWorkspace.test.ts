@@ -1057,11 +1057,13 @@ it.effect(
           projectId,
           target: "agent:runner:first",
           trustedSubpaths: ["packages/app", "packages/app/src", "packages/shared"],
+          privateTerms: [" private term ", "private term", "x"],
         });
         assert.deepEqual(setStatus.trustedSubpaths?.[projectId], [
           "packages/app",
           "packages/shared",
         ]);
+        assert.deepEqual(setStatus.privateTerms, { [projectId]: ["private term", "x"] });
         const stateAfterSet = yield* workspace.bindingStateForProject(projectId);
         assert.equal(stateAfterSet.status, "active");
         if (stateAfterSet.status === "active") {
@@ -1088,14 +1090,23 @@ it.effect(
           trustedSubpaths: [],
         });
         assert.isUndefined(clearedSubpaths.trustedSubpaths);
+        assert.deepEqual(clearedSubpaths.privateTerms, setStatus.privateTerms);
+        const clearedTerms = yield* workspace.setProjectBinding({
+          projectId,
+          target: "agent:runner:first",
+          privateTerms: [],
+        });
+        assert.isUndefined(clearedTerms.privateTerms);
 
         yield* workspace.setProjectBinding({
           projectId,
           target: "agent:runner:first",
           trustedSubpaths: ["packages/app"],
+          privateTerms: ["remove on unbind"],
         });
         const unboundStatus = yield* workspace.setProjectBinding({ projectId, target: null });
         assert.isUndefined(unboundStatus.trustedSubpaths);
+        assert.isUndefined(unboundStatus.privateTerms);
       }),
       async () => assert.fail("unexpected WebCodex request"),
     ),

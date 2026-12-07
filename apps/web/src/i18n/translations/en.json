@@ -9680,6 +9680,8 @@
   "6f55121ffd51f47a": "Allow invoking native WebCodex plugins installed on the runner.",
   "36c98b77d418d25b": "Local MCP",
   "79de383815b00b48": "Allow calling runner-local MCP servers through the WebCodex gateway.",
+  "64e3558bb2af6944": "Private terms",
+  "c6c0db5f3d6d5688": "Enter one term per line to redact it from WebCodex tool results.",
   "a5f12954bead0f15": "Trusted subdirectories (optional)",
   "63e3cc3ee592662f": "Enter relative subdirectory paths inside the bound project without leading slashes or parent segments.",
   "c873395ac8b193fb": "Leave blank to allow the entire bound project root, or list relative directories separated by commas.",

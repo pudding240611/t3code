@@ -10,6 +10,8 @@ import {
   AuthOrchestrationReadScope,
   DEFAULT_REMOTE_WORKSPACE_CAPABILITIES,
   normalizeRemoteWorkspaceCapabilities,
+  normalizeRemoteWorkspacePrivateTerms,
+  REMOTE_WORKSPACE_PRIVATE_TERMS_MAX_LENGTH,
   remoteWorkspaceCapabilitiesEqual,
   RemoteWorkspaceRpcError,
   trustedSubpathsEqual,
@@ -43,6 +45,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
+import { Textarea } from "../ui/textarea";
 import { ProjectRemoteWorkspaceJobs } from "./ProjectRemoteWorkspaceJobs";
 import { SecretInput } from "./SecretInput";
 import { remoteWorkspaceConfigUpdate } from "./ProjectRemoteWorkspaceSettings.logic";
@@ -161,6 +164,11 @@ function RemoteWorkspaceEnvironmentSettings({
                 target={target}
                 savedMode={savedMode}
                 savedCapabilities={savedCapabilities}
+                savedPrivateTerms={
+                  Object.hasOwn(status.privateTerms ?? {}, member.id)
+                    ? status.privateTerms?.[member.id]
+                    : undefined
+                }
                 trustedSubpaths={trustedSubpaths}
                 availableProjects={availableProjects}
                 configured={status.configured}
@@ -203,6 +211,7 @@ function WorkspaceBinding({
   target,
   savedMode,
   savedCapabilities,
+  savedPrivateTerms,
   trustedSubpaths,
   availableProjects,
   configured,
@@ -214,6 +223,7 @@ function WorkspaceBinding({
   target: string | null;
   savedMode: RemoteWorkspaceMode;
   savedCapabilities: RemoteWorkspaceCapabilities;
+  savedPrivateTerms: ReadonlyArray<string> | undefined;
   trustedSubpaths: ReadonlyArray<string> | undefined;
   availableProjects: ReadonlyArray<WebCodexRunnerProjectInfo>;
   configured: boolean;
@@ -233,11 +243,13 @@ function WorkspaceBinding({
   const targetId = useId();
   const modeId = useId();
   const subpathsId = useId();
+  const privateTermsId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [modeDraft, setModeDraft] = useState<RemoteWorkspaceMode | null>(null);
   const [capabilitiesDraft, setCapabilitiesDraft] = useState<RemoteWorkspaceCapabilities | null>(
     null,
   );
+  const [privateTermsDraft, setPrivateTermsDraft] = useState<string | null>(null);
   const [subpathsDraft, setSubpathsDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -247,6 +259,11 @@ function WorkspaceBinding({
   const modeChanged = target !== null && currentMode !== savedMode;
   const capabilitiesChanged =
     target !== null && !remoteWorkspaceCapabilitiesEqual(currentCapabilities, savedCapabilities);
+  const savedPrivateTermsText = savedPrivateTerms?.join("\n") ?? "";
+  const privateTerms = normalizeRemoteWorkspacePrivateTerms(
+    (privateTermsDraft ?? savedPrivateTermsText).split(/\r?\n/),
+  );
+  const privateTermsChanged = privateTerms.join("\n") !== savedPrivateTermsText;
   const savedSubpathsText = formatTrustedSubpathsInput(trustedSubpaths);
   const parsedSubpaths = parseTrustedSubpathsInput(subpathsDraft ?? savedSubpathsText);
   const subpathsChanged =
@@ -257,7 +274,11 @@ function WorkspaceBinding({
     canRun &&
     endpoint !== null &&
     parsedSubpaths !== null &&
-    (input !== target || subpathsChanged || modeChanged || capabilitiesChanged) &&
+    (input !== target ||
+      subpathsChanged ||
+      modeChanged ||
+      capabilitiesChanged ||
+      privateTermsChanged) &&
     parseRemoteWorkspaceTarget(input) !== null;
 
   const formatCapabilitiesSummary = (caps: RemoteWorkspaceCapabilities): string => {
@@ -283,6 +304,7 @@ function WorkspaceBinding({
             ...(target === null || capabilitiesChanged
               ? { capabilities: currentCapabilities }
               : {}),
+            ...(privateTermsChanged ? { privateTerms } : {}),
             ...(parsedSubpaths !== null && subpathsChanged
               ? { trustedSubpaths: parsedSubpaths }
               : {}),
@@ -299,6 +321,7 @@ function WorkspaceBinding({
       setModeDraft(null);
       setCapabilitiesDraft(null);
       setSubpathsDraft(null);
+      setPrivateTermsDraft(null);
     } else {
       const error = squashAtomCommandFailure(result);
       setFailure(
@@ -559,6 +582,26 @@ function WorkspaceBinding({
                     aria-label={gt("Local MCP")}
                   />
                 </div>
+              </div>
+              <div className="space-y-1 border-t border-border/70 pt-2">
+                <label htmlFor={privateTermsId} className="block text-xs font-medium">
+                  <T>Private terms</T>
+                </label>
+                <Textarea
+                  id={privateTermsId}
+                  size="sm"
+                  rows={2}
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={REMOTE_WORKSPACE_PRIVATE_TERMS_MAX_LENGTH}
+                  value={privateTermsDraft ?? savedPrivateTermsText}
+                  disabled={!canRun || endpoint === null}
+                  aria-describedby={`${privateTermsId}-description`}
+                  onChange={(event) => setPrivateTermsDraft(event.currentTarget.value)}
+                />
+                <p id={`${privateTermsId}-description`} className="text-xs text-muted-foreground">
+                  <T>Enter one term per line to redact it from WebCodex tool results.</T>
+                </p>
               </div>
             </div>
           ) : null}

@@ -119,13 +119,21 @@ function setup(status = emptyStatus, canWrite = true) {
       } else if (input.trustedSubpaths != null) {
         nextSubpaths[input.projectId] = [...input.trustedSubpaths];
       }
+      const nextPrivateTerms = { ...current.privateTerms };
+      if (input.target === null || input.privateTerms?.length === 0) {
+        delete nextPrivateTerms[input.projectId];
+      } else if (input.privateTerms !== undefined) {
+        nextPrivateTerms[input.projectId] = input.privateTerms;
+      }
       const next: RemoteWorkspaceStatus = {
+        ...current,
+        privateTerms: nextPrivateTerms,
         configured: current.configured,
         endpoint: current.endpoint,
         patConfigured: current.patConfigured,
         configIssue: current.configIssue,
         bindings: input.target === null ? {} : { [input.projectId]: input.target },
-        ...(Object.keys(nextSubpaths).length > 0 ? { trustedSubpaths: nextSubpaths } : {}),
+        trustedSubpaths: nextSubpaths,
       };
       registry.set(readStatus, AsyncResult.success(next));
       return AsyncResult.success(next);
@@ -338,4 +346,44 @@ it("configures, validates, and clears per-project trusted subdirectories", async
     },
   });
   await expect.element(screen.getByText("Entire bound project root")).toBeVisible();
+});
+
+it("saves and clears per-project private terms in full mode", async () => {
+  using fixture = setup({
+    ...emptyStatus,
+    endpoint,
+    configured: true,
+    patConfigured: true,
+    bindings: { [projectId]: target },
+    modes: { [projectId]: "full" },
+    privateTerms: { [projectId]: ["old term"] },
+  });
+  await using screen = await render(
+    <RegistryContext.Provider value={fixture.registry}>
+      <ProjectRemoteWorkspaceSettings members={[member]} />
+    </RegistryContext.Provider>,
+  );
+  const terms = screen.getByRole("textbox", { name: "Private terms" });
+  const save = screen.getByRole("button", { name: "Save target" });
+  await expect.element(terms).toHaveValue("old term");
+  await terms.fill("short\nnew private term\nshort");
+  await save.click();
+  expect(bridge.bind).toHaveBeenLastCalledWith({
+    environmentId,
+    input: {
+      projectId,
+      target,
+      expectedOrigin: endpoint,
+      privateTerms: ["short", "new private term"],
+    },
+  });
+  await expect.element(terms).toHaveValue("short\nnew private term");
+  await terms.fill("");
+  await save.click();
+  expect(bridge.bind).toHaveBeenLastCalledWith({
+    environmentId,
+    input: { projectId, target, expectedOrigin: endpoint, privateTerms: [] },
+  });
+  await expect.element(terms).toHaveValue("");
+  await expect.element(save).toBeDisabled();
 });

@@ -9679,6 +9679,8 @@
   "6f55121ffd51f47a": "Tillåt anrop av inbyggda WebCodex-tillägg installerade på Runnern.",
   "36c98b77d418d25b": "Lokal MCP",
   "79de383815b00b48": "Tillåt anrop till lokala MCP-servrar på Runnern via WebCodex-gatewayen.",
+  "64e3558bb2af6944": "Privata termer",
+  "c6c0db5f3d6d5688": "Ange en term per rad för att dölja den i resultaten från WebCodex-verktygen.",
   "a5f12954bead0f15": "Betrodda underkataloger (valfritt)",
   "63e3cc3ee592662f": "Ange relativa sökvägar till underkataloger i det bundna projektet utan inledande snedstreck eller överordnade segment.",
   "c873395ac8b193fb": "Lämna tomt för att tillåta hela den bundna projektroten, eller ange relativa kataloger separerade med kommatecken.",

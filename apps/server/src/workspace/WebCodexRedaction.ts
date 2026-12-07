@@ -1,5 +1,8 @@
 import type * as Schema from "effect/Schema";
 
+import type { RedactWebCodexIdentity } from "./WebCodexIdentityDictionary.ts";
+import { parseWebCodexJson } from "./WebCodexReadRevision.ts";
+
 export type JsonObject = { readonly [key: string]: Schema.Json };
 
 export interface WebCodexRedactionContext {
@@ -14,6 +17,7 @@ export interface WebCodexRedactionContext {
   readonly projectRoots?: ReadonlyArray<string>;
   readonly mode?: "code" | "schema" | "diagnostic" | "strict";
   readonly stripScopeMetadata?: boolean;
+  readonly redactIdentity?: RedactWebCodexIdentity;
 }
 
 export interface HarvestedRedactionHints {
@@ -522,6 +526,14 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     context.boundProject,
   );
 
+  out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
+  if (context.redactIdentity !== undefined) {
+    out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+    const withoutAnsi = out.replace(ANSI_ESCAPE_SEQUENCE, "");
+    const redacted = context.redactIdentity(withoutAnsi);
+    if (redacted !== withoutAnsi) out = redacted;
+  }
+
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
   if (originHost !== undefined) hosts.push(originHost);
@@ -536,7 +548,6 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   if (mode === "code") {
     // Source code preservation: fold project roots and strip secrets, FQDNs, endpoint hostnames, and host paths
     // without rewriting ordinary prose/headings or config filenames like `.env.local`, so apply_patch matches disk.
-    out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
     const fqdnHosts = hosts.filter((h) => h.includes("."));
     const shortHosts = hosts.filter((h) => !h.includes("."));
     if (fqdnHosts.length > 0) {
@@ -553,11 +564,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
 
   if (mode === "schema") {
     // Tool descriptions & JSON schemas: redact only real host/IP/path/token leaks, never keywords like "language: sh".
-    out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
-    // Run IPv6 before known-host replacement so IPv4-mapped IPv6 (`::ffff:192.0.2.128`) is redacted as one IP.
-    out = out.replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
-      ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
-    );
+    if (context.redactIdentity === undefined) out = redactLegacyNetworkLiterals(out);
     if (hosts.length > 0) {
       out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
     }
@@ -565,20 +572,12 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
       out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
     }
     return out
-      .replace(IPV4_LITERAL, (ip) =>
-        ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]",
-      )
-      .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
       .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
       .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
   }
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
-  out = foldProjectRootPaths(out, context.projectRoots, context.projectLeaf);
-  // Run IPv6 before known-host replacement so IPv4-mapped IPv6 (`::ffff:192.0.2.128`) is redacted as one IP.
-  out = out.replace(IPV6_COMPRESSED_OR_FULL, (ip) =>
-    ip === "::1" || ip === "::" ? ip : "[redacted-ip]",
-  );
+  if (context.redactIdentity === undefined) out = redactLegacyNetworkLiterals(out);
 
   if (hosts.length > 0) {
     out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
@@ -598,7 +597,7 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
         return formatIsoInTimeZone(isoInput, sep, frac, targetTimeZone) ?? full;
       },
     );
-  } else {
+  } else if (context.redactIdentity === undefined) {
     out = out.replace(ISO_OR_LOG_TZ_OFFSET, "[redacted-timezone]");
   }
 
@@ -607,33 +606,17 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
     .replace(KERNEL_CHIP_RELEASE, "[redacted-kernel]")
     .replace(ID_COMMAND_OUTPUT, "uid=[redacted-user] gid=[redacted-group]")
     .replace(LS_LONG_LINE, "$1[redacted-user] [redacted-group]$4")
-    .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
-    .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]")
     .replace(PRIVATE_FQDN_LITERAL, "[redacted-host]")
-    .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
-    .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]")
-    .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
-      if (
-        value === "UTC" ||
-        value === "Etc/UTC" ||
-        value === "GMT" ||
-        value === "Z" ||
-        (context.serverTimeZone !== undefined && value === context.serverTimeZone)
-      ) {
-        return full;
-      }
-      return `${key}=[redacted-timezone]`;
-    })
-    .replace(IANA_TIMEZONE, (tz) =>
-      context.serverTimeZone !== undefined && tz === context.serverTimeZone
-        ? tz
-        : "[redacted-timezone]",
-    )
-    .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
-    .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]")
-    .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
-    .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]")
     .replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+
+  if (context.redactIdentity === undefined) {
+    out = redactLegacyLocaleLiterals(
+      out
+        .replace(HOSTNAME_ASSIGNMENT, "$1=[redacted-host]")
+        .replace(USER_ENV_ASSIGNMENT, "$1=[redacted-user]"),
+      context.serverTimeZone,
+    );
+  }
 
   if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
     out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
@@ -642,16 +625,48 @@ export const redactWebCodexText = (text: string, context: WebCodexRedactionConte
   return out;
 };
 
+const redactLegacyNetworkLiterals = (text: string): string =>
+  text
+    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
+    .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
+    .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]");
+
+const redactLegacyLocaleLiterals = (text: string, serverTimeZone: string | undefined): string =>
+  text
+    .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
+      if (
+        value === "UTC" ||
+        value === "Etc/UTC" ||
+        value === "GMT" ||
+        value === "Z" ||
+        (serverTimeZone !== undefined && value === serverTimeZone)
+      ) {
+        return full;
+      }
+      return `${key}=[redacted-timezone]`;
+    })
+    .replace(IANA_TIMEZONE, (tz) =>
+      serverTimeZone !== undefined && tz === serverTimeZone ? tz : "[redacted-timezone]",
+    )
+    .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
+    .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]")
+    .replace(LOCALE_ASSIGNMENT, "$1=[redacted-locale]")
+    .replace(POSIX_LOCALE_LITERAL, "[redacted-locale]");
+
 const asJsonObject = (value: unknown): JsonObject | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as JsonObject)
     : undefined;
 
-const harvestFromString = (text: string, outUsers: Set<string>, outHosts: Set<string>): void => {
-  for (const match of text.matchAll(HOME_USER_FROM_PATH)) {
+const harvestFromString = (
+  text: string,
+  outUsers: Set<string> | undefined,
+  outHosts: Set<string>,
+): void => {
+  for (const match of outUsers === undefined ? [] : text.matchAll(HOME_USER_FROM_PATH)) {
     const candidate = match[1];
     if (candidate && isPersonalUsernameCandidate(candidate)) {
-      outUsers.add(candidate);
+      outUsers?.add(candidate);
     }
   }
   for (const match of text.matchAll(PRIVATE_FQDN_LITERAL)) {
@@ -664,7 +679,10 @@ const harvestFromString = (text: string, outUsers: Set<string>, outHosts: Set<st
   }
 };
 
-export const collectPayloadRedactionHints = (value: unknown): HarvestedRedactionHints => {
+export const collectPayloadRedactionHints = (
+  value: unknown,
+  inferUserFromPath = true,
+): HarvestedRedactionHints => {
   const projectRoots = new Set<string>();
   const hostnames = new Set<string>();
   const usernames = new Set<string>();
@@ -675,7 +693,7 @@ export const collectPayloadRedactionHints = (value: unknown): HarvestedRedaction
       const parsed =
         embeddedDepth < MAX_EMBEDDED_JSON_DEPTH ? tryParseJsonContainer(node) : undefined;
       if (parsed !== undefined) visit(parsed, parentKey, embeddedDepth + 1);
-      else harvestFromString(node, usernames, hostnames);
+      else harvestFromString(node, inferUserFromPath ? usernames : undefined, hostnames);
       return;
     }
     if (Array.isArray(node)) {
@@ -736,7 +754,7 @@ const tryParseJsonContainer = (text: string): unknown => {
     (trimmed.startsWith("[") && trimmed.endsWith("]"))
   ) {
     try {
-      return JSON.parse(trimmed);
+      return parseWebCodexJson(trimmed);
     } catch {
       return undefined;
     }
@@ -752,7 +770,7 @@ export const redactMcpResponsePayload = (
   const isToolsList = options?.isToolsList ?? false;
   const enrichedContext = withPayloadRedactionHints(
     { ...context, mode: isToolsList ? "schema" : (context.mode ?? "strict") },
-    collectPayloadRedactionHints(payload),
+    collectPayloadRedactionHints(payload, context.redactIdentity === undefined),
   );
   const root = asJsonObject(payload);
   const result = asJsonObject(root?.result);
@@ -773,7 +791,9 @@ export const redactMcpResponsePayload = (
         key,
         key === "result"
           ? redactedResult
-          : redactValueRecursive(child, enrichedContext, false, false),
+          : key === "id"
+            ? child
+            : redactValueRecursive(child, enrichedContext, false, false, key),
       ]),
     );
   }
@@ -805,9 +825,12 @@ const redactValueRecursive = (
     }
     return redactWebCodexText(value, context);
   }
-  if (value === null || typeof value === "boolean" || typeof value === "number") {
-    return value;
+  if (typeof value === "number" && context.redactIdentity !== undefined) {
+    const text = String(value);
+    const redacted = context.redactIdentity(text);
+    return redacted === text ? value : redacted;
   }
+  if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (Array.isArray(value)) {
     return value.map((item) =>
       redactValueRecursive(
@@ -824,12 +847,21 @@ const redactValueRecursive = (
   if (obj === undefined) return null;
   const includeScopeMetadata = context.stripScopeMetadata ?? false;
   const policy = insidePropertiesMap ? undefined : getStructuredRecordPolicy(obj, parentKey);
-  const next: Record<string, Schema.Json> = {};
+  const envelope = obj.jsonrpc === "2.0";
+  const next: Record<string, Schema.Json> = { __proto__: null } as Record<string, Schema.Json>;
   for (const [key, child] of Object.entries(obj)) {
     if (context.token !== undefined && context.token.length > 0 && key.includes(context.token)) {
       continue;
     }
     const normalized = normalizedKey(key);
+    const outputKey =
+      envelope || insidePropertiesMap || parentKey === "mcpContent"
+        ? key
+        : (context.redactIdentity?.(key) ?? key);
+    if (envelope && key === "id") {
+      next[key] = child;
+      continue;
+    }
     if (
       !insidePropertiesMap &&
       (isPrivateEnvironmentKey(key, includeScopeMetadata) || policy?.privateFields?.has(normalized))
@@ -843,8 +875,14 @@ const redactValueRecursive = (
       SAFE_OBSERVATION_CURSOR_LITERAL.test(child) &&
       !IPV4_CONTAINS_CHECK.test(child)
     ) {
+      const secretSafe = redactSecretAndOrigin(
+        child,
+        context.token,
+        context.origin,
+        context.boundProject,
+      );
       next[key] = redactKnownIdentifiers(
-        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+        context.redactIdentity?.(secretSafe) ?? secretSafe,
         context.knownRunnerClientIds ?? [],
         "[redacted-host]",
       );
@@ -882,12 +920,20 @@ const redactValueRecursive = (
     }
     const nextInsideSchema =
       insidePropertiesMap ||
+      key === "input_schema" ||
+      key === "output_schema" ||
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
+      const secretSafe = redactSecretAndOrigin(
+        child,
+        context.token,
+        context.origin,
+        context.boundProject,
+      );
       next[key] = redactKnownIdentifiers(
         redactKnownIdentifiers(
-          redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+          context.redactIdentity?.(secretSafe) ?? secretSafe,
           [
             ...(context.knownHostnames ?? []),
             ...(context.knownRunnerClientIds ?? []),
@@ -900,7 +946,7 @@ const redactValueRecursive = (
       );
       continue;
     }
-    next[key] = redactValueRecursive(
+    next[outputKey] = redactValueRecursive(
       child,
       context,
       preserveSchemaPropertyKeys,

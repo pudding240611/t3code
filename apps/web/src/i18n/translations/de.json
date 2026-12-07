@@ -9673,6 +9673,8 @@
   "6f55121ffd51f47a": "Erlaubt den Aufruf nativer WebCodex-Plugins auf dem Runner.",
   "36c98b77d418d25b": "Lokales MCP",
   "79de383815b00b48": "Erlaubt den Aufruf lokaler MCP-Server auf dem Runner über das WebCodex-Gateway.",
+  "64e3558bb2af6944": "Private Begriffe",
+  "c6c0db5f3d6d5688": "Gib einen Begriff pro Zeile ein, um ihn in den WebCodex-Toolergebnissen zu schwärzen.",
   "a5f12954bead0f15": "Vertrauenswürdige Unterverzeichnisse (optional)",
   "63e3cc3ee592662f": "Geben Sie relative Unterverzeichnispfade innerhalb des gebundenen Projekts ohne führende Schrägstriche oder übergeordnete Segmente ein.",
   "c873395ac8b193fb": "Leer lassen, um das gesamte gebundene Projektstammverzeichnis zuzulassen, oder relative Verzeichnisse durch Kommas getrennt angeben.",

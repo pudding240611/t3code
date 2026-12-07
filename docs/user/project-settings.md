@@ -93,6 +93,7 @@ Pick a registered project from the runner list or enter its `agent:<runner ID>:<
   - **Browser automation** — observing and controlling browser tabs on the runner.
   - **Plugins** — invoking native WebCodex plugins installed on the runner.
   - **Local MCP** — calling runner-local MCP servers through the WebCodex gateway.
+- **Private terms** (Web and Desktop, **Full** mode only). Enter one term per line to redact it from WebCodex tool results for this project. Save an empty list to remove the extra terms.
 
 Settings also shows the active target and a read-only list of remote validation jobs formatted in the zxcz Code server's time zone. Unbind the target to return a single checkout to its local folder.
 
