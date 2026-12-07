@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import {
   ProviderDriverKind,
@@ -199,7 +200,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
-  const environment = yield* HostProcess.Environment;
+  const environment = scrubProviderHostEnvironment("codex", yield* HostProcess.Environment);
   const arch = yield* HostProcess.Architecture;
   const asset =
     options.releaseAsset === undefined
@@ -416,11 +417,15 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     command: string,
     args: ReadonlyArray<string>,
   ) {
-    const resolved = yield* resolveSpawnCommand(command, args).pipe(
+    const resolved = yield* resolveSpawnCommand(command, args, { env: environment }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
     );
     const child = yield* spawner.spawn(
-      ChildProcess.make(resolved.command, resolved.args, { shell: resolved.shell }),
+      ChildProcess.make(resolved.command, resolved.args, {
+        env: environment,
+        extendEnv: false,
+        shell: resolved.shell,
+      }),
     );
     const [output, , exitCode] = yield* Effect.all(
       [

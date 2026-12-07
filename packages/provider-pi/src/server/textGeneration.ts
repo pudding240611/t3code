@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -35,7 +36,7 @@ const piTurnErrorDetail = (errorMessage: string | undefined) => {
 
 export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* (
   piSettings: PiSettings,
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: NodeJS.ProcessEnv = scrubProviderHostEnvironment("pi"),
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;

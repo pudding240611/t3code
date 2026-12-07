@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -79,7 +80,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverConfig = yield* Effect.service(ServerConfig.ServerConfig);
-  const resolvedEnvironment = environment ?? process.env;
+  const resolvedEnvironment = environment ?? scrubProviderHostEnvironment("codex");
 
   const readStreamAsString = <E>(
     operation: string,

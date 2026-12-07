@@ -83,6 +83,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const crypto = yield* SecureRandom.SecureRandom;
     const processEnv = yield* mergeProviderInstanceEnvironment(
+      "kiro",
       environment,
       yield* HostProcess.Environment,
     );

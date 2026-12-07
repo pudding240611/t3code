@@ -5,12 +5,72 @@ import * as Effect from "effect/Effect";
 
 import { expandHomeVariable } from "./pathExpansion.ts";
 
+const providerEnvironmentPrefixes: Readonly<Record<string, readonly string[]>> = {
+  antigravity: ["AGY_", "ANTIGRAVITY_", "GEMINI_", "GOOGLE_", "GCLOUD_", "CLOUDSDK_"],
+  claudeAgent: ["ANTHROPIC_", "CLAUDE_", "VERTEX_"],
+  codex: ["CODEX_", "OPENAI_", "AZURE_OPENAI_"],
+  copilot: ["COPILOT_"],
+  gemini: ["GEMINI_", "GOOGLE_", "GCLOUD_", "CLOUDSDK_"],
+  kimi: ["KIMI_", "MOONSHOT_"],
+  junie: ["JUNIE_"],
+  mistral: ["MISTRAL_", "VIBE_"],
+  qwen: ["QWEN_", "DASHSCOPE_"],
+  cursor: ["CURSOR_"],
+  fx: ["FX_"],
+  grok: ["GROK_", "XAI_"],
+  kiro: ["KIRO_"],
+  muse: ["MUSE_"],
+  opencode: ["OPENCODE_"],
+  pi: ["PI_"],
+};
+const providerPrefixes = Object.values(providerEnvironmentPrefixes).flat();
+const credentialName =
+  /(?:^|_)(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|CREDENTIALS?)(?:_|$)/;
+const cloudCredentialPrefix = /^(?:AWS_|CF_|CLOUDFLARE_|AZURE_|GITHUB_|GH_)/;
+
+export function scrubProviderHostEnvironment(
+  driver: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const ownPrefixes = Object.hasOwn(providerEnvironmentPrefixes, driver)
+    ? (providerEnvironmentPrefixes[driver] ?? [])
+    : [];
+  const bedrock = driver === "claudeAgent" && baseEnv.CLAUDE_CODE_USE_BEDROCK === "1";
+  const vertex = driver === "claudeAgent" && baseEnv.CLAUDE_CODE_USE_VERTEX === "1";
+  // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
+  return Object.fromEntries(
+    Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
+      const key = name.toUpperCase();
+      if (key === "SSH_AUTH_SOCK" || key.startsWith("CF_ACCESS_")) return false;
+      if (ownPrefixes.some((prefix) => key.startsWith(prefix))) return true;
+      if (bedrock && key.startsWith("AWS_")) return true;
+      if (vertex && /^(?:GOOGLE_|GCLOUD_|CLOUDSDK_)/.test(key)) return true;
+      if (["CODEX_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR"].includes(key)) return true;
+      return (
+        !providerPrefixes.some((prefix) => key.startsWith(prefix)) &&
+        !cloudCredentialPrefix.test(key) &&
+        !credentialName.test(key) &&
+        key !== "DATABASE_URL"
+      );
+    }),
+  );
+}
+
 export const mergeProviderInstanceEnvironment = Effect.fn(function* (
+  driver: string,
   environment: ProviderInstanceEnvironment | undefined,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ) {
-  // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-  const hostEnv = stripAppImageRuntimeEnv(baseEnv);
+  return yield* applyProviderInstanceEnvironment(
+    environment,
+    scrubProviderHostEnvironment(driver, baseEnv),
+  );
+});
+
+export const applyProviderInstanceEnvironment = Effect.fn(function* (
+  environment: ProviderInstanceEnvironment | undefined,
+  hostEnv: NodeJS.ProcessEnv,
+) {
   if (!environment || environment.length === 0) {
     return hostEnv;
   }
@@ -22,8 +82,7 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
     // An unresolved secret reference carries no value; the registry resolves it for the provider.
     if (typeof variable.value !== "string") continue;
     // Windows reads names without regard to case, and a child gets the first spelling in sort
-    // order. Upper case sorts first, so the configured value wins even where a spawn merges the
-    // parent environment back in.
+    // order. Normalize the configured name and remove inherited aliases.
     const name = windows ? variable.name.toUpperCase() : variable.name;
     if (windows) {
       for (const inherited of Object.keys(next)) {

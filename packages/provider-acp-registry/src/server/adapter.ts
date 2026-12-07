@@ -70,6 +70,40 @@ import {
 export const ACP_REGISTRY_PROVIDER = ProviderDriverKind.make("acpRegistry");
 export const ACP_REGISTRY_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(ACP_REGISTRY_PROVIDER);
 
+export function acpEnvironmentDriver(settings: AcpRegistrySettings): string {
+  const agent =
+    settings.source === "local"
+      ? settings.commandPath
+          .split(/[\\/]/)
+          .at(-1)
+          ?.toLowerCase()
+          .replace(/\.(exe|cmd|bat)$/, "")
+      : settings.agentId;
+  switch (agent) {
+    case "copilot":
+    case "github-copilot-cli":
+      return "copilot";
+    case "claude-agent-acp":
+    case "claude-acp":
+      return "claudeAgent";
+    case "codex":
+    case "codex-acp":
+      return "codex";
+    case "gemini":
+    case "gemini-cli":
+      return "gemini";
+    case "kimi":
+    case "kimi-code":
+      return "kimi";
+    case "opencode-v2":
+      return "opencode";
+    default:
+      return agent === "opencode" || agent === "junie" || agent === "mistral" || agent === "qwen"
+        ? agent
+        : "acpRegistry";
+  }
+}
+
 const DEFAULT_ACP_REGISTRY_SETTINGS = Schema.decodeSync(AcpRegistrySettings)({});
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 
@@ -460,7 +494,11 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
       return yield* makeAcpRegistryAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        environment: yield* mergeProviderInstanceEnvironment(
+          acpEnvironmentDriver(input.config),
+          input.environment,
+          hostEnvironment,
+        ),
         selfInvocation,
         continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
         nativeLogging: (threadId) =>

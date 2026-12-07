@@ -88,7 +88,10 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  applyProviderInstanceEnvironment,
+  mergeProviderInstanceEnvironment,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 
@@ -172,7 +175,7 @@ export const AntigravityDriver: ProviderDriver<
       gcpLocation: settings.gcpLocation,
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnvironment = yield* mergeProviderInstanceEnvironment("antigravity", environment);
     const userHome = resolveAntigravityUserHome(
       yield* HostProcess.Platform,
       processEnvironment,
@@ -309,16 +312,20 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       );
+      const spawn = buildAntigravityAcpSpawnInput({
+        installation: executable,
+        profile,
+        cwd,
+        baseEnv,
+        auth,
+        runtimeTempDirectory,
+      });
       return {
         executable,
-        spawn: buildAntigravityAcpSpawnInput({
-          installation: executable,
-          profile,
-          cwd,
-          baseEnv,
-          auth,
-          runtimeTempDirectory,
-        }),
+        spawn: {
+          ...spawn,
+          env: yield* applyProviderInstanceEnvironment(environment, spawn.env ?? {}),
+        },
       };
     });
 

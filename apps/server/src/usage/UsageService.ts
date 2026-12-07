@@ -449,6 +449,7 @@ export const make = Effect.gen(function* () {
           instanceId: ProviderInstanceId.make(id),
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
+            driver.driverKind,
             instance.environment,
             hostEnvironment,
           ),

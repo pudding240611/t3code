@@ -27,7 +27,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  AcpRegistryAdapterV2Driver,
+  acpEnvironmentDriver,
+  type AcpRegistryAdapterV2DriverEnv,
+} from "./adapter.ts";
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -661,6 +665,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     };
     const effectiveConfig = { ...config, enabled } satisfies AcpRegistrySettings;
     const processEnvironment = yield* mergeProviderInstanceEnvironment(
+      acpEnvironmentDriver(config),
       environment,
       hostEnvironment,
     );

@@ -5098,7 +5098,7 @@ it.layer(
       },
     ])("keeps Claude ready with an empty first-party account: $source", ({ baseUrl, overrides }) =>
       Effect.gen(function* () {
-        const environment = yield* mergeProviderInstanceEnvironment(overrides, {
+        const environment = yield* mergeProviderInstanceEnvironment("claudeAgent", overrides, {
           ANTHROPIC_BASE_URL: baseUrl,
         });
         const status = yield* checkClaudeProviderStatus(
@@ -5198,6 +5198,7 @@ it.layer(
     ])("keeps Claude logged out when the instance endpoint is %s", (baseUrl) =>
       Effect.gen(function* () {
         const environment = yield* mergeProviderInstanceEnvironment(
+          "claudeAgent",
           [{ name: "ANTHROPIC_BASE_URL", value: baseUrl, sensitive: false }],
           { ANTHROPIC_BASE_URL: "https://proxy.example/api" },
         );

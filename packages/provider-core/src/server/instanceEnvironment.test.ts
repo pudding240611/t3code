@@ -20,6 +20,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         GROK_HOME: "~/.inherited-grok",
       };
       const environment = yield* mergeProviderInstanceEnvironment(
+        "codex",
         [
           { name: "CODEX_HOME", value, sensitive: false },
           { name: "CLAUDE_CONFIG_DIR", value, sensitive: false },
@@ -52,6 +53,7 @@ describe("mergeProviderInstanceEnvironment", () => {
 
       expect(
         yield* mergeProviderInstanceEnvironment(
+          "codex",
           [{ name: "CUSTOM_VALUE", value: "~/.custom", sensitive: false }],
           baseEnv,
         ),
@@ -63,6 +65,7 @@ describe("mergeProviderInstanceEnvironment", () => {
     Effect.gen(function* () {
       expect(
         yield* mergeProviderInstanceEnvironment(
+          "codex",
           [
             { name: "OPENROUTER_API_KEY", value: "sk-or-test", sensitive: true },
             { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
@@ -82,6 +85,59 @@ describe("mergeProviderInstanceEnvironment", () => {
         ANTHROPIC_API_KEY: "",
         OPENAI_API_KEY: "inherited",
         PATH: "/bin",
+      });
+    }),
+  );
+
+  it.effect.each([
+    ["codex", "OPENAI_API_KEY"],
+    ["claudeAgent", "ANTHROPIC_AUTH_TOKEN"],
+    ["antigravity", "GEMINI_API_KEY"],
+    ["copilot", "COPILOT_GITHUB_TOKEN"],
+    ["cursor", "CURSOR_API_KEY"],
+    ["opencode", "OPENCODE_API_KEY"],
+    ["grok", "XAI_API_KEY"],
+    ["pi", "PI_CODING_AGENT_DIR"],
+    ["kiro", "KIRO_API_KEY"],
+    ["muse", "MUSE_API_KEY"],
+    ["fx", "FX_API_KEY"],
+  ])("only inherits %s credentials and accepts explicit overrides", (driver, ownVariable) =>
+    Effect.gen(function* () {
+      const base = {
+        PATH: "/bin",
+        [ownVariable]: "provider-value",
+        SSH_AUTH_SOCK: "/host/socket",
+        GH_TOKEN: "host-token",
+        github_token: "host-token",
+        CF_ACCESS_CLIENT_ID: "cloudflare-client",
+        CF_ACCESS_CLIENT_SECRET: "cloudflare-secret",
+        AWS_ACCESS_KEY_ID: "aws-client",
+        AWS_SECRET_ACCESS_KEY: "aws-secret",
+        OTHER_SERVICE_TOKEN: "generic-token",
+        OTHER_SECRET: "generic-secret",
+        OTHER_API_KEY: "generic-key",
+        NAS_CPA_API_KEY: "gateway-key",
+        ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
+      };
+      expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
+        PATH: "/bin",
+        [ownVariable]: "provider-value",
+      });
+      expect(
+        yield* mergeProviderInstanceEnvironment(
+          driver,
+          [
+            { name: ownVariable, value: "override", sensitive: true },
+            { name: "SSH_AUTH_SOCK", value: "/opted-in/socket", sensitive: false },
+            { name: "GH_TOKEN", value: "opted-in", sensitive: true },
+          ],
+          base,
+        ),
+      ).toEqual({
+        PATH: "/bin",
+        [ownVariable]: "override",
+        SSH_AUTH_SOCK: "/opted-in/socket",
+        GH_TOKEN: "opted-in",
       });
     }),
   );
@@ -111,7 +167,7 @@ describe("mergeProviderInstanceEnvironment", () => {
     "drops the AppImage runtime from the inherited environment $label",
     ({ environment, libraryPath, keptLibraryPath }) =>
       Effect.gen(function* () {
-        const merged = yield* mergeProviderInstanceEnvironment(environment, {
+        const merged = yield* mergeProviderInstanceEnvironment("codex", environment, {
           APPIMAGE: "/home/ada/T3-Code.AppImage",
           APPDIR: appDir,
           ARGV0: "/home/ada/T3-Code.AppImage",
@@ -135,12 +191,14 @@ describe("mergeProviderInstanceEnvironment", () => {
     Effect.gen(function* () {
       const merge = (platform: NodeJS.Platform) =>
         mergeProviderInstanceEnvironment(
+          "codex",
           [{ name: "Https_Proxy", value: "http://gateway", sensitive: false }],
           { HTTPS_PROXY: "http://mine", PATH: "/bin" },
         ).pipe(Effect.provideService(HostProcess.Platform, platform));
       // A home variable in another spelling is still expanded.
       expect(
         yield* mergeProviderInstanceEnvironment(
+          "codex",
           [{ name: "Codex_Home", value: "~/corp", sensitive: false }],
           {},
         ).pipe(

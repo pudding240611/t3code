@@ -130,6 +130,7 @@ export const museUsageReader: ProviderUsageReader<
     const home = yield* HostProcess.HomeDirectory;
     const usageHome = yield* MuseUsageHome.MuseUsageHome;
     const processEnvironment = yield* mergeProviderInstanceEnvironment(
+      "muse",
       Object.entries(environment).flatMap(([name, value]) =>
         value === undefined ? [] : [{ name, value, sensitive: false }],
       ),

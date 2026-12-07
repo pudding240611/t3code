@@ -192,6 +192,7 @@ export const CodexDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
     const processEnv = yield* mergeProviderInstanceEnvironment(
+      DRIVER_KIND,
       environment,
       yield* HostProcess.Environment,
     );

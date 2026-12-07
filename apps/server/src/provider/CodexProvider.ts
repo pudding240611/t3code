@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
@@ -637,7 +638,7 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
   return {
-    ...codexAppServerEnvironment(input.environment),
+    ...codexAppServerEnvironment(input.environment ?? scrubProviderHostEnvironment("codex")),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
   };
 });
@@ -654,14 +655,14 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   const spawnCommand = yield* resolveSpawnCommand(
     input.binaryPath,
     yield* resolveCodexAppServerArgs(input),
-    { env: environment, extendEnv: true },
+    { env: environment, extendEnv: false },
   );
   const child = yield* spawner
     .spawn(
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         cwd: input.cwd,
         env: environment,
-        extendEnv: true,
+        extendEnv: false,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
         shell: spawnCommand.shell,
       }),
@@ -845,14 +846,14 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
     const environment = yield* codexProcessEnvironment(input);
     const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, ["--version"], {
       env: environment,
-      extendEnv: true,
+      extendEnv: false,
     });
     const result = yield* spawnAndCollect(
       input.binaryPath,
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         cwd: input.cwd,
         env: environment,
-        extendEnv: true,
+        extendEnv: false,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
         shell: spawnCommand.shell,
       }),
@@ -894,7 +895,9 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
 }) {
   const { client } = yield* withCodexAppServerClient({
     ...input,
-    environment: providerProbeEnvironment(input.environment ?? process.env),
+    environment: providerProbeEnvironment(
+      input.environment ?? scrubProviderHostEnvironment("codex"),
+    ),
   });
   const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
   return parseCodexSkillsListResponse(skillsResponse, input.cwd);
@@ -935,7 +938,9 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
       binaryPath: input.binaryPath,
       ...(input.homePath !== undefined ? { homePath: input.homePath } : {}),
       ...(input.launchArgs !== undefined ? { launchArgs: input.launchArgs } : {}),
-      environment: providerProbeEnvironment(input.environment ?? process.env),
+      environment: providerProbeEnvironment(
+        input.environment ?? scrubProviderHostEnvironment("codex"),
+      ),
     };
     // Retire helpers for a previous binary, home, credentials, or launch options.
     const stale = Array.from(yield* RcMap.keys(helpers)).filter(
@@ -982,7 +987,9 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!input.codexSettings.enabled || !(yield* input.quotaAllowed ?? Effect.succeed(true)))
     return undefined;
-  const resolvedEnvironment = providerProbeEnvironment(input.environment ?? process.env);
+  const resolvedEnvironment = providerProbeEnvironment(
+    input.environment ?? scrubProviderHostEnvironment("codex"),
+  );
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",
     CODEX_AUTH_PROBE_TIMEOUT_MS,
@@ -1191,7 +1198,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   ServerSettingsError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > {
-  const resolvedEnvironment = providerProbeEnvironment(environment ?? process.env);
+  const resolvedEnvironment = providerProbeEnvironment(
+    environment ?? scrubProviderHostEnvironment("codex"),
+  );
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const emptyModels = emptyCodexModelsFromSettings(codexSettings);
 

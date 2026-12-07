@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
@@ -510,7 +511,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     input.userHome ??
     resolveAntigravityUserHome(
       platform,
-      input.baseEnv ?? process.env,
+      input.baseEnv ?? scrubProviderHostEnvironment("antigravity"),
       yield* HostProcess.HomeDirectory,
     );
   const runtimeExecutablePath =
@@ -543,7 +544,10 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   const geminiHome = path.resolve(input.profileDirectory);
   const acpDirectory = path.join(geminiHome, "antigravity-acp");
   const tempDirectory = input.tempDirectory ?? path.join(acpDirectory, "tmp");
-  const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.baseEnv ?? process.env);
+  const caBundlePath = yield* resolveAntigravityCaBundle(
+    platform,
+    input.baseEnv ?? scrubProviderHostEnvironment("antigravity"),
+  );
   const profile: AntigravityProfile = {
     platform,
     geminiHome,
@@ -553,7 +557,11 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
-  const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
+  const environment = antigravityEnvironment(
+    profile,
+    input.baseEnv ?? scrubProviderHostEnvironment("antigravity"),
+    auth,
+  );
   yield* Effect.gen(function* () {
     const child = yield* spawner.spawn(
       ChildProcess.make(helperExecutable, ["-e", browserHelperSource, "--", browserPreflightUrl], {
@@ -646,7 +654,7 @@ export function buildAntigravityAcpSpawnInput(input: {
     cwd: input.cwd,
     env: antigravityEnvironment(
       input.profile,
-      input.baseEnv ?? process.env,
+      input.baseEnv ?? scrubProviderHostEnvironment("antigravity"),
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
       input.runtimeTempDirectory,
     ),

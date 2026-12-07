@@ -121,7 +121,7 @@ const UPDATE: ProviderMaintenanceCapabilitiesResolver = {
         ...scriptHome,
         npm_config_allow_scripts: GROK_NPM_PACKAGE,
         // An npx-launched server's npm_config_user_agent outranks Grok's `[cli] installer`, steering
-        // a script install to npm. The runner extends process.env; only undefined removes a key.
+        // a script install to npm.
         npm_config_user_agent: undefined,
       },
     });
@@ -165,7 +165,7 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     const path = yield* Path.Path;
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnv = yield* mergeProviderInstanceEnvironment(GROK_DRIVER_KIND, environment);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,

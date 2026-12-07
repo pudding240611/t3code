@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest or free-space query.
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -190,7 +191,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
-  const environment = yield* HostProcess.Environment;
+  const environment = scrubProviderHostEnvironment("antigravity", yield* HostProcess.Environment);
   let releaseAsset = options.releaseAsset ?? null;
   const supported =
     options.releaseAsset === undefined

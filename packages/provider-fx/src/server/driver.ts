@@ -96,6 +96,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const processEnv = yield* mergeProviderInstanceEnvironment(
+      FX_DRIVER_KIND,
       environment,
       yield* HostProcess.Environment,
     );

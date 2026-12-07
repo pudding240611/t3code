@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   ACP_REGISTRY_MAX_AGENTS,
   AcpRegistryOperationError,
@@ -704,7 +705,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
   const { settings: hostSettings } = yield* ProviderHost.ProviderHost;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
-  const hostEnvironment = yield* HostProcess.Environment;
+  const hostEnvironment = scrubProviderHostEnvironment(
+    "acpRegistry",
+    yield* HostProcess.Environment,
+  );
   const executableResolver = yield* SpawnExecutableResolution;
   const resolveExecutable = Effect.fn("AcpRegistryCatalog.resolveExecutable")(function* (
     command: string,
@@ -1208,15 +1212,13 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     } = {},
   ) {
     const collect = Effect.gen(function* () {
-      const resolved = yield* resolveSpawnCommand(
-        command,
-        args,
-        options.env === undefined ? {} : { env: options.env },
-      );
+      const env = options.env ?? hostEnvironment;
+      const resolved = yield* resolveSpawnCommand(command, args, { env });
       const child = yield* spawner.spawn(
         ChildProcess.make(resolved.command, resolved.args, {
           ...(options.cwd ? { cwd: options.cwd } : {}),
-          ...(options.env === undefined ? {} : { env: options.env }),
+          env,
+          extendEnv: false,
           shell: resolved.shell,
         }),
       );

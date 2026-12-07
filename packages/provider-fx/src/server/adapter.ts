@@ -269,7 +269,11 @@ export const makeFxAdapterV2Driver = (
       return yield* makeFxAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        environment: yield* mergeProviderInstanceEnvironment(
+          FX_DRIVER_KIND,
+          input.environment,
+          hostEnvironment,
+        ),
         selfInvocation,
         defaultChoice,
         nativeLogging: (threadId) =>

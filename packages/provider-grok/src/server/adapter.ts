@@ -508,7 +508,11 @@ export const GrokAdapterV2Driver: ProviderAdapterDriver<GrokSettings, GrokAdapte
       return yield* makeGrokAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        environment: yield* mergeProviderInstanceEnvironment(
+          GROK_DRIVER_KIND,
+          input.environment,
+          hostEnvironment,
+        ),
         hostPlatform,
         selfInvocation,
         continuationRequests,
