@@ -21,6 +21,7 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  CLIENT_ANALYTICS_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   EnvironmentId,
@@ -966,14 +967,17 @@ const layerConfigSources = Layer.mergeAll(
 );
 
 it.live.each([
-  { subject: "desktop-bootstrap", extensions: "", framed: false },
-  { subject: "desktop-bootstrap", extensions: "", framed: true },
-  { subject: "one-time-token", extensions: "permessage-deflate", framed: false },
-  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false },
+  { subject: "desktop-bootstrap", extensions: "", framed: false, analytics: true },
+  { subject: "desktop-bootstrap", extensions: "", framed: true, analytics: true },
+  { subject: "one-time-token", extensions: "permessage-deflate", framed: false, analytics: true },
+  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false, analytics: true },
+  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false, analytics: false },
 ])(
-  "negotiates compression for $subject sessions (framed=$framed)",
-  ({ subject, extensions, framed }) =>
+  "negotiates compression and analytics for $subject sessions (framed=$framed, analytics=$analytics)",
+  ({ subject, extensions, framed, analytics }) =>
     Effect.gen(function* () {
+      const record = vi.fn(() => Effect.succeed(true));
+      const recordOwners = vi.fn(() => Effect.void);
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
         Layer.mock(ServerBrowser.ServerBrowser)({
@@ -985,7 +989,7 @@ it.live.each([
               sessionId: AuthSessionId.make("compression-test"),
               subject,
               method: "bearer-access-token",
-              scopes: [],
+              scopes: [AuthOrchestrationOperateScope],
             }),
         }),
         Layer.mock(SessionStore.SessionStore)({
@@ -995,14 +999,15 @@ it.live.each([
           markDisconnected: () => Effect.void,
           awaitInvalidation: () => Effect.never,
         }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+        Layer.mock(AnalyticsService.AnalyticsService)({ record, recordOwners }),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({ awaitCommandReady: Effect.void }),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
           namedProjectsRoot: process.cwd(),
         }),
         Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({ launchEditor: () => Effect.void }),
         Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
         Layer.mock(DirectEndpoints.DirectEndpoints)({}),
         Layer.mock(ServerEnvironment.ServerEnvironment)({}),
@@ -1034,17 +1039,15 @@ it.live.each([
         ),
       );
       const server = Context.get(context, HttpServer.HttpServer);
-      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const url = new URL("/ws", HttpServer.formatAddress(server.address).replace(/^http/, "ws"));
+      url.searchParams.set(
+        ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+        String(ORCHESTRATION_PROTOCOL_VERSION),
+      );
+      if (framed) url.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
+      if (!analytics) url.searchParams.set(CLIENT_ANALYTICS_QUERY_PARAM, "off");
       const socket = yield* Effect.acquireRelease(
-        Effect.sync(
-          () =>
-            new WebSocket(
-              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
-              {
-                origin: "t3code://app",
-              },
-            ),
-        ),
+        Effect.sync(() => new WebSocket(url, { origin: "t3code://app" })),
         (socket) => Effect.sync(() => socket.terminate()),
       );
       yield* Effect.promise(
@@ -1055,6 +1058,36 @@ it.live.each([
           }),
       );
       assert.equal(socket.extensions, extensions);
+      assert.equal(recordOwners.mock.calls.length, analytics ? 1 : 0);
+      if (framed) return;
+      const response = yield* Effect.promise(
+        () =>
+          new Promise<RpcMessage.FromServerEncoded>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("message", (message) => {
+              try {
+                resolve(JSON.parse(message.toString()));
+              } catch (cause) {
+                reject(cause);
+              }
+            });
+            socket.send(
+              JSON.stringify({
+                _tag: "Request",
+                id: "1",
+                tag: WS_METHODS.shellOpenInEditor,
+                payload: { cwd: process.cwd(), editor: "vscode" },
+                headers: [],
+              } satisfies RpcMessage.RequestEncoded),
+            );
+          }),
+      );
+      assert.equal(response._tag, "Exit");
+      if (response._tag === "Exit") assert.equal(response.exit._tag, "Success");
+      assert.deepEqual(
+        record.mock.calls,
+        analytics ? [["feature.used", { feature: "editor.open", variant: "vscode" }]] : [],
+      );
     }).pipe(Effect.scoped),
 );
 
@@ -3303,6 +3336,7 @@ it.effect("workflow RPCs read a run and pass an answer, a resume and a cancel to
       run: workflowRun,
       steps: [workflowStep],
       references: [],
+      children: [],
     });
     const missing = yield* client[WS_METHODS.workflowsGet]({ runId: "gone" }).pipe(Effect.flip);
     assert.deepEqual(

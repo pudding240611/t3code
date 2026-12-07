@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import { TracerEnabled } from "effect/References";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
@@ -18,6 +19,7 @@ vi.mock("expo", () => ({
     }),
   }),
 }));
+vi.mock("expo/fetch", () => ({ fetch: globalThis.fetch }));
 vi.mock("react-native", () => ({
   Platform: {
     get OS() {
@@ -41,6 +43,9 @@ vi.mock("../persistence/layer", async () => {
   const Layer = await import("effect/Layer");
   return { layer: Layer.effectDiscard(Effect.promise(mocks.readStorage)) };
 });
+vi.mock("../native/nativeWebSocket", async () => ({
+  layer: (await import("effect/Layer")).empty,
+}));
 vi.mock("../features/cloud/dpop", async () => ({
   layer: (await import("effect/Layer")).empty,
 }));
@@ -50,9 +55,6 @@ vi.mock("../features/cloud/managedRelayLayer", async () => {
 });
 vi.mock("../features/cloud/publicConfig", () => ({
   resolveCloudPublicConfig: () => ({ relay: { url: null } }),
-}));
-vi.mock("../features/observability/tracing", async () => ({
-  layer: (await import("effect/Layer")).empty,
 }));
 vi.mock("@t3tools/client-runtime/rpc", async () => {
   const Layer = await import("effect/Layer");
@@ -109,6 +111,7 @@ describe("protected storage startup", () => {
       for (const listener of mocks.listeners) listener("active");
       expect(await startup).toMatchObject({ _tag: "Success", value: "ready" });
       expect(await runtime.runPromise(Effect.succeed("still ready"))).toBe("still ready");
+      expect(await runtime.runPromise(TracerEnabled)).toBe(false);
       expect(mocks.readStorage).toHaveBeenCalledOnce();
       expect(mocks.listeners.size).toBe(0);
       mocks.appState = "background";

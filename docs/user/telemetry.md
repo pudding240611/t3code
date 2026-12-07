@@ -1,6 +1,8 @@
 # Product usage data and diagnostics
 
-zxcz Code sends lightweight product usage events and relay connection traces to keep the app reliable and fast. Prompts, responses, file contents, and credentials are never included (unless you explicitly approve an [agent feedback](#agent-feedback) card with conversation text attached).
+zxcz Code servers can send lightweight product usage events and relay connection traces. Prompts, responses, file contents, and credentials are never included (unless you explicitly approve an [agent feedback](#agent-feedback) card with conversation text attached).
+
+The iOS and Android apps send no crash reports, connection traces, or product analytics. You can view startup crash logs on your device under **Settings → About zxcz Code → Diagnostics** and copy a report if you want to share it yourself. Install a new native build to remove crash reporting from an older installation. Update your paired server to have it honor the mobile app's opt-out from client usage events.
 
 ## Product usage events
 
@@ -11,7 +13,6 @@ This fork ships without a product analytics endpoint or key. To deliver events t
 - **Server / CLI**: Set `T3CODE_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1` before starting (`DO_NOT_TRACK=1` takes precedence). CI environments (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL`) disable telemetry by default unless `T3CODE_TELEMETRY_ENABLED=true`.
 - **Desktop app**: Export `T3CODE_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1` in your shell profile (macOS/Linux) or user environment variables (Windows) and restart.
 - **Managed policy**: Administrators can set `"telemetry": false` in [managed policy](./managed-policy.md#other-capabilities) for servers and desktop apps.
-- **Mobile app**: Toggle **Send crash reports** and **Send connection traces** separately in **Settings → About zxcz Code → Diagnostics**.
 
 ## Relay connection diagnostics
 

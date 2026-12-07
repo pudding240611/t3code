@@ -31,6 +31,8 @@ vi.mock("../lib/runtime", async () => {
 import { createMobilePreferencesState } from "./preferences";
 import { useAtomCommand } from "./use-atom-command";
 import * as MobilePreferences from "../persistence/mobile-preferences";
+import { MobileDatabase } from "../persistence/mobile-database";
+import { MobileSecureStorage } from "../persistence/mobile-secure-storage";
 
 function deferred<A>() {
   let resolve!: (value: A) => void;
@@ -64,6 +66,33 @@ function makePreferencesState(
 }
 
 describe("mobile preferences state", () => {
+  it.effect("loads saved preferences with retired diagnostics keys", () =>
+    Effect.gen(function* () {
+      const store = yield* MobilePreferences.MobilePreferencesStore;
+      expect(yield* store.load).toEqual({ baseFontSize: 18 });
+    }).pipe(
+      Effect.provide(
+        MobilePreferences.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.mock(MobileDatabase)({
+                loadPreferencesJson: Effect.succeedSome({
+                  payload: JSON.stringify({
+                    baseFontSize: 18,
+                    crashReportsEnabled: true,
+                    connectionTracesEnabled: true,
+                  }),
+                  updatedAt: 1,
+                }),
+              }),
+              Layer.mock(MobileSecureStorage)({ getItem: () => Effect.succeed(null) }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
   it.effect("preserves an optimistic patch when the initial load finishes later", () =>
     Effect.gen(function* () {
       const pendingLoad = deferred<MobilePreferences.Preferences>();

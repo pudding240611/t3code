@@ -70,6 +70,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  CLIENT_ANALYTICS_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -1536,7 +1537,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
-  clientAnalyticsProps: Readonly<Record<string, unknown>>,
+  clientAnalyticsProps: Readonly<Record<string, unknown>> | null,
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
@@ -1572,6 +1573,7 @@ export const layerWsRpc = (
       const analytics = yield* AnalyticsService.AnalyticsService;
       const originProps = clientAnalyticsProps;
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
+        if (originProps === null) return Effect.void;
         const usage = commandFeatureUsage(command);
         return Effect.all(
           [
@@ -2510,7 +2512,7 @@ export const layerWsRpc = (
                 .pipe(
                   // A resumed launch is a retry of one already counted.
                   Effect.tap((result) =>
-                    result.resumed
+                    result.resumed || originProps === null
                       ? Effect.void
                       : analytics
                           .record("client.thread.started", {
@@ -4392,8 +4394,13 @@ export const layer = Layer.unwrap(
             "sec-websocket-extensions"
           ];
         }
-        const clientAnalyticsProps = readClientAnalyticsProps(request);
-        yield* analytics.recordOwners(readClientOwners(request), "client");
+        const clientAnalyticsProps =
+          url.value.searchParams.get(CLIENT_ANALYTICS_QUERY_PARAM) === "off"
+            ? null
+            : readClientAnalyticsProps(request);
+        if (clientAnalyticsProps !== null) {
+          yield* analytics.recordOwners(readClientOwners(request), "client");
+        }
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
@@ -4404,6 +4411,7 @@ export const layer = Layer.unwrap(
                 RpcAuthorization.layer(
                   session.scopes,
                   (method, payload) => {
+                    if (clientAnalyticsProps === null) return Effect.void;
                     // Anonymous product signal: the feature and its enum variant,
                     // credited to the connecting client's surface only.
                     const usage = featureUsage(method, payload);

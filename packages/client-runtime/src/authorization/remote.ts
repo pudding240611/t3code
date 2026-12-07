@@ -3,6 +3,7 @@ import {
   type AuthClientPresentationMetadata,
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
+  CLIENT_ANALYTICS_QUERY_PARAM,
   type ClientConnectionMethod,
   type AuthEnvironmentScope,
   type AuthWebSocketTicketResult,
@@ -43,7 +44,7 @@ const clientMetadataTokenExchangeFields = (
 };
 
 /** Hashes of who is connecting. Only hashes leave the client. */
-export interface ClientOwnerParams {
+interface ClientOwnerParams {
   readonly connect?: string;
   readonly device?: string;
 }
@@ -52,7 +53,7 @@ export interface ClientOwnerParams {
  * Tells the environment, for analytics, which T3 Connect account and device
  * are connecting, so it can count the environment as theirs.
  */
-export const readClientOwnerParams = Effect.gen(function* () {
+const readClientOwnerParams = Effect.gen(function* () {
   const session = yield* Effect.serviceOption(ClientCapabilities.CloudSession);
   const account = Option.isSome(session) ? yield* session.value.identity : Option.none();
   const device = yield* (yield* ClientCapabilities.AnalyticsDevice).id;
@@ -62,12 +63,16 @@ export const readClientOwnerParams = Effect.gen(function* () {
   } satisfies ClientOwnerParams;
 });
 
-export const appendClientConnectionParams = (
+export const appendClientConnectionParams = Effect.fnUntraced(function* (
   url: URL,
   clientMetadata: AuthClientPresentationMetadata | undefined,
   connectionMethod?: ClientConnectionMethod,
-  owners?: ClientOwnerParams,
-): void => {
+) {
+  if (!(yield* ClientCapabilities.ClientAnalyticsEnabled)) {
+    url.searchParams.set(CLIENT_ANALYTICS_QUERY_PARAM, "off");
+    return;
+  }
+  const owners = yield* readClientOwnerParams;
   if (clientMetadata?.surface) {
     url.searchParams.set("clientSurface", clientMetadata.surface);
   }
@@ -105,13 +110,13 @@ export const appendClientConnectionParams = (
   if (connectionMethod) {
     url.searchParams.set("connectionMethod", connectionMethod);
   }
-  if (owners?.connect) {
+  if (owners.connect) {
     url.searchParams.set("clientOwner", owners.connect);
   }
-  if (owners?.device) {
+  if (owners.device) {
     url.searchParams.set("clientDevice", owners.device);
   }
-};
+});
 
 export const exchangeRemoteDpopAccessToken = Effect.fn(
   "clientRuntime.authorization.exchangeRemoteDpopAccessToken",
@@ -322,12 +327,7 @@ export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
 
   const url = rpcSocketUrl(input.wsBaseUrl);
   url.searchParams.set("wsTicket", Redacted.value(issued.ticket));
-  appendClientConnectionParams(
-    url,
-    input.clientMetadata,
-    input.connectionMethod,
-    yield* readClientOwnerParams,
-  );
+  yield* appendClientConnectionParams(url, input.clientMetadata, input.connectionMethod);
   return url.toString();
 });
 
@@ -380,11 +380,6 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
   });
   url.searchParams.set("wsTicket", Redacted.value(issued.ticket));
   url.searchParams.set("dpop", upgradeProof);
-  appendClientConnectionParams(
-    url,
-    input.clientMetadata,
-    input.connectionMethod,
-    yield* readClientOwnerParams,
-  );
+  yield* appendClientConnectionParams(url, input.clientMetadata, input.connectionMethod);
   return url.toString();
 });

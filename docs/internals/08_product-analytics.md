@@ -2,9 +2,9 @@
 
 zxcz Code ships without an ingest host or key. Operators must configure both to enable product analytics delivery.
 
-The server owns analytics delivery, opt-out, and identity for every connected client. Clients never
-load an analytics browser SDK, and visiting hosted web without an authenticated connection does not
-count as product use.
+The server owns product analytics delivery and identity. Mobile sockets opt out of client events
+and omit attribution metadata. Clients never load an analytics browser SDK, and visiting hosted web
+without an authenticated connection does not count as product use.
 
 ## Identity
 
