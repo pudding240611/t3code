@@ -416,5 +416,56 @@ describe("WebCodex argument preparation", () => {
       ok: true,
       args: { path: "src/[redacted-host-99].js" },
     });
+
+    // Routing URI fields restore process-nonced placeholders inside the bound project and reject out-of-project or unknown URIs.
+    const encodedProject = Buffer.from(project).toString("base64url");
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `webcodex-resource://project/workspace/files/src/${hostToken}.js`,
+          uris: [
+            `webcodex-resource://project/workspace/files/src/${encodeURIComponent(hostToken)}.js`,
+            `webcodex-resource://file/workspace/${boundRootToken}/src/index.ts`,
+          ],
+        },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toEqual({
+      ok: true,
+      args: {
+        uri: `webcodex-resource://project/${encodedProject}/files/src/test.js`,
+        uris: [
+          `webcodex-resource://project/${encodedProject}/files/src/test.js`,
+          `webcodex-resource://file/${encodedProject}/src/index.ts`,
+        ],
+      },
+    });
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: `webcodex-resource://file/workspace/${outsideRootToken}/secret.txt` },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("escapes the bound project root"),
+    });
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: `webcodex-resource://project/workspace/files/src/${p("host", 99)}.js` },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
   });
 });

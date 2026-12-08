@@ -422,6 +422,8 @@ const CODE_MODE_CONTENT_KEYS = new Set([
   "mcpContentText",
 ]);
 
+const SCHEMA_HUMAN_TEXT_KEYS = new Set(["description", "title"]);
+
 export const redactSecretAndOrigin = (
   text: string,
   token: string | undefined,
@@ -1294,6 +1296,21 @@ const redactValueRecursive = (
         if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
       }
     }
+    const isSchemaStructuralField =
+      (insidePropertiesMap || context.mode === "schema") &&
+      !(parentKey !== undefined && SCHEMA_HUMAN_TEXT_KEYS.has(parentKey));
+    if (isSchemaStructuralField) {
+      return scrubSecrets(
+        redactSecretAndOrigin(
+          value,
+          context.token,
+          context.origin,
+          context.boundProject,
+          parentKey !== undefined && RESPONSE_RESOURCE_URI_KEYS.has(parentKey),
+          true,
+        ),
+      );
+    }
     const isCodeContentField =
       context.mode === "code" && (parentKey === undefined || CODE_MODE_CONTENT_KEYS.has(parentKey));
     return redactWebCodexText(
@@ -1304,7 +1321,12 @@ const redactValueRecursive = (
       !isCodeContentField,
     );
   }
-  if (typeof value === "number" && context.redactIdentity !== undefined) {
+  if (
+    typeof value === "number" &&
+    !insidePropertiesMap &&
+    context.mode !== "schema" &&
+    context.redactIdentity !== undefined
+  ) {
     const text = String(value);
     const redacted = context.redactIdentity(text);
     return redacted === text ? value : redacted;
@@ -1316,7 +1338,7 @@ const redactValueRecursive = (
         item,
         context,
         preserveSchemaPropertyKeys,
-        false,
+        insidePropertiesMap,
         parentKey,
         embeddedDepth,
       ),

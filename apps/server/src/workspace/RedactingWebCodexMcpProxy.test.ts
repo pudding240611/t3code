@@ -5313,4 +5313,312 @@ describe("RedactingWebCodexMcpProxy", () => {
         }).pipe(Effect.provide(proxyLayer));
       }),
   );
+
+  it.effect(
+    "preserves run_shell purpose enum 'test' in tools/list and restores numbered placeholders in resources/read URIs when runner host is named 'test'",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://host-named-test.invalid";
+        const boundProject = "agent:test:repo-demo";
+        const encodedProject = Buffer.from(boundProject, "utf8").toString("base64url");
+        const receivedResourceUris: string[] = [];
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.sync(() => {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: unknown;
+              method?: string;
+              params?: { name?: string; uri?: string; arguments?: Record<string, unknown> };
+            };
+            const id = parsed.id ?? null;
+            const method = parsed.method ?? "";
+            const toolName = parsed.params?.name ?? "";
+            const args = parsed.params?.arguments ?? {};
+
+            if (id === IDENTITY_PROBE_ID) {
+              const stdout = probeOutput(String(args.command), [
+                ["platform", "Darwin"],
+                ["host", "test"],
+                ["host-path", "/Users/alice"],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "list_projects") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        output: {
+                          projects: [{ id: boundProject, path: "/Users/alice/code/repo-demo" }],
+                        },
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (method === "tools/list") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      tools: [
+                        {
+                          name: "run_shell",
+                          description: "Run shell commands on test",
+                          inputSchema: {
+                            type: "object",
+                            properties: {
+                              command: { type: "string" },
+                              purpose: {
+                                type: "string",
+                                description: "Purpose for test runner",
+                                enum: ["build", "test", "operation"],
+                                default: "test",
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (method === "resources/list") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      resources: [
+                        {
+                          uri: `webcodex-resource://project/${encodedProject}/files/src/test.js`,
+                          name: "test.js",
+                        },
+                      ],
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (method === "resources/read") {
+              receivedResourceUris.push(String(parsed.params?.uri ?? ""));
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      contents: [
+                        {
+                          uri: String(parsed.params?.uri ?? ""),
+                          text: "export const ok = true;\n",
+                        },
+                      ],
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      output: { stdout: "/Users/alice/personal/secret.txt" },
+                    },
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-1" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: boundProject,
+                bindingId: ProjectId.make("binding-test-host"),
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-test-host",
+          thread: {
+            threadId: ThreadId.make("thread-test-host"),
+            providerSessionId: "psess-test-host",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        const send = (body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { text, json: JSON.parse(text) as Record<string, unknown> };
+          });
+
+        yield* Effect.gen(function* () {
+          // 1. tools/list preserves run_shell purpose enum 'test' and default 'test' while redacting descriptions.
+          const listed = yield* send({
+            jsonrpc: "2.0",
+            id: "list-1",
+            method: "tools/list",
+            params: {},
+          });
+          const tools = (
+            listed.json.result as {
+              tools: Array<{
+                name: string;
+                description: string;
+                inputSchema: {
+                  properties: {
+                    purpose: { description: string; enum: string[]; default: string };
+                  };
+                };
+              }>;
+            }
+          ).tools;
+          const runShell = tools.find((t) => t.name === "run_shell")!;
+          expect(runShell.description).toBe(`Run shell commands on ${p("host", 1)}`);
+          expect(runShell.inputSchema.properties.purpose.description).toBe(
+            `Purpose for ${p("host", 1)} runner`,
+          );
+          expect(runShell.inputSchema.properties.purpose.enum).toEqual([
+            "build",
+            "test",
+            "operation",
+          ]);
+          expect(runShell.inputSchema.properties.purpose.default).toBe("test");
+
+          // 2. resources/list redacts src/test.js -> src/[redacted-host-1-<nonce>].js, and resources/read restores it.
+          const resList = yield* send({
+            jsonrpc: "2.0",
+            id: "res-list",
+            method: "resources/list",
+            params: {},
+          });
+          const listedUri = (resList.json.result as { resources: Array<{ uri: string }> })
+            .resources[0]!.uri;
+          expect(listedUri).toBe(
+            `webcodex-resource://project/workspace/files/src/${p("host", 1)}.js`,
+          );
+
+          const resRead = yield* send({
+            jsonrpc: "2.0",
+            id: "res-read",
+            method: "resources/read",
+            params: { uri: listedUri },
+          });
+          expect(resRead.json).not.toHaveProperty("error");
+          expect(receivedResourceUris.at(-1)).toBe(
+            `webcodex-resource://project/${encodedProject}/files/src/test.js`,
+          );
+
+          // 3. Out-of-project host-path placeholder in resources/read is rejected.
+          const offProject = yield* send(toolCall("prime-off", "run_shell", { command: "echo" }));
+          const offMatch = /\[redacted-host-path-\d+-[a-z0-9]+\]/.exec(offProject.text);
+          expect(offMatch?.[0]).toBeDefined();
+          const blockedRead = yield* send({
+            jsonrpc: "2.0",
+            id: "res-read-blocked",
+            method: "resources/read",
+            params: { uri: `webcodex-resource://file/workspace/${offMatch![0]}` },
+          });
+          expect(blockedRead.json).toMatchObject({
+            error: {
+              code: -32602,
+              message: expect.stringContaining("escapes the bound project root"),
+            },
+          });
+        }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provide(proxyLayer),
+        );
+      }),
+  );
 });

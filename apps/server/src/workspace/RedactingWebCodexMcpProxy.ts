@@ -1136,11 +1136,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           isRecord(input.message.params) &&
           typeof input.message.params.uri === "string"
         ) {
+          const now = yield* Clock.currentTimeMillis;
+          const scopeMemory = getScopeMemory(access.success, now, input.onTouchScope);
           const rewritten = rewriteResourceUri(
             input.message.params.uri,
             access.success.project,
             extractProjectLeafFromTarget(access.success.project),
             access.success.trustedSubpaths,
+            {
+              restore: scopeMemory.placeholders.restore,
+              projectRoots: [...scopeMemory.projectRoots],
+            },
           );
           if (!rewritten.ok) {
             return {

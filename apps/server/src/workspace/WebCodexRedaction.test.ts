@@ -733,4 +733,76 @@ describe("WebCodex identity fallback", () => {
     );
     expect(placeholders.restore(`const unknown = "${p("ip", 99)}";`)).toBeUndefined();
   });
+
+  it("applies the identity dictionary only to description/title strings in tool schemas so host name 'test' preserves enums, properties, defaults, and patterns", () => {
+    const redactIdentity = compileWebCodexIdentity([["host", "test"]]);
+    const toolsListPayload = {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        tools: [
+          {
+            name: "run_shell",
+            title: "Run on test",
+            description: "Run shell commands on test runner",
+            inputSchema: {
+              type: "object",
+              required: ["command", "test"],
+              properties: {
+                command: { type: "string", description: "Command on test" },
+                test: { type: "boolean", title: "test option", default: "test" },
+                purpose: {
+                  type: "string",
+                  description: "Purpose when running on test",
+                  enum: ["build", "test", "operation"],
+                  default: "test",
+                  pattern: "^(build|test|operation)$",
+                },
+              },
+            },
+          },
+        ],
+      },
+    };
+    const redacted = redactMcpResponsePayload(
+      toolsListPayload,
+      { mode: "schema", redactIdentity },
+      { isToolsList: true },
+    ) as {
+      result: {
+        tools: Array<{
+          name: string;
+          title: string;
+          description: string;
+          inputSchema: {
+            required: string[];
+            properties: {
+              test: { title: string; default: string };
+              purpose: {
+                description: string;
+                enum: string[];
+                default: string;
+                pattern: string;
+              };
+            };
+          };
+        }>;
+      };
+    };
+
+    const tool = redacted.result.tools[0]!;
+    expect(tool.name).toBe("run_shell");
+    expect(tool.title).toBe(`Run on ${p("host", 1)}`);
+    expect(tool.description).toBe(`Run shell commands on ${p("host", 1)} runner`);
+    expect(tool.inputSchema.required).toEqual(["command", "test"]);
+    expect(tool.inputSchema.properties).toHaveProperty("test");
+    expect(tool.inputSchema.properties.test.title).toBe(`${p("host", 1)} option`);
+    expect(tool.inputSchema.properties.test.default).toBe("test");
+    expect(tool.inputSchema.properties.purpose.description).toBe(
+      `Purpose when running on ${p("host", 1)}`,
+    );
+    expect(tool.inputSchema.properties.purpose.enum).toEqual(["build", "test", "operation"]);
+    expect(tool.inputSchema.properties.purpose.default).toBe("test");
+    expect(tool.inputSchema.properties.purpose.pattern).toBe("^(build|test|operation)$");
+  });
 });

@@ -231,18 +231,164 @@ const extractApplyPatchPaths = (patchText: string): Array<string> => {
   return paths;
 };
 
+export interface PathRestoreContext {
+  readonly restore: (text: string) => string | undefined;
+  readonly projectRoots?: ReadonlyArray<string> | undefined;
+}
+
+const restoreResourceUriPathSegments = (
+  rawUri: string,
+  rawPathPart: string,
+  trustedSubpaths: ReadonlyArray<string> | undefined,
+  pathRestore: PathRestoreContext | undefined,
+):
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly error: string } => {
+  const hasLeadingSlash = rawPathPart.startsWith("/");
+  const rawSegments = rawPathPart.split("/").filter((s) => s.length > 0);
+  if (rawSegments.length === 0) {
+    return { ok: true, path: rawPathPart };
+  }
+  const decodedSegments: string[] = [];
+  for (const seg of rawSegments) {
+    let decodedSeg = seg;
+    try {
+      decodedSeg = decodeURIComponent(seg);
+    } catch {
+      return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+    }
+    if (
+      decodedSeg === ".." ||
+      decodedSeg.includes("..") ||
+      decodedSeg.includes("\\") ||
+      decodedSeg.includes("/")
+    ) {
+      return { ok: false, error: `Resource URI "${rawUri}" escapes the bound project root.` };
+    }
+    decodedSegments.push(decodedSeg);
+  }
+
+  let anyRestored = false;
+  let restoredPrefix: string | undefined;
+  let restoredSegments: string[] = [];
+  let startIndex = 0;
+  if (decodedSegments[0] === "files" && decodedSegments.length > 1) {
+    restoredPrefix = "files";
+    startIndex = 1;
+  }
+
+  const candidateSegments = decodedSegments.slice(startIndex);
+  if (pathRestore !== undefined) {
+    const expanded: string[] = [];
+    for (let i = 0; i < candidateSegments.length; i += 1) {
+      const seg = candidateSegments[i]!;
+      let next = seg;
+      if (/\[redacted-/i.test(next)) {
+        const restored = pathRestore.restore(next);
+        if (restored === undefined) {
+          return {
+            ok: false,
+            error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+          };
+        }
+        if (restored !== next) {
+          anyRestored = true;
+          next = restored;
+        }
+      }
+      expanded.push(next);
+    }
+    if (anyRestored) {
+      const joined = expanded.join("/");
+      const normalized = normalizeBoundProjectRootPath(
+        normalizeWorkspaceVirtualPathEntry(joined),
+        pathRestore.projectRoots,
+      );
+      const pathError = validatePathValue("path", normalized, trustedSubpaths, false);
+      if (pathError !== undefined) {
+        return { ok: false, error: pathError };
+      }
+      restoredSegments =
+        normalized === "." ? [] : normalized.split("/").filter((s) => s.length > 0);
+    } else {
+      restoredSegments = candidateSegments;
+    }
+  } else {
+    restoredSegments = candidateSegments;
+  }
+
+  if (trustedSubpaths !== undefined && trustedSubpaths.length > 0 && restoredSegments.length > 0) {
+    const relPath = restoredSegments.join("/");
+    if (!isWithinTrusted(relPath, trustedSubpaths, false)) {
+      return {
+        ok: false,
+        error: `Resource URI "${rawUri}" is outside trusted subpaths.`,
+      };
+    }
+  }
+
+  if (!anyRestored) {
+    return { ok: true, path: rawPathPart };
+  }
+  const finalSegments = [
+    ...(restoredPrefix !== undefined ? [restoredPrefix] : []),
+    ...restoredSegments.map((seg) => encodeURIComponent(seg)),
+  ];
+  return { ok: true, path: `${hasLeadingSlash ? "/" : ""}${finalSegments.join("/")}` };
+};
+
 export const rewriteResourceUri = (
   rawUri: string,
   boundProject: string,
   boundLeaf: string | undefined,
   trustedSubpaths?: ReadonlyArray<string>,
+  pathRestore?: PathRestoreContext,
 ): { readonly ok: true; readonly uri: string } | { readonly ok: false; readonly error: string } => {
   const trimmed = rawUri.trim();
   const match = WEBCODEX_RESOURCE_URI_PREFIX.exec(trimmed);
-  if (!match) return { ok: true, uri: rawUri };
+  if (!match) {
+    if (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(trimmed)) {
+      if (/^file:\/\//i.test(trimmed)) {
+        const suffixIndex = trimmed.search(/[?#]/);
+        const base = suffixIndex >= 0 ? trimmed.slice(0, suffixIndex) : trimmed;
+        const suffix = suffixIndex >= 0 ? trimmed.slice(suffixIndex) : "";
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(base.slice("file://".length));
+        } catch {
+          return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+        }
+        const restored = restoreAndNormalizePathEntry(
+          decodedPath,
+          pathRestore.restore,
+          pathRestore.projectRoots,
+        );
+        if (!restored.ok) return restored;
+        const pathError = validatePathValue("path", restored.value, trustedSubpaths, false);
+        if (pathError !== undefined) return { ok: false, error: pathError };
+        const encoded = restored.value
+          .split("/")
+          .map((seg) => encodeURIComponent(seg))
+          .join("/");
+        return { ok: true, uri: `file:///workspace/${encoded}${suffix}` };
+      }
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+        const restored = restoreAndNormalizePathEntry(
+          trimmed,
+          pathRestore.restore,
+          pathRestore.projectRoots,
+        );
+        if (!restored.ok) return restored;
+        const pathError = validatePathValue("path", restored.value, trustedSubpaths, false);
+        if (pathError !== undefined) return { ok: false, error: pathError };
+        return { ok: true, uri: restored.value };
+      }
+    }
+    return { ok: true, uri: rawUri };
+  }
   const kind = match[1] ?? "project";
   const segment = match[2] ?? "";
-  const rest = match[3] ?? "";
+  let rest = match[3] ?? "";
   const encodedBound = encodeProjectBase64Url(boundProject);
   const projectMatches =
     segment === encodedBound ||
@@ -255,36 +401,17 @@ export const rewriteResourceUri = (
     };
   }
   if (rest.length > 0) {
-    const rawPathPart = rest.split(/[?#]/, 1)[0] ?? "";
-    const rawSegments = rawPathPart.split("/").filter((s) => s.length > 0);
-    for (const seg of rawSegments) {
-      let decodedSeg = seg;
-      try {
-        decodedSeg = decodeURIComponent(seg);
-      } catch {
-        return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
-      }
-      if (
-        decodedSeg === ".." ||
-        decodedSeg.includes("..") ||
-        decodedSeg.includes("\\") ||
-        decodedSeg.includes("/")
-      ) {
-        return { ok: false, error: `Resource URI "${rawUri}" escapes the bound project root.` };
-      }
-    }
-    if (trustedSubpaths !== undefined && trustedSubpaths.length > 0 && rawSegments.length > 0) {
-      // Strip optional resource kind prefix (e.g. `files/<relpath>`).
-      const candidateSegments =
-        rawSegments[0] === "files" && rawSegments.length > 1 ? rawSegments.slice(1) : rawSegments;
-      const relPath = candidateSegments.map((seg) => decodeURIComponent(seg)).join("/");
-      if (!isWithinTrusted(relPath, trustedSubpaths, false)) {
-        return {
-          ok: false,
-          error: `Resource URI "${rawUri}" is outside trusted subpaths.`,
-        };
-      }
-    }
+    const suffixIndex = rest.search(/[?#]/);
+    const rawPathPart = suffixIndex >= 0 ? rest.slice(0, suffixIndex) : rest;
+    const suffix = suffixIndex >= 0 ? rest.slice(suffixIndex) : "";
+    const restoredPath = restoreResourceUriPathSegments(
+      rawUri,
+      rawPathPart,
+      trustedSubpaths,
+      pathRestore,
+    );
+    if (!restoredPath.ok) return restoredPath;
+    rest = `${restoredPath.path}${suffix}`;
   }
   return { ok: true, uri: `webcodex-resource://${kind}/${encodedBound}${rest}` };
 };
@@ -377,19 +504,41 @@ const rewriteAndValidateArguments = (
       continue;
     }
     if (RESOURCE_URI_ROUTING_KEYS.has(key)) {
-      if (typeof child === "string" && isWebCodexResourceUri(child)) {
-        const rewritten = rewriteResourceUri(child, boundProject, boundLeaf, trustedSubpaths);
-        if (!rewritten.ok) return rewritten.error;
-        obj[rawKey] = rewritten.uri;
+      if (typeof child === "string") {
+        if (
+          isWebCodexResourceUri(child) ||
+          (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(child))
+        ) {
+          const rewritten = rewriteResourceUri(
+            child,
+            boundProject,
+            boundLeaf,
+            trustedSubpaths,
+            pathRestore,
+          );
+          if (!rewritten.ok) return rewritten.error;
+          obj[rawKey] = rewritten.uri;
+        }
         continue;
       }
       if (Array.isArray(child)) {
         for (let i = 0; i < child.length; i += 1) {
           const item = child[i];
-          if (typeof item === "string" && isWebCodexResourceUri(item)) {
-            const rewritten = rewriteResourceUri(item, boundProject, boundLeaf, trustedSubpaths);
-            if (!rewritten.ok) return rewritten.error;
-            child[i] = rewritten.uri;
+          if (typeof item === "string") {
+            if (
+              isWebCodexResourceUri(item) ||
+              (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(item))
+            ) {
+              const rewritten = rewriteResourceUri(
+                item,
+                boundProject,
+                boundLeaf,
+                trustedSubpaths,
+                pathRestore,
+              );
+              if (!rewritten.ok) return rewritten.error;
+              child[i] = rewritten.uri;
+            }
             continue;
           }
           const nestedError = rewriteAndValidateArguments(
