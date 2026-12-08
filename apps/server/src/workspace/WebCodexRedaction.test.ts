@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   compileWebCodexIdentity,
+  getIdentityProbeCommand,
   makeWebCodexIdentityPlaceholders,
   webCodexIdentityFromProjectRoot,
 } from "./WebCodexIdentityDictionary.ts";
@@ -97,7 +98,10 @@ describe("WebCodex identity fallback", () => {
     );
     expect(redactIdentity.probed).toBe(false);
     expect(redactWebCodexText("dev\n/home/dev/other", { redactIdentity })).toBe(
-      "[redacted-user-1]\n[redacted-host-path-1]/other",
+      "[redacted-user-1]\n[redacted-host-path-1]",
+    );
+    expect(redactWebCodexText("dev\n/home/dev/other", { mode: "code", redactIdentity })).toBe(
+      "[redacted-user-1]\n[redacted-host-path-2]/other",
     );
   });
 
@@ -135,7 +139,129 @@ describe("WebCodex identity fallback", () => {
           projectLeaf: "project",
           redactIdentity,
         }),
-      ).toBe("/home/alice/project [redacted-host-path-1]/project");
+      ).toBe(
+        mode === "code" || mode === "schema"
+          ? "/home/alice/project [redacted-host-path-1]/project"
+          : "/home/alice/project [redacted-host-path-1]",
+      );
     },
   );
+
+  it("matches configured privateTerms and probed hosts at DNS-component boundaries while keeping strict IP/identifier boundaries", () => {
+    const redactIdentity = compileWebCodexIdentity(
+      [
+        ["host", "mba-alice"],
+        ["user", "alice"],
+        ["ip", "10.253.19.45"],
+      ],
+      ["myfamily.com", "acme"],
+    );
+    expect(
+      redactIdentity(
+        "https://api.myfamily.com acme.io sub.acme.io mba-alice.corp.net notmyfamily.com acmecorp mba-alice2",
+      ),
+    ).toBe(
+      "https://api.[redacted-private-1] [redacted-private-2].io sub.[redacted-private-2].io [redacted-host-1].corp.net notmyfamily.com acmecorp mba-alice2",
+    );
+    // Stricter dot boundaries remain for IPs and ordinary identifiers.
+    expect(redactIdentity("1.10.253.19.45 10.253.19.45.9 obj.alice alice.ts 10.253.19.45")).toBe(
+      "1.10.253.19.45 10.253.19.45.9 obj.alice alice.ts [redacted-ip-1]",
+    );
+  });
+
+  it("masks full off-project paths in strict mode while projecting in-project paths and preserving code-mode suffixes", () => {
+    const redactIdentity = compileWebCodexIdentity([
+      ["host-path", "/Users/alice"],
+      ["host-path", "/var/folders/ab/cdef123/T"],
+    ]);
+    const text =
+      "/Users/alice/projects/repo-a/src/app.ts /Users/alice/personal/file.txt /var/folders/ab/cdef123/T/tmp.log";
+    expect(
+      redactWebCodexText(text, {
+        mode: "strict",
+        projectRoots: ["/Users/alice/projects/repo-a"],
+        redactIdentity,
+      }),
+    ).toBe("/workspace/src/app.ts [redacted-host-path-1] [redacted-host-path-2]");
+    expect(
+      redactWebCodexText("/Users/alice/personal/file.txt", {
+        mode: "code",
+        projectRoots: ["/Users/alice/projects/repo-a"],
+        redactIdentity,
+      }),
+    ).toBe("[redacted-host-path-3]/personal/file.txt");
+  });
+
+  it("normalizes equivalent IPv6 and IPv4-mapped IPv6 spellings without masking unrelated IPv6", () => {
+    const redactIdentity = compileWebCodexIdentity([
+      ["ip", "2001:db8::cafe"],
+      ["ip", "10.253.19.45"],
+    ]);
+    const out = redactIdentity(
+      "2001:0db8:0000:0000:0000:0000:0000:cafe 2001:db8:0:0:0:0:0:cafe 0:0:0:0:0:ffff:10.253.19.45 ::ffff:0afd:132d fe80::200 0000:0000:0000:0000:0000:0000:0000:0001",
+    );
+    expect(out).toBe(
+      "[redacted-ip-1] [redacted-ip-2] [redacted-ip-3] [redacted-ip-4] fe80::200 0000:0000:0000:0000:0000:0000:0000:0001",
+    );
+  });
+
+  it("covers macOS temp dirs, ComputerName, LC_ALL/LC_CTYPE, and timezone offsets in probe and strict fallbacks without mutating code mode", () => {
+    const command = getIdentityProbeCommand();
+    expect(command).toContain("$TMPDIR");
+    expect(command).toContain("LC_ALL");
+    expect(command).toContain("LC_CTYPE");
+    expect(command).toContain("scutil --get ComputerName");
+    expect(command).toContain("date '\\''+%z'\\''");
+
+    const probed = compileWebCodexIdentity([
+      ["host", "Alice's MacBook Pro"],
+      ["host-path", "/var/folders/ab/cdef123/T"],
+      ["host-path", "/private/var/folders/ab/cdef123/T"],
+      ["locale", "ja_JP.UTF-8"],
+      ["timezone", "+0800"],
+    ]);
+    const strict = redactWebCodexText(
+      [
+        "Host: Alice's MacBook Pro",
+        "LC_ALL=ja_JP.UTF-8",
+        "TMP=/private/var/folders/zz/unprobed999/T/socket",
+        "Date: Fri, 04 Dec 2026 14:32:05 +0800",
+        "Git: 2026-12-04 14:32:05 +0800",
+        "Offset: UTC+08:00 GMT+09:00 UTC+00:00 14:32:05 +0900",
+      ].join("\n"),
+      { mode: "strict", serverTimeZone: "America/Los_Angeles", redactIdentity: probed },
+    );
+    expect(strict).not.toContain("Alice's MacBook Pro");
+    expect(strict).not.toContain("ja_JP.UTF-8");
+    expect(strict).not.toContain("/private/var/folders/");
+    expect(strict).not.toContain("+0800");
+    expect(strict).not.toContain("UTC+08:00");
+    expect(strict).not.toContain("GMT+09:00");
+    expect(strict).not.toContain("+0900");
+    expect(strict).toContain("Thu, 03 Dec 2026 22:32:05 -0800");
+    expect(strict).toContain("2026-12-03 22:32:05 -0800");
+    expect(strict).toContain("UTC+00:00");
+
+    // Code mode must never apply broad offset/temp-path heuristics to source files.
+    const source =
+      'const sample = "Date: Fri, 04 Dec 2026 14:32:05 +0900 UTC+09:00 /var/folders/zz/x/T";\n';
+    expect(
+      redactWebCodexText(source, {
+        mode: "code",
+        serverTimeZone: "America/Los_Angeles",
+        redactIdentity: probed,
+      }),
+    ).toBe(source);
+  });
+
+  it("preserves unrelated ANSI escape sequences in code mode when an identity term matches", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const redactIdentity = compileWebCodexIdentity([["host", "serv"]], [], placeholders);
+    const source = 'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "serv";\n';
+    const redacted = redactWebCodexText(source, { mode: "code", redactIdentity });
+    expect(redacted).toBe(
+      'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "[redacted-host-1]";\n',
+    );
+    expect(placeholders.restore(redacted)).toBe(source);
+  });
 });

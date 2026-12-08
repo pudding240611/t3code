@@ -1,6 +1,10 @@
 import type * as Schema from "effect/Schema";
 
-import type { RedactWebCodexIdentity } from "./WebCodexIdentityDictionary.ts";
+import {
+  canonicalizeIpv6,
+  isLoopbackOrUnspecifiedIpv6,
+  type RedactWebCodexIdentity,
+} from "./WebCodexIdentityDictionary.ts";
 import { parseWebCodexJson } from "./WebCodexReadRevision.ts";
 
 export type JsonObject = { readonly [key: string]: Schema.Json };
@@ -276,11 +280,19 @@ const TIMEZONE_ASSIGNMENT = /\b(TZ|timezone|time_zone)=(?!=)(?!\$)([A-Za-z0-9_+/
 const WEBCODEX_RESOURCE_URI_RE = /webcodex-resource:\/\/(project|file)\/([A-Za-z0-9+_-]+=*)/g;
 const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
-const UTC_GMT_OFFSET = /\b(?:UTC|GMT)[+-](?:0?\d|1[0-4])(?::?[0-5]\d)?\b/gi;
+const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
+const ZERO_TZ_OFFSET = /^[+-]0(?:0(?::?00)?)?$/;
 const ISO_TIMESTAMP_WITH_OFFSET =
-  /\b(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-](?:0\d|1[0-4]):?[0-5]\d)\b/g;
+  /\b(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2}(?:\.\d+)?)([ ]?)([+-](?:0\d|1[0-4]):?[0-5]\d)\b/g;
+const RFC2822_TIMESTAMP_WITH_OFFSET =
+  /\b(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\s+(\d{2}:\d{2}(?::\d{2})?)\s+([+-](?:0\d|1[0-4])[0-5]\d)\b/g;
+const GIT_CTIME_TIMESTAMP_WITH_OFFSET =
+  /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})\s+([+-](?:0\d|1[0-4])[0-5]\d)\b/g;
+const CLF_TIMESTAMP_WITH_OFFSET =
+  /\b(\d{2})\/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\/(\d{4}):(\d{2}:\d{2}:\d{2})\s+([+-](?:0\d|1[0-4])[0-5]\d)\b/g;
 const ISO_OR_LOG_TZ_OFFSET =
   /(?<=\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?)(?:[+-](?:0\d|1[0-4]):?[0-5]\d)\b/g;
+const MACOS_VAR_FOLDERS_PATH = /(?:\/private)?\/var\/folders\/[^\s:"'<>),;\]]+/g;
 const TIME_CONTEXT_TZ_ABBR =
   /(?<=\d{2}:\d{2}(?::\d{2})?\s)(?:CST|CDT|EST|EDT|PST|PDT|MST|MDT|JST|HKT|SGT|KST|IST|CET|CEST|EET|EEST|BST|AEST|AEDT|ACST|AWST|NZST|NZDT|BRT|ART|MSK|ICT|WIB|PHT)\b/g;
 // Uppercase POSIX env vars with `=` and an actual locale value (never matches "language: sh" or "shell: sh").
@@ -483,19 +495,13 @@ const redactShortHostsInEndpointPositions = (
   return out;
 };
 
-const formatIsoInTimeZone = (
-  isoTimestamp: string,
-  separator: string,
-  fractional: string,
-  timeZone: string,
-): string | undefined => {
-  const millis = Date.parse(isoTimestamp);
-  if (Number.isNaN(millis)) return undefined;
+const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
   try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
+    const parts = new Intl.DateTimeFormat("en-US", {
       timeZone,
+      weekday: "short",
       year: "numeric",
-      month: "2-digit",
+      month: "short",
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
@@ -503,23 +509,168 @@ const formatIsoInTimeZone = (
       hourCycle: "h23",
       timeZoneName: "longOffset",
     }).formatToParts(millis);
-    const get = (type: Intl.DateTimeFormatPartTypes) =>
-      parts.find((part) => part.type === type)?.value;
-    const year = get("year");
-    const month = get("month");
-    const day = get("day");
-    const hour = get("hour");
-    const minute = get("minute");
-    const second = get("second");
-    const tzName = get("timeZoneName") ?? "";
-    if (!year || !month || !day || !hour || !minute || !second) return undefined;
+    const numParts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(millis);
+    const get = (
+      list: ReadonlyArray<Intl.DateTimeFormatPart>,
+      type: Intl.DateTimeFormatPartTypes,
+    ) => list.find((part) => part.type === type)?.value;
+    const year = get(numParts, "year");
+    const monthNum = get(numParts, "month");
+    const dayNum = get(numParts, "day");
+    const weekday = get(parts, "weekday");
+    const monthShort = get(parts, "month");
+    const hour = get(parts, "hour");
+    const minute = get(parts, "minute");
+    const second = get(parts, "second");
+    const tzName = get(parts, "timeZoneName") ?? "";
+    if (
+      !year ||
+      !monthNum ||
+      !dayNum ||
+      !weekday ||
+      !monthShort ||
+      !hour ||
+      !minute ||
+      !second
+    ) {
+      return undefined;
+    }
     const offsetMatch = /GMT([+-]\d{2}:\d{2})/.exec(tzName);
-    const offset = offsetMatch ? offsetMatch[1]! : "+00:00";
-    return `${year}-${month}-${day}${separator}${hour}:${minute}:${second}${fractional}${offset}`;
+    const offsetColon = offsetMatch ? offsetMatch[1]! : "+00:00";
+    const offsetCompact = offsetColon.replace(":", "");
+    return {
+      weekday,
+      year,
+      monthNum,
+      monthShort,
+      dayNum,
+      dayUnpadded: String(Number(dayNum)),
+      hour,
+      minute,
+      second,
+      offsetColon,
+      offsetCompact,
+    };
   } catch {
     return undefined;
   }
 };
+
+const normalizeTimestampsWithExplicitOffsets = (
+  text: string,
+  timeZone: string,
+  shield: (normalized: string) => string,
+): string => {
+  const formatColonOffset = (rawOffset: string) =>
+    rawOffset.includes(":") ? rawOffset : `${rawOffset.slice(0, 3)}:${rawOffset.slice(3)}`;
+
+  let out = text.replace(
+    ISO_TIMESTAMP_WITH_OFFSET,
+    (
+      full,
+      datePart: string,
+      sep: string,
+      timePart: string,
+      offsetSep: string,
+      offsetPart: string,
+    ) => {
+      const dotIdx = timePart.indexOf(".");
+      const frac = dotIdx >= 0 ? timePart.slice(dotIdx) : "";
+      const millis = Date.parse(`${datePart}T${timePart}${formatColonOffset(offsetPart)}`);
+      if (Number.isNaN(millis)) return full;
+      const formatted = formatDatePartsInTimeZone(millis, timeZone);
+      if (formatted === undefined) return full;
+      const outOffset = offsetPart.includes(":") ? formatted.offsetColon : formatted.offsetCompact;
+      return shield(
+        `${formatted.year}-${formatted.monthNum}-${formatted.dayNum}${sep}${formatted.hour}:${formatted.minute}:${formatted.second}${frac}${offsetSep}${outOffset}`,
+      );
+    },
+  );
+
+  out = out.replace(
+    RFC2822_TIMESTAMP_WITH_OFFSET,
+    (
+      full,
+      weekday: string | undefined,
+      day: string,
+      month: string,
+      year: string,
+      timePart: string,
+      offsetPart: string,
+    ) => {
+      const millis = Date.parse(`${day} ${month} ${year} ${timePart} ${offsetPart}`);
+      if (Number.isNaN(millis)) return full;
+      const formatted = formatDatePartsInTimeZone(millis, timeZone);
+      if (formatted === undefined) return full;
+      const hasSeconds = timePart.length === 8;
+      const timeOut = hasSeconds
+        ? `${formatted.hour}:${formatted.minute}:${formatted.second}`
+        : `${formatted.hour}:${formatted.minute}`;
+      const prefix = weekday !== undefined ? `${formatted.weekday}, ` : "";
+      return shield(
+        `${prefix}${formatted.dayNum} ${formatted.monthShort} ${formatted.year} ${timeOut} ${formatted.offsetCompact}`,
+      );
+    },
+  );
+
+  out = out.replace(
+    GIT_CTIME_TIMESTAMP_WITH_OFFSET,
+    (
+      full,
+      _weekday: string,
+      month: string,
+      day: string,
+      timePart: string,
+      year: string,
+      offsetPart: string,
+    ) => {
+      const millis = Date.parse(`${month} ${day}, ${year} ${timePart} ${offsetPart}`);
+      if (Number.isNaN(millis)) return full;
+      const formatted = formatDatePartsInTimeZone(millis, timeZone);
+      if (formatted === undefined) return full;
+      return shield(
+        `${formatted.weekday} ${formatted.monthShort} ${formatted.dayUnpadded} ${formatted.hour}:${formatted.minute}:${formatted.second} ${formatted.year} ${formatted.offsetCompact}`,
+      );
+    },
+  );
+
+  out = out.replace(
+    CLF_TIMESTAMP_WITH_OFFSET,
+    (
+      full,
+      day: string,
+      month: string,
+      year: string,
+      timePart: string,
+      offsetPart: string,
+    ) => {
+      const millis = Date.parse(`${day} ${month} ${year} ${timePart} ${offsetPart}`);
+      if (Number.isNaN(millis)) return full;
+      const formatted = formatDatePartsInTimeZone(millis, timeZone);
+      if (formatted === undefined) return full;
+      return shield(
+        `${formatted.dayNum}/${formatted.monthShort}/${formatted.year}:${formatted.hour}:${formatted.minute}:${formatted.second} ${formatted.offsetCompact}`,
+      );
+    },
+  );
+
+  return out;
+};
+
+const redactNonZeroUtcGmtOffset = (text: string): string =>
+  text.replace(UTC_GMT_OFFSET, (full, offset: string) =>
+    ZERO_TZ_OFFSET.test(offset) ? full : "[redacted-timezone]",
+  );
+
+const redactNonZeroLogTzOffset = (text: string): string =>
+  text.replace(ISO_OR_LOG_TZ_OFFSET, (offset) =>
+    ZERO_TZ_OFFSET.test(offset) ? offset : "[redacted-timezone]",
+  );
 
 export const redactWebCodexText = (
   text: string,
@@ -527,6 +678,7 @@ export const redactWebCodexText = (
   pathReference = false,
 ): string => {
   const mode = context.mode ?? "strict";
+  const isStrictOrDiagnostic = mode === "strict" || mode === "diagnostic";
   // Strip ANSI escape sequences BEFORE secret/origin redaction in diagnostic/strict modes so
   // color codes inserted mid-token can never split a secret past matching and reassemble it.
   const normalizedInput =
@@ -538,6 +690,20 @@ export const redactWebCodexText = (
     context.boundProject,
   );
 
+  // Normalize recognized timestamps with explicit offsets before identity redaction so the
+  // server-timezone output is never mangled if the runner's offset is also in the dictionary.
+  const shieldedTimestamps: Array<readonly [string, string]> = [];
+  const targetTimeZone = context.serverTimeZone;
+  if (isStrictOrDiagnostic && targetTimeZone !== undefined && targetTimeZone.length > 0) {
+    let sentinelPrefix = "\u0000T3TS";
+    while (out.includes(sentinelPrefix)) sentinelPrefix += "_";
+    out = normalizeTimestampsWithExplicitOffsets(out, targetTimeZone, (normalized) => {
+      const token = `${sentinelPrefix}_${shieldedTimestamps.length}\u0000`;
+      shieldedTimestamps.push([token, normalized]);
+      return token;
+    });
+  }
+
   const probed = context.redactIdentity?.probed === true;
   out = foldProjectRootPaths(
     out,
@@ -548,9 +714,7 @@ export const redactWebCodexText = (
     mode === "code" && !pathReference ? context.redactIdentity?.pathPlaceholder : undefined,
   );
   if (context.redactIdentity !== undefined) {
-    const withoutAnsi = out.replace(ANSI_ESCAPE_SEQUENCE, "");
-    const redacted = context.redactIdentity(withoutAnsi);
-    if (redacted !== withoutAnsi) out = redacted;
+    out = context.redactIdentity(out, { maskHostPathSubpaths: isStrictOrDiagnostic });
   }
   if (!probed) out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
 
@@ -561,7 +725,7 @@ export const redactWebCodexText = (
     hosts.push(...context.knownHostnames);
   }
 
-  if ((mode === "strict" || mode === "diagnostic") && context.knownRunnerClientIds?.length) {
+  if (isStrictOrDiagnostic && context.knownRunnerClientIds?.length) {
     out = redactKnownIdentifiers(out, context.knownRunnerClientIds, "[redacted-host]");
   }
 
@@ -603,23 +767,11 @@ export const redactWebCodexText = (
     out = redactKnownIdentifiers(out, hosts, "[redacted-host]");
   }
 
-  const targetTimeZone = context.serverTimeZone;
-  if (targetTimeZone !== undefined && targetTimeZone.length > 0) {
-    out = out.replace(
-      ISO_TIMESTAMP_WITH_OFFSET,
-      (full, datePart: string, sep: string, timePart: string, offsetPart: string) => {
-        const dotIdx = timePart.indexOf(".");
-        const frac = dotIdx >= 0 ? timePart.slice(dotIdx) : "";
-        const normalizedOffset = offsetPart.includes(":")
-          ? offsetPart
-          : `${offsetPart.slice(0, 3)}:${offsetPart.slice(3)}`;
-        const isoInput = `${datePart}T${timePart}${normalizedOffset}`;
-        return formatIsoInTimeZone(isoInput, sep, frac, targetTimeZone) ?? full;
-      },
-    );
-  } else if (!probed) {
-    out = out.replace(ISO_OR_LOG_TZ_OFFSET, "[redacted-timezone]");
-  }
+  // Targeted diagnostic fallbacks for categories the probe cannot always cover
+  // (macOS per-user temp/cache paths and explicit non-zero UTC/RFC2822 offsets).
+  out = redactNonZeroLogTzOffset(
+    redactNonZeroUtcGmtOffset(out.replace(MACOS_VAR_FOLDERS_PATH, "[redacted-host-path]")),
+  );
 
   out = out
     .replace(DARWIN_KERNEL_FINGERPRINT, "[redacted-kernel]")
@@ -643,34 +795,43 @@ export const redactWebCodexText = (
     out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
   }
 
+  for (const [token, normalized] of shieldedTimestamps) {
+    out = out.replace(token, normalized);
+  }
+
   return out;
 };
 
 const redactLegacyNetworkLiterals = (text: string): string =>
   text
-    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => (ip === "::1" || ip === "::" ? ip : "[redacted-ip]"))
+    .replace(IPV6_COMPRESSED_OR_FULL, (ip) => {
+      const canonical = canonicalizeIpv6(ip);
+      return canonical !== undefined && isLoopbackOrUnspecifiedIpv6(canonical)
+        ? ip
+        : "[redacted-ip]";
+    })
     .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
     .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]");
 
 const redactLegacyTimeZoneLiterals = (text: string, serverTimeZone: string | undefined): string =>
-  text
-    .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
-      if (
-        value === "UTC" ||
-        value === "Etc/UTC" ||
-        value === "GMT" ||
-        value === "Z" ||
-        (serverTimeZone !== undefined && value === serverTimeZone)
-      ) {
-        return full;
-      }
-      return `${key}=[redacted-timezone]`;
-    })
-    .replace(IANA_TIMEZONE, (tz) =>
-      serverTimeZone !== undefined && tz === serverTimeZone ? tz : "[redacted-timezone]",
-    )
-    .replace(UTC_GMT_OFFSET, "[redacted-timezone]")
-    .replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]");
+  redactNonZeroUtcGmtOffset(
+    text
+      .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
+        if (
+          value === "UTC" ||
+          value === "Etc/UTC" ||
+          value === "GMT" ||
+          value === "Z" ||
+          (serverTimeZone !== undefined && value === serverTimeZone)
+        ) {
+          return full;
+        }
+        return `${key}=[redacted-timezone]`;
+      })
+      .replace(IANA_TIMEZONE, (tz) =>
+        serverTimeZone !== undefined && tz === serverTimeZone ? tz : "[redacted-timezone]",
+      ),
+  ).replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]");
 
 const asJsonObject = (value: unknown): JsonObject | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)

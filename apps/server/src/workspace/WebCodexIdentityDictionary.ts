@@ -15,6 +15,14 @@ const RETRY_MS = 30_000;
 const probeScript = `emit() {
   [ -n "$2" ] && printf '${PROBE_PREFIX}\\t%s\\t%s\\n' "$1" "$2"
 }
+emit_dir() {
+  if [ -n "$1" ]; then
+    d="\${1%/}"
+    emit host-path "$d"
+    d_real="$(cd "$1" 2>/dev/null && pwd -P)"
+    emit host-path "\${d_real%/}"
+  fi
+}
 {
   emit platform "$(uname -s)"
   emit host "$(hostname)"
@@ -22,17 +30,24 @@ const probeScript = `emit() {
   emit host "$(hostname -f)"
   emit user "$(id -un)"
   emit host-path "$HOME"
-  emit locale "$LANG"
-  emit locale "$(printf '%s' "$LANG" | cut -d. -f1)"
+  emit_dir "$TMPDIR"
+  for loc in "$LANG" "$LC_ALL" "$LC_CTYPE"; do
+    emit locale "$loc"
+    emit locale "$(printf '%s' "$loc" | cut -d. -f1)"
+  done
   emit timezone "$TZ"
   emit timezone "$(date '+%Z')"
+  emit timezone "$(date '+%z')"
   emit timezone "$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')"
   case "$(uname -s)" in
     Darwin)
       emit host "$(scutil --get HostName)"
+      emit host "$(scutil --get ComputerName)"
       local_host="$(scutil --get LocalHostName)"
       emit host "$local_host"
       [ -n "$local_host" ] && emit host "$local_host.local"
+      emit_dir "$(getconf DARWIN_USER_TEMP_DIR)"
+      emit_dir "$(getconf DARWIN_USER_CACHE_DIR)"
       ioreg -rd1 -c IOPlatformExpertDevice | awk -F '"' '
         $2 == "IOPlatformSerialNumber" {print "${PROBE_PREFIX}\\tserial\\t" $4}
         $2 == "IOPlatformUUID" {print "${PROBE_PREFIX}\\tplatform-uuid\\t" $4}
@@ -134,7 +149,10 @@ const IDENTITY_KINDS = {
 type IdentityKind = keyof typeof IDENTITY_KINDS;
 type IdentityEntry = readonly [IdentityKind, string];
 export type WebCodexRunnerPlatform = "unix" | "windows";
-export type RedactWebCodexIdentity = ((text: string) => string) & {
+export type RedactWebCodexIdentity = ((
+  text: string,
+  options?: { readonly maskHostPathSubpaths?: boolean },
+) => string) & {
   // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
   readonly probed: boolean;
   readonly pathPlaceholder: (path: string) => string;
@@ -211,11 +229,133 @@ const GENERIC_IDENTITIES = new Set([
   "etc/utc",
   "gmt",
   "posix",
+  "c.utf-8",
+  "c.utf8",
+  "/tmp",
+  "/var/tmp",
+  "+0000",
+  "-0000",
+  "+00:00",
+  "-00:00",
   "0.0.0.0",
   "::",
   "00:00:00:00:00:00",
 ]);
 const LOOPBACK_LITERAL = /^(?:127\.|::1$|0:0:0:0:0:0:0:1$)/i;
+const IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+
+export const canonicalizeIpv6 = (raw: string): string | undefined => {
+  const withoutZone = raw.split("%", 1)[0] ?? "";
+  if (!withoutZone.includes(":")) return undefined;
+  const doubleColonParts = withoutZone.split("::");
+  if (doubleColonParts.length > 2) return undefined;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | undefined => {
+    if (side.length === 0) return [];
+    const tokens = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const part = tokens[i]!;
+      if (allowIpv4Tail && i === tokens.length - 1 && part.includes(".")) {
+        const octets = part.split(".");
+        if (octets.length !== 4 || !octets.every((o) => IPV4_OCTET_RE.test(o))) return undefined;
+        const a = Number(octets[0]);
+        const b = Number(octets[1]);
+        const c = Number(octets[2]);
+        const d = Number(octets[3]);
+        groups.push((a << 8) | b, (c << 8) | d);
+        continue;
+      }
+      if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return undefined;
+      groups.push(Number.parseInt(part, 16));
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0]!, true);
+    if (groups === undefined || groups.length !== 8) return undefined;
+    return groups.map((g) => g.toString(16).padStart(4, "0")).join(":");
+  }
+
+  const head = parseSide(doubleColonParts[0]!, false);
+  const tail = parseSide(doubleColonParts[1]!, true);
+  if (head === undefined || tail === undefined) return undefined;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return undefined;
+  const groups = [...head, ...Array.from<number>({ length: missing }).fill(0), ...tail];
+  return groups.map((g) => g.toString(16).padStart(4, "0")).join(":");
+};
+
+export const isLoopbackOrUnspecifiedIpv6 = (canonical: string): boolean =>
+  canonical === "0000:0000:0000:0000:0000:0000:0000:0000" ||
+  canonical === "0000:0000:0000:0000:0000:0000:0000:0001" ||
+  canonical.startsWith("0000:0000:0000:0000:0000:ffff:7f");
+
+const isLoopbackOrUnspecifiedIp = (value: string): boolean => {
+  if (value === "0.0.0.0" || LOOPBACK_LITERAL.test(value)) return true;
+  const canonical = canonicalizeIpv6(value);
+  return canonical !== undefined && isLoopbackOrUnspecifiedIpv6(canonical);
+};
+
+const expandTimezoneOffsetVariants = (value: string): ReadonlyArray<string> => {
+  const match = /^([+-])(0\d|1[0-4]):?([0-5]\d)$/.exec(value);
+  if (!match) return [];
+  const sign = match[1]!;
+  const hh = match[2]!;
+  const mm = match[3]!;
+  if (hh === "00" && mm === "00") return [];
+  const compact = `${sign}${hh}${mm}`;
+  const colon = `${sign}${hh}:${mm}`;
+  const variants = [
+    compact,
+    colon,
+    `UTC${colon}`,
+    `UTC${compact}`,
+    `GMT${colon}`,
+    `GMT${compact}`,
+  ];
+  if (mm === "00") {
+    variants.push(`UTC${sign}${hh}`, `GMT${sign}${hh}`);
+    if (hh.startsWith("0")) {
+      variants.push(`UTC${sign}${hh.slice(1)}`, `GMT${sign}${hh.slice(1)}`);
+    }
+  }
+  return variants;
+};
+
+const IPV4_CORE_PATTERN =
+  "(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV6_SEP = "(?::|%3[aA])";
+const IPV6_CANDIDATE_PATTERN =
+  `(?<![\\p{L}\\p{N}:])(?:` +
+  `(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){7}[0-9a-fA-F]{1,4}` +
+  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){6}${IPV4_CORE_PATTERN}` +
+  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){1,5}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){0,4}${IPV4_CORE_PATTERN}` +
+  `|${IPV6_SEP}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){0,5}${IPV4_CORE_PATTERN}` +
+  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){1,7}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}(?:${IPV6_SEP}[0-9a-fA-F]{1,4}){0,5})?` +
+  `|${IPV6_SEP}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}(?:${IPV6_SEP}[0-9a-fA-F]{1,4}){0,6})` +
+  `)(?![\\p{L}\\p{N}:]|\\.\\d)`;
+
+const stripAnsiWithMap = (
+  raw: string,
+): { readonly plain: string; readonly map: ReadonlyArray<number> } => {
+  ANSI_ESCAPE_RE.lastIndex = 0;
+  let plain = "";
+  const map: number[] = [];
+  let cursor = 0;
+  for (const match of raw.matchAll(ANSI_ESCAPE_RE)) {
+    const start = match.index;
+    for (let i = cursor; i < start; i += 1) map.push(i);
+    plain += raw.slice(cursor, start);
+    cursor = start + match[0].length;
+  }
+  for (let i = cursor; i < raw.length; i += 1) map.push(i);
+  plain += raw.slice(cursor);
+  return { plain, map };
+};
 
 const collectProbeIdentity = (payloads: ReadonlyArray<unknown>) => {
   const text: string[] = [];
@@ -271,7 +411,7 @@ const collectProbeIdentity = (payloads: ReadonlyArray<unknown>) => {
       if (!Object.hasOwn(IDENTITY_KINDS, kind) || entries.length >= 256) continue;
       if (value.length < 3 || value.length > 512 || GENERIC_IDENTITIES.has(value.toLowerCase()))
         continue;
-      if (LOOPBACK_LITERAL.test(value)) continue;
+      if (isLoopbackOrUnspecifiedIp(value)) continue;
       if (seen.has(value)) continue;
       seen.add(value);
       entries.push([kind as IdentityKind, value]);
@@ -293,14 +433,19 @@ export const compileWebCodexIdentity = (
   provisional: ReadonlyArray<IdentityEntry> = [],
 ): RedactWebCodexIdentity => {
   const replacements = new Map<string, IdentityKind>();
+  const ipv6Targets = new Map<string, IdentityKind>();
   const probedEntries = entries.filter(([, value]) => !GENERIC_IDENTITIES.has(value.toLowerCase()));
   const probeKinds = new Set(probedEntries.map(([kind]) => kind));
-  for (const [kind, value] of [
+  for (const [kind, rawValue] of [
     ...probedEntries,
     ...provisional.filter(([kind]) => !probeKinds.has(kind)),
     ...privateTerms.map((value): IdentityEntry => ["private", value.trim()]),
   ]) {
-    if (value.length === 0 || value === "127.0.0.1" || value === "::1") continue;
+    const value =
+      kind === "private" && rawValue.startsWith(".") && /[a-z]/i.test(rawValue)
+        ? rawValue.slice(1)
+        : rawValue;
+    if (value.length === 0 || isLoopbackOrUnspecifiedIp(value)) continue;
     const emailLocalPart =
       kind === "email" || kind === "private" ? /^([^@\s]+)@[^@\s]+$/.exec(value)?.[1] : undefined;
     const values =
@@ -309,7 +454,26 @@ export const compileWebCodexIdentity = (
       !GENERIC_IDENTITIES.has(emailLocalPart.toLowerCase())
         ? [value, emailLocalPart]
         : [value];
-    if (kind === "ip" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) values.push(`::ffff:${value}`);
+    if (kind === "ip" || kind === "private") {
+      if (IPV4_EXACT_RE.test(value)) {
+        const mapped = `::ffff:${value}`;
+        values.push(mapped);
+        const canonicalMapped = canonicalizeIpv6(mapped);
+        if (canonicalMapped !== undefined && !isLoopbackOrUnspecifiedIpv6(canonicalMapped)) {
+          ipv6Targets.set(canonicalMapped, kind);
+        }
+      } else {
+        const canonical = canonicalizeIpv6(value);
+        if (canonical !== undefined && !isLoopbackOrUnspecifiedIpv6(canonical)) {
+          ipv6Targets.set(canonical, kind);
+        }
+      }
+    }
+    if (kind === "timezone") {
+      for (const variant of expandTimezoneOffsetVariants(value)) {
+        if (!values.includes(variant)) values.push(variant);
+      }
+    }
     for (const literal of values) {
       for (const variant of [
         literal,
@@ -323,23 +487,97 @@ export const compileWebCodexIdentity = (
   }
   const probed = entries.length > 0;
   const pathPlaceholder = (path: string) => placeholders.forValue("host-path", path);
-  if (replacements.size === 0)
+  if (replacements.size === 0 && ipv6Targets.size === 0)
     return Object.assign((text: string) => stripProbeOutput(text), { probed, pathPlaceholder });
   const token = "[\\p{L}\\p{N}_-]";
-  const alternatives = [...replacements.keys()]
-    .toSorted((a, b) => b.length - a.length)
-    .map((value) => {
-      const boundary =
-        replacements.get(value) === "ip" && value.includes(":") ? "[\\p{L}\\p{N}_:-]" : token;
-      return `(?<!${boundary})(?<!${token}\\.)${RegExp.escape(value)}(?!${boundary}|\\.${token})`;
-    });
-  const pattern = new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
+  const sortedKeys = [...replacements.keys()].toSorted((a, b) => b.length - a.length);
+  const buildAlternative = (value: string, maskHostPathSubpaths: boolean): string => {
+    const kind = replacements.get(value);
+    if (maskHostPathSubpaths && kind === "host-path") {
+      if (value.startsWith("/")) {
+        return `(?<!${token})${RegExp.escape(value)}(?:\\/[^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
+      }
+      if (/^[a-z]:(?:\\|\/)/i.test(value)) {
+        return `(?<!${token})${RegExp.escape(value)}(?:[\\\\/][^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
+      }
+      if (value.startsWith("%2f")) {
+        return `(?<!${token})${RegExp.escape(value)}(?:%2[fF][^\\s:"'<>),;\\]\`&?#]*|(?!${token}|\\.${token}))`;
+      }
+    }
+    const isDnsComponent =
+      (kind === "host" || kind === "private") &&
+      !/^\d+(?:\.\d+)+$/.test(value) &&
+      !value.includes(":");
+    if (isDnsComponent) {
+      return `(?<!${token})${RegExp.escape(value)}(?!${token})`;
+    }
+    const boundary = kind === "ip" && value.includes(":") ? "[\\p{L}\\p{N}_:-]" : token;
+    return `(?<!${boundary})(?<!${token}\\.)${RegExp.escape(value)}(?!${boundary}|\\.${token})`;
+  };
+  const compilePattern = (maskHostPathSubpaths: boolean): RegExp => {
+    const alternatives = sortedKeys.map((value) => buildAlternative(value, maskHostPathSubpaths));
+    if (ipv6Targets.size > 0) alternatives.push(IPV6_CANDIDATE_PATTERN);
+    return new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
+  };
+  const basePattern = compilePattern(false);
+  let subpathPattern: RegExp | undefined;
+  const hostPathKeys = sortedKeys.filter((key) => replacements.get(key) === "host-path");
+
+  const resolveMatch = (
+    plainMatch: string,
+    rawMatch: string,
+    maskHostPathSubpaths: boolean,
+  ): string => {
+    const lower = plainMatch.toLowerCase();
+    const directKind = replacements.get(lower);
+    if (directKind !== undefined) return placeholders.forValue(directKind, rawMatch);
+    if (maskHostPathSubpaths && hostPathKeys.length > 0) {
+      for (const prefix of hostPathKeys) {
+        if (lower.startsWith(prefix)) {
+          const rest = lower.slice(prefix.length);
+          if (rest.startsWith("/") || rest.startsWith("\\") || rest.startsWith("%2f")) {
+            if (rawMatch.endsWith(".") && !rawMatch.endsWith("/.") && !rawMatch.endsWith("\\.")) {
+              return `${placeholders.forValue("host-path", rawMatch.slice(0, -1))}.`;
+            }
+            return placeholders.forValue("host-path", rawMatch);
+          }
+        }
+      }
+    }
+    if (ipv6Targets.size > 0) {
+      const normalized = plainMatch.replace(/%3a/gi, ":");
+      const canonical = canonicalizeIpv6(normalized);
+      const ipv6Kind = canonical === undefined ? undefined : ipv6Targets.get(canonical);
+      if (ipv6Kind !== undefined) return placeholders.forValue(ipv6Kind, rawMatch);
+    }
+    return rawMatch;
+  };
+
   return Object.assign(
-    (text: string) =>
-      stripProbeOutput(text).replace(pattern, (match) => {
-        const kind = replacements.get(match.toLowerCase());
-        return kind === undefined ? match : placeholders.forValue(kind, match);
-      }),
+    (text: string, options?: { readonly maskHostPathSubpaths?: boolean }) => {
+      const cleaned = stripProbeOutput(text);
+      const maskSubpaths = options?.maskHostPathSubpaths === true && hostPathKeys.length > 0;
+      const pattern = maskSubpaths ? (subpathPattern ??= compilePattern(true)) : basePattern;
+      if (!cleaned.includes("\u001b")) {
+        return cleaned.replace(pattern, (match) => resolveMatch(match, match, maskSubpaths));
+      }
+      const { plain, map } = stripAnsiWithMap(cleaned);
+      pattern.lastIndex = 0;
+      let out = "";
+      let rawCursor = 0;
+      for (const match of plain.matchAll(pattern)) {
+        const plainMatch = match[0];
+        if (plainMatch.length === 0) continue;
+        const rawStart = map[match.index]!;
+        const rawEnd = map[match.index + plainMatch.length - 1]! + 1;
+        const rawMatch = cleaned.slice(rawStart, rawEnd);
+        const replacement = resolveMatch(plainMatch, rawMatch, maskSubpaths);
+        if (replacement === rawMatch) continue;
+        out += cleaned.slice(rawCursor, rawStart) + replacement;
+        rawCursor = rawEnd;
+      }
+      return rawCursor === 0 ? cleaned : out + cleaned.slice(rawCursor);
+    },
     { probed, pathPlaceholder },
   );
 };
