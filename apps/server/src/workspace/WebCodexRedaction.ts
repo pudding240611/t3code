@@ -527,52 +527,127 @@ const redactShortHostsInEndpointPositions = (
   return out;
 };
 
+const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTH_SHORT = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+const MAX_CACHED_TIMEZONE_FORMATTERS = 64;
+const MAX_CACHED_OFFSET_BUCKETS = 2048;
+
+interface CachedTimeZoneEntry {
+  readonly offsetFormatter: Intl.DateTimeFormat;
+  readonly offsetByMinute: Map<number, number>;
+}
+
+const cachedTimeZones = new Map<string, CachedTimeZoneEntry | null>();
+
+const getTimeZoneEntry = (timeZone: string): CachedTimeZoneEntry | undefined => {
+  const existing = cachedTimeZones.get(timeZone);
+  if (existing !== undefined) return existing ?? undefined;
+  let entry: CachedTimeZoneEntry | null = null;
+  try {
+    entry = {
+      offsetFormatter: new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        timeZoneName: "longOffset",
+      }),
+      offsetByMinute: new Map(),
+    };
+  } catch {
+    entry = null;
+  }
+  if (cachedTimeZones.size >= MAX_CACHED_TIMEZONE_FORMATTERS) {
+    const oldest = cachedTimeZones.keys().next().value;
+    if (oldest !== undefined) cachedTimeZones.delete(oldest);
+  }
+  cachedTimeZones.set(timeZone, entry);
+  return entry ?? undefined;
+};
+
+const resolveOffsetMinutes = (millis: number, timeZone: string): number | undefined => {
+  if (
+    timeZone === "UTC" ||
+    timeZone === "Etc/UTC" ||
+    timeZone === "GMT" ||
+    timeZone === "Etc/GMT"
+  ) {
+    return 0;
+  }
+  const entry = getTimeZoneEntry(timeZone);
+  if (entry === undefined) return undefined;
+  const minuteBucket = millis >= 0 ? Math.floor(millis / 60_000) : undefined;
+  if (minuteBucket !== undefined) {
+    const cached = entry.offsetByMinute.get(minuteBucket);
+    if (cached !== undefined) return cached;
+  }
+  const parts = entry.offsetFormatter.formatToParts(millis);
+  let tzName = "";
+  for (const part of parts) {
+    if (part.type === "timeZoneName") {
+      tzName = part.value;
+      break;
+    }
+  }
+  const offsetMatch = /GMT([+-])(\d{2}):(\d{2})/.exec(tzName);
+  const offsetMinutes =
+    offsetMatch === null
+      ? 0
+      : (offsetMatch[1] === "-" ? -1 : 1) * (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3]));
+  if (minuteBucket !== undefined) {
+    if (entry.offsetByMinute.size >= MAX_CACHED_OFFSET_BUCKETS) {
+      const oldest = entry.offsetByMinute.keys().next().value;
+      if (oldest !== undefined) entry.offsetByMinute.delete(oldest);
+    }
+    entry.offsetByMinute.set(minuteBucket, offsetMinutes);
+  }
+  return offsetMinutes;
+};
+
+const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n));
+
 const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
   try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      weekday: "short",
-      year: "numeric",
-      month: "short",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-      timeZoneName: "longOffset",
-    }).formatToParts(millis);
-    const numParts = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(millis);
-    const get = (
-      list: ReadonlyArray<Intl.DateTimeFormatPart>,
-      type: Intl.DateTimeFormatPartTypes,
-    ) => list.find((part) => part.type === type)?.value;
-    const year = get(numParts, "year");
-    const monthNum = get(numParts, "month");
-    const dayNum = get(numParts, "day");
-    const weekday = get(parts, "weekday");
-    const monthShort = get(parts, "month");
-    const hour = get(parts, "hour");
-    const minute = get(parts, "minute");
-    const second = get(parts, "second");
-    const tzName = get(parts, "timeZoneName") ?? "";
-    if (!year || !monthNum || !dayNum || !weekday || !monthShort || !hour || !minute || !second) {
-      return undefined;
-    }
-    const offsetMatch = /GMT([+-]\d{2}:\d{2})/.exec(tzName);
-    const offsetColon = offsetMatch ? offsetMatch[1]! : "+00:00";
-    const offsetCompact = offsetColon.replace(":", "");
+    const offsetMinutes = resolveOffsetMinutes(millis, timeZone);
+    if (offsetMinutes === undefined) return undefined;
+    const shifted = new Date(millis + offsetMinutes * 60_000);
+    const rawYear = shifted.getUTCFullYear();
+    if (Number.isNaN(rawYear)) return undefined;
+    const year = String(rawYear).padStart(4, "0");
+    const monthIndex = shifted.getUTCMonth();
+    const monthNum = pad2(monthIndex + 1);
+    const monthShort = MONTH_SHORT[monthIndex];
+    const day = shifted.getUTCDate();
+    const dayNum = pad2(day);
+    const weekday = WEEKDAY_SHORT[shifted.getUTCDay()];
+    if (monthShort === undefined || weekday === undefined) return undefined;
+    const hour = pad2(shifted.getUTCHours());
+    const minute = pad2(shifted.getUTCMinutes());
+    const second = pad2(shifted.getUTCSeconds());
+    const sign = offsetMinutes < 0 ? "-" : "+";
+    const absOffset = Math.abs(offsetMinutes);
+    const offH = pad2(Math.floor(absOffset / 60));
+    const offM = pad2(absOffset % 60);
+    const offsetColon = `${sign}${offH}:${offM}`;
+    const offsetCompact = `${sign}${offH}${offM}`;
     return {
       weekday,
       year,
       monthNum,
       monthShort,
       dayNum,
-      dayUnpadded: String(Number(dayNum)),
+      dayUnpadded: String(day),
       hour,
       minute,
       second,
@@ -742,15 +817,17 @@ export const redactWebCodexText = (
 
   // Normalize recognized timestamps with explicit offsets before identity redaction so the
   // server-timezone output is never mangled if the runner's offset is also in the dictionary.
-  const shieldedTimestamps: Array<readonly [string, string]> = [];
+  const shieldedTimestamps: string[] = [];
+  let sentinelPrefix: string | undefined;
   const targetTimeZone = context.serverTimeZone;
   if (isStrictOrDiagnostic && targetTimeZone !== undefined && targetTimeZone.length > 0) {
-    let sentinelPrefix = "\u0000T3TS";
-    while (out.includes(sentinelPrefix)) sentinelPrefix += "_";
+    let prefix = "\u0000T3TS";
+    while (out.includes(prefix)) prefix += "_";
+    sentinelPrefix = prefix;
     out = normalizeTimestampsWithExplicitOffsets(out, targetTimeZone, (normalized) => {
-      const token = `${sentinelPrefix}_${shieldedTimestamps.length}\u0000`;
-      shieldedTimestamps.push([token, normalized]);
-      return token;
+      const idx = shieldedTimestamps.length;
+      shieldedTimestamps.push(normalized);
+      return `${prefix}_${idx}\u0000`;
     });
   }
 
@@ -862,8 +939,12 @@ export const redactWebCodexText = (
     out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
   }
 
-  for (const [token, normalized] of shieldedTimestamps) {
-    out = out.replace(token, normalized);
+  if (shieldedTimestamps.length > 0 && sentinelPrefix !== undefined) {
+    const restorePattern = new RegExp(`${escapeRegExp(sentinelPrefix)}_(\\d+)\u0000`, "g");
+    out = out.replace(
+      restorePattern,
+      (_match, idx: string) => shieldedTimestamps[Number(idx)] ?? "",
+    );
   }
 
   return out;

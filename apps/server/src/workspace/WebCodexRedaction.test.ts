@@ -554,4 +554,35 @@ describe("WebCodex identity fallback", () => {
       ].join("\n"),
     );
   });
+
+  it("redacts 5 MiB of timestamp-heavy text in under 2 seconds", () => {
+    const chunkLines: string[] = [];
+    for (let i = 0; i < 1200; i += 1) {
+      const mm = String(Math.floor(i / 60) % 60).padStart(2, "0");
+      const ss = String(i % 60).padStart(2, "0");
+      chunkLines.push(
+        `2026-04-12T15:${mm}:${ss}+08:00 INFO job ok | 12/Apr/2026:15:${mm}:${ss} +0800\n`,
+      );
+    }
+    const chunk = chunkLines.join("");
+    const payload = chunk.repeat(Math.ceil((5 * 1024 * 1024) / chunk.length));
+    expect(payload.length).toBeGreaterThanOrEqual(5 * 1024 * 1024);
+
+    const redactIdentity = compileWebCodexIdentity([["host", "runner-perf"]], undefined);
+    // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- explicit regression budget (<2s for 5 MiB timestamp redaction)
+    const startedAt = performance.now();
+    const out = redactWebCodexText(payload, {
+      mode: "strict",
+      serverTimeZone: "America/Los_Angeles",
+      redactIdentity,
+    });
+    // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- explicit regression budget (<2s for 5 MiB timestamp redaction)
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(out).not.toContain("\u0000T3TS");
+    expect(out).toContain("2026-04-12T00:00:00-07:00 INFO job ok | 12/Apr/2026:00:00:00 -0700");
+    expect(out).toContain("2026-04-12T00:19:59-07:00 INFO job ok | 12/Apr/2026:00:19:59 -0700");
+    expect(out).not.toContain("+08:00");
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
 });
