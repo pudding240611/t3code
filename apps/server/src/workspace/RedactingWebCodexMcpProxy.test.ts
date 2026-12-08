@@ -1199,17 +1199,32 @@ describe("RedactingWebCodexMcpProxy", () => {
   );
 
   it.live(
-    "redacts the first whoami reply using the bound project root before the probe lands",
+    "fails closed on run_shell when probe has not landed while non-shell tools still redact using the bound project root",
     () =>
       Effect.gen(function* () {
-        const result = yield* runProxyRequest({
+        const shellResult = yield* runProxyRequest({
           project: FIRST_CALL_PROJECT,
           body: toolCall("first-whoami", "run_shell", { command: "whoami" }),
         });
-        expect(result.json).toMatchObject({
-          result: { structuredContent: { output: { stdout: "[redacted-user-1]\n" } } },
+        expect(shellResult.json).toMatchObject({
+          result: {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Runner identity check is still running; retry this command in a few seconds.",
+              },
+            ],
+          },
         });
-        expect(result.text).not.toContain("first-operator");
+        expect(shellResult.text).not.toContain("first-operator");
+
+        const fileResult = yield* runProxyRequest({
+          project: FIRST_CALL_PROJECT,
+          body: toolCall("first-read", "read_files", { paths: ["src/config.ts"] }),
+        });
+        expect(fileResult.json).not.toMatchObject({ result: { isError: true } });
+        expect(fileResult.text).not.toContain("first-operator");
       }),
   );
 
@@ -5030,6 +5045,272 @@ describe("RedactingWebCodexMcpProxy", () => {
           Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
           Effect.provide(proxyLayer),
         );
+      }),
+  );
+
+  it.effect(
+    "fails closed on run_shell and run_process when identity probe is slower than 10s or fails, while keeping file tools working and unblocking once probed",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://fail-closed.invalid";
+        const slowProbeStarted = yield* Deferred.make<void>();
+        const slowProbeRelease = yield* Deferred.make<void>();
+        const forwardedShell = yield* Deferred.make<void>();
+        const forwardedRead = yield* Deferred.make<void>();
+        let failProbe = false;
+        let activeProject = "agent:slow-runner:repo-slow";
+        let activeBinding = ProjectId.make("binding-slow");
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: unknown;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            const id = parsed.id ?? null;
+            const toolName = parsed.params?.name ?? "";
+            const args = parsed.params?.arguments ?? {};
+
+            if (id === IDENTITY_PROBE_ID) {
+              if (failProbe) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(JSON.stringify({ error: "probe failed" }), {
+                    status: 500,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+              }
+              yield* Deferred.succeed(slowProbeStarted, undefined);
+              yield* Deferred.await(slowProbeRelease);
+              const stdout = probeOutput(String(args.command), [
+                ["platform", "Darwin"],
+                ["host", "secret-host"],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "list_projects") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+
+            if (toolName === "read_files") {
+              yield* Deferred.succeed(forwardedRead, undefined);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        files: [{ path: "src/app.ts", text: "export const ok = true;\n" }],
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            yield* Deferred.succeed(forwardedShell, undefined);
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      output: { stdout: "Darwin secret-host 24.5.0 arm64\n" },
+                    },
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-1" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: activeProject,
+                bindingId: activeBinding,
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const makeInvocation = (threadName: string): McpInvocationContext.McpInvocationScope => ({
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: `req-${threadName}`,
+          thread: {
+            threadId: ThreadId.make(threadName),
+            providerSessionId: `psess-${threadName}`,
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        });
+
+        const send = (threadName: string, body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { text, json: JSON.parse(text) as Record<string, unknown> };
+          }).pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              makeInvocation(threadName),
+            ),
+          );
+
+        yield* Effect.gen(function* () {
+          // 1. Slow probe (> 10s): run_shell fails closed without leaking secret-host.
+          const slowFiber = yield* Effect.forkChild(
+            send("thread-slow", toolCall("slow-uname", "run_shell", { command: "uname -a" })),
+          );
+          yield* Deferred.await(slowProbeStarted);
+          yield* Deferred.await(forwardedShell);
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("11 seconds");
+          const slowResult = yield* Fiber.join(slowFiber);
+          expect(slowResult.json).toMatchObject({
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "Runner identity check is still running; retry this command in a few seconds.",
+                },
+              ],
+            },
+          });
+          expect(slowResult.text).not.toContain("secret-host");
+
+          // File read tools keep working while the probe is still pending.
+          const readWhilePending = yield* Effect.forkChild(
+            send("thread-slow", toolCall("read-pending", "read_files", { paths: ["src/app.ts"] })),
+          );
+          yield* Deferred.await(forwardedRead);
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("11 seconds");
+          const readResult = yield* Fiber.join(readWhilePending);
+          expect(readResult.text).toContain("export const ok = true;");
+
+          // Once the slow probe finishes, retrying run_shell returns redacted output.
+          yield* Deferred.succeed(slowProbeRelease, undefined);
+          yield* Effect.yieldNow;
+          const retryResult = yield* send(
+            "thread-slow",
+            toolCall("retry-uname", "run_shell", { command: "uname -a" }),
+          );
+          expect(retryResult.json).not.toMatchObject({ result: { isError: true } });
+          expect(retryResult.text).not.toContain("secret-host");
+          expect(retryResult.text).toMatch(
+            /Darwin \[redacted-host-\d+(?:-[a-z0-9]+)?\] 24\.5\.0 arm64/,
+          );
+
+          // 2. Failed probe: run_shell and run_process both fail closed, including during cooldown.
+          failProbe = true;
+          activeProject = "agent:failed-runner:repo-failed";
+          activeBinding = ProjectId.make("binding-failed");
+          const failedShell = yield* send(
+            "thread-failed",
+            toolCall("failed-shell", "run_shell", { command: "uname -a" }),
+          );
+          expect(failedShell.json).toMatchObject({
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "Runner identity check is still running; retry this command in a few seconds.",
+                },
+              ],
+            },
+          });
+          expect(failedShell.text).not.toContain("secret-host");
+
+          const failedProcess = yield* send(
+            "thread-failed",
+            toolCall("failed-proc", "run_process", { executable: "uname", args: ["-a"] }),
+          );
+          expect(failedProcess.json).toMatchObject({
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "Runner identity check is still running; retry this command in a few seconds.",
+                },
+              ],
+            },
+          });
+          expect(failedProcess.text).not.toContain("secret-host");
+        }).pipe(Effect.provide(proxyLayer));
       }),
   );
 });

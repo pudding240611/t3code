@@ -90,6 +90,21 @@ const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const PROXY_TIMEOUT = "140 seconds";
 const IDENTITY_PROBE_WAIT = "2 seconds";
 const IDENTITY_RESPONSE_WAIT = "10 seconds";
+const IDENTITY_REQUIRED_TOOL_NAMES = new Set(["run_shell", "run_process"]);
+const IDENTITY_PENDING_ERROR_TEXT =
+  "Runner identity check is still running; retry this command in a few seconds.";
+
+const isIdentityRequiredTool = (toolName: string | undefined): boolean =>
+  toolName !== undefined && IDENTITY_REQUIRED_TOOL_NAMES.has(toolName);
+
+const identityPendingToolErrorPayload = (id: unknown): Record<string, Schema.Json> => ({
+  jsonrpc: "2.0",
+  id: typeof id === "string" || typeof id === "number" || id === null ? (id as Schema.Json) : null,
+  result: {
+    isError: true,
+    content: [{ type: "text", text: IDENTITY_PENDING_ERROR_TEXT }],
+  },
+});
 const PROJECT_ROOT_RETRY_MS = 30_000;
 const DEFAULT_STATE_IDLE_TTL_MS = 60 * 60_000;
 const DEFAULT_MAX_TRACKED_SESSIONS = 512;
@@ -400,6 +415,15 @@ const sanitizeSseBody = (
         (itemId !== undefined ? attentionOptions?.toolNameById?.get(itemId) : undefined) ??
         attentionOptions?.singleToolName;
       const itemContext = attentionOptions?.contextForId?.(itemId) ?? context;
+      if (isIdentityRequiredTool(itemToolName) && itemContext.redactIdentity?.probed !== true) {
+        outputBlocks.push(
+          [
+            ...prefixLines,
+            `data: ${JSON.stringify(identityPendingToolErrorPayload(isRecord(parsed) ? parsed.id : null))}`,
+          ].join("\n"),
+        );
+        continue;
+      }
       const itemIsToolsList =
         itemContext.mode === "schema" ||
         (attentionOptions?.contextForId === undefined && isToolsList);
@@ -1843,7 +1867,23 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return mergedPayload;
       });
 
+      const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
+      const isIdentityProbed = buildRedactionContext().redactIdentity?.probed === true;
+
       if (upstream.success.contentType.includes("text/event-stream")) {
+        if (!isIdentityProbed && !isBatch && isIdentityRequiredTool(singleToolName)) {
+          const errorEvent = `data: ${JSON.stringify(identityPendingToolErrorPayload(fallbackId))}\n\n`;
+          const body =
+            sanitizedErrors.length === 0
+              ? errorEvent
+              : errorEvent +
+                sanitizedErrors.map((error) => `data: ${JSON.stringify(error)}\n\n`).join("");
+          return HttpServerResponse.text(body, {
+            status: 200,
+            contentType: "text/event-stream",
+            headers: responseHeaders,
+          });
+        }
         const ssePayloads = parseJsonRpcPayloadsFromText(
           upstream.success.text,
           upstream.success.contentType,
@@ -1918,7 +1958,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               (name) =>
                 name === "get_runtime_status" ||
                 name === "read_tool_manifest" ||
-                name === "list_tools",
+                name === "list_tools" ||
+                (!isIdentityProbed && isIdentityRequiredTool(name)),
             ),
             ...(isBatch || singleToolName === undefined ? {} : { singleToolName }),
             ...(singleRequestedStopJobId === undefined
@@ -1939,9 +1980,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       }
 
-      const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
       const parsedUpstream = yield* decodeUnknownJson(upstream.success.text).pipe(Effect.result);
       if (parsedUpstream._tag === "Failure") {
+        if (!isIdentityProbed && isIdentityRequiredTool(singleToolName)) {
+          return HttpServerResponse.jsonUnsafe(identityPendingToolErrorPayload(fallbackId), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        }
         recordHintsIntoMemory(scopeMemory, upstream.success.text);
         const safeText =
           singleToolName === "get_runtime_status" ||
@@ -2008,6 +2054,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             itemId !== undefined ? (requestModeById.get(itemId) ?? "strict") : "strict";
           const itemIsToolsList = itemMode === "schema";
           const itemToolName = itemId !== undefined ? requestToolNameById.get(itemId) : undefined;
+          if (!isIdentityProbed && isIdentityRequiredTool(itemToolName)) {
+            return identityPendingToolErrorPayload(isRecord(item) ? item.id : null);
+          }
           const filtered = itemIsToolsList
             ? extractToolMetaFromListPayload(
                 item,
@@ -2065,6 +2114,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           },
         );
       } else {
+        if (!isIdentityProbed && isIdentityRequiredTool(singleToolName)) {
+          return HttpServerResponse.jsonUnsafe(
+            identityPendingToolErrorPayload(isRecord(parsed) ? parsed.id : fallbackId),
+            { status: 200, headers: responseHeaders },
+          );
+        }
         if (singleRunProcessAutoWait) {
           const waited = yield* tryAutoWaitPendingRunProcess(parsed);
           if (waited !== parsed) {
