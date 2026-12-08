@@ -10,6 +10,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   invalidateLatestProviderVersion,
+  makePackageManagedProviderMaintenanceResolver,
+  resolveProviderMaintenanceCapabilitiesEffect,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -118,7 +120,11 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
     installationReads: () => installationReads,
     makeResolution: makeClaudeMaintenanceResolution({
       binaryPath,
-      env: { PATH: install === "npm" ? path.dirname(npmPath) : "" },
+      env: {
+        PATH: install === "npm" ? path.dirname(npmPath) : "",
+        CLAUDE_CONFIG_DIR: configDirectory,
+        ...(programFiles ? { PROGRAMFILES: programFiles } : {}),
+      },
     }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
@@ -356,7 +362,15 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
           HttpClient.make(() => Effect.die("resolution must not look up a version")),
         ),
       );
-      expect((yield* resolve()).update?.lockKey).toBe(row.lockKey);
+      const capabilities = yield* resolve();
+      expect(capabilities.update?.lockKey).toBe(row.lockKey);
+      if (row.lockKey) {
+        const path = yield* Path.Path;
+        expect(capabilities.update?.env).toEqual({
+          PATH: "",
+          CLAUDE_CONFIG_DIR: path.dirname(f.settingsPath),
+        });
+      }
     }),
   );
 
@@ -475,5 +489,288 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
       expect((yield* Fiber.join(pending)).versionAdvisory?.status).toBe("unknown");
       expect(requests).toBe(1);
     }),
+  );
+
+  it.effect(
+    "resolves the native update channel from the updater's effective CLAUDE_CONFIG_DIR and HOME fallback",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-channel-env-" });
+        const binaryPath = path.join(root, ".local/bin/claude");
+        const realBinaryPath = path.join(root, ".local/share/claude/versions/2.1.314");
+        yield* fs.makeDirectory(path.dirname(realBinaryPath), { recursive: true });
+        yield* fs.writeFileString(realBinaryPath, "#!/bin/sh\n");
+        yield* fs.chmod(realBinaryPath, 0o755);
+        yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
+        yield* fs.symlink(realBinaryPath, binaryPath);
+
+        const serverConfigDir = path.join(root, "server-config");
+        const instanceConfigDir = path.join(root, "instance-config");
+        const instanceHome = path.join(root, "instance-home");
+        yield* fs.makeDirectory(serverConfigDir, { recursive: true });
+        yield* fs.makeDirectory(instanceConfigDir, { recursive: true });
+        yield* fs.makeDirectory(path.join(instanceHome, ".claude"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(serverConfigDir, "settings.json"),
+          JSON.stringify({ autoUpdatesChannel: "latest" }),
+        );
+        yield* fs.writeFileString(
+          path.join(instanceConfigDir, "settings.json"),
+          JSON.stringify({ autoUpdatesChannel: "stable" }),
+        );
+        yield* fs.writeFileString(
+          path.join(instanceHome, ".claude/settings.json"),
+          JSON.stringify({ autoUpdatesChannel: "stable" }),
+        );
+
+        const requests: Array<string> = [];
+        const client = HttpClient.make((request) => {
+          requests.push(request.url);
+          return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("2.1.308")));
+        });
+
+        // 1. Explicit instance CLAUDE_CONFIG_DIR override must beat server HostProcess.Environment.
+        const resolveWithConfigDir = yield* makeClaudeMaintenanceResolution({
+          binaryPath,
+          env: { PATH: "", CLAUDE_CONFIG_DIR: instanceConfigDir },
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "",
+            CLAUDE_CONFIG_DIR: serverConfigDir,
+          }),
+        );
+        const capWithConfigDir = yield* resolveWithConfigDir();
+        expect(capWithConfigDir.latestVersionCacheKey).toMatch(/claude-code-releases\/stable$/);
+        expect(capWithConfigDir.update?.env?.CLAUDE_CONFIG_DIR).toBe(instanceConfigDir);
+
+        // 2. When effective env omits CLAUDE_CONFIG_DIR and sets HOME, resolve from HOME/.claude.
+        const resolveWithHome = yield* makeClaudeMaintenanceResolution({
+          binaryPath,
+          env: { PATH: "", HOME: instanceHome },
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "",
+            CLAUDE_CONFIG_DIR: serverConfigDir,
+          }),
+        );
+        const capWithHome = yield* resolveWithHome();
+        expect(capWithHome.latestVersionCacheKey).toMatch(/claude-code-releases\/stable$/);
+        expect(capWithHome.update?.env?.HOME).toBe(instanceHome);
+
+        // 3. On Windows, resolve CLAUDE_CONFIG_DIR case-insensitively.
+        const winBinaryPath = path.join(root, ".local/bin/claude.exe");
+        yield* fs.writeFileString(winBinaryPath, "#!/bin/sh\n");
+        yield* fs.chmod(winBinaryPath, 0o755);
+        const resolveWinCaseInsensitive = yield* makeClaudeMaintenanceResolution({
+          binaryPath: winBinaryPath,
+          env: { PATH: "", claude_config_dir: instanceConfigDir },
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "",
+            CLAUDE_CONFIG_DIR: serverConfigDir,
+          }),
+        );
+        const capWin = yield* resolveWinCaseInsensitive();
+        expect(capWin.latestVersionCacheKey).toMatch(/claude-code-releases\/stable$/);
+
+        // 4. Omitting options.env still strips Claude host session vars and ELECTRON_RUN_AS_NODE.
+        const resolveNoEnv = yield* makeClaudeMaintenanceResolution({
+          binaryPath,
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "/usr/bin",
+            HOME: instanceHome,
+            CLAUDECODE: "1",
+            CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+            ELECTRON_RUN_AS_NODE: "1",
+          }),
+        );
+        const capNoEnv = yield* resolveNoEnv();
+        expect(capNoEnv.update?.env).toEqual({
+          PATH: "/usr/bin",
+          HOME: instanceHome,
+        });
+      }),
+  );
+
+  it.effect(
+    "scrubs Claude host vars on npm view probes and keeps effective update env authoritative",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-npm-env-" });
+        const wrapperPath = path.join(root, ".local/bin/claude");
+        const npmBinDir = path.join(root, "npm-bin");
+        const npmPath = path.join(npmBinDir, "npm");
+        yield* fs.makeDirectory(path.dirname(wrapperPath), { recursive: true });
+        yield* fs.writeFileString(wrapperPath, "#!/bin/sh\n");
+        yield* fs.chmod(wrapperPath, 0o755);
+        yield* fs.makeDirectory(npmBinDir, { recursive: true });
+        yield* fs.writeFileString(npmPath, "#!/bin/sh\n");
+        yield* fs.chmod(npmPath, 0o755);
+
+        const seenProbeEnvs: Array<Record<string, unknown> | undefined> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            seenProbeEnvs.push(command.options.env);
+          }
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(Stream.make('"2.1.320"')),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        });
+
+        // 1. Manual-only wrapper (update === null): npm view scrubs Claude host session vars and ELECTRON_RUN_AS_NODE.
+        const resolveWrapper = yield* makeClaudeMaintenanceResolution({
+          binaryPath: wrapperPath,
+          env: { PATH: npmBinDir, HOME: root },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("unexpected http lookup")),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: npmBinDir,
+            HOME: root,
+            CLAUDECODE: "1",
+            CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+            ELECTRON_RUN_AS_NODE: "1",
+          }),
+        );
+
+        const wrapperCaps = yield* resolveWrapper();
+        expect(wrapperCaps.lookupLatestVersion).toBeDefined();
+        expect(yield* wrapperCaps.lookupLatestVersion!).toBe("2.1.320");
+        expect(seenProbeEnvs).toHaveLength(1);
+        expect(seenProbeEnvs[0]).toEqual({ PATH: npmBinDir, HOME: root });
+
+        // 2. Updatable npm install: capabilities.update.env stays authoritative without merging host vars back in.
+        const npmInstallPath = path.join(root, "lib/node_modules/@anthropic-ai/claude-code/cli.js");
+        yield* fs.makeDirectory(path.dirname(npmInstallPath), { recursive: true });
+        yield* fs.writeFileString(npmInstallPath, "#!/bin/sh\n");
+        yield* fs.chmod(npmInstallPath, 0o755);
+
+        const npmProbeEnvs: Array<Record<string, unknown> | undefined> = [];
+        const npmSpawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            npmProbeEnvs.push(command.options.env);
+          }
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(
+                Stream.make(JSON.stringify({ "@anthropic-ai/claude-code": { latest: "2.1.321" } })),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        });
+
+        const resolveNpm = yield* makeClaudeMaintenanceResolution({
+          binaryPath: npmInstallPath,
+          env: { PATH: npmBinDir, HOME: root },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, npmSpawner),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("unexpected http lookup")),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: npmBinDir,
+            HOME: root,
+            CLAUDECODE: "1",
+            CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+            ELECTRON_RUN_AS_NODE: "1",
+            HOST_ONLY_LEAK: "must-not-reappear",
+          }),
+        );
+
+        const npmCaps = yield* resolveNpm();
+        expect(npmCaps.lookupLatestVersion).toBeDefined();
+        expect(yield* npmCaps.lookupLatestVersion!).toBe("2.1.321");
+        expect(npmProbeEnvs).toEqual([{ PATH: npmBinDir, HOME: root }]);
+
+        // 3. Configured npm view with an explicit update.env does not merge host env back underneath.
+        const viewProbeEnvs: Array<Record<string, unknown> | undefined> = [];
+        const viewSpawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            viewProbeEnvs.push(command.options.env);
+          }
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(Stream.make('"2.1.322"')),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        });
+        const nativeNpmViewResolver = makePackageManagedProviderMaintenanceResolver({
+          provider: ProviderDriverKind.make("claudeAgent"),
+          npmPackageName: "@anthropic-ai/claude-code",
+          nativeUpdate: { args: ["update"] },
+        });
+        const nativeViewCaps = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          nativeNpmViewResolver,
+          {
+            binaryPath: wrapperPath,
+            env: { PATH: npmBinDir, HOME: root },
+          },
+        ).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, viewSpawner),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: npmBinDir,
+            HOME: root,
+            CLAUDECODE: "1",
+            CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+            ELECTRON_RUN_AS_NODE: "1",
+            HOST_ONLY_LEAK: "must-not-reappear",
+          }),
+        );
+        expect(nativeViewCaps.lookupLatestVersion).toBeDefined();
+        expect(yield* nativeViewCaps.lookupLatestVersion!).toBe("2.1.322");
+        expect(viewProbeEnvs).toEqual([{ PATH: npmBinDir, HOME: root }]);
+      }),
   );
 });

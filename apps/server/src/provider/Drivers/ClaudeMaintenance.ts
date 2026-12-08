@@ -44,21 +44,61 @@ const update = makePackageManagedProviderMaintenanceResolver({
   },
 });
 
-const readUpdateChannel = Effect.fn("ClaudeMaintenance.readUpdateChannel")(function* () {
+function readEnvVar(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const direct = environment[name];
+  if (direct !== undefined || platform !== "win32") return direct;
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(environment)) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
+const resolveEffectiveClaudeConfigDir = Effect.fn("ClaudeMaintenance.resolveConfigDir")(function* (
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+) {
+  const path = yield* Path.Path;
+  const configuredDir = readEnvVar(environment, "CLAUDE_CONFIG_DIR", platform)?.trim() ?? "";
+  if (configuredDir.length > 0) {
+    return path.resolve(configuredDir);
+  }
+  const effectiveHome =
+    platform === "win32"
+      ? readEnvVar(environment, "USERPROFILE", platform)?.trim() ||
+        readEnvVar(environment, "HOME", platform)?.trim() ||
+        ""
+      : environment.HOME?.trim() || "";
+  if (effectiveHome.length > 0) {
+    return path.resolve(path.join(effectiveHome, ".claude"));
+  }
+  return yield* resolveClaudeHomePath({ homePath: "" }, environment);
+});
+
+const readUpdateChannel = Effect.fn("ClaudeMaintenance.readUpdateChannel")(function* (
+  effectiveEnv?: NodeJS.ProcessEnv,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const environment = yield* HostProcess.Environment;
+  const environment = effectiveEnv ?? (yield* HostProcess.Environment);
   const platform = yield* HostProcess.Platform;
   const managedDirectory =
     platform === "darwin"
       ? "/Library/Application Support/ClaudeCode"
       : platform === "win32"
-        ? path.join(environment.PROGRAMFILES || "C:\\Program Files", "ClaudeCode")
+        ? path.join(
+            readEnvVar(environment, "PROGRAMFILES", platform) || "C:\\Program Files",
+            "ClaudeCode",
+          )
         : "/etc/claude-code";
   const dropInDirectory = path.join(managedDirectory, "managed-settings.d");
   const dropIns = yield* fs.readDirectory(dropInDirectory).pipe(Effect.orElseSucceed(() => []));
-  // The updater inherits the server's config directory, not the instance's homePath.
-  const configDirectory = yield* resolveClaudeHomePath({ homePath: "" }, environment);
+  // Resolve from the same effective environment the native updater spawns with (including its HOME fallback).
+  const configDirectory = yield* resolveEffectiveClaudeConfigDir(environment, platform);
   const settingsPaths = [
     path.join(configDirectory, "settings.json"),
     path.join(managedDirectory, "managed-settings.json"),
@@ -81,7 +121,7 @@ const resolveClaudeMaintenance = Effect.fn("ClaudeMaintenance.resolve")(function
   capabilities: ProviderMaintenanceCapabilities,
 ) {
   if (capabilities.update?.lockKey !== "claudeAgent-native") return capabilities;
-  const channel = yield* readUpdateChannel();
+  const channel = yield* readUpdateChannel(capabilities.update.env);
   const client = yield* HttpClient.HttpClient;
   const url = `${NATIVE_RELEASES}/${channel}`;
   return {

@@ -527,9 +527,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
           instanceId: ProviderInstanceId.make("codex-update-home"),
           displayName: "Codex update home",
           enabled: false,
-          environment: [],
+          environment: [
+            { name: "HTTPS_PROXY", value: "http://proxy.internal:8080", sensitive: false },
+          ],
           config: { ...CodexDriver.defaultConfig(), binaryPath, homePath: tempDir },
         }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "/custom/bin",
+            HOME: "/custom/home",
+            TMPDIR: "/custom/tmp",
+            OPENAI_API_KEY: "codex-own-key",
+            SSH_AUTH_SOCK: "/host/ssh.sock",
+            ANTHROPIC_API_KEY: "foreign-key",
+          }),
           // Virtualize only the executable target: these trees do not belong to this test.
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
@@ -538,6 +548,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }),
         );
         expect((yield* instance.snapshot.resolveMaintenance()).update?.env).toEqual({
+          PATH: "/custom/bin",
+          HOME: "/custom/home",
+          TMPDIR: "/custom/tmp",
+          OPENAI_API_KEY: "codex-own-key",
+          HTTPS_PROXY: "http://proxy.internal:8080",
           CODEX_HOME: fixture.home,
         });
       }

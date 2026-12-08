@@ -5,7 +5,10 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { mergeProviderInstanceEnvironment } from "./instanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  scrubProviderHostEnvironment,
+} from "./instanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
   it.effect.each([
@@ -107,6 +110,11 @@ describe("mergeProviderInstanceEnvironment", () => {
       Effect.gen(function* () {
         const base = {
           PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
           [ownVariable]: "provider-value",
           SSH_AUTH_SOCK: "/host/socket",
           GH_TOKEN: "host-token",
@@ -119,10 +127,26 @@ describe("mergeProviderInstanceEnvironment", () => {
           OTHER_SECRET: "generic-secret",
           OTHER_API_KEY: "generic-key",
           NAS_CPA_API_KEY: "gateway-key",
+          DATABASE_URL: "postgres://user:pass@localhost/db",
+          PGPASSWORD: "pg-secret-password",
+          MYSQL_PWD: "mysql-secret-password",
+          REDISCLI_AUTH: "redis-secret-auth",
+          SAMBA_PASSWD: "samba-secret-password",
+          LDAP_BINDPASSWD: "ldap-secret-password",
+          ACME_APIKEY: "acme-secret-key",
+          VENDORAPIKEY: "vendor-secret-key",
+          AUTHTOKEN: "bare-auth-token",
+          SERVICE_AUTHTOKEN: "service-auth-token",
+          MYAUTHTOKEN: "concat-auth-token",
           ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
         };
         expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
           PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
           [ownVariable]: "provider-value",
         });
         expect(
@@ -137,6 +161,11 @@ describe("mergeProviderInstanceEnvironment", () => {
           ),
         ).toEqual({
           PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
           [ownVariable]: "override",
           SSH_AUTH_SOCK: "/opted-in/socket",
           GH_TOKEN: "opted-in",
@@ -217,4 +246,22 @@ describe("mergeProviderInstanceEnvironment", () => {
       });
     }),
   );
+
+  it("strips Claude host session variables and ELECTRON_RUN_AS_NODE when scrubbing claudeAgent host env", () => {
+    expect(
+      scrubProviderHostEnvironment("claudeAgent", {
+        PATH: "/bin",
+        ANTHROPIC_API_KEY: "own-key",
+        CLAUDE_CONFIG_DIR: "/home/dev/.claude",
+        CLAUDECODE: "1",
+        CLAUDE_CODE_SESSION_ID: "host-session",
+        CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+        ELECTRON_RUN_AS_NODE: "1",
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      ANTHROPIC_API_KEY: "own-key",
+      CLAUDE_CONFIG_DIR: "/home/dev/.claude",
+    });
+  });
 });

@@ -25,8 +25,31 @@ const providerEnvironmentPrefixes: Readonly<Record<string, readonly string[]>> =
 };
 const providerPrefixes = Object.values(providerEnvironmentPrefixes).flat();
 const credentialName =
-  /(?:^|_)(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|CREDENTIALS?)(?:_|$)/;
+  /(?:^|_)(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|CREDENTIALS?)(?:_|$)|PASSWD|APIKEY|AUTHTOKEN/;
+const sensitiveExactNames = new Set(["DATABASE_URL", "PGPASSWORD", "MYSQL_PWD", "REDISCLI_AUTH"]);
 const cloudCredentialPrefix = /^(?:AWS_|CF_|CLOUDFLARE_|AZURE_|GITHUB_|GH_)/;
+
+// A Claude Code session that launched zxcz Code exports these; a spawned claude inheriting them
+// attaches to that host session instead of running independently.
+export const CLAUDE_HOST_SESSION_VARIABLES = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_HOST_SESSION_ID",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_CODE_DESKTOP_APP_VERSION",
+  "CLAUDE_EFFORT",
+  "CLAUDE_PID",
+  "CLAUDE_AGENT_SDK_VERSION",
+] as const;
+
+const claudeStrippedHostNames = new Set<string>([
+  ...CLAUDE_HOST_SESSION_VARIABLES,
+  "ELECTRON_RUN_AS_NODE",
+]);
 
 export function scrubProviderHostEnvironment(
   driver: string,
@@ -42,6 +65,7 @@ export function scrubProviderHostEnvironment(
     Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
       const key = name.toUpperCase();
       if (key === "SSH_AUTH_SOCK" || key.startsWith("CF_ACCESS_")) return false;
+      if (driver === "claudeAgent" && claudeStrippedHostNames.has(key)) return false;
       if (ownPrefixes.some((prefix) => key.startsWith(prefix))) return true;
       if (bedrock && key.startsWith("AWS_")) return true;
       if (vertex && /^(?:GOOGLE_|GCLOUD_|CLOUDSDK_)/.test(key)) return true;
@@ -50,7 +74,7 @@ export function scrubProviderHostEnvironment(
         !providerPrefixes.some((prefix) => key.startsWith(prefix)) &&
         !cloudCredentialPrefix.test(key) &&
         !credentialName.test(key) &&
-        key !== "DATABASE_URL"
+        !sensitiveExactNames.has(key)
       );
     }),
   );

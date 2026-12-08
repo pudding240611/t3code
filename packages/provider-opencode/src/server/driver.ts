@@ -138,7 +138,7 @@ export const openCodeUpdateFor = (generation: ProbedOpenCode["generation"]) =>
         const home =
           openCodeNativeHome(context.realCommandPath) ??
           openCodeNativeHome(context.resolvedCommandPath);
-        return home ? { HOME: home } : {};
+        return home ? { ...context.env, HOME: home } : context.env;
       },
     },
     // mise's `opencode` follows releases into 2.x, so it would upgrade 1.x across that line.

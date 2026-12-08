@@ -376,7 +376,7 @@ it.layer(
         let probes = 0;
         const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
           fixture.install === "native" ? nativePackageToolUpdate : packageToolUpdate,
-          { binaryPath, env: { PATH: "" } },
+          { binaryPath, env: { PATH: npmBinDir } },
         ).pipe(
           Effect.provideService(HostProcess.Environment, { PATH: npmBinDir }),
           Effect.provideService(
@@ -478,7 +478,7 @@ it.layer(
         );
         const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
           nativePackageToolUpdate,
-          { binaryPath, env: { PATH: "" } },
+          { binaryPath, env: { PATH: npmBinDir } },
         ).pipe(
           Effect.provideService(HostProcess.Environment, { PATH: npmBinDir }),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, slowNpmView),
@@ -630,7 +630,7 @@ it.layer(
         });
         const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
           nativePackageToolUpdate,
-          { binaryPath, env: { PATH: "" }, npmCacheDir },
+          { binaryPath, env: { PATH: npmBinDir }, npmCacheDir },
         ).pipe(
           Effect.provideService(HostProcess.Environment, { PATH: npmBinDir }),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -1908,6 +1908,11 @@ it.layer(
           executable: nativePath,
           args: ["update"],
           lockKey: "nativePackageTool-native",
+          env: {
+            PATH: nativeBinDir,
+            MISE_SHIMS_DIR: nativeBinDir,
+            MISE_SYSTEM_SHIMS_DIR: nativeBinDir,
+          },
         },
       });
     }),
@@ -2105,6 +2110,11 @@ it.layer(
       const tempDir = yield* makeTempDir("t3-native-env");
       const nativePath = NodePath.join(tempDir, ".local", "bin", "native-package-tool");
       writeExecutable(nativePath);
+      const baseEnv = {
+        PATH: "/custom/bin",
+        HOME: "/custom/home",
+        TMPDIR: "/custom/tmp",
+      };
       const resolver = makePackageManagedProviderMaintenanceResolver({
         provider: driver("nativePackageTool"),
         npmPackageName: "@example/native-package-tool",
@@ -2114,13 +2124,29 @@ it.layer(
           env: { TOOL_HOME: tempDir },
         },
       });
+      const resolverWithoutOverlay = makePackageManagedProviderMaintenanceResolver({
+        provider: driver("nativePackageTool"),
+        npmPackageName: "@example/native-package-tool",
+        nativeUpdate: {
+          args: ["update"],
+          isCommandPath: isNativeTestCommandPath("/.local/bin/native-package-tool"),
+        },
+      });
 
       const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(resolver, {
         binaryPath: nativePath,
-        env: { PATH: "" },
+        env: baseEnv,
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+      const withoutOverlay = yield* resolveProviderMaintenanceCapabilitiesEffect(
+        resolverWithoutOverlay,
+        {
+          binaryPath: nativePath,
+          env: baseEnv,
+        },
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
 
-      expect(capabilities.update?.env).toEqual({ TOOL_HOME: tempDir });
+      expect(capabilities.update?.env).toEqual({ ...baseEnv, TOOL_HOME: tempDir });
+      expect(withoutOverlay.update?.env).toEqual(baseEnv);
     }),
   );
 
@@ -2495,6 +2521,7 @@ it.layer(
           executable: nativePath,
           args: ["update"],
           lockKey: "nativePackageTool-native",
+          env: { PATH: "" },
         });
       }),
   );
@@ -2837,9 +2864,10 @@ it.layer(
       const kegBinary = NodePath.join(tempDir, "Cellar", "package-tool", "1.0.0", "bin", "tool");
       writeExecutable(kegBinary);
 
+      const homebrewEnv = { PATH: "", HOME: "/custom/home", TMPDIR: "/custom/tmp" };
       const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
         binaryPath: kegBinary,
-        env: { PATH: "" },
+        env: homebrewEnv,
       }).pipe(
         Effect.provideService(HostProcess.Platform, "darwin"),
         Effect.provideService(
@@ -2852,6 +2880,7 @@ it.layer(
         executable: brewPath,
         args: ["upgrade", "package-tool"],
         lockKey: "homebrew",
+        env: homebrewEnv,
       });
     }),
   );

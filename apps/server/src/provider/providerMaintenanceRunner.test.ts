@@ -13,7 +13,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
@@ -39,7 +41,9 @@ import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
+  makePackageManagedProviderMaintenanceResolver,
   makeProviderMaintenanceCapabilities,
+  resolveProviderMaintenanceCapabilitiesEffect,
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
@@ -141,7 +145,10 @@ function layerMockSpawner(
   handler: (
     command: string,
     args: ReadonlyArray<string>,
-    options: { readonly env?: NodeJS.ProcessEnv | undefined },
+    options: {
+      readonly env?: NodeJS.ProcessEnv | undefined;
+      readonly extendEnv?: boolean | undefined;
+    },
   ) => {
     readonly stdout?: string;
     readonly stderr?: string;
@@ -155,7 +162,10 @@ function layerMockSpawner(
       const childProcess = command as unknown as {
         readonly command: string;
         readonly args: ReadonlyArray<string>;
-        readonly options: { readonly env?: NodeJS.ProcessEnv | undefined };
+        readonly options: {
+          readonly env?: NodeJS.ProcessEnv | undefined;
+          readonly extendEnv?: boolean | undefined;
+        };
       };
       return Effect.succeed(
         mockHandle(handler(childProcess.command, childProcess.args, childProcess.options)),
@@ -575,6 +585,147 @@ describe("providerMaintenanceRunner", () => {
       ),
     );
   });
+
+  it.effect("scrubs HostProcess.Environment when update capabilities omit env", () => {
+    const seen: Array<{
+      readonly env: NodeJS.ProcessEnv | undefined;
+      readonly extendEnv: boolean | undefined;
+    }> = [];
+    return Effect.gen(function* () {
+      const { registry } = yield* makeRegistry(baseProvider);
+      const updater = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
+          Effect.succeed({
+            ...lifecycleFor(provider),
+            update: {
+              command: "brew upgrade codex",
+              executable: "/opt/homebrew/bin/brew",
+              args: ["upgrade", "codex"],
+              lockKey: "homebrew",
+            },
+          }),
+      });
+
+      yield* updater.updateProvider(CODEX_DRIVER);
+      assert.deepStrictEqual(seen, [
+        {
+          env: {
+            PATH: "/opt/homebrew/bin:/usr/bin",
+            HOME: "/Users/dev",
+            TMPDIR: "/tmp",
+            OPENAI_API_KEY: "codex-own-key",
+          },
+          extendEnv: false,
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerNonWindowsPlatform,
+          Layer.succeed(HostProcess.Environment, {
+            PATH: "/opt/homebrew/bin:/usr/bin",
+            HOME: "/Users/dev",
+            TMPDIR: "/tmp",
+            OPENAI_API_KEY: "codex-own-key",
+            SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+            ANTHROPIC_API_KEY: "foreign-key",
+            PGPASSWORD: "db-secret-password",
+            AWS_SECRET_ACCESS_KEY: "aws-secret",
+          }),
+          layerLatestVersionHttpClient("1.0.0"),
+          layerMockSpawner((_command, _args, options) => {
+            seen.push({ env: options.env, extendEnv: options.extendEnv });
+            return { stdout: "updated" };
+          }),
+        ),
+      ),
+    );
+  });
+
+  it.effect(
+    "hands off scrubbed platform variables, overlays, and credential exclusions from resolver to spawner",
+    () => {
+      const seen: Array<{
+        readonly env: NodeJS.ProcessEnv | undefined;
+        readonly extendEnv: boolean | undefined;
+      }> = [];
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-resolver-spawner-" });
+        const binDir = path.join(tempDir, "bin");
+        const binaryPath = path.join(binDir, "codex");
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+        yield* fs.chmod(binaryPath, 0o755);
+
+        const resolver = makePackageManagedProviderMaintenanceResolver({
+          provider: CODEX_DRIVER,
+          npmPackageName: "@openai/codex",
+          nativeUpdate: {
+            args: ["update"],
+            env: (context) => ({
+              ...context.env,
+              CODEX_HOME: path.join(tempDir, "codex-home"),
+            }),
+          },
+        });
+
+        const hostEnv: NodeJS.ProcessEnv = {
+          PATH: `${binDir}:/usr/bin`,
+          HOME: "/Users/dev",
+          TMPDIR: "/tmp/custom-tmp",
+          HTTPS_PROXY: "http://proxy.internal:8080",
+          OPENAI_API_KEY: "codex-own-key",
+          SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+          ANTHROPIC_API_KEY: "foreign-key",
+          PGPASSWORD: "pg-secret-password",
+          LDAP_BINDPASSWD: "ldap-secret-password",
+          VENDORAPIKEY: "vendor-secret-key",
+          MYAUTHTOKEN: "concat-auth-token",
+        };
+
+        // Omitting options.env must still resolve a full scrubbed env (not PATH-only).
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(resolver, {
+          binaryPath: "codex",
+        }).pipe(Effect.provideService(HostProcess.Environment, hostEnv));
+
+        const { registry } = yield* makeRegistry(baseProvider);
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(capabilities),
+        });
+
+        yield* updater.updateProvider(CODEX_DRIVER);
+        assert.deepStrictEqual(seen, [
+          {
+            env: {
+              PATH: `${binDir}:/usr/bin`,
+              HOME: "/Users/dev",
+              TMPDIR: "/tmp/custom-tmp",
+              HTTPS_PROXY: "http://proxy.internal:8080",
+              OPENAI_API_KEY: "codex-own-key",
+              CODEX_HOME: path.join(tempDir, "codex-home"),
+            },
+            extendEnv: false,
+          },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            layerNonWindowsPlatform,
+            layerLatestVersionHttpClient("1.0.0"),
+            layerMockSpawner((_command, _args, options) => {
+              seen.push({ env: options.env, extendEnv: options.extendEnv });
+              return { stdout: "updated" };
+            }),
+          ),
+        ),
+      );
+    },
+  );
 
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "runs the updater with no stdin, so a command that reads it cannot wait forever",

@@ -1525,7 +1525,7 @@ const npmGlobalInstall = (prefix: string, packagePath: ReadonlyArray<string>, bi
 const resolveUpdate = (generation: "v1" | "v2", binaryPath: string) =>
   ProviderMaintenance.resolveProviderMaintenanceCapabilitiesEffect(openCodeUpdateFor(generation), {
     binaryPath,
-    env: { PATH: "" },
+    env: { PATH: "/custom/bin", TMPDIR: "/custom/tmp" },
   }).pipe(
     Effect.provideService(
       ChildProcessSpawner.ChildProcessSpawner,
@@ -1579,7 +1579,11 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         assert.isNull((yield* resolveUpdate(generation, launcher)).update);
         const update = (yield* resolveUpdate(generation, native)).update;
         assert.deepStrictEqual(update?.args, ["upgrade", "--method", "curl"]);
-        assert.strictEqual(update?.env?.HOME, root);
+        assert.deepStrictEqual(update?.env, {
+          PATH: "/custom/bin",
+          TMPDIR: "/custom/tmp",
+          HOME: root,
+        });
       }
     }),
 );

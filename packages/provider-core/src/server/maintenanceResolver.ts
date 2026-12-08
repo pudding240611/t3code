@@ -18,7 +18,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
-import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -36,6 +35,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import { scrubProviderHostEnvironment } from "./instanceEnvironment.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
@@ -48,25 +48,6 @@ const WRAPPER_SCRIPT_MAX_BYTES = 16 * 1_024;
 const PROVIDER_UPDATE_ACTION_TOAST_MESSAGE = "Install the update now or review provider settings.";
 
 const MAINTENANCE_CAPABILITIES_CACHE_TTL = Duration.hours(1);
-
-const compactEnv = (input: Record<string, Option.Option<string>>): NodeJS.ProcessEnv =>
-  Object.fromEntries(
-    Object.entries(input).flatMap(([key, value]) =>
-      Option.match(value, {
-        onNone: () => [],
-        onSome: (resolved) => [[key, resolved]],
-      }),
-    ),
-  );
-
-const CommandLookupEnvConfig = Config.all({
-  PATH: Config.String("PATH").pipe(Config.option),
-  Path: Config.String("Path").pipe(Config.option),
-  path: Config.String("path").pipe(Config.option),
-  PATHEXT: Config.String("PATHEXT").pipe(Config.option),
-}).pipe(Config.map(compactEnv));
-
-const readCommandLookupEnv = CommandLookupEnvConfig.pipe(Effect.orElseSucceed(() => ({})));
 
 export interface ProviderMaintenanceResolutionContext {
   readonly binaryPath: string;
@@ -82,6 +63,7 @@ export type ProviderMaintenanceResolverServices =
   | ChildProcessSpawner.ChildProcessSpawner;
 
 export interface ProviderMaintenanceCapabilitiesResolver {
+  readonly provider?: ProviderDriverKind;
   readonly resolve: (
     context: ProviderMaintenanceResolutionContext | null,
   ) => Effect.Effect<ProviderMaintenanceCapabilities, never, ProviderMaintenanceResolverServices>;
@@ -958,6 +940,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
 
   const nativeUpdate = definition.nativeUpdate;
   const nativeEnv = nativeUpdate?.env;
+  const nativeOverlay = typeof nativeEnv === "function" ? nativeEnv(context) : nativeEnv;
   const native = nativeUpdate
     ? makeProviderMaintenanceCapabilities({
         provider: definition.provider,
@@ -966,9 +949,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
         updateArgs: nativeUpdate.args,
         updateLockKey: `${definition.provider}-native`,
         platform: context.platform,
-        ...(nativeEnv
-          ? { env: typeof nativeEnv === "function" ? nativeEnv(context) : nativeEnv }
-          : {}),
+        env: nativeOverlay ? { ...context.env, ...nativeOverlay } : context.env,
       })
     : manual;
   // A native-looking launcher can still delegate to an npm-owned install.
@@ -1159,6 +1140,7 @@ export const resolveHomebrewProviderMaintenance = Effect.fn("resolveHomebrewProv
       updateArgs: args,
       updateLockKey: "homebrew",
       updateCommand: ["brew", ...args].join(" "),
+      env: context.env,
       // Brew's release can lag npm; only its own channel can say what upgrade installs.
       latestVersion: null,
       lookupLatestVersion: runProbe(
@@ -1285,6 +1267,7 @@ export function makePackageManagedProviderMaintenanceResolver(
 ): ProviderMaintenanceCapabilitiesResolver {
   npmProviderPackageNames.add(definition.npmPackageName);
   return {
+    provider: definition.provider,
     resolve: (context) => resolvePackageManagedProviderMaintenance(definition, context),
   };
 }
@@ -1318,7 +1301,9 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
   if (!packageName || capabilities.latestVersion !== undefined) {
     return capabilities;
   }
-  const env = { ...(yield* HostProcess.Environment), ...capabilities.update?.env };
+  const env =
+    capabilities.update?.env ??
+    scrubProviderHostEnvironment(capabilities.provider, yield* HostProcess.Environment);
   const npmPath = yield* resolveCommandPath("npm", { env });
   if (!npmPath) return capabilities;
   const services = yield* Effect.context<ProviderMaintenanceResolverServices>();
@@ -1398,7 +1383,9 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
       return yield* resolver.resolve(null);
     }
 
-    const env = options?.env ?? (yield* readCommandLookupEnv);
+    const env =
+      options?.env ??
+      scrubProviderHostEnvironment(resolver.provider ?? "", yield* HostProcess.Environment);
     const resolvedCommandPath = yield* resolveCommandPath(binaryPath, { env });
     if (!resolvedCommandPath) {
       return yield* resolver.resolve(null);

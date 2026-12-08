@@ -5,6 +5,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
+  CLAUDE_HOST_SESSION_VARIABLES,
   mergeProviderInstanceEnvironment,
   scrubProviderHostEnvironment,
 } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -47,23 +48,6 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
     CLAUDE_CONFIG_DIR: resolvedHomePath,
   };
 });
-
-// A Claude Code session that launched T3 exports these. A claude spawned with them acts as part of
-// that session: its session id, messaging socket and token, and effort.
-const CLAUDE_HOST_SESSION_VARIABLES = [
-  "CLAUDECODE",
-  "CLAUDE_CODE_SESSION_ID",
-  "CLAUDE_CODE_HOST_SESSION_ID",
-  "CLAUDE_CODE_CHILD_SESSION",
-  "CLAUDE_CODE_SESSION_ATTENDED",
-  "CLAUDE_CODE_MESSAGING_SOCKET",
-  "CLAUDE_CODE_MESSAGING_TOKEN",
-  "CLAUDE_CODE_EXECPATH",
-  "CLAUDE_CODE_DESKTOP_APP_VERSION",
-  "CLAUDE_EFFORT",
-  "CLAUDE_PID",
-  "CLAUDE_AGENT_SDK_VERSION",
-];
 
 /**
  * Base env for the Claude processes zxcz Code runs, before `makeClaudeEnvironment`.

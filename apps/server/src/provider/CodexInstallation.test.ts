@@ -4,12 +4,14 @@ import * as Layer from "effect/Layer";
 import * as ModelManifest from "./ModelManifest.ts";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
@@ -39,6 +41,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     baseDir?: string;
     local?: { version: string; appServerFails?: boolean; versionFails?: boolean };
     platform?: NodeJS.Platform;
+    environment?: NodeJS.ProcessEnv;
     spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
     runtimeRenameFailures?: number;
     /** Served by URL instead of the pinned package. */
@@ -46,9 +49,22 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const baseDir =
     input.baseDir ?? (yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-install-test-" }));
   const localDirectory = `${baseDir}/local`;
+  const systemBinDirectory =
+    (input.platform ?? "darwin") !== "win32"
+      ? yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-sysbin-" })
+      : "";
+  if (systemBinDirectory) {
+    for (const tool of ["tar", "gzip"]) {
+      const resolvedTool = yield* resolveCommandPath(tool);
+      if (resolvedTool) {
+        yield* fs.symlink(resolvedTool, path.join(systemBinDirectory, tool)).pipe(Effect.ignore);
+      }
+    }
+  }
   const localBinaryPath = `${localDirectory}/codex${input.platform === "win32" ? ".exe" : ""}`;
   const probeLog = `${baseDir}/local-probes.txt`;
   // A restarted harness on the same baseDir keeps the existing binary, and with it its fingerprint.
@@ -103,8 +119,11 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     Effect.provideService(HostProcess.Platform, input.platform ?? "darwin"),
     Effect.provideService(HostProcess.Architecture, "arm64"),
     Effect.provideService(HostProcess.Environment, {
-      PATH: input.local ? localDirectory : "",
+      PATH: [input.local ? localDirectory : "", systemBinDirectory]
+        .filter(Boolean)
+        .join(input.platform === "win32" ? ";" : ":"),
       SystemRoot: "C:\\Windows",
+      ...input.environment,
     }),
     Effect.provideService(FileSystem.FileSystem, lockingFs),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -862,4 +881,55 @@ it.effect.each(["update", "reinstall"] as const)(
         yield* Effect.flip(h.installation.resolve());
       }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("scrubs the captured HostProcess.Environment when running Codex commands", () =>
+  Effect.gen(function* () {
+    const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const spawner = ChildProcessSpawner.make((command) => {
+      const child = command as unknown as {
+        readonly options: { readonly env?: NodeJS.ProcessEnv | undefined };
+      };
+      seenEnvs.push(child.options.env);
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: { [Symbol.for("unused")]: true } as never,
+          stdout: Stream.encodeText(Stream.make("codex-cli 0.156.1\n")),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => ({}) as never,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    });
+    const h = yield* makeHarness({
+      local: { version: "0.156.1" },
+      environment: {
+        OPENAI_API_KEY: "codex-own-key",
+        CUSTOM_CODEX_PROBE: "captured-env",
+        SSH_AUTH_SOCK: "/tmp/host-agent.sock",
+        ANTHROPIC_API_KEY: "foreign-secret",
+        PGPASSWORD: "db-secret-password",
+      },
+      spawner,
+    });
+    const resolved = yield* h.installation.resolve();
+    expect(resolved.source).toBe("local");
+    expect(seenEnvs.length).toBeGreaterThan(0);
+    for (const env of seenEnvs) {
+      expect(env).toMatchObject({
+        OPENAI_API_KEY: "codex-own-key",
+        CUSTOM_CODEX_PROBE: "captured-env",
+        SystemRoot: "C:\\Windows",
+      });
+      expect(env?.SSH_AUTH_SOCK).toBeUndefined();
+      expect(env?.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env?.PGPASSWORD).toBeUndefined();
+    }
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

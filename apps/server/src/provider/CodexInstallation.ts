@@ -201,7 +201,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
-  const commandEnvironment = scrubProviderHostEnvironment("codex");
+  const commandEnvironment = scrubProviderHostEnvironment("codex", environment);
   const arch = yield* HostProcess.Architecture;
   const asset =
     options.releaseAsset === undefined
