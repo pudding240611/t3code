@@ -2699,14 +2699,11 @@ const make = Effect.gen(function* () {
     listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
       function* (scope, input) {
         const { parent } = yield* loadCaller(scope, []);
-        if (
-          scope.thread?.subagent === true &&
-          (parent === undefined || parent.thread.deletedAt !== null)
-        ) {
+        const projectScoped = hasProjectScopedReads(scope, parent?.thread);
+        if (projectScoped && (parent === undefined || parent.thread.deletedAt !== null)) {
           return { tasks: [] };
         }
         const callerProjectId = parent?.thread.projectId;
-        const projectScoped = hasProjectScopedReads(scope, parent?.thread);
         if (projectScoped && input.projectId !== undefined && input.projectId !== callerProjectId) {
           return { tasks: [] };
         }

@@ -1039,6 +1039,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     }) as unknown as OrchestrationV2ThreadProjection;
 
   let parentDeletedAt: typeof now | null = null;
+  let parentDelegatedFrom: OrchestrationV2ThreadProjection["thread"]["delegatedFrom"] = undefined;
   const layer = layerOrchestratorService.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -1048,7 +1049,13 @@ it("readThread and sendToThread reach threads in other projects", async () => {
             if (threadId === parentThreadId) {
               return Effect.succeed({
                 ...parentProjection,
-                thread: { ...parentProjection.thread, deletedAt: parentDeletedAt },
+                thread: {
+                  ...parentProjection.thread,
+                  deletedAt: parentDeletedAt,
+                  ...(parentDelegatedFrom === undefined
+                    ? {}
+                    : { delegatedFrom: parentDelegatedFrom }),
+                },
               });
             }
             if (threadId === foreignThreadId) return Effect.succeed(foreignProjection(threadId));
@@ -1171,6 +1178,14 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     parentDeletedAt = now;
     const deletedDelegatedTasks = yield* service.listScheduledTasks(delegated, {});
     expect(deletedDelegatedTasks.tasks).toEqual([]);
+    parentDelegatedFrom = {
+      environmentId: EnvironmentId.make("env-remote"),
+      threadId: ThreadId.make("thread-remote-parent"),
+      title: "Remote parent",
+    };
+    const deletedLinkedDelegateTasks = yield* service.listScheduledTasks(topLevel, {});
+    expect(deletedLinkedDelegateTasks.tasks).toEqual([]);
+    parentDelegatedFrom = undefined;
     parentDeletedAt = null;
     const topLevelForeignTasks = yield* service.listScheduledTasks(makeScope(), {
       projectId: foreignProjectId,

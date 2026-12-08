@@ -554,6 +554,7 @@ describe("issue toolkit handlers", () => {
           .pipe(
             Stream.unwrap,
             Stream.runCollect,
+            Effect.provideService(PrivateThreadAudience, false),
             Effect.provideService(McpInvocationContext.McpInvocationContext, topLevel),
             Effect.provide(privateFenceDeps),
             Effect.flip,

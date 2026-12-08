@@ -56,29 +56,58 @@ function truncateExcerpt(text: string): string {
   return `${trimmed.slice(0, MAX_EXCERPT_CHARS - 1).trimEnd()}…`;
 }
 
-function isContinuousRunEligible(
+function runCompletionMillis(run: OrchestrationV2Run): number {
+  return run.completedAt !== null
+    ? DateTime.toEpochMillis(run.completedAt)
+    : DateTime.toEpochMillis(run.requestedAt);
+}
+
+interface ContinuousWatchCriteria {
+  readonly watchMs: number;
+  readonly anchorRun: OrchestrationV2Run | undefined;
+  readonly lastNotifiedRun: OrchestrationV2Run | undefined;
+  readonly lastNotifiedMs: number | undefined;
+}
+
+function makeContinuousWatchCriteria(
   watch: ThreadWatchEntry,
-  run: OrchestrationV2Run,
   allRuns: ReadonlyArray<OrchestrationV2Run>,
+): ContinuousWatchCriteria {
+  const lastNotifiedRun =
+    watch.lastNotifiedRunId === undefined
+      ? undefined
+      : allRuns.find((candidate) => candidate.id === watch.lastNotifiedRunId);
+  const anchorRun =
+    watch.runId === undefined
+      ? undefined
+      : allRuns.find((candidate) => candidate.id === watch.runId);
+  return {
+    watchMs: DateTime.toEpochMillis(DateTime.makeUnsafe(watch.createdAt)),
+    anchorRun,
+    lastNotifiedRun,
+    lastNotifiedMs:
+      lastNotifiedRun === undefined ? undefined : runCompletionMillis(lastNotifiedRun),
+  };
+}
+
+function isContinuousRunEligible(
+  criteria: ContinuousWatchCriteria,
+  run: OrchestrationV2Run,
 ): boolean {
-  if (watch.lastNotifiedRunId !== undefined) {
-    const lastNotifiedRun = allRuns.find((candidate) => candidate.id === watch.lastNotifiedRunId);
-    if (lastNotifiedRun !== undefined) {
-      return run.ordinal > lastNotifiedRun.ordinal;
-    }
+  const completedMs = runCompletionMillis(run);
+  if (criteria.anchorRun !== undefined) {
+    if (run.ordinal < criteria.anchorRun.ordinal) return false;
+  } else if (completedMs <= criteria.watchMs) {
+    return false;
   }
-  if (watch.runId !== undefined) {
-    const anchorRun = allRuns.find((candidate) => candidate.id === watch.runId);
-    if (anchorRun !== undefined) {
-      return run.ordinal >= anchorRun.ordinal;
-    }
+  if (criteria.lastNotifiedRun !== undefined && criteria.lastNotifiedMs !== undefined) {
+    if (run.id === criteria.lastNotifiedRun.id) return false;
+    return (
+      completedMs > criteria.lastNotifiedMs ||
+      (completedMs === criteria.lastNotifiedMs && run.ordinal > criteria.lastNotifiedRun.ordinal)
+    );
   }
-  const watchMs = DateTime.toEpochMillis(DateTime.makeUnsafe(watch.createdAt));
-  const completedMs =
-    run.completedAt !== null
-      ? DateTime.toEpochMillis(run.completedAt)
-      : DateTime.toEpochMillis(run.requestedAt);
-  return completedMs > watchMs;
+  return true;
 }
 
 function resolveContinuationTail(
@@ -166,7 +195,10 @@ const make = Effect.gen(function* () {
         const tail = resolveContinuationTail(allRuns, watchedRun);
         if (tail.id !== run.id) return;
       }
-    } else if (watch.mode === "continuous" && !isContinuousRunEligible(watch, run, allRuns)) {
+    } else if (
+      watch.mode === "continuous" &&
+      !isContinuousRunEligible(makeContinuousWatchCriteria(watch, allRuns), run)
+    ) {
       return;
     }
     const excerpt = yield* readLatestAssistantExcerpt(run.threadId, run.id);
@@ -339,12 +371,15 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Continuous watch: recover every missed terminal run in ascending ordinal order.
-    const missedRuns = runs.filter((run) => {
-      if (!TERMINAL_STATUSES.has(run.status)) return false;
-      if (supersededRunIds.has(run.id)) return false;
-      return isContinuousRunEligible(watch, run, runs);
-    });
+    // Continuous watch: recover every missed terminal run in completion order.
+    const criteria = makeContinuousWatchCriteria(watch, runs);
+    const missedRuns = runs
+      .filter((run) => {
+        if (!TERMINAL_STATUSES.has(run.status)) return false;
+        if (supersededRunIds.has(run.id)) return false;
+        return isContinuousRunEligible(criteria, run);
+      })
+      .toSorted((a, b) => runCompletionMillis(a) - runCompletionMillis(b) || a.ordinal - b.ordinal);
 
     for (const run of missedRuns) {
       const restartPending = yield* engine

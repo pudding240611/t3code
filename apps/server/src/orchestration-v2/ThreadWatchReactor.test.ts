@@ -484,6 +484,59 @@ describe("ThreadWatchReactor", () => {
         const afterAnchored = yield* Ref.get(dispatched);
         expect(afterAnchored).toHaveLength(1);
         expect(afterAnchored[0]).toMatchObject({ terminalRunId: RunId.make("run-1") });
+
+        // Out-of-order cancellation: canceling queued run-2 at t+1s must NOT suppress active run-1
+        // completing later at t+2s, and a queued run-2 canceled BEFORE watch creation (t-1s) must
+        // never wake on reconcile even after run-1 wakes at t+2s.
+        const activeFinishedLate: OrchestrationV2Run = {
+          ...makeRun("run-1", "completed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:02.000Z"),
+        };
+        const queuedCancelledAfterWatch: OrchestrationV2Run = {
+          ...makeRun("run-2", "cancelled", 2),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+        };
+        const watchAfterCancelledRun2: ThreadWatchEntry = {
+          ...implicitWatch,
+          lastNotifiedRunId: RunId.make("run-2"),
+        };
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(runsRef, [activeFinishedLate, queuedCancelledAfterWatch]);
+        yield* reactor.handle({
+          id: EventId.make("evt-ooo-reconcile"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:02.000Z"),
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [watchAfterCancelledRun2],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        const afterOoo = yield* Ref.get(dispatched);
+        expect(afterOoo).toHaveLength(1);
+        expect(afterOoo[0]).toMatchObject({ terminalRunId: RunId.make("run-1") });
+
+        const queuedCancelledBeforeWatch: OrchestrationV2Run = {
+          ...makeRun("run-2", "cancelled", 2),
+          completedAt: DateTime.makeUnsafe("2026-12-05T05:59:59.000Z"),
+        };
+        const watchAfterRun1: ThreadWatchEntry = {
+          ...implicitWatch,
+          lastNotifiedRunId: RunId.make("run-1"),
+        };
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(runsRef, [activeFinishedLate, queuedCancelledBeforeWatch]);
+        yield* reactor.handle({
+          id: EventId.make("evt-prewatch-cancel-reconcile"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:03.000Z"),
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [watchAfterRun1],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(dispatched)).toHaveLength(0);
       }),
   );
 });
