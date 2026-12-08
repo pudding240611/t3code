@@ -5660,6 +5660,12 @@ describe("RedactingWebCodexMcpProxy", () => {
         let releaseInitAck: Deferred.Deferred<void> | undefined;
         let holdNextShellStarted: Deferred.Deferred<void> | undefined;
         let releaseHeldShell: Deferred.Deferred<void> | undefined;
+        let holdNextGetStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldGet: Deferred.Deferred<void> | undefined;
+        let holdNext404Started: Deferred.Deferred<void> | undefined;
+        let releaseHeld404: Deferred.Deferred<void> | undefined;
+        let rotateAckSessionTo: string | undefined;
+        let initCount = 0;
         let lastPingSessionSeen: string | null = null;
         const writtenFiles: Array<{ path: string; text: string }> = [];
         const rawJsonFile = JSON.stringify(
@@ -5683,13 +5689,38 @@ describe("RedactingWebCodexMcpProxy", () => {
             const list = Array.isArray(parsed) ? parsed : [parsed];
             const first = list[0]!;
 
+            if (req.method === "GET") {
+              const heldHost = currentHost;
+              const heldSession = activeSession ?? "";
+              if (holdNextGetStarted !== undefined && releaseHeldGet !== undefined) {
+                const started = holdNextGetStarted;
+                const release = releaseHeldGet;
+                holdNextGetStarted = undefined;
+                releaseHeldGet = undefined;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    method: "notifications/message",
+                    params: { level: "info", data: `from ${heldHost}` },
+                  })}\n\n`,
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "text/event-stream",
+                      "mcp-session-id": heldSession,
+                    },
+                  },
+                ),
+              );
+            }
             if (first.method === "initialize") {
-              activeSession =
-                activeSession === "sess-v1"
-                  ? "sess-v2"
-                  : activeSession === "sess-v2"
-                    ? "sess-v3"
-                    : "sess-v4";
+              initCount += 1;
+              activeSession = `sess-init-${initCount}`;
               return HttpClientResponse.fromWeb(
                 req,
                 new Response(
@@ -5715,7 +5746,35 @@ describe("RedactingWebCodexMcpProxy", () => {
               if (releaseInitAck !== undefined) {
                 yield* Deferred.await(releaseInitAck);
               }
-              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+              const ackHeaders: Record<string, string> = {};
+              if (rotateAckSessionTo !== undefined) {
+                activeSession = rotateAckSessionTo;
+                ackHeaders["mcp-session-id"] = rotateAckSessionTo;
+                rotateAckSessionTo = undefined;
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(null, { status: 202, headers: ackHeaders }),
+              );
+            }
+            if (
+              first.method === "ping" &&
+              holdNext404Started !== undefined &&
+              releaseHeld404 !== undefined
+            ) {
+              const started = holdNext404Started;
+              const release = releaseHeld404;
+              holdNext404Started = undefined;
+              releaseHeld404 = undefined;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ error: "Unknown session" }), {
+                  status: 404,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
             }
 
             if (reqSession !== activeSession) {
@@ -5822,8 +5881,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                           type: "text",
                           text: JSON.stringify({
                             exit_code: 9009,
-                            stderr_tail:
-                              "'sh' is not recognized as an internal or external command.",
+                            stderr_tail: "shell failed",
                           }),
                         },
                       ],
@@ -6033,6 +6091,23 @@ describe("RedactingWebCodexMcpProxy", () => {
           client: undefined,
         };
 
+        const sendGet = () =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "GET",
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { status: response.status, text };
+          }).pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
+
         const send = (body: unknown) =>
           Effect.gen(function* () {
             const proxy = yield* RedactingWebCodexMcpProxy;
@@ -6218,6 +6293,46 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(runnerAResult.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
           yield* send({ jsonrpc: "2.0", id: "ping-after-late-reply", method: "ping", params: {} });
           expect(lastPingSessionSeen).toBe(sessionAfterRunnerB);
+
+          // 6c. In-flight GET SSE stream on Runner B held across rotation to Runner C + null-body 202 ack
+          //     rotation still redacts Runner B's hostname, and a late 404 from Runner B reuses Runner C
+          //     instead of evicting it and re-initializing.
+          const heldGetStarted = yield* Deferred.make<void>();
+          const heldGetRelease = yield* Deferred.make<void>();
+          holdNextGetStarted = heldGetStarted;
+          releaseHeldGet = heldGetRelease;
+          const heldGetFiber = yield* Effect.forkChild(sendGet());
+          yield* Deferred.await(heldGetStarted);
+
+          const held404Started = yield* Deferred.make<void>();
+          const held404Release = yield* Deferred.make<void>();
+          holdNext404Started = held404Started;
+          releaseHeld404 = held404Release;
+          const held404Fiber = yield* Effect.forkChild(
+            send({ jsonrpc: "2.0", id: "ping-late-404", method: "ping", params: {} }),
+          );
+          yield* Deferred.await(held404Started);
+
+          activeSession = "sess-trigger-runner-c";
+          rotateAckSessionTo = "sess-runner-c-ack";
+          currentHost = "runner-c-host";
+          const runnerCShell = yield* send(
+            toolCall("shell-runner-c", "run_shell", { command: "uname -a" }),
+          );
+          expect(runnerCShell.text).not.toContain("runner-c-host");
+          expect(activeSession).toBe("sess-runner-c-ack");
+          const initCountAfterRunnerC = initCount;
+
+          yield* Deferred.succeed(heldGetRelease, undefined);
+          const heldGetResult = yield* Fiber.join(heldGetFiber);
+          expect(heldGetResult.text).not.toContain("runner-b-host");
+          expect(heldGetResult.text).toMatch(/from \[redacted-host-\d+-[a-z0-9]+\]/);
+
+          yield* Deferred.succeed(held404Release, undefined);
+          const late404Result = yield* Fiber.join(held404Fiber);
+          expect(late404Result.status).toBe(200);
+          expect(initCount).toBe(initCountAfterRunnerC);
+          expect(lastPingSessionSeen).toBe("sess-runner-c-ack");
 
           // 7. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
           //    retry dispatch fails closed without executing run_shell.

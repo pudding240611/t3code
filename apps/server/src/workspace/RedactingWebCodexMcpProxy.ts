@@ -735,8 +735,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
   const sessionKey = (threadId: ThreadId, origin: string) => `${threadId}::${origin}`;
 
-  const readBoundedBodyText = (
-    stream: Stream.Stream<Uint8Array, unknown>,
+  const readBoundedBodyText = <E>(
+    stream: Stream.Stream<Uint8Array, E>,
   ): Effect.Effect<string, "too_large" | "read_error"> =>
     Effect.suspend(() => {
       let bytes = 0;
@@ -751,6 +751,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         Stream.runFold(
           () => "",
           (acc, chunk) => acc + chunk,
+        ),
+        Effect.catchIf(
+          (err) =>
+            isRecord(err) &&
+            (err.reason === "EmptyBody" ||
+              (isRecord(err.reason) && err.reason._tag === "EmptyBodyError")),
+          () => Effect.succeed(""),
         ),
         Effect.mapError((err) =>
           err === "too_large" ? ("too_large" as const) : ("read_error" as const),
@@ -791,7 +798,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const response = yield* httpClient
         .execute(req)
         .pipe(Effect.mapError(() => "upstream_unreachable" as const));
-      const text = yield* readBoundedBodyText(response.stream);
+      const text =
+        response.status === 204 || response.status === 304
+          ? ""
+          : yield* readBoundedBodyText(response.stream);
       const upstreamSessionId = response.headers["mcp-session-id"];
       const contentType = response.headers["content-type"] ?? "application/json";
       return {
@@ -946,14 +956,37 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       (memory.projectRoot !== undefined && /^[A-Za-z]:[\\/]/.test(memory.projectRoot));
     const looksLikeWindowsShellFailure = (payloads: ReadonlyArray<unknown>): boolean => {
       if (isWindowsScope()) return true;
+      const hasNonZeroExitCode = (candidate: unknown): boolean => {
+        if (!isRecord(candidate)) return false;
+        if (typeof candidate.exit_code === "number" && candidate.exit_code !== 0) return true;
+        if (
+          isRecord(candidate.output) &&
+          typeof candidate.output.exit_code === "number" &&
+          candidate.output.exit_code !== 0
+        ) {
+          return true;
+        }
+        return false;
+      };
       for (const payload of payloads) {
         if (!isRecord(payload)) continue;
         if ("error" in payload) return true;
         const result = isRecord(payload.result) ? payload.result : undefined;
         if (result?.isError === true) return true;
-        const parsedOutput = extractManifestObjectFromToolResult(payload);
-        const out = isRecord(parsedOutput?.output) ? parsedOutput.output : parsedOutput;
-        if (typeof out?.exit_code === "number" && out.exit_code !== 0) return true;
+        if (hasNonZeroExitCode(result?.structuredContent)) return true;
+        if (Array.isArray(result?.content)) {
+          for (const item of result.content) {
+            if (!isRecord(item) || typeof item.text !== "string") continue;
+            const trimmed = item.text.trim();
+            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+              try {
+                if (hasNonZeroExitCode(JSON.parse(trimmed))) return true;
+              } catch {
+                // Ignore non-JSON text blocks.
+              }
+            }
+          }
+        }
         const serialized = JSON.stringify(payload);
         if (
           /'sh' is not recognized|not recognized as an internal or external command|CommandNotFoundException|powershell|cmd\.exe/i.test(
@@ -1186,10 +1219,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       origin,
       parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
     );
+    const key = sessionKey(threadId, origin);
     let nextSessionId = initResult.success.upstreamSessionId;
     if (nextSessionId !== undefined) {
       const now = yield* Clock.currentTimeMillis;
-      sessionIds.set(sessionKey(threadId, origin), nextSessionId, now);
+      sessionIds.set(key, nextSessionId, now);
     }
     const initAckResult = yield* forwardUpstream({
       origin,
@@ -1204,12 +1238,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }).pipe(Effect.result);
     if (
       initAckResult._tag === "Success" &&
+      initAckResult.success.status < 400 &&
       initAckResult.success.upstreamSessionId !== undefined &&
       initAckResult.success.upstreamSessionId !== nextSessionId
     ) {
-      nextSessionId = initAckResult.success.upstreamSessionId;
       const ackNow = yield* Clock.currentTimeMillis;
-      sessionIds.set(sessionKey(threadId, origin), nextSessionId, ackNow);
+      const currentSession = sessionIds.get(key, ackNow);
+      if (currentSession === undefined || currentSession === nextSessionId) {
+        nextSessionId = initAckResult.success.upstreamSessionId;
+        sessionIds.set(key, nextSessionId, ackNow);
+      } else {
+        // Another request already published a newer session while this ack was in flight.
+        nextSessionId = currentSession;
+      }
     }
     return nextSessionId;
   });
@@ -1578,6 +1619,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
         if (request.method === "GET")
           yield* loadIdentity(access.success, upstreamSession, protocolVersion, pinScope);
+        const initialScopeMemory = getScopeMemory(access.success, now, pinScope);
+        const dispatchedIdentity = compileScopeIdentity(initialScopeMemory, access.success);
+        const dispatchedSessionId = upstreamSession;
         const forwarded = yield* forwardUpstream({
           origin: access.success.origin,
           token: access.success.token,
@@ -1588,15 +1632,41 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (forwarded._tag === "Failure") {
           return jsonRpcErrorResponse(null, -32002, "WebCodex upstream request failed.", 502);
         }
+        const getResponseNow = yield* Clock.currentTimeMillis;
+        const scopeMemory = getScopeMemory(access.success, getResponseNow, pinScope);
+        if (
+          request.method === "GET" &&
+          forwarded.success.status < 400 &&
+          forwarded.success.upstreamSessionId !== undefined
+        ) {
+          const currentSession = sessionIds.get(key, getResponseNow);
+          const staleConcurrentGet =
+            currentSession !== undefined &&
+            currentSession !== dispatchedSessionId &&
+            currentSession !== forwarded.success.upstreamSessionId;
+          if (!staleConcurrentGet) {
+            if (
+              currentSession !== undefined &&
+              currentSession !== forwarded.success.upstreamSessionId
+            ) {
+              clearSessionJobTrackers(key);
+              invalidateWebCodexIdentity(scopeMemory.identity);
+              delete scopeMemory.projectRoot;
+              scopeMemory.projectLookupGeneration += 1;
+              scopeMemory.projectLookupRetryAt = 0;
+              delete scopeMemory.projectLookup;
+            }
+            sessionIds.set(key, forwarded.success.upstreamSessionId, getResponseNow);
+          }
+        }
         if (forwarded.success.text.trim().length === 0) {
           return HttpServerResponse.empty({ status: forwarded.success.status });
         }
-        const scopeMemory = getScopeMemory(
-          access.success,
-          yield* Clock.currentTimeMillis,
-          pinScope,
-        );
         yield* awaitPendingIdentityForResponse(scopeMemory);
+        const responseIdentity =
+          dispatchedIdentity.probed === true
+            ? dispatchedIdentity
+            : compileScopeIdentity(scopeMemory, access.success);
         const projectLeaf = extractProjectLeafFromTarget(access.success.project);
         const redactionCtx: WebCodexRedactionContext = {
           token: access.success.token,
@@ -1624,7 +1694,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 knownHostnames: [...scopeMemory.hostnames],
                 knownUsernames: [...scopeMemory.usernames],
                 knownRunnerClientIds: hints.runnerClientIds,
-                redactIdentity: compileScopeIdentity(scopeMemory, access.success),
+                redactIdentity: responseIdentity,
               },
               false,
               access.success.origin,
@@ -1647,7 +1717,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             projectRoots: [...scopeMemory.projectRoots],
             knownHostnames: [...scopeMemory.hostnames],
             knownUsernames: [...scopeMemory.usernames],
-            redactIdentity: compileScopeIdentity(scopeMemory, access.success),
+            redactIdentity: responseIdentity,
           });
           return HttpServerResponse.jsonUnsafe(redactedJson, {
             status: forwarded.success.status,
@@ -1657,7 +1727,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return HttpServerResponse.text(
           redactWebCodexText(forwarded.success.text, {
             ...redactionCtx,
-            redactIdentity: compileScopeIdentity(scopeMemory, access.success),
+            redactIdentity: responseIdentity,
           }),
           {
             status: forwarded.success.status,
@@ -1823,19 +1893,25 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         yield* awaitPendingIdentityForResponse(scopeMemory);
         let probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
         if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
-          sessionIds.delete(key);
-          clearSessionJobTrackers(key);
-          invalidateWebCodexIdentity(scopeMemory.identity);
-          delete scopeMemory.projectRoot;
-          scopeMemory.projectLookupGeneration += 1;
-          scopeMemory.projectLookupRetryAt = 0;
-          delete scopeMemory.projectLookup;
-          upstreamSession = yield* initializeUpstreamSession(
-            threadId,
-            resolvedAccess.origin,
-            resolvedAccess.token,
-            protocolVersion,
-          );
+          const probeRecoverNow = yield* Clock.currentTimeMillis;
+          const currentSession = sessionIds.get(key, probeRecoverNow);
+          if (currentSession !== undefined && currentSession !== upstreamSession) {
+            upstreamSession = currentSession;
+          } else {
+            sessionIds.delete(key);
+            clearSessionJobTrackers(key);
+            invalidateWebCodexIdentity(scopeMemory.identity);
+            delete scopeMemory.projectRoot;
+            scopeMemory.projectLookupGeneration += 1;
+            scopeMemory.projectLookupRetryAt = 0;
+            delete scopeMemory.projectLookup;
+            upstreamSession = yield* initializeUpstreamSession(
+              threadId,
+              resolvedAccess.origin,
+              resolvedAccess.token,
+              protocolVersion,
+            );
+          }
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           yield* awaitPendingIdentityForResponse(scopeMemory);
           probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
@@ -1945,21 +2021,28 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         (upstream.success.status === 404 ||
           (upstream.success.status === 400 && /session/i.test(upstream.success.text)))
       ) {
-        sessionIds.delete(key);
-        clearSessionJobTrackers(key);
-        // Invalidate cached identity and project root BEFORE publishing the replacement
-        // session ID so concurrent requests cannot dispatch against stale identity state.
-        invalidateWebCodexIdentity(scopeMemory.identity);
-        delete scopeMemory.projectRoot;
-        scopeMemory.projectLookupGeneration += 1;
-        scopeMemory.projectLookupRetryAt = 0;
-        delete scopeMemory.projectLookup;
-        upstreamSession = yield* initializeUpstreamSession(
-          threadId,
-          resolvedAccess.origin,
-          resolvedAccess.token,
-          protocolVersion,
-        );
+        const recoverNow = yield* Clock.currentTimeMillis;
+        const currentSession = sessionIds.get(key, recoverNow);
+        if (currentSession !== undefined && currentSession !== dispatchedSessionId) {
+          // A concurrent request already replaced the expired session; reuse it instead of evicting it.
+          upstreamSession = currentSession;
+        } else {
+          sessionIds.delete(key);
+          clearSessionJobTrackers(key);
+          // Invalidate cached identity and project root BEFORE publishing the replacement
+          // session ID so concurrent requests cannot dispatch against stale identity state.
+          invalidateWebCodexIdentity(scopeMemory.identity);
+          delete scopeMemory.projectRoot;
+          scopeMemory.projectLookupGeneration += 1;
+          scopeMemory.projectLookupRetryAt = 0;
+          delete scopeMemory.projectLookup;
+          upstreamSession = yield* initializeUpstreamSession(
+            threadId,
+            resolvedAccess.origin,
+            resolvedAccess.token,
+            protocolVersion,
+          );
+        }
         if (needsIdentity) {
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
@@ -2019,7 +2102,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const responseNow = yield* Clock.currentTimeMillis;
-      if (upstream.success.upstreamSessionId !== undefined) {
+      if (upstream.success.status < 400 && upstream.success.upstreamSessionId !== undefined) {
         const currentSession = sessionIds.get(key, responseNow);
         const staleConcurrentResponse =
           !isInitialize &&

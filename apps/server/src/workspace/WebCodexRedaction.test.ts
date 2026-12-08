@@ -1073,6 +1073,12 @@ describe("WebCodex identity fallback", () => {
       0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
       0x00,
     ]).toString("base64");
+    const zeroLenVp8Webp = Buffer.alloc(20);
+    zeroLenVp8Webp.write("RIFF", 0);
+    zeroLenVp8Webp.writeUInt32LE(12, 4);
+    zeroLenVp8Webp.write("WEBP", 8);
+    zeroLenVp8Webp.write("VP8 ", 12);
+    zeroLenVp8Webp.writeUInt32LE(0, 16);
     const malformedImages = redactMcpResponsePayload(
       {
         jsonrpc: "2.0",
@@ -1082,6 +1088,7 @@ describe("WebCodex identity fallback", () => {
             { type: "image", mimeType: "image/jpeg", data: truncatedJpegB64 },
             { type: "image", mimeType: "image/png", data: badCrcPngB64 },
             { type: "image", mimeType: "image/webp", data: vp8xOnlyWebp.toString("base64") },
+            { type: "image", mimeType: "image/webp", data: zeroLenVp8Webp.toString("base64") },
             { type: "image", mimeType: "image/gif", data: truncatedGifB64 },
             { type: "image", mimeType: "image/avif", data: avifB64 },
           ],
@@ -1089,6 +1096,13 @@ describe("WebCodex identity fallback", () => {
       },
       { mode: "strict", token: secretToken, boundProject, redactIdentity },
     ) as { result: { content: Array<{ data: string }> } };
-    expect(malformedImages.result.content.map((item) => item.data)).toEqual(["", "", "", "", ""]);
+    expect(malformedImages.result.content.map((item) => item.data)).toEqual([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
   });
 });

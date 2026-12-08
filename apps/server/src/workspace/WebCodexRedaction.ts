@@ -1461,6 +1461,38 @@ const isValidJpegStructure = (bytes: Buffer): boolean => {
   return false;
 };
 
+const isValidVp8Payload = (bytes: Buffer, offset: number, size: number): boolean =>
+  size >= 10 &&
+  (bytes[offset]! & 0x01) === 0 &&
+  bytes[offset + 3] === 0x9d &&
+  bytes[offset + 4] === 0x01 &&
+  bytes[offset + 5] === 0x2a;
+
+const isValidVp8lPayload = (bytes: Buffer, offset: number, size: number): boolean =>
+  size >= 5 && bytes[offset] === 0x2f;
+
+const isValidAnmfPayload = (bytes: Buffer, offset: number, size: number): boolean => {
+  if (size < 24) return false;
+  const end = offset + size;
+  let pos = offset + 16;
+  let sawFrameData = false;
+  while (pos < end) {
+    if (pos + 8 > end) return false;
+    const subFourcc = bytes.subarray(pos, pos + 4).toString("latin1");
+    const subSize = bytes.readUInt32LE(pos + 4);
+    const subPayload = pos + 8;
+    const subNext = subPayload + subSize + (subSize % 2);
+    if (subNext > end) return false;
+    if (subFourcc === "VP8 " && isValidVp8Payload(bytes, subPayload, subSize)) {
+      sawFrameData = true;
+    } else if (subFourcc === "VP8L" && isValidVp8lPayload(bytes, subPayload, subSize)) {
+      sawFrameData = true;
+    }
+    pos = subNext;
+  }
+  return sawFrameData && pos === end;
+};
+
 const isValidWebpStructure = (bytes: Buffer): boolean => {
   if (
     bytes.length < 20 ||
@@ -1477,10 +1509,18 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
     if (offset + 8 > riffEnd) return false;
     const fourcc = bytes.subarray(offset, offset + 4).toString("latin1");
     const size = bytes.readUInt32LE(offset + 4);
-    const nextOffset = offset + 8 + size + (size % 2);
+    const payloadOffset = offset + 8;
+    const nextOffset = payloadOffset + size + (size % 2);
     if (nextOffset > riffEnd) return false;
     if (fourcc === "VP8X" && (offset !== 12 || size !== 10)) return false;
-    if (fourcc === "VP8 " || fourcc === "VP8L" || fourcc === "ANMF") {
+    if (fourcc === "VP8 ") {
+      if (!isValidVp8Payload(bytes, payloadOffset, size)) return false;
+      sawImageChunk = true;
+    } else if (fourcc === "VP8L") {
+      if (!isValidVp8lPayload(bytes, payloadOffset, size)) return false;
+      sawImageChunk = true;
+    } else if (fourcc === "ANMF") {
+      if (!isValidAnmfPayload(bytes, payloadOffset, size)) return false;
       sawImageChunk = true;
     }
     offset = nextOffset;

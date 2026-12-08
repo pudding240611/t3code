@@ -245,12 +245,27 @@ const decodeRestoredUriToken = (text: string): string => {
   }
 };
 
+const BRACKET_PLACEHOLDER_SPAN_RE = /(?:\[|%5b)(?:(?!%5[bd])[^[\]#&\s/])+?(?:\]|%5d)/gi;
+
+const hasRedactionPlaceholderCandidate = (text: string): boolean => {
+  if (/\[redacted-|%5bredacted-/i.test(text)) return true;
+  if (!/\[|%5b/i.test(text)) return false;
+  for (const match of text.matchAll(BRACKET_PLACEHOLDER_SPAN_RE)) {
+    try {
+      if (/^\[redacted-[^\]]+\]$/i.test(decodeURIComponent(match[0]))) return true;
+    } catch {
+      if (/redacted/i.test(match[0])) return true;
+    }
+  }
+  return false;
+};
+
 const restoreUriSuffixPlaceholders = (
   suffix: string,
   restore: (text: string) => string | undefined,
 ): { readonly ok: true; readonly value: string } | { readonly ok: false } => {
   let failed = false;
-  const value = suffix.replace(/(?:\[|%5b)(?:(?!%5[bd])[^[\]#&\s/])+?(?:\]|%5d)/gi, (match) => {
+  const value = suffix.replace(BRACKET_PLACEHOLDER_SPAN_RE, (match) => {
     const encodedBrackets = match.toLowerCase().startsWith("%5b");
     let decoded = match;
     try {
@@ -405,12 +420,12 @@ export const rewriteResourceUri = (
   const trimmed = rawUri.trim();
   const match = WEBCODEX_RESOURCE_URI_PREFIX.exec(trimmed);
   if (!match) {
-    if (pathRestore !== undefined && /\[|%5b/i.test(trimmed)) {
+    if (pathRestore !== undefined && hasRedactionPlaceholderCandidate(trimmed)) {
       if (/^file:\/\//i.test(trimmed)) {
         const suffixIndex = trimmed.search(/[?#]/);
         const base = suffixIndex >= 0 ? trimmed.slice(0, suffixIndex) : trimmed;
         let suffix = suffixIndex >= 0 ? trimmed.slice(suffixIndex) : "";
-        if (suffix.length > 0 && /\[|%5b/i.test(suffix)) {
+        if (suffix.length > 0 && hasRedactionPlaceholderCandidate(suffix)) {
           const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
           if (!restoredSuffix.ok) {
             return {
@@ -419,6 +434,9 @@ export const rewriteResourceUri = (
             };
           }
           suffix = restoredSuffix.value;
+        }
+        if (!hasRedactionPlaceholderCandidate(base)) {
+          return { ok: true, uri: `${base}${suffix}` };
         }
         let decodedPath: string;
         try {
@@ -484,7 +502,11 @@ export const rewriteResourceUri = (
     const suffixIndex = rest.search(/[?#]/);
     const rawPathPart = suffixIndex >= 0 ? rest.slice(0, suffixIndex) : rest;
     let suffix = suffixIndex >= 0 ? rest.slice(suffixIndex) : "";
-    if (suffix.length > 0 && pathRestore !== undefined && /\[|%5b/i.test(suffix)) {
+    if (
+      suffix.length > 0 &&
+      pathRestore !== undefined &&
+      hasRedactionPlaceholderCandidate(suffix)
+    ) {
       const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
       if (!restoredSuffix.ok) {
         return {
@@ -597,7 +619,7 @@ const rewriteAndValidateArguments = (
       if (typeof child === "string") {
         if (
           isWebCodexResourceUri(child) ||
-          (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(child))
+          (pathRestore !== undefined && hasRedactionPlaceholderCandidate(child))
         ) {
           const rewritten = rewriteResourceUri(
             child,
@@ -617,7 +639,7 @@ const rewriteAndValidateArguments = (
           if (typeof item === "string") {
             if (
               isWebCodexResourceUri(item) ||
-              (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(item))
+              (pathRestore !== undefined && hasRedactionPlaceholderCandidate(item))
             ) {
               const rewritten = rewriteResourceUri(
                 item,

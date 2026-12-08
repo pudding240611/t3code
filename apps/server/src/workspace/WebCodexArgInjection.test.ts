@@ -572,14 +572,18 @@ describe("WebCodex argument preparation", () => {
         { wrapped: false, restore: placeholders.restore, projectRoots },
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
-    // Mixed percent-encoding inside raw brackets or after an unclosed bracket still restores/rejects cleanly.
+    // Mixed percent-encoding inside raw brackets or after an unclosed bracket still restores/rejects cleanly
+    // in both webcodex:// and file:// tool arguments, while non-placeholder brackets preserve `%2F`.
     const mixedHostPlaceholder = hostToken.replace("-", "%2D");
     expect(
       validateAndRewriteToolArguments(
         {
+          uri: `file:///workspace/src/${mixedHostPlaceholder}.ts`,
           uris: [
             `webcodex://projects/workspace?host=${mixedHostPlaceholder}`,
             `file:///workspace/src/app.ts?host=[foo%5B${hostToken.slice(1, -1)}%5D`,
+            "file:///workspace/src/a%2Fb.ts?view=[compact]",
+            `file:///workspace/src/a%2Fb.ts?host=${mixedHostPlaceholder}`,
           ],
         },
         "read_resource",
@@ -591,12 +595,27 @@ describe("WebCodex argument preparation", () => {
     ).toEqual({
       ok: true,
       args: {
+        uri: "file:///workspace/src/test.ts",
         uris: [
           `webcodex://projects/${encodedProject}?host=test`,
           "file:///workspace/src/app.ts?host=[footest",
+          "file:///workspace/src/a%2Fb.ts?view=[compact]",
+          "file:///workspace/src/a%2Fb.ts?host=test",
         ],
       },
     });
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `file:///workspace/src/%5Bredacted%2Dhost%2D99%2D${REDACTION_PLACEHOLDER_NONCE}%5D.ts`,
+        },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
     expect(
       validateAndRewriteToolArguments(
         {
