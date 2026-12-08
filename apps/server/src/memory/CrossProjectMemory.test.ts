@@ -898,7 +898,7 @@ describe("CrossProjectMemory", () => {
           yield* bank.setPolicy({
             ...project,
             expectedRevision: 0,
-            patch: { recallMode: "project-and-global" },
+            patch: { recallMode: "project-and-global" as const },
           });
 
           const longPin = yield* bank.save(
@@ -920,7 +920,7 @@ describe("CrossProjectMemory", () => {
 
           // Archive the long pin and add a short pin + a longer matching note, then use a tight
           // budget where the matched row does not fit but the shorter pin does.
-          yield* bank.archive({ id: longPin.memory.id, expectedRevision: 1 }, "user");
+          yield* bank.archive({ id: longPin.memory.id, expectedRevision: 1 });
           yield* bank.save(
             {
               ...project,

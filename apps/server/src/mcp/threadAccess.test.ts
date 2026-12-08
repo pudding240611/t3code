@@ -158,7 +158,7 @@ it.effect(
         lineage: {
           parentThreadId: parentId,
           relationshipToParent: "subagent",
-          originThreadId: parentId,
+          rootThreadId: parentId,
         },
       };
       const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
