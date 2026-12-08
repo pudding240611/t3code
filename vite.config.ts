@@ -119,7 +119,9 @@ export default defineConfig({
             cache: false,
           },
       "typecheck:all": {
-        command: `node scripts/with-heavy-check-lock.ts vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        // No lock wrapper: vp can only detect `-r` reaching the root's own `typecheck` script when it
+        // plans the command itself. Behind a wrapper the recursion runs for real instead of failing fast.
+        command: `vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
     },
