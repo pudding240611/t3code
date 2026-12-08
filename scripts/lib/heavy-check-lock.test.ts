@@ -6,11 +6,18 @@ import {
   planHeavyCheckLock,
 } from "./heavy-check-lock.ts";
 
-const base = { platform: "linux", tmpdir: "/tmp", uid: 1005, hasFlock: true } as const;
+const base = { platform: "linux", uid: 1005, hasFlock: true } as const;
 
 describe("planHeavyCheckLock", () => {
   it("shares one per-user lock across worktrees", () => {
     expect(planHeavyCheckLock({ ...base, env: {} })).toEqual({
+      kind: "lock",
+      path: "/tmp/t3code-heavy-checks-1005.lock",
+    });
+  });
+
+  it("ignores a per-process TMPDIR so every worktree shares the lock", () => {
+    expect(planHeavyCheckLock({ ...base, env: { TMPDIR: "/tmp/worktree-a/tmp" } })).toEqual({
       kind: "lock",
       path: "/tmp/t3code-heavy-checks-1005.lock",
     });

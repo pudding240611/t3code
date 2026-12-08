@@ -3,6 +3,7 @@ import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
+import { heavyCheckLockGlobalSetup } from "./scripts/lib/heavy-check-lock.ts";
 import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts";
 
 const hostBudget = detectHostResourceBudget();
@@ -131,6 +132,8 @@ export default defineConfig({
   test: {
     environment: "node",
     maxWorkers: hostBudget.vitestMaxWorkers,
+    // Queue behind other worktrees' heavy checks instead of competing for memory.
+    globalSetup: [heavyCheckLockGlobalSetup],
     // Fixture subprocesses must not inherit the outer task runner’s cache policy.
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,

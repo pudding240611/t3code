@@ -3,6 +3,7 @@ import * as NodeURL from "node:url";
 import { defineConfig, normalizePath } from "vite-plus";
 import "vite-plus/test/config";
 
+import { heavyCheckLockGlobalSetup } from "../../scripts/lib/heavy-check-lock.ts";
 import { detectHostResourceBudget } from "../../scripts/lib/host-resource-budget.ts";
 
 const reactTests = [
@@ -126,6 +127,7 @@ export default defineConfig({
   ],
   test: {
     maxWorkers: detectHostResourceBudget().vitestMaxWorkers,
+    globalSetup: [heavyCheckLockGlobalSetup],
     hookTimeout: 60_000,
     testTimeout: 60_000,
     projects: [

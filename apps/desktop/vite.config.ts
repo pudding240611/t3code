@@ -5,6 +5,7 @@ import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
+import { heavyCheckLockGlobalSetup } from "../../scripts/lib/heavy-check-lock.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 const repoEnv = loadRepoEnv();
@@ -188,7 +189,7 @@ export default defineConfig({
     testTimeout: 15_000,
     // `require("electron")` downloads a missing binary, so concurrent workers race to
     // extract it into the same dist/. Install it once before any worker starts.
-    globalSetup: ["./scripts/ensure-electron-runtime.mjs"],
+    globalSetup: [heavyCheckLockGlobalSetup, "./scripts/ensure-electron-runtime.mjs"],
     projects: [
       {
         extends: true,

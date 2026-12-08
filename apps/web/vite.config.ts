@@ -14,6 +14,7 @@ import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 
 import { detectHostResourceBudget } from "../../scripts/lib/host-resource-budget";
+import { heavyCheckLockGlobalSetup } from "../../scripts/lib/heavy-check-lock";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
@@ -141,8 +142,6 @@ const browserTestProject = {
   test: {
     name: "browser",
     include: ["src/**/*.browser.test.{ts,tsx}"],
-    // Chromium plus the Vite graph is the heaviest check; queue it with other worktrees' heavy checks.
-    globalSetup: ["../../scripts/heavy-check-lock.globalSetup.ts"],
     hookTimeout: 15_000,
     testTimeout: 15_000,
     setupFiles: ["./test/browserSetup.ts"],
@@ -435,6 +434,8 @@ export default defineConfig(({ command }) => {
     worker: { format: "es" },
     test: {
       maxWorkers: detectHostResourceBudget().vitestMaxWorkers,
+      // Queue unit and Playwright browser runs behind other worktrees' heavy checks.
+      globalSetup: [heavyCheckLockGlobalSetup],
       projects: [defineProject(unitTestProject), defineProject(browserTestProject)],
     },
   };

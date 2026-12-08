@@ -3,11 +3,19 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
 /** Set while a process tree holds the lock, so nested heavy checks run inside it instead of deadlocking. */
 export const HEAVY_CHECK_LOCK_HELD_ENV = "T3CODE_HEAVY_CHECK_LOCK_HELD";
 /** A lock file path to share, or `off` to disable queueing. */
 export const HEAVY_CHECK_LOCK_ENV = "T3CODE_HEAVY_CHECK_LOCK";
+
+const SHARED_LOCK_DIR = "/tmp";
+
+/** Vitest `globalSetup` entry that queues a test run behind other worktrees' heavy checks. */
+export const heavyCheckLockGlobalSetup = NodeURL.fileURLToPath(
+  new URL("../heavy-check-lock.globalSetup.ts", import.meta.url),
+);
 
 export type HeavyCheckLockPlan =
   | { readonly kind: "skip"; readonly reason: "held" | "disabled" | "unsupported" }
@@ -16,7 +24,6 @@ export type HeavyCheckLockPlan =
 export function planHeavyCheckLock(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
-  readonly tmpdir: string;
   readonly uid: number | undefined;
   readonly hasFlock: boolean;
 }): HeavyCheckLockPlan {
@@ -24,11 +31,12 @@ export function planHeavyCheckLock(input: {
   const configured = input.env[HEAVY_CHECK_LOCK_ENV]?.trim();
   if (configured === "off" || configured === "0") return { kind: "skip", reason: "disabled" };
   if (input.platform === "win32" || !input.hasFlock) return { kind: "skip", reason: "unsupported" };
-  // One lock per user in the shared temp dir, so every worktree and checkout queues together.
+  // A fixed per-user path, never $TMPDIR: test setups and agents point TMPDIR at per-worktree or
+  // per-run directories, which would give every process its own lock and queue nothing.
   const path =
     configured && configured.length > 0
       ? configured
-      : NodePath.join(input.tmpdir, `t3code-heavy-checks-${input.uid ?? "user"}.lock`);
+      : NodePath.posix.join(SHARED_LOCK_DIR, `t3code-heavy-checks-${input.uid ?? "user"}.lock`);
   return { kind: "lock", path };
 }
 
@@ -45,7 +53,6 @@ export function currentHeavyCheckLockPlan(): HeavyCheckLockPlan {
   return planHeavyCheckLock({
     env: process.env,
     platform,
-    tmpdir: NodeOS.tmpdir(),
     uid: process.getuid?.(),
     hasFlock: platform !== "win32" && hasFlock(),
   });
@@ -78,39 +85,70 @@ export function runWithHeavyCheckLock(command: ReadonlyArray<string>, label: str
   return run("flock", ["-x", plan.path, executable, ...args], env);
 }
 
+interface ProcessLockState {
+  refs: number;
+  ready: Promise<void>;
+  release: () => void;
+}
+
+// Vitest can run a root and several project global setups in one process, possibly at once.
+// Share a single holder per process so they never queue behind each other.
+const processLockKey = Symbol.for("t3code.heavyCheckLock");
+type LockGlobal = { [processLockKey]?: ProcessLockState };
+
+function startHolder(label: string, path: string): ProcessLockState {
+  const holder = NodeChildProcess.spawn(
+    "flock",
+    ["-x", path, "sh", "-c", "echo locked; exec cat >/dev/null"],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  // Never keep the host process alive; its exit closes stdin and frees the lock.
+  holder.unref();
+  const waitNotice = setTimeout(() => announceWait(label, path), 1_000);
+  const ready = new Promise<void>((resolve, reject) => {
+    holder.once("error", reject);
+    holder.once("exit", (code) => reject(new Error(`flock exited with ${code} before locking`)));
+    holder.stdout.once("data", () => resolve());
+  }).finally(() => {
+    clearTimeout(waitNotice);
+    holder.removeAllListeners("exit");
+    holder.stdout.destroy();
+    (holder.stdin as unknown as { unref?: () => void }).unref?.();
+  });
+  return { refs: 0, ready, release: () => holder.stdin.end() };
+}
+
 /**
  * Holds the shared lock from inside a long-lived Node process (e.g. Vitest global setup).
  * A `flock` child keeps the lock while its stdin stays open, so the OS frees it if this process dies.
  */
 export async function acquireHeavyCheckLock(label: string): Promise<() => void> {
-  const plan = currentHeavyCheckLockPlan();
-  if (plan.kind === "skip") return () => {};
-  const holder = NodeChildProcess.spawn(
-    "flock",
-    ["-x", plan.path, "sh", "-c", "echo locked; exec cat >/dev/null"],
-    { stdio: ["pipe", "pipe", "inherit"] },
-  );
-  // Never keep the host process alive; its exit closes stdin and frees the lock.
-  holder.unref();
-  const waitNotice = setTimeout(() => announceWait(label, plan.path), 1_000);
-  try {
-    await new Promise<void>((resolve, reject) => {
-      holder.once("error", reject);
-      holder.once("exit", (code) => reject(new Error(`flock exited with ${code} before locking`)));
-      holder.stdout.once("data", () => resolve());
-    });
-  } finally {
-    clearTimeout(waitNotice);
+  const scope = globalThis as LockGlobal;
+  let state = scope[processLockKey];
+  if (state === undefined) {
+    const plan = currentHeavyCheckLockPlan();
+    if (plan.kind === "skip") return () => {};
+    state = startHolder(label, plan.path);
+    scope[processLockKey] = state;
   }
-  holder.removeAllListeners("exit");
-  holder.stdout.destroy();
-  (holder.stdin as unknown as { unref?: () => void }).unref?.();
+  const owned = state;
+  owned.refs += 1;
+  try {
+    await owned.ready;
+  } catch (error) {
+    owned.refs -= 1;
+    if (scope[processLockKey] === owned) delete scope[processLockKey];
+    throw error;
+  }
   process.env[HEAVY_CHECK_LOCK_HELD_ENV] = "1";
   let released = false;
   return () => {
     if (released) return;
     released = true;
+    owned.refs -= 1;
+    if (owned.refs > 0) return;
+    if (scope[processLockKey] === owned) delete scope[processLockKey];
     delete process.env[HEAVY_CHECK_LOCK_HELD_ENV];
-    holder.stdin.end();
+    owned.release();
   };
 }
