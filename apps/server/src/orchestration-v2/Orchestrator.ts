@@ -4700,6 +4700,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | {
           readonly maxRunOrdinal: number;
           readonly activeRunIds: ReadonlyArray<RunId>;
+          readonly runRetryCounts: Readonly<Record<string, number>>;
         }
       | undefined;
     if (command.type === "thread.watch" && command.watching) {
@@ -4758,8 +4759,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       let maxRunOrdinal = 0;
       const activeRunIds: Array<RunId> = [];
+      const runRetryCounts: Record<string, number> = {};
       for (const run of targetRuns) {
         if (run.ordinal > maxRunOrdinal) maxRunOrdinal = run.ordinal;
+        if ((run.preparationRetryCount ?? 0) > 0) {
+          runRetryCounts[run.id] = run.preparationRetryCount!;
+        }
         if (
           run.status !== "completed" &&
           run.status !== "failed" &&
@@ -4770,7 +4775,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           activeRunIds.push(run.id);
         }
       }
-      watchBaseline = { maxRunOrdinal, activeRunIds };
+      watchBaseline = { maxRunOrdinal, activeRunIds, runRetryCounts };
     }
     if (
       command.type === "thread.watch" &&
@@ -5750,6 +5755,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : isUnchangedContinuous
                 ? (previous.baselineActiveRunIds ?? watchBaseline?.activeRunIds)
                 : watchBaseline?.activeRunIds;
+          const baselineRunRetryCounts =
+            nextMode !== "continuous"
+              ? undefined
+              : isUnchangedContinuous
+                ? (previous.baselineRunRetryCounts ?? watchBaseline?.runRetryCounts)
+                : watchBaseline?.runRetryCounts;
           const nextEntry = {
             targetThreadId: command.targetThreadId,
             ...(command.targetTitle !== undefined
@@ -5763,6 +5774,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(baselineMaxRunOrdinal !== undefined ? { baselineMaxRunOrdinal } : {}),
             ...(baselineActiveRunIds !== undefined && baselineActiveRunIds.length > 0
               ? { baselineActiveRunIds: [...baselineActiveRunIds] }
+              : {}),
+            ...(baselineRunRetryCounts !== undefined &&
+            Object.keys(baselineRunRetryCounts).length > 0
+              ? { baselineRunRetryCounts: { ...baselineRunRetryCounts } }
               : {}),
             ...(!runChanged && previous?.lastNotifiedRunId !== undefined
               ? { lastNotifiedRunId: previous.lastNotifiedRunId }
@@ -13521,7 +13536,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* emitEvent({
       ...scope,
       type: "run.updated",
-      payload: { ...state.run, status: "preparing", completedAt: null },
+      payload: {
+        ...state.run,
+        status: "preparing",
+        completedAt: null,
+        preparationRetryCount: (state.run.preparationRetryCount ?? 0) + 1,
+      },
     });
     // Messages held when this preparation failed follow the run again. A hold
     // from a later run (a stop, say) is not this failure's to release.

@@ -1906,5 +1906,36 @@ it("watchThread clears anchor for implicit continuous watch on idle targets and 
       type: "thread.watch",
       runId: liveRunId,
     });
+
+    // 4. Repeating an identical implicit continuous watch while an unanchored continuous watch
+    //    is already active preserves its unanchored registration instead of re-anchoring to a new live run.
+    (
+      parentProjection.thread as unknown as {
+        threadWatches?: ReadonlyArray<Record<string, unknown>>;
+      }
+    ).threadWatches = [
+      {
+        targetThreadId,
+        mode: "continuous",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        baselineMaxRunOrdinal: 0,
+      },
+    ];
+    const implicitRepeatWhileLive = yield* service.watchThread(makeScope(), {
+      threadId: targetThreadId,
+      mode: "continuous",
+    });
+    expect(implicitRepeatWhileLive).toMatchObject({
+      watching: true,
+      mode: "continuous",
+      runId: null,
+      status: "running",
+    });
+    expect(dispatched.at(-1)).toMatchObject({
+      type: "thread.watch",
+      watching: true,
+      mode: "continuous",
+    });
+    expect(dispatched.at(-1)).not.toHaveProperty("runId");
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

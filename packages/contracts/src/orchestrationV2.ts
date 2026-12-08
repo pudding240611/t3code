@@ -529,6 +529,8 @@ export const ThreadWatchEntry = Schema.Struct({
   baselineMaxRunOrdinal: Schema.optional(Schema.Int),
   /** Non-terminal target-thread run IDs at registration so same-ms completions stay ordered. */
   baselineActiveRunIds: Schema.optional(Schema.Array(RunId)),
+  /** Non-zero workspace-preparation retry counts per run at registration for persisted retry ordering. */
+  baselineRunRetryCounts: Schema.optional(Schema.Record(Schema.String, Schema.Int)),
   lastNotifiedRunId: Schema.optional(RunId),
   lastNotifiedRequestId: Schema.optional(TrimmedNonEmptyString),
 });
@@ -879,6 +881,8 @@ export const OrchestrationV2Run = Schema.Struct({
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   checkpointId: Schema.NullOr(CheckpointId),
   contextHandoffId: Schema.NullOr(ContextHandoffId),
+  /** Incremented each time a workspace-preparation retry reopens this run. */
+  preparationRetryCount: Schema.optional(Schema.Int),
   restartContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),

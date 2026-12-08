@@ -922,57 +922,33 @@ describe("ThreadWatchReactor", () => {
           { terminalRunId: retriedRun.id },
         ]);
 
-        // A workspace-preparation retry that already completed BEFORE a new watch is registered
-        // must not replay either when that later watch reconciles OR when the terminal event is
-        // delivered after the later watch becomes visible in projections.
-        const preWatchRetriedRun: OrchestrationV2Run = {
+        // Persisted preparationRetryCount distinguishes a retry that finished BEFORE registration
+        // from a subsequent retry even when prep, completion, and watch registration share a millisecond,
+        // and blocks a delayed earlier failure when the watch registered during an active retry.
+        const sameMsRetryDone: OrchestrationV2Run = {
           ...makeRun("run-prewatch-retry", "completed", 1),
           completedAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          preparationRetryCount: 1,
         };
-        const laterWatchAfterRetry: ThreadWatchEntry = {
+        const sameMsWatchAfterRetry: ThreadWatchEntry = {
           targetThreadId: TARGET_THREAD_ID,
           mode: "continuous",
-          createdAt: "2026-12-05T06:00:09.000Z",
+          createdAt: "2026-12-05T06:00:08.000Z",
           baselineMaxRunOrdinal: 1,
+          baselineRunRetryCounts: { [sameMsRetryDone.id]: 1 },
         };
-        yield* baselineSameMsReactor.handle({
-          id: EventId.make("evt-prewatch-retry-preparing"),
-          threadId: TARGET_THREAD_ID,
-          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
-          type: "run.updated",
-          payload: { ...preWatchRetriedRun, status: "preparing", completedAt: null },
-        } satisfies OrchestrationV2DomainEvent);
-        yield* baselineSameMsReactor.handle({
-          id: EventId.make("evt-prewatch-retry-done"),
-          threadId: TARGET_THREAD_ID,
-          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
-          type: "run.updated",
-          payload: preWatchRetriedRun,
-        } satisfies OrchestrationV2DomainEvent);
-        yield* Ref.set(baselineSameMsRunsRef, [preWatchRetriedRun]);
-        yield* Ref.set(baselineSameMsWakes, []);
-        yield* baselineSameMsReactor.handle({
-          id: EventId.make("evt-later-watch-after-retry"),
-          threadId: WATCHER_THREAD_ID,
-          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:09.000Z"),
-          type: "thread.watch-updated",
-          payload: {
-            id: WATCHER_THREAD_ID,
-            threadWatches: [laterWatchAfterRetry],
-          } as unknown as OrchestrationV2AppThread,
-        } satisfies OrchestrationV2DomainEvent);
-        expect(yield* Ref.get(baselineSameMsWakes)).toEqual([]);
-
-        // Delayed terminal delivery: retry completed at 06:00:08 while the later watch (06:00:09)
-        // is already visible in getThreadsWithThreadWatches before reopenedRunIds is cleared.
-        const delayedRetryWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
-        const delayedRetryReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+        const sameMsRetryWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const sameMsRetryRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([
+          sameMsRetryDone,
+        ]);
+        const sameMsRetryWatchRef = yield* Ref.make<ThreadWatchEntry>(sameMsWatchAfterRetry);
+        const sameMsRetryReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
           Effect.provide(
             ThreadWatchReactor.layer.pipe(
               Layer.provide(
                 Layer.mock(Orchestrator.OrchestratorV2)({
                   dispatch: (command) =>
-                    Ref.update(delayedRetryWakes, (list) => [...list, command]).pipe(
+                    Ref.update(sameMsRetryWakes, (list) => [...list, command]).pipe(
                       Effect.as({} as never),
                     ),
                   restartContinuationPending: () => Effect.succeed(false),
@@ -981,9 +957,11 @@ describe("ThreadWatchReactor", () => {
               Layer.provide(
                 Layer.mock(ProjectionStore.ProjectionStoreV2)({
                   getThreadsWithThreadWatches: () =>
-                    Effect.succeed([
-                      { id: WATCHER_THREAD_ID, threadWatches: [laterWatchAfterRetry] } as never,
-                    ]),
+                    Ref.get(sameMsRetryWatchRef).pipe(
+                      Effect.map((watch) => [
+                        { id: WATCHER_THREAD_ID, threadWatches: [watch] } as never,
+                      ]),
+                    ),
                   getThread: () =>
                     Effect.succeed({
                       id: TARGET_THREAD_ID,
@@ -994,10 +972,9 @@ describe("ThreadWatchReactor", () => {
                   getThreadRecords: (_threadId, fields) => {
                     const requested: ReadonlyArray<string> = fields;
                     if (requested.includes("runs")) {
-                      return Effect.succeed({
-                        runs: [preWatchRetriedRun],
-                        runtimeRequests: [],
-                      } as never);
+                      return Ref.get(sameMsRetryRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
                     }
                     return Effect.succeed({ messages: [], turnItems: [] } as never);
                   },
@@ -1006,25 +983,74 @@ describe("ThreadWatchReactor", () => {
             ),
           ),
         );
-        yield* delayedRetryReactor.handle({
-          id: EventId.make("evt-delayed-retry-preparing"),
-          threadId: TARGET_THREAD_ID,
-          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:07.000Z"),
-          type: "run.updated",
-          payload: {
-            ...preWatchRetriedRun,
-            status: "preparing",
-            completedAt: null,
-          },
-        } satisfies OrchestrationV2DomainEvent);
-        yield* delayedRetryReactor.handle({
-          id: EventId.make("evt-delayed-retry-terminal"),
+        // Same-millisecond completion at retry=1 before watch registered at baseline retry=1 -> 0 wakes.
+        yield* sameMsRetryReactor.handle({
+          id: EventId.make("evt-same-ms-retry-done"),
           threadId: TARGET_THREAD_ID,
           occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
           type: "run.updated",
-          payload: preWatchRetriedRun,
+          payload: sameMsRetryDone,
         } satisfies OrchestrationV2DomainEvent);
-        expect(yield* Ref.get(delayedRetryWakes)).toEqual([]);
+        yield* sameMsRetryReactor.handle({
+          id: EventId.make("evt-same-ms-watch-after-retry"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [sameMsWatchAfterRetry],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(sameMsRetryWakes)).toEqual([]);
+
+        // A later retry (preparationRetryCount=2) finishing in the same millisecond DOES wake.
+        const secondRetryDone: OrchestrationV2Run = {
+          ...sameMsRetryDone,
+          preparationRetryCount: 2,
+        };
+        yield* Ref.set(sameMsRetryRunsRef, [secondRetryDone]);
+        yield* sameMsRetryReactor.handle({
+          id: EventId.make("evt-same-ms-retry-2-done"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          type: "run.updated",
+          payload: secondRetryDone,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(sameMsRetryWakes)).toMatchObject([
+          { terminalRunId: sameMsRetryDone.id },
+        ]);
+
+        // Delayed earlier failure (06:00:08, retry=0) must NOT wake a watch registered at 06:00:10
+        // while the run is actively retrying (status=preparing, retry=1).
+        const staleFailure: OrchestrationV2Run = {
+          ...makeRun("run-prewatch-retry", "failed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          preparationRetryCount: 0,
+        };
+        const activeRetry: OrchestrationV2Run = {
+          ...makeRun("run-prewatch-retry", "preparing", 1),
+          completedAt: null,
+          preparationRetryCount: 1,
+        };
+        const watchDuringRetry: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          mode: "continuous",
+          createdAt: "2026-12-05T06:00:10.000Z",
+          baselineMaxRunOrdinal: 1,
+          baselineActiveRunIds: [activeRetry.id],
+          baselineRunRetryCounts: { [activeRetry.id]: 1 },
+        };
+        yield* Ref.set(sameMsRetryWatchRef, watchDuringRetry);
+        yield* Ref.set(sameMsRetryRunsRef, [activeRetry]);
+        yield* Ref.set(sameMsRetryWakes, []);
+        yield* sameMsRetryReactor.handle({
+          id: EventId.make("evt-delayed-stale-failure"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          type: "run.updated",
+          payload: staleFailure,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(sameMsRetryWakes)).toEqual([]);
 
         // Stale cursor advance on watch A must not suppress newly registered watch B.
         const targetA = ThreadId.make("thread-cursor-a");

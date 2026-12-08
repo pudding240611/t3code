@@ -68,6 +68,7 @@ interface ContinuousWatchCriteria {
   readonly anchorTailRunId: RunId | undefined;
   readonly baselineMaxRunOrdinal: number | undefined;
   readonly baselineActiveRunIds: ReadonlySet<RunId>;
+  readonly baselineRunRetryCounts: ReadonlyMap<string, number>;
   readonly lastNotifiedRun: OrchestrationV2Run | undefined;
   readonly lastNotifiedMs: number | undefined;
 }
@@ -92,6 +93,7 @@ function makeContinuousWatchCriteria(
     anchorTailRunId,
     baselineMaxRunOrdinal: watch.baselineMaxRunOrdinal,
     baselineActiveRunIds: new Set(watch.baselineActiveRunIds ?? []),
+    baselineRunRetryCounts: new Map(Object.entries(watch.baselineRunRetryCounts ?? {})),
     lastNotifiedRun,
     lastNotifiedMs:
       lastNotifiedRun === undefined ? undefined : runCompletionMillis(lastNotifiedRun),
@@ -101,7 +103,6 @@ function makeContinuousWatchCriteria(
 function isContinuousRunWithinBaseline(
   criteria: ContinuousWatchCriteria,
   run: OrchestrationV2Run,
-  reopenedRunIds?: ReadonlyMap<RunId, number>,
 ): boolean {
   if (
     criteria.anchorRun !== undefined &&
@@ -111,18 +112,14 @@ function isContinuousRunWithinBaseline(
   }
   if (criteria.baselineMaxRunOrdinal !== undefined) {
     if (run.ordinal > criteria.baselineMaxRunOrdinal) return true;
-    if (criteria.baselineActiveRunIds.has(run.id)) return true;
-    const reopenedAtMs = reopenedRunIds?.get(run.id);
-    if (
-      reopenedAtMs !== undefined &&
-      reopenedAtMs >= criteria.watchMs &&
-      runCompletionMillis(run) >= criteria.watchMs
-    ) {
-      return true;
+    const runRetry = run.preparationRetryCount ?? 0;
+    const baselineRetry = criteria.baselineRunRetryCounts.get(run.id) ?? 0;
+    if (criteria.baselineActiveRunIds.has(run.id)) {
+      return runRetry >= baselineRetry && runCompletionMillis(run) >= criteria.watchMs;
     }
-    // A workspace-preparation retry reopens an older failed run with the same ordinal;
-    // its subsequent completion occurs strictly after watch.createdAt.
-    return runCompletionMillis(run) > criteria.watchMs;
+    if (runRetry > baselineRetry) return true;
+    // Legacy records without preparationRetryCount fall back to strict completion ordering.
+    return run.preparationRetryCount === undefined && runCompletionMillis(run) > criteria.watchMs;
   }
   if (criteria.anchorRun !== undefined) {
     if (run.ordinal < criteria.anchorRun.ordinal) return false;
@@ -171,7 +168,6 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   let reconcileSeq = 0;
-  const reopenedRunIds = new Map<RunId, number>();
   const reconciledWatches = new Map<
     string,
     {
@@ -243,6 +239,16 @@ const make = Effect.gen(function* () {
         Effect.option,
         Effect.map((records) => (records._tag === "Some" ? records.value.runs : [])),
       ));
+    if (preloaded === undefined) {
+      const currentRun = allRuns.find((candidate) => candidate.id === run.id);
+      if (
+        currentRun !== undefined &&
+        (currentRun.preparationRetryCount ?? 0) > (run.preparationRetryCount ?? 0)
+      ) {
+        // Ignore a delayed terminal event superseded by a workspace-preparation retry.
+        return;
+      }
+    }
     if (
       preloaded !== undefined
         ? preloaded.supersededRunIds.has(run.id)
@@ -259,11 +265,7 @@ const make = Effect.gen(function* () {
     } else if (
       watch.mode === "continuous" &&
       preloaded?.skipContinuousBaselineCheck !== true &&
-      !isContinuousRunWithinBaseline(
-        makeContinuousWatchCriteria(watch, allRuns),
-        run,
-        reopenedRunIds,
-      )
+      !isContinuousRunWithinBaseline(makeContinuousWatchCriteria(watch, allRuns), run)
     ) {
       return;
     }
@@ -464,7 +466,7 @@ const make = Effect.gen(function* () {
         if (!TERMINAL_STATUSES.has(run.status)) return false;
         if (supersededRunIds.has(run.id)) return false;
         if (watch.lastNotifiedRunId === run.id) return false;
-        return isContinuousRunWithinBaseline(criteria, run, reopenedRunIds);
+        return isContinuousRunWithinBaseline(criteria, run);
       })
       .toSorted((a, b) => runCompletionMillis(a) - runCompletionMillis(b) || a.ordinal - b.ordinal);
 
@@ -581,20 +583,12 @@ const make = Effect.gen(function* () {
 
       if (event.type === "run.updated") {
         if (!TERMINAL_STATUSES.has(event.payload.status)) {
-          if (event.payload.status === "preparing") {
-            if (reopenedRunIds.size >= 512) {
-              const oldest = reopenedRunIds.keys().next().value;
-              if (oldest !== undefined) reopenedRunIds.delete(oldest);
-            }
-            reopenedRunIds.set(event.payload.id, DateTime.toEpochMillis(event.occurredAt));
-          }
           return;
         }
         const watchers = yield* projections
           .getThreadsWithThreadWatches(event.threadId)
           .pipe(Effect.orElseSucceed(() => []));
         if (watchers.length === 0) {
-          reopenedRunIds.delete(event.payload.id);
           return;
         }
         const restartPending = yield* engine
@@ -620,7 +614,6 @@ const make = Effect.gen(function* () {
           if (watch === undefined) continue;
           yield* wakeWatcherForRun(watcher.id, watch, targetTitle, event.payload);
         }
-        reopenedRunIds.delete(event.payload.id);
         return;
       }
 

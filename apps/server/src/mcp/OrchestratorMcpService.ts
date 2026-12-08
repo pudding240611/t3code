@@ -4183,12 +4183,20 @@ const make = Effect.gen(function* () {
           status,
         } satisfies OrchestratorMcpThreadWatchResult;
       }
+      const existingContinuousWatch =
+        mode === "continuous"
+          ? parent.thread.threadWatches?.find(
+              (entry) => entry.targetThreadId === target.thread.id && entry.mode === "continuous",
+            )
+          : undefined;
       const anchorRunId =
         input.runId !== undefined
           ? (targetRun?.id ?? input.runId)
-          : targetIsLive
-            ? targetRun.id
-            : undefined;
+          : existingContinuousWatch !== undefined
+            ? existingContinuousWatch.runId
+            : targetIsLive
+              ? targetRun.id
+              : undefined;
       const key = yield* requestKey(undefined);
       yield* threadManagement
         .dispatch({
