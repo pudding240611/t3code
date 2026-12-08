@@ -637,6 +637,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       now,
     );
   };
+  const pendingSessionInits = new Map<
+    string,
+    {
+      readonly deferred: Deferred.Deferred<string | undefined>;
+      readonly generation: number;
+    }
+  >();
+
   const markSessionDeleted = (key: string, now: number): number => {
     const generation = nextSessionGeneration++;
     sessionIds.set(
@@ -644,6 +652,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       { sessionId: undefined, generation, deleted: true, lastDeleteGeneration: generation },
       now,
     );
+    pendingSessionInits.delete(key);
     clearSessionJobTrackers(key);
     return generation;
   };
@@ -1280,7 +1289,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     return fetched.filter((entry): entry is Record<string, unknown> => entry !== null);
   });
 
-  const pendingSessionInits = new Map<string, Deferred.Deferred<string | undefined>>();
+  const hasActivePendingInit = (key: string, now: number): boolean => {
+    const existing = pendingSessionInits.get(key);
+    return existing !== undefined && existing.generation === getSessionGeneration(key, now);
+  };
 
   const initializeUpstreamSession = Effect.fn(
     "RedactingWebCodexMcpProxy.initializeUpstreamSession",
@@ -1291,14 +1303,15 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     protocolVersion: string | undefined,
   ) {
     const key = sessionKey(threadId, origin);
-    const existingInit = pendingSessionInits.get(key);
-    if (existingInit !== undefined) {
-      return yield* Deferred.await(existingInit);
-    }
-    const initDeferred = Deferred.makeUnsafe<string | undefined>();
-    pendingSessionInits.set(key, initDeferred);
     const initStartNow = yield* Clock.currentTimeMillis;
     const initStartGen = getSessionGeneration(key, initStartNow);
+    const existingInit = pendingSessionInits.get(key);
+    if (existingInit !== undefined && existingInit.generation === initStartGen) {
+      return yield* Deferred.await(existingInit.deferred);
+    }
+    const initDeferred = Deferred.makeUnsafe<string | undefined>();
+    const pendingEntry = { deferred: initDeferred, generation: initStartGen };
+    pendingSessionInits.set(key, pendingEntry);
     let resolvedSession: string | undefined;
     return yield* Effect.gen(function* () {
       const initResult = yield* forwardUpstream({
@@ -1356,7 +1369,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
-          if (pendingSessionInits.get(key) === initDeferred) {
+          if (pendingSessionInits.get(key) === pendingEntry) {
             pendingSessionInits.delete(key);
           }
           yield* Deferred.succeed(initDeferred, resolvedSession);
@@ -1723,6 +1736,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         let upstreamSession = getTrackedSession(key, now);
         if (request.method === "DELETE") {
           markSessionDeleted(key, now);
+          rotateScopeIdentity(getScopeMemory(access.success, now, pinScope));
         } else {
           pinSession(key);
         }
@@ -2011,6 +2025,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       const now = yield* Clock.currentTimeMillis;
       const key = sessionKey(threadId, resolvedAccess.origin);
+      const requestEntryGen = getSessionGeneration(key, now);
       let upstreamSession = isInitialize ? undefined : getTrackedSession(key, now);
       pinSession(key);
 
@@ -2028,31 +2043,35 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         let probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
         if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
           const probeRecoverNow = yield* Clock.currentTimeMillis;
-          if (pendingSessionInits.has(key)) {
-            upstreamSession = yield* initializeUpstreamSession(
-              threadId,
-              resolvedAccess.origin,
-              resolvedAccess.token,
-              protocolVersion,
-            );
-          } else {
-            const currentSession = getTrackedSession(key, probeRecoverNow);
-            if (currentSession !== undefined && currentSession !== upstreamSession) {
-              upstreamSession = currentSession;
-            } else {
-              beginSessionRecoveryState(key, probeRecoverNow);
-              rotateScopeIdentity(scopeMemory);
+          if (!wasDeletedSince(key, requestEntryGen, probeRecoverNow)) {
+            if (hasActivePendingInit(key, probeRecoverNow)) {
               upstreamSession = yield* initializeUpstreamSession(
                 threadId,
                 resolvedAccess.origin,
                 resolvedAccess.token,
                 protocolVersion,
               );
+            } else {
+              const currentSession = getTrackedSession(key, probeRecoverNow);
+              if (currentSession !== undefined && currentSession !== upstreamSession) {
+                upstreamSession = currentSession;
+              } else {
+                beginSessionRecoveryState(key, probeRecoverNow);
+                rotateScopeIdentity(scopeMemory);
+                upstreamSession = yield* initializeUpstreamSession(
+                  threadId,
+                  resolvedAccess.origin,
+                  resolvedAccess.token,
+                  protocolVersion,
+                );
+              }
+            }
+            if (!wasDeletedSince(key, requestEntryGen, yield* Clock.currentTimeMillis)) {
+              yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+              yield* awaitPendingIdentityForResponse(scopeMemory);
+              probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
             }
           }
-          yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
-          yield* awaitPendingIdentityForResponse(scopeMemory);
-          probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
         }
         if (probed) return undefined;
         const gated = partitionUnprobedIdentityRequiredMessages(preparedEntries, false);
@@ -2178,7 +2197,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         const recoverNow = yield* Clock.currentTimeMillis;
         const deletedAfterDispatch = wasDeletedSince(key, dispatchedSessionGen, recoverNow);
         if (!deletedAfterDispatch) {
-          if (pendingSessionInits.has(key)) {
+          if (hasActivePendingInit(key, recoverNow)) {
             // Always await an in-flight recovery initialization (including notifications/initialized).
             upstreamSession = yield* initializeUpstreamSession(
               threadId,
@@ -2215,27 +2234,33 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 ? preparedEntries.map((entry) => entry.message)
                 : preparedEntries[0]?.message;
             }
+            // Re-check DELETE fence right before dispatching the retry after all pre-retry waits.
             dispatchNow = yield* Clock.currentTimeMillis;
-            upstreamSession = getTrackedSession(key, dispatchNow) ?? upstreamSession;
-            dispatchedIdentityCache = scopeMemory.identity;
-            dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
-            dispatchedProjectRoot = scopeMemory.projectRoot;
-            dispatchedProjectRoots = [...scopeMemory.projectRoots];
-            dispatchedIdentity = compileScopeIdentity(
-              scopeMemory,
-              resolvedAccess,
-              dispatchedIdentityCache,
-            );
-            dispatchedSessionId = upstreamSession;
-            dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
-            upstream = yield* forwardUpstream({
-              origin: resolvedAccess.origin,
-              token: resolvedAccess.token,
-              method: "POST",
-              body: sendPayload,
-              sessionId: upstreamSession,
-              protocolVersion,
-            }).pipe(Effect.result);
+            if (!wasDeletedSince(key, dispatchedSessionGen, dispatchNow)) {
+              const liveRetrySession = getTrackedSession(key, dispatchNow);
+              if (liveRetrySession !== undefined || upstreamSession === undefined) {
+                upstreamSession = liveRetrySession;
+                dispatchedIdentityCache = scopeMemory.identity;
+                dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
+                dispatchedProjectRoot = scopeMemory.projectRoot;
+                dispatchedProjectRoots = [...scopeMemory.projectRoots];
+                dispatchedIdentity = compileScopeIdentity(
+                  scopeMemory,
+                  resolvedAccess,
+                  dispatchedIdentityCache,
+                );
+                dispatchedSessionId = upstreamSession;
+                dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
+                upstream = yield* forwardUpstream({
+                  origin: resolvedAccess.origin,
+                  token: resolvedAccess.token,
+                  method: "POST",
+                  body: sendPayload,
+                  sessionId: upstreamSession,
+                  protocolVersion,
+                }).pipe(Effect.result);
+              }
+            }
           }
         }
       }
@@ -2283,10 +2308,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         const generationChanged = getSessionGeneration(key, responseNow) !== dispatchedSessionGen;
         if (isInitialize) {
           if (!generationChanged && upstream.success.upstreamSessionId !== undefined) {
-            if (
-              currentSession !== undefined &&
-              currentSession !== upstream.success.upstreamSessionId
-            ) {
+            if (currentSession !== upstream.success.upstreamSessionId) {
               clearSessionJobTrackers(key);
               rotateScopeIdentity(scopeMemory);
             }

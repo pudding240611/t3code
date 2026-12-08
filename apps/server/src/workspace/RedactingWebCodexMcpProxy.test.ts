@@ -6714,6 +6714,30 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(initCalls).toBe(initsBeforeLate404);
           expect(late404Res.headers["mcp-session-id"]).toBeUndefined();
           heldPingStatus = 200;
+
+          // 5. Explicit initialize after DELETE rotates cached identity so a new runner cannot
+          //    pass the identity gate using the deleted runner's dictionary.
+          activeSession = "sess-post-delete-init";
+          currentHost = "runner-post-delete";
+          failProbeForSessionA = true;
+          const postDelInit = yield* post({
+            jsonrpc: "2.0",
+            id: "init-after-del",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(postDelInit.headers["mcp-session-id"]).toBe("sess-post-delete-init");
+          const blockedShell = yield* post(
+            toolCall("shell-after-del-init", "run_shell", { command: "uname -a" }),
+          );
+          const blockedText =
+            blockedShell.body._tag === "Uint8Array"
+              ? new TextDecoder().decode(blockedShell.body.body)
+              : "";
+          expect(JSON.parse(blockedText)).toMatchObject({
+            id: "shell-after-del-init",
+            result: { isError: true },
+          });
         }).pipe(Effect.provide(proxyLayer));
       }),
   );
