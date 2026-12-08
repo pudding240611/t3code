@@ -34,6 +34,16 @@
         },
         {
           "version": "2.4.0",
+          "buildVersion": "6",
+          "date": "2026-12-08T02:33:36Z",
+          "localizedDescription": "Privacy: remove crash/trace diagnostics, hide-notification-content setting, HEIC conversion for files and shares.",
+          "downloadURL": "https://github.com/pudding240611/t3code/releases/download/ios-v2.4.0-b6/zxcz-code-2.4.0-b6-ios-sidestore.ipa",
+          "size": 46650454,
+          "sha256": "476ed4210b05c089e2aed62e8e3ba5c9de6836ff62a1bfe4ba358d148067f86a",
+          "minOSVersion": "26.0"
+        },
+        {
+          "version": "2.4.0",
           "buildVersion": "2",
           "date": "2026-12-05T00:05:07Z",
           "localizedDescription": "zxcz Code iOS 2.4.0 (build 2) for SideStore (iOS 26+, free Apple ID compatible, 1 App ID).",
