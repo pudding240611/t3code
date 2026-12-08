@@ -205,12 +205,19 @@ describe("composer file attachments", () => {
           ],
           error: null,
         });
+        expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
+        expect(mocks.delete).not.toHaveBeenCalledWith(photo.uri);
+        expect(mocks.delete).not.toHaveBeenCalledWith(`${STORED}-photo.jpg`);
       },
     );
 
     it.each([
       { name: "photo.HEIC", mimeType: "image/heic" },
       { name: "photo.heif", mimeType: "application/octet-stream" },
+      { name: "burst.heics", mimeType: "image/heic-sequence" },
+      { name: "burst.heifs", mimeType: "image/heif-sequence" },
+      { name: "photo.avif", mimeType: "image/avif" },
+      { name: "photo.AVIF", mimeType: "application/octet-stream" },
     ])("renders $name chosen in the file picker to JPEG", async ({ name, mimeType }) => {
       mocks.pickFile.mockResolvedValue({
         canceled: false,
@@ -219,6 +226,7 @@ describe("composer file attachments", () => {
       sizeOtherFilesAs(20);
 
       const result = await pickComposerFiles({ existingCount: 0 });
+      const expectedName = `${name.replace(/\.[^.]+$/, "")}.jpg`;
 
       expect(mocks.manipulate).toHaveBeenCalledWith(photo.uri);
       expect(result).toEqual({
@@ -226,11 +234,11 @@ describe("composer file attachments", () => {
           {
             id: "attachment-id",
             type: "image",
-            name: "photo.jpg",
+            name: expectedName,
             mimeType: "image/jpeg",
             sizeBytes: 4,
-            fileUri: `${STORED}-photo.jpg`,
-            previewUri: `${STORED}-photo.jpg`,
+            fileUri: `${STORED}-${expectedName}`,
+            previewUri: `${STORED}-${expectedName}`,
           },
         ],
         error: null,
@@ -304,6 +312,11 @@ describe("composer file attachments", () => {
       );
       expect(image!.sizeBytes).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
       expect(mocks.delete).toHaveBeenCalledWith("file:///cache/fitted-1397x2000.png");
+      expect(mocks.delete).toHaveBeenCalledWith(
+        `file:///cache/fitted-${last.width}x${last.height}.png`,
+      );
+      expect(mocks.delete).not.toHaveBeenCalledWith(photo.uri);
+      expect(mocks.delete).not.toHaveBeenCalledWith(image!.fileUri);
       expect(imageFiles.get(image!.previewUri)).toBe(
         Buffer.alloc(last.width * last.height * 4).toString("base64"),
       );
@@ -352,6 +365,22 @@ describe("composer file attachments", () => {
         images: [],
         error: "'photo.HEIC' exceeds the 10 MB attachment limit.",
       });
+      expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
+      expect(mocks.delete).not.toHaveBeenCalledWith(photo.uri);
+    });
+
+    it("deletes the rendered temp file when persisting the attachment fails", async () => {
+      mocks.pickMedia.mockResolvedValue({ canceled: false, assets: [photo] });
+      mocks.copy.mockImplementationOnce(() => {
+        throw new Error("disk full");
+      });
+
+      await expect(pickComposerImages({ existingCount: 0 })).resolves.toEqual({
+        images: [],
+        error: "disk full",
+      });
+      expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
+      expect(mocks.delete).not.toHaveBeenCalledWith(photo.uri);
     });
 
     it("retains a rendered photo when another original cannot be read", async () => {

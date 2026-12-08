@@ -58,6 +58,10 @@ describe("incoming native shares", () => {
   it.each([
     { shareType: "image", mimeType: "image/heic", extension: "heic" },
     { shareType: "file", mimeType: "application/octet-stream", extension: "heif" },
+    { shareType: "image", mimeType: "image/heic-sequence", extension: "heics" },
+    { shareType: "file", mimeType: "image/heif-sequence", extension: "heifs" },
+    { shareType: "image", mimeType: "image/avif", extension: "avif" },
+    { shareType: "file", mimeType: "application/octet-stream", extension: "avif" },
   ] as const)(
     "transcodes a shared $extension $shareType to a JPEG",
     async ({ shareType, mimeType, extension }) => {

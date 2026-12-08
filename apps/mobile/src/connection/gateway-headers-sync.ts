@@ -12,6 +12,7 @@ import {
   clearAllEnvironmentGatewayHeaders,
   setEnvironmentGatewayHeaders,
 } from "../lib/environmentGatewayHeaders";
+import { sweepGatewayAssetCache } from "../lib/gatewayCachedAsset";
 
 export const layerGatewayHeadersSync = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -81,6 +82,7 @@ export const layerGatewayHeadersSync = Layer.effectDiscard(
       }),
     );
 
+    void sweepGatewayAssetCache();
     yield* reconcile(new Set((yield* SubscriptionRef.get(registry.entries)).keys()));
     yield* SubscriptionRef.changes(registry.entries).pipe(
       Stream.runForEach((entries) => reconcile(new Set(entries.keys()))),

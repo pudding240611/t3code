@@ -52,7 +52,10 @@ import {
 } from "./remoteRegistration";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
-import { configureAndroidAgentNotifications } from "./androidNotifications";
+import {
+  configureAndroidAgentNotifications,
+  setAndroidHideNotificationContent,
+} from "./androidNotifications";
 
 vi.mock("./androidNotifications", () => ({
   supportsAndroidAgentNotifications: vi.fn(() => true),
@@ -822,12 +825,13 @@ describe("makeRelayDeviceRegistrationRequest", () => {
   };
 
   it.effect.each([false, true])(
-    "only saves enabled privacy after the relay confirms it (%s)",
+    "only saves enabled privacy and applies Android privacy after the relay confirms it (%s)",
     (acknowledgesPrivacy) => {
       const registrations = stubAndroidDeviceRelay(acknowledgesPrivacy);
       setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token"), "user-a");
       return Effect.gen(function* () {
         yield* runBackgroundOperations();
+        vi.mocked(setAndroidHideNotificationContent).mockClear();
         let saved: boolean | undefined;
         const update = (hideNotificationContent: boolean) =>
           applyNotificationPrivacy({
@@ -841,9 +845,13 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         expect(Exit.isSuccess(enabling)).toBe(acknowledgesPrivacy);
         expect(saved).toBe(acknowledgesPrivacy ? true : undefined);
         if (acknowledgesPrivacy) {
+          expect(setAndroidHideNotificationContent).toHaveBeenCalledWith(true);
           yield* update(false);
           expect(registrations.at(-1)?.preferences.hideNotificationContent).toBe(false);
           expect(saved).toBe(false);
+          expect(setAndroidHideNotificationContent).toHaveBeenLastCalledWith(false);
+        } else {
+          expect(setAndroidHideNotificationContent).not.toHaveBeenCalledWith(true);
         }
       }).pipe(
         Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
@@ -851,6 +859,86 @@ describe("makeRelayDeviceRegistrationRequest", () => {
       );
     },
   );
+
+  it.effect("retries an unacknowledged privacy OFF sync on the next registration sync", () => {
+    vi.spyOn(Platform, "OS", "get").mockReturnValue("android");
+    vi.spyOn(Platform, "Version", "get").mockReturnValue(36);
+    const registrations: Array<{
+      readonly preferences: {
+        readonly hideNotificationContent?: boolean;
+      };
+    }> = [];
+    let failOffSync = true;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.url.endsWith("/v1/client/dpop-token")) {
+        return Response.json({
+          access_token: "relay-dpop-token",
+          issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          token_type: "DPoP",
+          expires_in: 300,
+          scope: "mobile:registration",
+        });
+      }
+      if (request.url.endsWith("/v1/mobile/devices")) {
+        const body = (await request.json()) as (typeof registrations)[number];
+        registrations.push(body);
+        if (body.preferences.hideNotificationContent === false && failOffSync) {
+          return new Response("Relay temporarily unavailable", { status: 503 });
+        }
+        return Response.json({
+          ok: true,
+          hideNotificationContent: body.preferences.hideNotificationContent,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+    Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test" } };
+    let storedHide = false;
+    vi.mocked(loadPreferences).mockImplementation(() =>
+      Promise.resolve({ liveActivitiesEnabled: false, hideNotificationContent: storedHide }),
+    );
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token"), "user-a");
+
+    return Effect.gen(function* () {
+      yield* runBackgroundOperations();
+      const update = (hideNotificationContent: boolean) =>
+        applyNotificationPrivacy({
+          hideNotificationContent,
+          savePreference: Effect.sync(() => {
+            storedHide = hideNotificationContent;
+          }),
+        });
+
+      // Enable privacy with relay confirmation.
+      yield* update(true);
+      expect(storedHide).toBe(true);
+      expect(registrations.at(-1)?.preferences.hideNotificationContent).toBe(true);
+
+      // Disabling saves locally and clears native privacy, but the relay call fails.
+      const disabling = yield* Effect.exit(update(false));
+      expect(Exit.isFailure(disabling)).toBe(true);
+      expect(storedHide).toBe(false);
+      expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
+
+      // Once the relay recovers, a session refresh for the same identity retries the OFF sync.
+      failOffSync = false;
+      const callsBeforeRetry = registrations.length;
+      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token"), "user-a");
+      yield* runBackgroundOperations();
+      expect(registrations.length).toBeGreaterThan(callsBeforeRetry);
+      expect(registrations.at(-1)?.preferences.hideNotificationContent).toBe(false);
+
+      // Subsequent refresh without changes does not re-send.
+      const callsAfterSync = registrations.length;
+      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token"), "user-a");
+      yield* runBackgroundOperations();
+      expect(registrations.length).toBe(callsAfterSync);
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      Effect.provide(layerRelayTest),
+    );
+  });
 
   it.effect("does not report notifications ready when its push token lookup fails", () => {
     const registrations = stubAndroidDeviceRelay();

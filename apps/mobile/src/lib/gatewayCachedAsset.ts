@@ -9,23 +9,56 @@ import {
 } from "./environmentGatewayHeaders";
 
 const CACHE_DIR_NAME = "t3-gateway-assets";
-const MAX_CACHED_ASSETS = 96;
+export const GATEWAY_CACHE_MAX_ASSETS = 96;
+export const GATEWAY_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+export const GATEWAY_CACHE_MAX_AGE_MS = 24 * 60 * 60_000;
 
 interface CachedAssetEntry {
   readonly uri: string;
   readonly key: string;
+  readonly version: number;
+  readonly sizeBytes: number;
+  lastAccessedAt: number;
+}
+
+export interface SweepGatewayAssetCacheOptions {
+  readonly nowMs?: number;
+  readonly maxAgeMs?: number;
+  readonly maxBytes?: number;
+  readonly maxCount?: number;
+  readonly evictStaleVersions?: boolean;
 }
 
 const completedCache = new Map<string, CachedAssetEntry>();
 const inFlightDownloads = new Map<string, Promise<string>>();
+const activeFileUris = new Map<string, number>();
+let hasSweptAtStartup = false;
+let activeSweep: Promise<void> = Promise.resolve();
 
-function safeHash(input: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < input.length; index += 1) {
-    hash ^= input.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
+function retainActiveFile(uri: string): void {
+  activeFileUris.set(uri, (activeFileUris.get(uri) ?? 0) + 1);
+}
+
+function releaseActiveFile(uri: string): void {
+  const count = activeFileUris.get(uri) ?? 0;
+  if (count <= 1) {
+    activeFileUris.delete(uri);
+  } else {
+    activeFileUris.set(uri, count - 1);
   }
-  return (hash >>> 0).toString(36);
+}
+
+function deleteCompletedCacheEntriesForUri(uri: string): void {
+  for (const [key, entry] of completedCache) {
+    if (entry.uri === uri) {
+      completedCache.delete(key);
+    }
+  }
+}
+
+async function hashCacheKey(input: string): Promise<string> {
+  const { CryptoDigestAlgorithm, digestStringAsync } = await import("expo-crypto");
+  return digestStringAsync(CryptoDigestAlgorithm.SHA256, input);
 }
 
 function fileExtensionFromUrl(url: string): string {
@@ -41,6 +74,109 @@ function fileExtensionFromUrl(url: string): string {
   }
   return "";
 }
+
+async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions): Promise<void> {
+  const now = options?.nowMs ?? Date.now();
+  const maxAgeMs = options?.maxAgeMs ?? GATEWAY_CACHE_MAX_AGE_MS;
+  const maxBytes = options?.maxBytes ?? GATEWAY_CACHE_MAX_BYTES;
+  const maxCount = options?.maxCount ?? GATEWAY_CACHE_MAX_ASSETS;
+  const currentVersion = getEnvironmentGatewayHeadersVersion();
+
+  const liveUris = new Set<string>();
+  const accessTimeByUri = new Map<string, number>();
+  for (const [key, entry] of completedCache) {
+    if (entry.version !== currentVersion) {
+      completedCache.delete(key);
+    } else {
+      liveUris.add(entry.uri);
+      accessTimeByUri.set(entry.uri, entry.lastAccessedAt);
+    }
+  }
+
+  try {
+    const { Directory, File, Paths } = await import("expo-file-system");
+    const directory = new Directory(Paths.cache, CACHE_DIR_NAME);
+    if (!directory.exists) {
+      return;
+    }
+
+    const retained: Array<{
+      readonly file: InstanceType<typeof File>;
+      readonly sizeBytes: number;
+      readonly sortTime: number;
+      readonly isActive: boolean;
+    }> = [];
+
+    for (const entry of directory.list()) {
+      if (!(entry instanceof File)) {
+        continue;
+      }
+      const isActive = activeFileUris.has(entry.uri);
+      const sizeBytes = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
+      const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
+      const knownAccess = accessTimeByUri.get(entry.uri);
+      const effectiveTime = fileTime ?? knownAccess ?? 0;
+      const isStaleVersion = options?.evictStaleVersions === true && !liveUris.has(entry.uri);
+      const isExpired = fileTime === null ? knownAccess === undefined : now - fileTime > maxAgeMs;
+
+      if (!isActive && (isStaleVersion || isExpired)) {
+        try {
+          entry.delete();
+        } catch {
+          // Ignore cache eviction errors.
+        }
+        deleteCompletedCacheEntriesForUri(entry.uri);
+        continue;
+      }
+
+      retained.push({
+        file: entry,
+        sizeBytes,
+        sortTime: Math.max(effectiveTime, knownAccess ?? 0),
+        isActive,
+      });
+    }
+
+    let remainingCount = retained.length;
+    let totalBytes = retained.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (remainingCount <= maxCount && totalBytes <= maxBytes) {
+      return;
+    }
+
+    const evictable = retained
+      .filter((item) => !item.isActive)
+      .sort((left, right) => left.sortTime - right.sortTime);
+    for (const item of evictable) {
+      if (remainingCount <= maxCount && totalBytes <= maxBytes) {
+        break;
+      }
+      try {
+        item.file.delete();
+      } catch {
+        // Ignore cache eviction errors.
+      }
+      deleteCompletedCacheEntriesForUri(item.file.uri);
+      remainingCount -= 1;
+      totalBytes -= item.sizeBytes;
+    }
+  } catch {
+    // Ignore filesystem inspection errors during best-effort cache sweeps.
+  }
+}
+
+/**
+ * Sweeps the gateway asset cache directory by age, file count, and total size while leaving
+ * files belonging to active downloads untouched.
+ */
+export function sweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions): Promise<void> {
+  const next = activeSweep.then(() => runSweepGatewayAssetCache(options));
+  activeSweep = next.catch(() => {});
+  return next;
+}
+
+subscribeEnvironmentGatewayHeaders(() => {
+  void sweepGatewayAssetCache({ evictStaleVersions: true });
+});
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise;
@@ -76,10 +212,15 @@ export async function downloadGatewayAssetToLocalUri(input: {
   if (headers === undefined || !/^https?:\/\//i.test(input.url)) {
     return input.url;
   }
+  if (!hasSweptAtStartup) {
+    hasSweptAtStartup = true;
+    void sweepGatewayAssetCache();
+  }
   const version = getEnvironmentGatewayHeadersVersion();
   const entryKey = `${input.environmentId}:${version}:${input.cacheKey ?? input.url}`;
   const cached = completedCache.get(entryKey);
   if (cached !== undefined) {
+    cached.lastAccessedAt = Date.now();
     completedCache.delete(entryKey);
     completedCache.set(entryKey, cached);
     return cached.uri;
@@ -88,34 +229,59 @@ export async function downloadGatewayAssetToLocalUri(input: {
   let downloadPromise = inFlightDownloads.get(entryKey);
   if (downloadPromise === undefined) {
     downloadPromise = (async () => {
-      const response = await expoFetch(input.url, {
-        headers: { ...headers },
-        redirect: "manual",
-      });
-      if (response.status >= 300 && response.status < 400) {
-        throw new Error(`Refused redirect (${response.status}) while loading gateway asset.`);
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} while loading gateway asset.`);
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      const { Directory, File, Paths } = await import("expo-file-system");
+      const [{ Directory, File, Paths }, hash] = await Promise.all([
+        import("expo-file-system"),
+        hashCacheKey(entryKey),
+      ]);
       const directory = new Directory(Paths.cache, CACHE_DIR_NAME);
       if (!directory.exists) {
         directory.create();
       }
       const ext = fileExtensionFromUrl(input.url);
-      const fileName = `gw-${safeHash(entryKey)}${ext}`;
+      const fileName = `gw-${hash}${ext}`;
       const file = new File(directory, fileName);
-      await file.write(bytes);
+      retainActiveFile(file.uri);
+      try {
+        const response = await expoFetch(input.url, {
+          headers: { ...headers },
+          redirect: "manual",
+        });
+        if (response.status >= 300 && response.status < 400) {
+          throw new Error(`Refused redirect (${response.status}) while loading gateway asset.`);
+        }
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} while loading gateway asset.`);
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        await file.write(bytes);
 
-      completedCache.set(entryKey, { uri: file.uri, key: entryKey });
-      if (completedCache.size > MAX_CACHED_ASSETS) {
-        const oldestKey = completedCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          const evicted = completedCache.get(oldestKey);
-          completedCache.delete(oldestKey);
-          if (evicted !== undefined) {
+        completedCache.set(entryKey, {
+          uri: file.uri,
+          key: entryKey,
+          version,
+          sizeBytes: bytes.byteLength,
+          lastAccessedAt: Date.now(),
+        });
+        let totalCachedBytes = 0;
+        for (const entry of completedCache.values()) {
+          totalCachedBytes += entry.sizeBytes;
+        }
+        if (
+          completedCache.size > GATEWAY_CACHE_MAX_ASSETS ||
+          totalCachedBytes > GATEWAY_CACHE_MAX_BYTES
+        ) {
+          for (const [oldestKey, evicted] of completedCache) {
+            if (
+              completedCache.size <= GATEWAY_CACHE_MAX_ASSETS &&
+              totalCachedBytes <= GATEWAY_CACHE_MAX_BYTES
+            ) {
+              break;
+            }
+            if (evicted.uri === file.uri || activeFileUris.has(evicted.uri)) {
+              continue;
+            }
+            completedCache.delete(oldestKey);
+            totalCachedBytes -= evicted.sizeBytes;
             try {
               new File(evicted.uri).delete();
             } catch {
@@ -123,8 +289,10 @@ export async function downloadGatewayAssetToLocalUri(input: {
             }
           }
         }
+        return file.uri;
+      } finally {
+        releaseActiveFile(file.uri);
       }
-      return file.uri;
     })().finally(() => {
       inFlightDownloads.delete(entryKey);
     });
@@ -133,6 +301,14 @@ export async function downloadGatewayAssetToLocalUri(input: {
   }
 
   return awaitWithSignal(downloadPromise, input.signal);
+}
+
+export function __resetGatewayAssetCacheForTest(): void {
+  completedCache.clear();
+  inFlightDownloads.clear();
+  activeFileUris.clear();
+  hasSweptAtStartup = false;
+  activeSweep = Promise.resolve();
 }
 
 /**

@@ -399,9 +399,11 @@ export async function pickComposerFiles(input: {
       }
       const { File } = await import("expo-file-system");
       let fileUri = attachment.fileUri;
+      let fittedUri: string | null = null;
       try {
         const original = await new File(fileUri).base64();
         const candidate = await fitComposerImage({ uri: fileUri, mimeType, base64: original });
+        fittedUri = candidate?.uri ?? null;
         const fitted =
           candidate !== null &&
           estimateBase64ByteSize(candidate.base64) <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
@@ -418,6 +420,10 @@ export async function pickComposerFiles(input: {
       } catch (cause) {
         await removePersistedComposerAttachmentFile(attachment.fileUri);
         throw cause;
+      } finally {
+        if (fittedUri !== null) {
+          await removeRenderedPhoto(fittedUri);
+        }
       }
       attachments.push(await ownedComposerImageAttachment({ fileUri, name, mimeType }));
     } catch (cause) {
@@ -573,53 +579,68 @@ export async function pickComposerMedia(input: {
         ? mimeType
         : null;
 
-    let image: { base64: string; mimeType: string; name: string; uri: string };
+    const ownedRenderUris: string[] = [];
     try {
-      if (originalMimeType !== null) {
-        const { File } = await import("expo-file-system");
-        const base64 = await new File(asset.uri).base64();
-        const fitted = await fitComposerImage({
-          uri: asset.uri,
-          mimeType: originalMimeType,
-          base64,
-        });
-        image = {
-          base64: fitted?.base64 ?? base64,
-          mimeType: originalMimeType,
-          name,
-          uri: fitted?.uri ?? asset.uri,
-        };
-      } else {
-        const rendered = await renderPhoto(asset.uri);
-        image = {
-          base64: rendered.base64,
-          mimeType: "image/jpeg",
-          name: jpegImageName(name),
-          uri: rendered.uri,
-        };
+      let image: { base64: string; mimeType: string; name: string; uri: string };
+      try {
+        if (originalMimeType !== null) {
+          const { File } = await import("expo-file-system");
+          const base64 = await new File(asset.uri).base64();
+          const fitted = await fitComposerImage({
+            uri: asset.uri,
+            mimeType: originalMimeType,
+            base64,
+          });
+          if (fitted !== null) {
+            ownedRenderUris.push(fitted.uri);
+          }
+          image = {
+            base64: fitted?.base64 ?? base64,
+            mimeType: originalMimeType,
+            name,
+            uri: fitted?.uri ?? asset.uri,
+          };
+        } else {
+          const rendered = await renderPhoto(asset.uri);
+          ownedRenderUris.push(rendered.uri);
+          image = {
+            base64: rendered.base64,
+            mimeType: "image/jpeg",
+            name: jpegImageName(name),
+            uri: rendered.uri,
+          };
+        }
+      } catch {
+        error = m(msg("Failed to read ''{name}''.", { name }));
+        continue;
       }
-    } catch {
-      error = m(msg("Failed to read ''{name}''.", { name }));
-      continue;
-    }
 
-    const sizeBytes = estimateBase64ByteSize(image.base64);
-    if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-      error = m(msg("''{name}'' exceeds the 10 MB attachment limit.", { name }));
-      continue;
-    }
+      const sizeBytes = estimateBase64ByteSize(image.base64);
+      if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+        error = m(msg("''{name}'' exceeds the 10 MB attachment limit.", { name }));
+        continue;
+      }
 
-    try {
-      const fileUri = await persistComposerAttachmentFile(
-        image.uri,
-        image.name,
-        PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-      );
-      attachments.push(
-        await ownedComposerImageAttachment({ fileUri, name: image.name, mimeType: image.mimeType }),
-      );
-    } catch (cause) {
-      error = errorDisplayMessage(cause, m) ?? m(msg("Failed to read ''{name}''.", { name }));
+      try {
+        const fileUri = await persistComposerAttachmentFile(
+          image.uri,
+          image.name,
+          PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        );
+        attachments.push(
+          await ownedComposerImageAttachment({
+            fileUri,
+            name: image.name,
+            mimeType: image.mimeType,
+          }),
+        );
+      } catch (cause) {
+        error = errorDisplayMessage(cause, m) ?? m(msg("Failed to read ''{name}''.", { name }));
+      }
+    } finally {
+      for (const renderUri of ownedRenderUris) {
+        await removeRenderedPhoto(renderUri);
+      }
     }
   }
 
@@ -644,6 +665,12 @@ function mimeTypeFromUri(uri: string): string {
     case "heic":
     case "heif":
       return "image/heic";
+    case "heics":
+    case "heifs":
+      return "image/heic-sequence";
+    case "avif":
+    case "avifs":
+      return "image/avif";
     default:
       return "image/png";
   }

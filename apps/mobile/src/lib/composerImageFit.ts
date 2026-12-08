@@ -16,8 +16,8 @@ const MAX_BYTE_LIMIT_SHRINKS = 3;
 export function isHeifImage(mimeType: string, name: string): boolean {
   const mime = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return (
-    /^image\/hei[cf]$/.test(mime) ||
-    ((mime === "" || GENERIC_MIME_TYPES.has(mime)) && /\.hei[cf]$/i.test(name))
+    /^image\/(?:hei[cf](?:-sequence)?|avif(?:-sequence)?)$/.test(mime) ||
+    ((mime === "" || GENERIC_MIME_TYPES.has(mime)) && /\.(?:hei[cf]s?|avifs?)$/i.test(name))
   );
 }
 
