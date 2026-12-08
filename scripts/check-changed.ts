@@ -382,7 +382,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     rootPackage.scripts["knip:check:files"],
     rootPackage.scripts["knip:check:exports"],
   ]) {
-    const [bin, ...args] = command.trim().split(/\s+/);
+    // check:changed already holds the heavy-check lock, so drop the wrapper and run knip directly.
+    const unwrapped = command.trim().replace(/^node scripts\/with-heavy-check-lock\.ts\s+/, "");
+    const [bin, ...args] = unwrapped.split(/\s+/);
     if (bin !== "knip" || /["'$\\|;&<>]/.test(command)) {
       return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
     }

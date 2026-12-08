@@ -1,1 +1,1 @@
-vp staged
+node scripts/with-heavy-check-lock.ts vp staged

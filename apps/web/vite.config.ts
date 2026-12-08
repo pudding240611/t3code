@@ -141,6 +141,8 @@ const browserTestProject = {
   test: {
     name: "browser",
     include: ["src/**/*.browser.test.{ts,tsx}"],
+    // Chromium plus the Vite graph is the heaviest check; queue it with other worktrees' heavy checks.
+    globalSetup: ["../../scripts/heavy-check-lock.globalSetup.ts"],
     hookTimeout: 15_000,
     testTimeout: 15_000,
     setupFiles: ["./test/browserSetup.ts"],

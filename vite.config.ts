@@ -118,7 +118,7 @@ export default defineConfig({
             cache: false,
           },
       "typecheck:all": {
-        command: `vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        command: `node scripts/with-heavy-check-lock.ts vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
     },

@@ -396,7 +396,7 @@ function launcherFixture() {
     JSON.stringify({
       type: "module",
       scripts: {
-        "knip:check:files": "knip --include files",
+        "knip:check:files": "node scripts/with-heavy-check-lock.ts knip --include files",
         "knip:check:exports": "knip --exports",
       },
     }),

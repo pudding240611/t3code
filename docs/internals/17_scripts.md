@@ -23,3 +23,5 @@ Repository and package scripts are written in TypeScript with Effect and `effect
 ## Exceptions
 
 Thin bootstrap shims that run before dependencies exist (such as `scripts/install.sh` / `scripts/install.ps1` and the zero-dependency `scripts/npm-launcher/t3.mjs`) and e2e test files under `scripts/scenarios/` (which run under the `e2e` runner) do not use `effect/cli`.
+
+The heavy-check lock ([`scripts/lib/heavy-check-lock.ts`](../../scripts/lib/heavy-check-lock.ts), [`scripts/with-heavy-check-lock.ts`](../../scripts/with-heavy-check-lock.ts)) is also plain Node. It wraps `vp staged`, the knip scripts, and the web browser tests' global setup synchronously, before any of them load. Every worktree on a machine shares one per-user `flock` file in the temp directory, so concurrent agents queue their memory-heavy checks instead of running them side by side. Nested checks inherit `T3CODE_HEAVY_CHECK_LOCK_HELD=1` and run inside the outer lock, which avoids deadlock. Set `T3CODE_HEAVY_CHECK_LOCK=off` to opt out, or set it to a path to use a different lock. On systems without `flock` (macOS, Windows), checks run unlocked.
