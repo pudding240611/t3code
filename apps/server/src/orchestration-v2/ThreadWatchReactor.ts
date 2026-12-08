@@ -121,11 +121,7 @@ function isContinuousRunWithinBaseline(
     // Legacy records without preparationRetryCount fall back to strict completion ordering.
     return run.preparationRetryCount === undefined && runCompletionMillis(run) > criteria.watchMs;
   }
-  if (criteria.anchorRun !== undefined) {
-    if (run.ordinal < criteria.anchorRun.ordinal) return false;
-    return runCompletionMillis(run) >= criteria.watchMs;
-  }
-  return runCompletionMillis(run) > criteria.watchMs;
+  return runCompletionMillis(run) >= criteria.watchMs;
 }
 
 function wakeRunMessageId(
@@ -440,19 +436,48 @@ const make = Effect.gen(function* () {
       if (watch.runId === undefined) return;
       const watchedRun = runs.find((run) => run.id === watch.runId);
       if (watchedRun === undefined) return;
-      const effectiveRun = resolveContinuationTail(runs, watchedRun);
+      let currentRuns = runs;
+      let currentSupersededRunIds = supersededRunIds;
+      let effectiveRun = resolveContinuationTail(currentRuns, watchedRun);
       if (!TERMINAL_STATUSES.has(effectiveRun.status)) return;
-      const restartPending = yield* engine
-        .restartContinuationPending(effectiveRun)
-        .pipe(Effect.orElseSucceed(() => false));
-      if (restartPending) {
-        yield* scheduleContinuationRecheck(watcherThreadId, watch, effectiveRun);
-        return;
+      while (true) {
+        const restartPending = yield* engine
+          .restartContinuationPending(effectiveRun)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (restartPending) {
+          yield* scheduleContinuationRecheck(watcherThreadId, watch, effectiveRun);
+          return;
+        }
+        if (effectiveRun.status !== "interrupted" && effectiveRun.status !== "failed") {
+          break;
+        }
+        // Re-read runs after checking the outbox so a continuation created between the initial
+        // read and the outbox check suppresses the superseded source run instead of consuming
+        // the one-shot watch.
+        const freshRunsOption = yield* projections
+          .getThreadRecords(watch.targetThreadId, ["runs"])
+          .pipe(Effect.option);
+        if (freshRunsOption._tag === "None") return;
+        currentRuns = [...freshRunsOption.value.runs].sort((a, b) => a.ordinal - b.ordinal);
+        currentSupersededRunIds = new Set<RunId>(
+          currentRuns.flatMap((run) =>
+            run.restartContinuationOfRunId === undefined ? [] : [run.restartContinuationOfRunId],
+          ),
+        );
+        const freshWatchedRun = currentRuns.find((run) => run.id === watch.runId);
+        if (freshWatchedRun === undefined) return;
+        const freshEffectiveRun = resolveContinuationTail(currentRuns, freshWatchedRun);
+        if (!TERMINAL_STATUSES.has(freshEffectiveRun.status)) return;
+        if (freshEffectiveRun.id === effectiveRun.id) {
+          effectiveRun = freshEffectiveRun;
+          break;
+        }
+        effectiveRun = freshEffectiveRun;
       }
       reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: true, seq });
       yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, effectiveRun, {
-        allRuns: runs,
-        supersededRunIds,
+        allRuns: currentRuns,
+        supersededRunIds: currentSupersededRunIds,
       });
       return;
     }
@@ -493,10 +518,6 @@ const make = Effect.gen(function* () {
           wakeRunMessageId(watcherThreadId, run.threadId, run.id, watch.createdAt),
         ),
     );
-    if (missedRuns.length > 0) {
-      reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: true, seq });
-    }
-
     for (const run of missedRuns) {
       const restartPending = yield* engine
         .restartContinuationPending(run)
@@ -505,9 +526,41 @@ const make = Effect.gen(function* () {
         yield* scheduleContinuationRecheck(watcherThreadId, watch, run);
         break;
       }
-      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, run, {
-        allRuns: runs,
-        supersededRunIds,
+      let wakeRun = run;
+      let wakeRuns = runs;
+      let wakeSupersededRunIds = supersededRunIds;
+      if (run.status === "interrupted" || run.status === "failed") {
+        // Revalidate against current runs after checking the outbox so a newly created
+        // continuation or workspace-preparation retry suppresses the superseded source wake.
+        const freshRunsOption = yield* projections
+          .getThreadRecords(watch.targetThreadId, ["runs"])
+          .pipe(Effect.option);
+        if (freshRunsOption._tag === "None") return;
+        const freshRuns = [...freshRunsOption.value.runs].sort((a, b) => a.ordinal - b.ordinal);
+        const freshSupersededRunIds = new Set<RunId>(
+          freshRuns.flatMap((candidate) =>
+            candidate.restartContinuationOfRunId === undefined
+              ? []
+              : [candidate.restartContinuationOfRunId],
+          ),
+        );
+        if (freshSupersededRunIds.has(run.id)) continue;
+        const freshRun = freshRuns.find((candidate) => candidate.id === run.id);
+        if (
+          freshRun !== undefined &&
+          (!TERMINAL_STATUSES.has(freshRun.status) ||
+            (freshRun.preparationRetryCount ?? 0) > (run.preparationRetryCount ?? 0))
+        ) {
+          continue;
+        }
+        wakeRun = freshRun ?? run;
+        wakeRuns = freshRuns;
+        wakeSupersededRunIds = freshSupersededRunIds;
+      }
+      reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: true, seq });
+      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, wakeRun, {
+        allRuns: wakeRuns,
+        supersededRunIds: wakeSupersededRunIds,
         skipContinuousBaselineCheck: true,
       });
     }

@@ -372,6 +372,8 @@ describe("ThreadWatchReactor", () => {
           targetThreadId: TARGET_THREAD_ID,
           targetTitle: "Idle Target",
           mode: "continuous",
+          baselineMaxRunOrdinal: 1,
+          baselineActiveRunIds: [],
           createdAt: "2026-12-05T06:00:00.000Z",
         };
         const anchoredWatch: ThreadWatchEntry = {
@@ -1160,6 +1162,165 @@ describe("ThreadWatchReactor", () => {
         expect(yield* Ref.get(cursorWakes)).toMatchObject([
           { targetThreadId: targetB, terminalRunId: runB.id },
         ]);
+      }),
+  );
+
+  it.effect(
+    "preserves legacy continuous watch eligibility for earlier-ordinal and same-ms completions and suppresses stale one-shot wakes when a continuation lands before outbox check",
+    () =>
+      Effect.gen(function* () {
+        // 1. Anchored legacy continuous watch (no baselineMaxRunOrdinal) anchored to queued run-2
+        //    must still deliver run-1 completing after registration, and unanchored legacy watch
+        //    must still deliver a same-ms completion.
+        const legacyAnchoredWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Legacy Target",
+          mode: "continuous",
+          runId: RunId.make("run-legacy-2"),
+          createdAt: "2026-12-05T06:00:05.000Z",
+        };
+        const legacyUnanchoredWatch: ThreadWatchEntry = {
+          targetThreadId: ThreadId.make("thread-target-legacy-unanchored"),
+          targetTitle: "Legacy Unanchored",
+          mode: "continuous",
+          createdAt: "2026-12-05T06:00:05.000Z",
+        };
+        const legacyRun1: OrchestrationV2Run = {
+          ...makeRun("run-legacy-1", "completed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:06.000Z"),
+        };
+        const legacyRun2 = makeRun("run-legacy-2", "queued", 2);
+        const sameMsRun: OrchestrationV2Run = {
+          ...makeRun("run-same-ms", "completed", 1),
+          threadId: legacyUnanchoredWatch.targetThreadId,
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"),
+        };
+
+        const legacyDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const legacyReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(legacyDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [legacyAnchoredWatch, legacyUnanchoredWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      const runs =
+                        threadId === TARGET_THREAD_ID
+                          ? [legacyRun1, legacyRun2]
+                          : threadId === legacyUnanchoredWatch.targetThreadId
+                            ? [sameMsRun]
+                            : [];
+                      return Effect.succeed({ runs, runtimeRequests: [] } as never);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* legacyReactor.reconcileAll();
+        expect(yield* Ref.get(legacyDispatched)).toMatchObject([
+          { targetThreadId: TARGET_THREAD_ID, terminalRunId: legacyRun1.id },
+          {
+            targetThreadId: legacyUnanchoredWatch.targetThreadId,
+            terminalRunId: sameMsRun.id,
+          },
+        ]);
+
+        // 2. One-shot reconciliation: if continuation run-cont is created between the initial run
+        //    list read and restartContinuationPending returning false, revalidation suppresses the
+        //    stale wake on interrupted run-src instead of consuming the one-shot watch.
+        const onceTarget = ThreadId.make("thread-once-cont-race");
+        const runSrc = {
+          ...makeRun("run-src", "interrupted", 1),
+          threadId: onceTarget,
+        };
+        const runCont = {
+          ...makeRun("run-cont", "running", 2, runSrc.id),
+          threadId: onceTarget,
+        };
+        const onceRaceWatch: ThreadWatchEntry = {
+          targetThreadId: onceTarget,
+          targetTitle: "Once Cont Race",
+          mode: "once",
+          runId: runSrc.id,
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const raceRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([runSrc]);
+        const raceDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const raceReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(raceDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () =>
+                    // Continuation lands right as outbox settles and returns false.
+                    Ref.set(raceRunsRef, [runSrc, runCont]).pipe(Effect.as(false)),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [onceRaceWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(raceRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* raceReactor.reconcileAll();
+        expect(yield* Ref.get(raceDispatched)).toHaveLength(0);
       }),
   );
 });

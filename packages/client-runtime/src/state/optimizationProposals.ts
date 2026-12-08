@@ -271,7 +271,8 @@ export function proposalHandoffModels(
           label: `${providerName} · ${model.name}`,
           model: { instanceId: provider.instanceId, model: model.slug },
           supportsPlanMode:
-            provider.supportsPlanInteractionMode ?? provider.showInteractionModeToggle !== false,
+            provider.supportsPlanInteractionMode ??
+            (provider.driver === "opencode" ? true : provider.showInteractionModeToggle !== false),
         },
       ];
     });
