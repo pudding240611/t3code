@@ -460,8 +460,55 @@ export const rewriteResourceUri = (
               };
             }
             if (restoredSeg.changed) anyChanged = true;
-            for (const part of restoredSeg.value.split("/")) {
-              expandedSegments.push({ text: part, fromPlaceholder: true });
+            const hasEncodedSlash = /%2f/i.test(rawSeg);
+            if (hasEncodedSlash && !restoredSeg.changed) {
+              expandedSegments.push({ text: restoredSeg.value, fromPlaceholder: false });
+            } else if (hasEncodedSlash) {
+              // Preserve encoded `%2F` delimiters while still expanding multi-segment restored paths.
+              const subPieces = rawSeg.split(/(%2f)/i);
+              let joined = "";
+              let expandedAny = false;
+              for (const piece of subPieces) {
+                if (/^%2f$/i.test(piece)) {
+                  joined += "/";
+                  continue;
+                }
+                const decodedPiece = decodeURIComponent(piece);
+                const restoredPiece = restoreUriSegmentPlaceholders(
+                  decodedPiece,
+                  pathRestore.restore,
+                );
+                if (!restoredPiece.ok) {
+                  return {
+                    ok: false,
+                    error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+                  };
+                }
+                if (restoredPiece.changed && /[/\\]/.test(restoredPiece.value)) {
+                  expandedAny = true;
+                }
+                joined += restoredPiece.value;
+              }
+              if (expandedAny) {
+                for (const part of joined
+                  .replace(/\\/g, "/")
+                  .split("/")
+                  .filter((p, idx, arr) => p.length > 0 || (idx > 0 && idx < arr.length - 1))) {
+                  expandedSegments.push({ text: part, fromPlaceholder: true });
+                }
+              } else {
+                expandedSegments.push({ text: joined, fromPlaceholder: false });
+              }
+            } else {
+              const splitSource = restoredSeg.changed
+                ? restoredSeg.value.replace(/\\/g, "/")
+                : restoredSeg.value;
+              const parts = splitSource
+                .split("/")
+                .filter((p, idx, arr) => p.length > 0 || (idx > 0 && idx < arr.length - 1));
+              for (const part of parts) {
+                expandedSegments.push({ text: part, fromPlaceholder: true });
+              }
             }
           } else {
             expandedSegments.push({ text: decodedSeg, fromPlaceholder: false });

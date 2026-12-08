@@ -1079,6 +1079,44 @@ describe("WebCodex identity fallback", () => {
     zeroLenVp8Webp.write("WEBP", 8);
     zeroLenVp8Webp.write("VP8 ", 12);
     zeroLenVp8Webp.writeUInt32LE(0, 16);
+    // 10-byte VP8 keyframe header with no frame payload (firstPartitionSize === 0, size === 10).
+    const headerOnlyVp8Webp = Buffer.alloc(30);
+    headerOnlyVp8Webp.write("RIFF", 0);
+    headerOnlyVp8Webp.writeUInt32LE(22, 4);
+    headerOnlyVp8Webp.write("WEBP", 8);
+    headerOnlyVp8Webp.write("VP8 ", 12);
+    headerOnlyVp8Webp.writeUInt32LE(10, 16);
+    headerOnlyVp8Webp[23] = 0x9d;
+    headerOnlyVp8Webp[24] = 0x01;
+    headerOnlyVp8Webp[25] = 0x2a;
+    headerOnlyVp8Webp.writeUInt16LE(1, 26);
+    headerOnlyVp8Webp.writeUInt16LE(1, 28);
+    // ANMF containing two VP8 bitstream chunks (duplicate bitstream in a single frame).
+    const validVp8Payload = Buffer.alloc(12);
+    validVp8Payload[0] = 0x20; // keyframe, firstPartitionSize = 1
+    validVp8Payload[3] = 0x9d;
+    validVp8Payload[4] = 0x01;
+    validVp8Payload[5] = 0x2a;
+    validVp8Payload.writeUInt16LE(1, 6);
+    validVp8Payload.writeUInt16LE(1, 8);
+    validVp8Payload[10] = 0x00;
+    validVp8Payload[11] = 0x00;
+    const vp8SubChunk = Buffer.concat([
+      Buffer.from("VP8 ", "latin1"),
+      Buffer.from([validVp8Payload.length, 0, 0, 0]),
+      validVp8Payload,
+    ]);
+    const multiBitstreamAnmfBody = Buffer.concat([Buffer.alloc(16), vp8SubChunk, vp8SubChunk]);
+    const multiBitstreamAnmfWebp = Buffer.concat([
+      Buffer.from("RIFF", "latin1"),
+      Buffer.from([0, 0, 0, 0]),
+      Buffer.from("WEBP", "latin1"),
+      Buffer.from("ANMF", "latin1"),
+      Buffer.from([0, 0, 0, 0]),
+      multiBitstreamAnmfBody,
+    ]);
+    multiBitstreamAnmfWebp.writeUInt32LE(multiBitstreamAnmfWebp.length - 8, 4);
+    multiBitstreamAnmfWebp.writeUInt32LE(multiBitstreamAnmfBody.length, 16);
     const malformedImages = redactMcpResponsePayload(
       {
         jsonrpc: "2.0",
@@ -1089,6 +1127,12 @@ describe("WebCodex identity fallback", () => {
             { type: "image", mimeType: "image/png", data: badCrcPngB64 },
             { type: "image", mimeType: "image/webp", data: vp8xOnlyWebp.toString("base64") },
             { type: "image", mimeType: "image/webp", data: zeroLenVp8Webp.toString("base64") },
+            { type: "image", mimeType: "image/webp", data: headerOnlyVp8Webp.toString("base64") },
+            {
+              type: "image",
+              mimeType: "image/webp",
+              data: multiBitstreamAnmfWebp.toString("base64"),
+            },
             { type: "image", mimeType: "image/gif", data: truncatedGifB64 },
             { type: "image", mimeType: "image/avif", data: avifB64 },
           ],
@@ -1097,6 +1141,8 @@ describe("WebCodex identity fallback", () => {
       { mode: "strict", token: secretToken, boundProject, redactIdentity },
     ) as { result: { content: Array<{ data: string }> } };
     expect(malformedImages.result.content.map((item) => item.data)).toEqual([
+      "",
+      "",
       "",
       "",
       "",

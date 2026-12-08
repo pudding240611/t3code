@@ -1461,20 +1461,28 @@ const isValidJpegStructure = (bytes: Buffer): boolean => {
   return false;
 };
 
-const isValidVp8Payload = (bytes: Buffer, offset: number, size: number): boolean =>
-  size >= 10 &&
-  (bytes[offset]! & 0x01) === 0 &&
-  bytes[offset + 3] === 0x9d &&
-  bytes[offset + 4] === 0x01 &&
-  bytes[offset + 5] === 0x2a;
+const isValidVp8Payload = (bytes: Buffer, offset: number, size: number): boolean => {
+  if (size <= 10) return false;
+  const frameTag = bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16);
+  if ((frameTag & 0x01) !== 0) return false;
+  const firstPartitionSize = frameTag >>> 5;
+  if (firstPartitionSize === 0 || 10 + firstPartitionSize > size) return false;
+  if (bytes[offset + 3] !== 0x9d || bytes[offset + 4] !== 0x01 || bytes[offset + 5] !== 0x2a) {
+    return false;
+  }
+  const width = (bytes[offset + 6]! | (bytes[offset + 7]! << 8)) & 0x3fff;
+  const height = (bytes[offset + 8]! | (bytes[offset + 9]! << 8)) & 0x3fff;
+  return width > 0 && height > 0;
+};
 
 const isValidVp8lPayload = (bytes: Buffer, offset: number, size: number): boolean =>
-  size >= 5 && bytes[offset] === 0x2f;
+  size > 5 && bytes[offset] === 0x2f && bytes[offset + 4]! >>> 5 === 0;
 
 const isValidAnmfPayload = (bytes: Buffer, offset: number, size: number): boolean => {
   if (size < 24) return false;
   const end = offset + size;
   let pos = offset + 16;
+  let sawAlph = false;
   let sawFrameData = false;
   while (pos < end) {
     if (pos + 8 > end) return false;
@@ -1483,10 +1491,17 @@ const isValidAnmfPayload = (bytes: Buffer, offset: number, size: number): boolea
     const subPayload = pos + 8;
     const subNext = subPayload + subSize + (subSize % 2);
     if (subNext > end) return false;
-    if (subFourcc === "VP8 " && isValidVp8Payload(bytes, subPayload, subSize)) {
+    if (subFourcc === "ALPH") {
+      if (sawAlph || sawFrameData || subSize < 1) return false;
+      sawAlph = true;
+    } else if (subFourcc === "VP8 ") {
+      if (sawFrameData || !isValidVp8Payload(bytes, subPayload, subSize)) return false;
       sawFrameData = true;
-    } else if (subFourcc === "VP8L" && isValidVp8lPayload(bytes, subPayload, subSize)) {
+    } else if (subFourcc === "VP8L") {
+      if (sawAlph || sawFrameData || !isValidVp8lPayload(bytes, subPayload, subSize)) return false;
       sawFrameData = true;
+    } else {
+      return false;
     }
     pos = subNext;
   }
@@ -1504,7 +1519,9 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
   const riffEnd = 8 + bytes.readUInt32LE(4);
   if (riffEnd < 20 || riffEnd !== bytes.length) return false;
   let offset = 12;
-  let sawImageChunk = false;
+  let sawAlph = false;
+  let sawStillImage = false;
+  let sawAnimationFrame = false;
   while (offset < riffEnd) {
     if (offset + 8 > riffEnd) return false;
     const fourcc = bytes.subarray(offset, offset + 4).toString("latin1");
@@ -1513,19 +1530,33 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
     const nextOffset = payloadOffset + size + (size % 2);
     if (nextOffset > riffEnd) return false;
     if (fourcc === "VP8X" && (offset !== 12 || size !== 10)) return false;
-    if (fourcc === "VP8 ") {
-      if (!isValidVp8Payload(bytes, payloadOffset, size)) return false;
-      sawImageChunk = true;
+    if (fourcc === "ALPH") {
+      if (sawAlph || sawStillImage || sawAnimationFrame || size < 1) return false;
+      sawAlph = true;
+    } else if (fourcc === "VP8 ") {
+      if (sawStillImage || sawAnimationFrame || !isValidVp8Payload(bytes, payloadOffset, size)) {
+        return false;
+      }
+      sawStillImage = true;
     } else if (fourcc === "VP8L") {
-      if (!isValidVp8lPayload(bytes, payloadOffset, size)) return false;
-      sawImageChunk = true;
+      if (
+        sawAlph ||
+        sawStillImage ||
+        sawAnimationFrame ||
+        !isValidVp8lPayload(bytes, payloadOffset, size)
+      ) {
+        return false;
+      }
+      sawStillImage = true;
     } else if (fourcc === "ANMF") {
-      if (!isValidAnmfPayload(bytes, payloadOffset, size)) return false;
-      sawImageChunk = true;
+      if (sawAlph || sawStillImage || !isValidAnmfPayload(bytes, payloadOffset, size)) {
+        return false;
+      }
+      sawAnimationFrame = true;
     }
     offset = nextOffset;
   }
-  return sawImageChunk && offset === riffEnd;
+  return (sawStillImage || sawAnimationFrame) && offset === riffEnd;
 };
 
 const isValidGifStructure = (bytes: Buffer): boolean => {

@@ -630,5 +630,27 @@ describe("WebCodex argument preparation", () => {
         { wrapped: false, restore: placeholders.restore, projectRoots },
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
+
+    // Windows project-root placeholders normalize backslashes while untouched segments preserve `%2F`.
+    const winRootToken = placeholders.forValue("host-path", "C:\\Users\\Alice\\repo");
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `file:///${winRootToken}/src/app.ts`,
+          uris: [`file:///${winRootToken}/src/a%2Fb.ts`],
+        },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots: ["C:\\Users\\Alice\\repo"] },
+      ),
+    ).toEqual({
+      ok: true,
+      args: {
+        uri: "file:///workspace/src/app.ts",
+        uris: ["file:///workspace/src/a%2Fb.ts"],
+      },
+    });
   });
 });
