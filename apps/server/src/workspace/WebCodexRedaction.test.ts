@@ -1117,6 +1117,18 @@ describe("WebCodex identity fallback", () => {
     ]);
     multiBitstreamAnmfWebp.writeUInt32LE(multiBitstreamAnmfWebp.length - 8, 4);
     multiBitstreamAnmfWebp.writeUInt32LE(multiBitstreamAnmfBody.length, 16);
+    // Single-bitstream ANMF missing required VP8X(animation flag) + ANIM container headers.
+    const singleAnmfBody = Buffer.concat([Buffer.alloc(16), vp8SubChunk]);
+    const headerlessAnmfWebp = Buffer.concat([
+      Buffer.from("RIFF", "latin1"),
+      Buffer.from([0, 0, 0, 0]),
+      Buffer.from("WEBP", "latin1"),
+      Buffer.from("ANMF", "latin1"),
+      Buffer.from([0, 0, 0, 0]),
+      singleAnmfBody,
+    ]);
+    headerlessAnmfWebp.writeUInt32LE(headerlessAnmfWebp.length - 8, 4);
+    headerlessAnmfWebp.writeUInt32LE(singleAnmfBody.length, 16);
     const malformedImages = redactMcpResponsePayload(
       {
         jsonrpc: "2.0",
@@ -1133,6 +1145,11 @@ describe("WebCodex identity fallback", () => {
               mimeType: "image/webp",
               data: multiBitstreamAnmfWebp.toString("base64"),
             },
+            {
+              type: "image",
+              mimeType: "image/webp",
+              data: headerlessAnmfWebp.toString("base64"),
+            },
             { type: "image", mimeType: "image/gif", data: truncatedGifB64 },
             { type: "image", mimeType: "image/avif", data: avifB64 },
           ],
@@ -1141,6 +1158,7 @@ describe("WebCodex identity fallback", () => {
       { mode: "strict", token: secretToken, boundProject, redactIdentity },
     ) as { result: { content: Array<{ data: string }> } };
     expect(malformedImages.result.content.map((item) => item.data)).toEqual([
+      "",
       "",
       "",
       "",

@@ -6367,6 +6367,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         const pingSessionsSeen: Array<string | undefined> = [];
         let holdNextPingStarted: Deferred.Deferred<void> | undefined;
         let releaseNextPing: Deferred.Deferred<void> | undefined;
+        let heldPingStatus = 200;
+        let initCalls = 0;
         let holdNextGetStarted: Deferred.Deferred<void> | undefined;
         let releaseNextGet: Deferred.Deferred<void> | undefined;
         let failProbeForSessionA = true;
@@ -6405,6 +6407,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             const id = payload.id ?? null;
 
             if (method === "initialize") {
+              initCalls += 1;
               return HttpClientResponse.fromWeb(
                 req,
                 new Response(
@@ -6499,6 +6502,12 @@ describe("RedactingWebCodexMcpProxy", () => {
                 releaseNextPing = undefined;
                 yield* Deferred.succeed(s, undefined);
                 yield* Deferred.await(r);
+                if (heldPingStatus === 404) {
+                  return HttpClientResponse.fromWeb(
+                    req,
+                    new Response("stale session", { status: 404 }),
+                  );
+                }
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(JSON.stringify({ jsonrpc: "2.0", id, result: {} }), {
@@ -6681,6 +6690,30 @@ describe("RedactingWebCodexMcpProxy", () => {
           activeSession = "sess-after-delete";
           yield* post({ jsonrpc: "2.0", id: "ping-after-del", method: "ping" });
           expect(pingSessionsSeen[0]).toBeUndefined();
+
+          // 4. A late 404 from a POST dispatched before DELETE must NOT reopen a deleted session.
+          const del404Started = yield* Deferred.make<void>();
+          const del404Release = yield* Deferred.make<void>();
+          holdNextPingStarted = del404Started;
+          releaseNextPing = del404Release;
+          heldPingStatus = 404;
+          const preDelete404Fiber = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "ping-404-before-del", method: "ping" }),
+          );
+          yield* Deferred.await(del404Started);
+          yield* proxy
+            .handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", { method: "DELETE" }),
+              ),
+            )
+            .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
+          const initsBeforeLate404 = initCalls;
+          yield* Deferred.succeed(del404Release, undefined);
+          const late404Res = yield* Fiber.join(preDelete404Fiber);
+          expect(initCalls).toBe(initsBeforeLate404);
+          expect(late404Res.headers["mcp-session-id"]).toBeUndefined();
+          heldPingStatus = 200;
         }).pipe(Effect.provide(proxyLayer));
       }),
   );

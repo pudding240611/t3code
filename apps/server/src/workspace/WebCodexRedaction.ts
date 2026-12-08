@@ -1519,6 +1519,8 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
   const riffEnd = 8 + bytes.readUInt32LE(4);
   if (riffEnd < 20 || riffEnd !== bytes.length) return false;
   let offset = 12;
+  let hasVp8xAnimationFlag = false;
+  let sawAnim = false;
   let sawAlph = false;
   let sawStillImage = false;
   let sawAnimationFrame = false;
@@ -1529,17 +1531,30 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
     const payloadOffset = offset + 8;
     const nextOffset = payloadOffset + size + (size % 2);
     if (nextOffset > riffEnd) return false;
-    if (fourcc === "VP8X" && (offset !== 12 || size !== 10)) return false;
-    if (fourcc === "ALPH") {
+    if (fourcc === "VP8X") {
+      if (offset !== 12 || size !== 10) return false;
+      hasVp8xAnimationFlag = (bytes[payloadOffset]! & 0x02) !== 0;
+    } else if (fourcc === "ANIM") {
+      if (!hasVp8xAnimationFlag || sawAnim || sawStillImage || sawAnimationFrame || size !== 6) {
+        return false;
+      }
+      sawAnim = true;
+    } else if (fourcc === "ALPH") {
       if (sawAlph || sawStillImage || sawAnimationFrame || size < 1) return false;
       sawAlph = true;
     } else if (fourcc === "VP8 ") {
-      if (sawStillImage || sawAnimationFrame || !isValidVp8Payload(bytes, payloadOffset, size)) {
+      if (
+        hasVp8xAnimationFlag ||
+        sawStillImage ||
+        sawAnimationFrame ||
+        !isValidVp8Payload(bytes, payloadOffset, size)
+      ) {
         return false;
       }
       sawStillImage = true;
     } else if (fourcc === "VP8L") {
       if (
+        hasVp8xAnimationFlag ||
         sawAlph ||
         sawStillImage ||
         sawAnimationFrame ||
@@ -1549,14 +1564,22 @@ const isValidWebpStructure = (bytes: Buffer): boolean => {
       }
       sawStillImage = true;
     } else if (fourcc === "ANMF") {
-      if (sawAlph || sawStillImage || !isValidAnmfPayload(bytes, payloadOffset, size)) {
+      if (
+        !hasVp8xAnimationFlag ||
+        !sawAnim ||
+        sawAlph ||
+        sawStillImage ||
+        !isValidAnmfPayload(bytes, payloadOffset, size)
+      ) {
         return false;
       }
       sawAnimationFrame = true;
     }
     offset = nextOffset;
   }
-  return (sawStillImage || sawAnimationFrame) && offset === riffEnd;
+  return (
+    (hasVp8xAnimationFlag ? sawAnim && sawAnimationFrame : sawStillImage) && offset === riffEnd
+  );
 };
 
 const isValidGifStructure = (bytes: Buffer): boolean => {

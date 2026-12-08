@@ -524,6 +524,7 @@ export const rewriteResourceUri = (
           pathSegments = pathSegments.slice(1);
         } else if (anyChanged && pathRestore.projectRoots !== undefined) {
           for (const root of pathRestore.projectRoots) {
+            const isWindowsRoot = /^[A-Za-z]:[\\/]/.test(root);
             const rootParts = root
               .replace(/\\/g, "/")
               .replace(/^\/+|\/+$/g, "")
@@ -531,7 +532,11 @@ export const rewriteResourceUri = (
             if (
               rootParts.length > 0 &&
               pathSegments.length >= rootParts.length &&
-              rootParts.every((part, idx) => pathSegments[idx]?.text === part)
+              rootParts.every((part, idx) => {
+                const seg = pathSegments[idx]?.text;
+                if (seg === undefined) return false;
+                return isWindowsRoot ? seg.toLowerCase() === part.toLowerCase() : seg === part;
+              })
             ) {
               pathSegments = pathSegments.slice(rootParts.length);
               break;
