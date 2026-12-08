@@ -765,6 +765,11 @@ describe("WebCodex identity fallback", () => {
                   default: { title: "test", description: "test" },
                   examples: [{ title: "test" }],
                 },
+                default: {
+                  type: "string",
+                  description: "Default branch on test runner",
+                  default: "test",
+                },
               },
             },
           },
@@ -796,6 +801,10 @@ describe("WebCodex identity fallback", () => {
                 default: { title: string; description: string };
                 examples: Array<{ title: string }>;
               };
+              default: {
+                description: string;
+                default: string;
+              };
             };
           };
         }>;
@@ -822,6 +831,10 @@ describe("WebCodex identity fallback", () => {
       description: "test",
     });
     expect(tool.inputSchema.properties.metadata.examples).toEqual([{ title: "test" }]);
+    expect(tool.inputSchema.properties.default.description).toBe(
+      `Default branch on ${p("host", 1)} runner`,
+    );
+    expect(tool.inputSchema.properties.default.default).toBe("test");
 
     // A runner named "tools" must not rename protocol keys like result.tools in tools/list.
     const toolsHostIdentity = compileWebCodexIdentity([["host", "tools"]]);
@@ -845,11 +858,13 @@ describe("WebCodex identity fallback", () => {
     const placeholders = makeWebCodexIdentityPlaceholders();
     const redactIdentity = compileWebCodexIdentity([["ip", "192.0.2.44"]], [], placeholders);
     const boundProject = "agent:runner-alpha:demo-repo";
+    const configuredOrigin = "https://hub.internal.example:8443";
     const rawJsonFile = JSON.stringify(
       {
         project_id: boundProject,
         uri: `webcodex-resource://project/${Buffer.from(boundProject).toString("base64url")}/src/a.ts`,
         hostname: "app.example.com",
+        hub: configuredOrigin,
         endpoint: "http://192.0.2.44:8080",
       },
       null,
@@ -864,7 +879,7 @@ describe("WebCodex identity fallback", () => {
           content: [{ type: "text", text: rawJsonFile }],
         },
       },
-      { mode: "code", boundProject, redactIdentity },
+      { mode: "code", origin: configuredOrigin, boundProject, redactIdentity },
     ) as { result: { content: Array<{ type: string; text: string }> } };
 
     const redactedText = payload.result.content[0]!.text;
@@ -873,6 +888,9 @@ describe("WebCodex identity fallback", () => {
       `"uri": "webcodex-resource://project/${Buffer.from(boundProject).toString("base64url")}/src/a.ts"`,
     );
     expect(redactedText).toContain('"hostname": "app.example.com"');
+    expect(redactedText).not.toContain(configuredOrigin);
+    expect(redactedText).not.toContain("[WebCodex origin]");
+    expect(redactedText).toContain(`"hub": "${p("private", 1)}"`);
     expect(redactedText).toContain(`"endpoint": "http://${p("ip", 1)}:8080"`);
     expect(placeholders.restore(redactedText)).toBe(rawJsonFile);
   });

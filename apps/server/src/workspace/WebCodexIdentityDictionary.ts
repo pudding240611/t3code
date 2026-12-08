@@ -669,12 +669,16 @@ export interface WebCodexIdentityCache {
   expiresAt: number;
   inFlight?: Deferred.Deferred<void>;
   generation?: number;
+  sessionRejected?: boolean;
 }
 
 export const invalidateWebCodexIdentity = (cache: WebCodexIdentityCache): void => {
   cache.generation = (cache.generation ?? 0) + 1;
+  cache.entries = [];
+  delete cache.platform;
   cache.expiresAt = 0;
   delete cache.inFlight;
+  delete cache.sessionRejected;
 };
 
 export const refreshWebCodexIdentity = Effect.fnUntraced(function* (

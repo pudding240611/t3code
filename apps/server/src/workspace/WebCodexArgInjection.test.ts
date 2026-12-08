@@ -468,13 +468,17 @@ describe("WebCodex argument preparation", () => {
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
     // Percent-encoded placeholder values (e.g. "Work%20Station" captured from a listed URI)
-    // must restore to single-encoded "Work%20Station.js" rather than double-encoded "Work%2520Station.js".
+    // must restore to single-encoded "Work%20Station.js" across webcodex-resource://, webcodex://, and file:// URIs.
     const spacedHostToken = placeholders.forValue("host", "Work%20Station");
     expect(
       validateAndRewriteToolArguments(
         {
           uri: `webcodex-resource://project/workspace/files/src/${spacedHostToken}.js`,
-          uris: [`file:///workspace/src/${spacedHostToken}.js`],
+          uris: [
+            `webcodex://projects/workspace/files/src/${spacedHostToken}.js`,
+            `file:///workspace/src/${spacedHostToken}.js`,
+            `file://${boundRootToken}/src/${spacedHostToken}.js`,
+          ],
         },
         "read_resource",
         "read",
@@ -486,7 +490,11 @@ describe("WebCodex argument preparation", () => {
       ok: true,
       args: {
         uri: `webcodex-resource://project/${encodedProject}/files/src/Work%20Station.js`,
-        uris: ["file:///workspace/src/Work%20Station.js"],
+        uris: [
+          `webcodex://projects/${encodedProject}/files/src/Work%20Station.js`,
+          "file:///workspace/src/Work%20Station.js",
+          "file:///workspace/src/Work%20Station.js",
+        ],
       },
     });
   });

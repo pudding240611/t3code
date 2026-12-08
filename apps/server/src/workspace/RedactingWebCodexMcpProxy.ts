@@ -97,26 +97,33 @@ const IDENTITY_PENDING_ERROR_TEXT =
 const isIdentityRequiredTool = (toolName: string | undefined): boolean =>
   toolName !== undefined && IDENTITY_REQUIRED_TOOL_NAMES.has(toolName);
 
-const messageToolName = (msg: unknown): string | undefined => {
-  if (!isRecord(msg) || msg.method !== "tools/call" || !isRecord(msg.params)) return undefined;
-  return typeof msg.params.name === "string" ? msg.params.name : undefined;
-};
+const expectsJsonRpcResponse = (msg: unknown): boolean =>
+  isRecord(msg) && typeof msg.method === "string" && msg.id !== undefined;
+
+interface PreparedRpcMessageEntry {
+  readonly message: unknown;
+  readonly toolName?: string;
+}
 
 const partitionUnprobedIdentityRequiredMessages = (
-  messages: ReadonlyArray<unknown>,
+  entries: ReadonlyArray<PreparedRpcMessageEntry>,
   probed: boolean,
 ): {
-  readonly remaining: Array<unknown>;
+  readonly remaining: Array<PreparedRpcMessageEntry>;
   readonly blocked: Array<Record<string, Schema.Json>>;
 } => {
-  if (probed) return { remaining: [...messages], blocked: [] };
-  const remaining: Array<unknown> = [];
+  if (probed) return { remaining: [...entries], blocked: [] };
+  const remaining: Array<PreparedRpcMessageEntry> = [];
   const blocked: Array<Record<string, Schema.Json>> = [];
-  for (const msg of messages) {
-    if (isIdentityRequiredTool(messageToolName(msg))) {
-      blocked.push(identityPendingToolErrorPayload(isRecord(msg) ? msg.id : null));
+  for (const entry of entries) {
+    if (isIdentityRequiredTool(entry.toolName)) {
+      if (expectsJsonRpcResponse(entry.message)) {
+        blocked.push(
+          identityPendingToolErrorPayload(isRecord(entry.message) ? entry.message.id : null),
+        );
+      }
     } else {
-      remaining.push(msg);
+      remaining.push(entry);
     }
   }
   return { remaining, blocked };
@@ -643,18 +650,44 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     return memory;
   };
 
-  const recordHintsIntoMemory = (memory: ScopeRedactionMemory, payload: unknown) => {
-    const harvested = collectPayloadRedactionHints(payload, false);
-    for (const root of harvested.projectRoots) {
-      addBoundedSetEntry(memory.projectRoots, root, maxHintsPerScope);
+  const recordHintsIntoMemory = (
+    memory: ScopeRedactionMemory,
+    payload: unknown,
+    options?: {
+      readonly modeForItem?: (item: unknown) => "code" | "schema" | "strict" | undefined;
+      readonly defaultMode?: "code" | "schema" | "strict";
+    },
+  ) => {
+    const items = Array.isArray(payload) ? payload : [payload];
+    const projectRoots = new Set<string>();
+    const hostnames = new Set<string>();
+    const usernames = new Set<string>();
+    const runnerClientIds = new Set<string>();
+    for (const item of items) {
+      const mode = options?.modeForItem?.(item) ?? options?.defaultMode ?? "strict";
+      const harvested = collectPayloadRedactionHints(item, false, mode === "code");
+      for (const root of harvested.projectRoots) {
+        projectRoots.add(root);
+        addBoundedSetEntry(memory.projectRoots, root, maxHintsPerScope);
+      }
+      for (const host of harvested.hostnames) {
+        hostnames.add(host);
+        addBoundedSetEntry(memory.hostnames, host, maxHintsPerScope);
+      }
+      for (const user of harvested.usernames) {
+        usernames.add(user);
+        addBoundedSetEntry(memory.usernames, user, maxHintsPerScope);
+      }
+      for (const clientId of harvested.runnerClientIds) {
+        runnerClientIds.add(clientId);
+      }
     }
-    for (const host of harvested.hostnames) {
-      addBoundedSetEntry(memory.hostnames, host, maxHintsPerScope);
-    }
-    for (const user of harvested.usernames) {
-      addBoundedSetEntry(memory.usernames, user, maxHintsPerScope);
-    }
-    return harvested;
+    return {
+      projectRoots: [...projectRoots],
+      hostnames: [...hostnames],
+      usernames: [...usernames],
+      runnerClientIds: [...runnerClientIds],
+    };
   };
 
   const compileScopeIdentity = (memory: ScopeRedactionMemory, access: ProxyAccess) => {
@@ -865,11 +898,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 },
               },
             }).pipe(
-              Effect.map((response) =>
-                response.status < 400
+              Effect.map((response) => {
+                if (
+                  response.status === 404 ||
+                  (response.status === 400 && /session/i.test(response.text))
+                ) {
+                  memory.identity.sessionRejected = true;
+                  return [];
+                }
+                delete memory.identity.sessionRejected;
+                return response.status < 400
                   ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
-                  : [],
-              ),
+                  : [];
+              }),
             ),
           ),
           Effect.orElseSucceed(() => []),
@@ -1571,7 +1612,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return jsonRpcErrorResponse(null, -32600, "Empty JSON-RPC batch.", 400);
       }
 
-      const preparedMessages: unknown[] = [];
+      const preparedEntries: PreparedRpcMessageEntry[] = [];
       const immediateErrors: Record<string, Schema.Json>[] = [];
       let resolvedAccess: ProxyAccess | undefined;
       let isToolsList = false;
@@ -1585,9 +1626,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const requestModeById = new Map<string, "code" | "schema" | "strict">();
       const requestToolNameById = new Map<string, string>();
       const requestStopJobIdById = new Map<string, string>();
-
-      const expectsJsonRpcResponse = (msg: unknown): boolean =>
-        isRecord(msg) && typeof msg.method === "string" && msg.id !== undefined;
 
       for (const msg of messages) {
         const prepared = yield* prepareJsonRpcMessage({
@@ -1653,11 +1691,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               }
             }
           }
-          preparedMessages.push(prepared.preparedMessage);
+          preparedEntries.push({
+            message: prepared.preparedMessage,
+            ...("toolName" in prepared ? { toolName: prepared.toolName } : {}),
+          });
         }
       }
 
-      if (preparedMessages.length === 0) {
+      if (preparedEntries.length === 0) {
         if (immediateErrors.length === 0) {
           return HttpServerResponse.empty({
             status: 202,
@@ -1682,8 +1723,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       }
 
-      const hasRequestExpectingResponse = preparedMessages.some(expectsJsonRpcResponse);
-
       if (resolvedAccess === undefined) {
         return jsonRpcErrorResponse(null, -32001, "No active WebCodex full-mode binding.", 403);
       }
@@ -1697,18 +1736,43 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       if (needsIdentity && !isInitialize)
         yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
 
-      const gateUnprobedIdentityRequiredDispatch = Effect.fnUntraced(function* () {
-        if (!preparedMessages.some((msg) => isIdentityRequiredTool(messageToolName(msg)))) {
+      const gateUnprobedIdentityRequiredDispatch = Effect.fnUntraced(function* (
+        allowSessionRecovery: boolean,
+      ) {
+        if (!preparedEntries.some((entry) => isIdentityRequiredTool(entry.toolName))) {
           return undefined;
         }
         yield* awaitPendingIdentityForResponse(scopeMemory);
-        const probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+        let probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+        if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
+          sessionIds.delete(key);
+          clearSessionJobTrackers(key);
+          upstreamSession = yield* initializeUpstreamSession(
+            threadId,
+            resolvedAccess.origin,
+            resolvedAccess.token,
+            protocolVersion,
+          );
+          invalidateWebCodexIdentity(scopeMemory.identity);
+          scopeMemory.projectLookupGeneration += 1;
+          scopeMemory.projectLookupRetryAt = 0;
+          delete scopeMemory.projectLookup;
+          yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+          yield* awaitPendingIdentityForResponse(scopeMemory);
+          probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+        }
         if (probed) return undefined;
-        const gated = partitionUnprobedIdentityRequiredMessages(preparedMessages, false);
+        const gated = partitionUnprobedIdentityRequiredMessages(preparedEntries, false);
         immediateErrors.push(...gated.blocked);
-        preparedMessages.length = 0;
-        preparedMessages.push(...gated.remaining);
-        if (preparedMessages.length > 0) return undefined;
+        preparedEntries.length = 0;
+        preparedEntries.push(...gated.remaining);
+        if (preparedEntries.length > 0) return undefined;
+        if (immediateErrors.length === 0) {
+          return HttpServerResponse.empty({
+            status: 202,
+            headers: { "cache-control": "no-store" },
+          });
+        }
         const errors = redactLocalErrors(
           immediateErrors,
           resolvedAccess,
@@ -1721,10 +1785,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       });
 
-      const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch();
+      const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch(true);
       if (preDispatchGateResponse !== undefined) return preDispatchGateResponse;
 
-      let sendPayload = isBatch ? preparedMessages : preparedMessages[0];
+      let sendPayload = isBatch
+        ? preparedEntries.map((entry) => entry.message)
+        : preparedEntries[0]?.message;
       let upstream = yield* forwardUpstream({
         origin: resolvedAccess.origin,
         token: resolvedAccess.token,
@@ -1755,9 +1821,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           scopeMemory.projectLookupRetryAt = 0;
           delete scopeMemory.projectLookup;
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
-          const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch();
+          const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
           if (retryGateResponse !== undefined) return retryGateResponse;
-          sendPayload = isBatch ? preparedMessages : preparedMessages[0];
+          sendPayload = isBatch
+            ? preparedEntries.map((entry) => entry.message)
+            : preparedEntries[0]?.message;
         }
         upstream = yield* forwardUpstream({
           origin: resolvedAccess.origin,
@@ -1768,6 +1836,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           protocolVersion,
         }).pipe(Effect.result);
       }
+
+      const hasRequestExpectingResponse = preparedEntries.some((entry) =>
+        expectsJsonRpcResponse(entry.message),
+      );
 
       const sanitizedErrors =
         immediateErrors.length === 0
@@ -1931,6 +2003,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
       const isIdentityProbed = buildRedactionContext().redactIdentity?.probed === true;
 
+      const hintModeOptions = {
+        modeForItem: (item: unknown) => {
+          const itemId = isRecord(item) ? jsonRpcIdKey(item.id) : undefined;
+          return itemId !== undefined ? requestModeById.get(itemId) : undefined;
+        },
+        defaultMode: isToolsList
+          ? ("schema" as const)
+          : isCodeContentTool
+            ? ("code" as const)
+            : ("strict" as const),
+      };
+
       if (upstream.success.contentType.includes("text/event-stream")) {
         if (!isIdentityProbed && !isBatch && isIdentityRequiredTool(singleToolName)) {
           const errorEvent = `data: ${encodeUnknownJson(identityPendingToolErrorPayload(fallbackId))}\n\n`;
@@ -1951,7 +2035,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         );
         recordServerVersionFromPayloads(resolvedAccess.origin, ssePayloads);
         // The JSON frames can introduce identifiers echoed in SSE comments or earlier frames.
-        const frameHints = recordHintsIntoMemory(scopeMemory, ssePayloads);
+        const frameHints = recordHintsIntoMemory(scopeMemory, ssePayloads, hintModeOptions);
         if (singleRunProcessAutoWait && ssePayloads.length === 1) {
           const waitedPayload = yield* tryAutoWaitPendingRunProcess(ssePayloads[0]);
           if (waitedPayload !== ssePayloads[0]) {
@@ -2049,7 +2133,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             headers: responseHeaders,
           });
         }
-        recordHintsIntoMemory(scopeMemory, upstream.success.text);
+        recordHintsIntoMemory(scopeMemory, upstream.success.text, hintModeOptions);
         const safeText =
           singleToolName === "get_runtime_status" ||
           singleToolName === "read_tool_manifest" ||
@@ -2088,7 +2172,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       let parsed: unknown = parsedUpstream.success;
-      const knownRunnerClientIds = recordHintsIntoMemory(scopeMemory, parsed).runnerClientIds;
+      const knownRunnerClientIds = recordHintsIntoMemory(
+        scopeMemory,
+        parsed,
+        hintModeOptions,
+      ).runnerClientIds;
 
       if (Array.isArray(parsed)) {
         recordServerVersionFromPayloads(resolvedAccess.origin, parsed);

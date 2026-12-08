@@ -424,6 +424,12 @@ const CODE_MODE_CONTENT_KEYS = new Set([
 
 const SCHEMA_HUMAN_TEXT_KEYS = new Set(["description", "title"]);
 const SCHEMA_LITERAL_VALUE_KEYS = new Set(["default", "const", "enum", "examples"]);
+const SCHEMA_MAP_CONTAINER_KEYS = new Set([
+  "properties",
+  "patternproperties",
+  "$defs",
+  "definitions",
+]);
 
 export const redactSecretAndOrigin = (
   text: string,
@@ -432,10 +438,17 @@ export const redactSecretAndOrigin = (
   boundProject?: string,
   rewriteResourceUris = true,
   redactProjectIdentifiers = true,
+  originPlaceholder?: (matchedOrigin: string) => string,
 ): string => {
   let out = redactTokenText(text, token);
   if (origin !== undefined && origin.length > 0) {
-    out = out.replaceAll(redactTokenText(origin, token), "[WebCodex origin]");
+    const redactedOrigin = redactTokenText(origin, token);
+    if (out.includes(redactedOrigin)) {
+      out = out.replaceAll(
+        redactedOrigin,
+        originPlaceholder ? originPlaceholder(redactedOrigin) : "[WebCodex origin]",
+      );
+    }
   }
   const b64Url =
     boundProject !== undefined && boundProject.length >= 6
@@ -922,6 +935,9 @@ export const redactWebCodexText = (
     context.boundProject,
     shouldRewriteResourceUris,
     shouldRedactProjectIdentifiers,
+    mode === "code" && context.redactIdentity !== undefined
+      ? (matchedOrigin) => context.redactIdentity!.placeholderFor("private", matchedOrigin)
+      : undefined,
   );
   if (mode !== "code") {
     out = scrubSecrets(out);
@@ -1491,9 +1507,12 @@ const redactValueRecursive = (
       key === "input_schema" ||
       key === "output_schema" ||
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
+    const inSchemaMap = parentKey !== undefined && SCHEMA_MAP_CONTAINER_KEYS.has(parentKey);
     const nextInsideSchemaLiteral =
       insideSchemaLiteral ||
-      ((nextInsideSchema || context.mode === "schema") && SCHEMA_LITERAL_VALUE_KEYS.has(key));
+      (!inSchemaMap &&
+        (nextInsideSchema || context.mode === "schema") &&
+        SCHEMA_LITERAL_VALUE_KEYS.has(key));
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
       const secretSafe = scrubSecrets(

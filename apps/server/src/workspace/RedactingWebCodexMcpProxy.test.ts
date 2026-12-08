@@ -5637,4 +5637,308 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
       }),
   );
+
+  it.effect(
+    "gates gateway-wrapped shell calls and notifications, recovers cold/stale 404 probes, and preserves JSON files in mixed batches",
+    () =>
+      Effect.gen(function* () {
+        const origin = "https://hub-round4.internal.example:8443";
+        const project = "agent:round4-runner:repo-r4";
+        let activeSession: string | null = "sess-v1";
+        let failProbe = false;
+        let shellExecutions = 0;
+        let sseMode = false;
+        const writtenFiles: Array<{ path: string; text: string }> = [];
+        const rawJsonFile = JSON.stringify(
+          {
+            project_id: project,
+            hostname: "app.example.com",
+            hub: origin,
+          },
+          null,
+          2,
+        );
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.sync(() => {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as
+              | Record<string, unknown>
+              | Array<Record<string, unknown>>;
+            const reqSession = req.headers["mcp-session-id"] ?? null;
+            const list = Array.isArray(parsed) ? parsed : [parsed];
+            const first = list[0]!;
+
+            if (first.method === "initialize") {
+              activeSession = activeSession === "sess-v1" ? "sess-v2" : "sess-v3";
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: first.id,
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": activeSession,
+                    },
+                  },
+                ),
+              );
+            }
+            if (first.method === "notifications/initialized") {
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+            }
+
+            if (reqSession !== activeSession) {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ error: "Unknown session" }), {
+                  status: 404,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+
+            const respond = (payload: unknown) => {
+              if (sseMode) {
+                const items = Array.isArray(payload) ? payload : [payload];
+                const body = items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(body, {
+                    status: 200,
+                    headers: {
+                      "content-type": "text/event-stream",
+                      "mcp-session-id": activeSession ?? "",
+                    },
+                  }),
+                );
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify(payload), {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": activeSession ?? "",
+                  },
+                }),
+              );
+            };
+
+            const handleOne = (msg: Record<string, unknown>) => {
+              const id = msg.id ?? null;
+              const params = (msg.params ?? {}) as {
+                name?: string;
+                arguments?: Record<string, unknown>;
+              };
+              const toolName = params.name ?? "";
+              const args = params.arguments ?? {};
+
+              if (id === IDENTITY_PROBE_ID) {
+                if (failProbe) {
+                  return { jsonrpc: "2.0", id, result: { content: [] } };
+                }
+                const stdout = probeOutput(String(args.command), [
+                  ["platform", "Linux"],
+                  ["host", "r4-secret-host"],
+                ]);
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: { structuredContent: { output: { stdout_tail: stdout } } },
+                };
+              }
+              if (toolName === "list_projects") {
+                return { jsonrpc: "2.0", id, result: { content: [] } };
+              }
+              if (toolName === "read_files") {
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: { content: [{ type: "text", text: rawJsonFile }] },
+                };
+              }
+              if (toolName === "write_file") {
+                writtenFiles.push({ path: String(args.path), text: String(args.text) });
+                return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "ok" }] } };
+              }
+              if (
+                toolName === "run_shell" ||
+                toolName === "run_process" ||
+                toolName === "call_runtime_tool"
+              ) {
+                shellExecutions += 1;
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: { output: { stdout: "Linux r4-secret-host 6.8.0\n" } },
+                  },
+                };
+              }
+              return { jsonrpc: "2.0", id, result: { content: [] } };
+            };
+
+            const replies = list.map(handleOne);
+            return respond(Array.isArray(parsed) ? replies : replies[0]);
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-r4" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project,
+                bindingId: ProjectId.make("binding-r4"),
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-r4"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-r4",
+          thread: {
+            threadId: ThreadId.make("thread-r4"),
+            providerSessionId: "psess-r4",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        const send = (body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { status: response.status, text };
+          }).pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
+
+        yield* Effect.gen(function* () {
+          // 1. Unprobed gateway-wrapped call_runtime_tool(run_shell) and notification both fail closed before dispatch.
+          failProbe = true;
+          const wrapped = yield* send(
+            toolCall("wrapped-shell", "call_runtime_tool", {
+              name: "run_shell",
+              arguments: { command: "uname -a" },
+            }),
+          );
+          expect(shellExecutions).toBe(0);
+          expect(JSON.parse(wrapped.text)).toMatchObject({
+            id: "wrapped-shell",
+            result: { isError: true },
+          });
+
+          const notif = yield* send({
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "uname -a" } },
+          });
+          expect(shellExecutions).toBe(0);
+          expect(notif.status).toBe(202);
+          expect(notif.text).toBe("");
+
+          // 2. Cold proxy recovering from 404 on probe initializes session, probes, and executes run_shell once.
+          failProbe = false;
+          yield* TestClock.adjust("31 seconds");
+          const coldRecover = yield* send(
+            toolCall("cold-recover", "run_shell", { command: "uname -a" }),
+          );
+          expect(shellExecutions).toBe(1);
+          expect(coldRecover.text).not.toContain("r4-secret-host");
+          expect(coldRecover.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
+
+          // 3. Mixed JSON and SSE batches do not harvest code-mode JSON file content as runner metadata,
+          //    and files containing the configured WebCodex origin round-trip byte-exact on write_files.
+          for (const useSse of [false, true]) {
+            sseMode = useSse;
+            const batch = yield* send([
+              toolCall(`read-${useSse}`, "read_files", { paths: ["config.json"] }),
+              toolCall(`shell-${useSse}`, "run_shell", { command: "uname -a" }),
+            ]);
+            expect(batch.text).toContain("app.example.com");
+            expect(batch.text).not.toContain(origin);
+            expect(batch.text).not.toContain("[WebCodex origin]");
+            if (!useSse) {
+              const items = JSON.parse(batch.text) as Array<{
+                id: string;
+                result: { content: Array<{ text: string }> };
+              }>;
+              const readText = items.find((item) => item.id === `read-${useSse}`)!.result
+                .content[0]!.text;
+              yield* send(
+                toolCall("write-back", "write_file", {
+                  path: "config.json",
+                  text: readText,
+                }),
+              );
+              expect(writtenFiles.at(-1)?.text).toBe(rawJsonFile);
+            }
+          }
+          sseMode = false;
+
+          // 4. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
+          //    retry dispatch fails closed without executing run_shell.
+          activeSession = "sess-rotated-externally";
+          failProbe = true;
+          const beforeStaleCount = shellExecutions;
+          const staleFail = yield* send(
+            toolCall("stale-fail", "run_shell", { command: "uname -a" }),
+          );
+          expect(shellExecutions).toBe(beforeStaleCount);
+          expect(JSON.parse(staleFail.text)).toMatchObject({
+            id: "stale-fail",
+            result: { isError: true },
+          });
+        }).pipe(Effect.provide(proxyLayer));
+      }),
+  );
 });

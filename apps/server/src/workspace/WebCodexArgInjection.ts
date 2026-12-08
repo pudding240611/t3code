@@ -100,7 +100,8 @@ const RUNNER_ALIASES = new Set([
   "bound",
 ]);
 
-const WEBCODEX_RESOURCE_URI_PREFIX = /^webcodex-resource:\/\/(project|file)\/([^/\s]+)([\s\S]*)$/;
+const WEBCODEX_RESOURCE_URI_PREFIX =
+  /^(webcodex-resource|webcodex):\/\/(projects?|files?)\/([^/\s]+)([\s\S]*)$/;
 
 const encodeProjectBase64Url = (boundProject: string): string =>
   Buffer.from(boundProject, "utf8").toString("base64url");
@@ -394,19 +395,23 @@ export const rewriteResourceUri = (
             error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
           };
         }
-        const restored = restoreAndNormalizePathEntry(
-          restoredUri.value,
-          pathRestore.restore,
-          pathRestore.projectRoots,
-        );
-        if (!restored.ok) return restored;
-        const pathError = validatePathValue("path", restored.value, trustedSubpaths, false);
+        let normalized = normalizeWorkspaceVirtualPathEntry(restoredUri.value);
+        if (restoredUri.changed) {
+          normalized = normalizeBoundProjectRootPath(normalized, pathRestore.projectRoots);
+        }
+        const pathError = validatePathValue("path", normalized, trustedSubpaths, false);
         if (pathError !== undefined) return { ok: false, error: pathError };
-        const encoded = restored.value
-          .split("/")
-          .map((seg) => encodeURIComponent(seg))
-          .join("/");
-        return { ok: true, uri: `file:///workspace/${encoded}${suffix}` };
+        const encoded =
+          normalized === "."
+            ? ""
+            : normalized
+                .split("/")
+                .map((seg) => encodeURIComponent(seg))
+                .join("/");
+        return {
+          ok: true,
+          uri: `file:///workspace${encoded.length > 0 ? `/${encoded}` : ""}${suffix}`,
+        };
       }
       if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
         const restored = restoreAndNormalizePathEntry(
@@ -422,9 +427,10 @@ export const rewriteResourceUri = (
     }
     return { ok: true, uri: rawUri };
   }
-  const kind = match[1] ?? "project";
-  const segment = match[2] ?? "";
-  let rest = match[3] ?? "";
+  const scheme = match[1] ?? "webcodex-resource";
+  const kind = match[2] ?? "project";
+  const segment = match[3] ?? "";
+  let rest = match[4] ?? "";
   const encodedBound = encodeProjectBase64Url(boundProject);
   const projectMatches =
     segment === encodedBound ||
@@ -449,7 +455,7 @@ export const rewriteResourceUri = (
     if (!restoredPath.ok) return restoredPath;
     rest = `${restoredPath.path}${suffix}`;
   }
-  return { ok: true, uri: `webcodex-resource://${kind}/${encodedBound}${rest}` };
+  return { ok: true, uri: `${scheme}://${kind}/${encodedBound}${rest}` };
 };
 
 const rewriteAndValidateArguments = (
