@@ -3379,7 +3379,7 @@ it.effect(
       const implicitBaselineOrdinal = implicit.threadWatches?.[0]?.baselineMaxRunOrdinal;
 
       // Repeating an unanchored continuous watch preserves createdAt and baseline even after
-      // a run finishes on the target thread, so delayed wakes are not dropped.
+      // a run (or retry) finishes on the target thread, so delayed wakes are not absorbed.
       yield* projections.apply({
         id: EventId.make("evt-run-under-unanchored-watch"),
         threadId: targetId,
@@ -3401,6 +3401,7 @@ it.effect(
           completedAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
           checkpointId: null,
           contextHandoffId: null,
+          preparationRetryCount: 1,
         },
       });
       yield* orchestrator.dispatch({
@@ -3418,5 +3419,6 @@ it.effect(
         implicitRepeat.threadWatches?.[0]?.baselineMaxRunOrdinal,
         implicitBaselineOrdinal,
       );
+      assert.strictEqual(implicitRepeat.threadWatches?.[0]?.baselineRunRetryCounts, undefined);
     }).pipe(Effect.provide(layerTest)),
 );

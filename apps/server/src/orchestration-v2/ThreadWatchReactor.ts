@@ -115,7 +115,7 @@ function isContinuousRunWithinBaseline(
     const runRetry = run.preparationRetryCount ?? 0;
     const baselineRetry = criteria.baselineRunRetryCounts.get(run.id) ?? 0;
     if (criteria.baselineActiveRunIds.has(run.id)) {
-      return runRetry >= baselineRetry && runCompletionMillis(run) >= criteria.watchMs;
+      return runRetry >= baselineRetry;
     }
     if (runRetry > baselineRetry) return true;
     // Legacy records without preparationRetryCount fall back to strict completion ordering.

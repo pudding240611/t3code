@@ -1052,6 +1052,37 @@ describe("ThreadWatchReactor", () => {
         } satisfies OrchestrationV2DomainEvent);
         expect(yield* Ref.get(sameMsRetryWakes)).toEqual([]);
 
+        // Replacing a continuous watch in the same ms bumps createdAt by +1ms; an active sibling
+        // run in baselineActiveRunIds finishing at the original clock ms must still wake.
+        const bumpedActiveRun: OrchestrationV2Run = {
+          ...makeRun("run-active-bumped", "completed", 2),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:10.000Z"),
+        };
+        const bumpedWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          mode: "continuous",
+          runId: RunId.make("run-anchor-1"),
+          createdAt: "2026-12-05T06:00:10.001Z",
+          baselineMaxRunOrdinal: 2,
+          baselineActiveRunIds: [RunId.make("run-anchor-1"), bumpedActiveRun.id],
+        };
+        yield* Ref.set(sameMsRetryWatchRef, bumpedWatch);
+        yield* Ref.set(sameMsRetryRunsRef, [
+          makeRun("run-anchor-1", "running", 1),
+          bumpedActiveRun,
+        ]);
+        yield* Ref.set(sameMsRetryWakes, []);
+        yield* sameMsRetryReactor.handle({
+          id: EventId.make("evt-bumped-active-run-done"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:10.000Z"),
+          type: "run.updated",
+          payload: bumpedActiveRun,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(sameMsRetryWakes)).toMatchObject([
+          { terminalRunId: bumpedActiveRun.id },
+        ]);
+
         // Stale cursor advance on watch A must not suppress newly registered watch B.
         const targetA = ThreadId.make("thread-cursor-a");
         const targetB = ThreadId.make("thread-cursor-b");
