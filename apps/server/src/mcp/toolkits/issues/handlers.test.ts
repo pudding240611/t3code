@@ -23,6 +23,7 @@ import type { Tool } from "effect/ai";
 
 import * as IssueService from "../../../issue/IssueService.ts";
 import * as IssueTrackerRegistry from "../../../issue/IssueTrackerRegistry.ts";
+import { PrivateThreadAudience } from "../../../memory/PrivateMemoryThreads.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
 import { v2PullRequestThread } from "../../../orchestration-v2/testkit/pullRequestFixtures.ts";
@@ -524,6 +525,40 @@ describe("issue toolkit handlers", () => {
 
         const allowedTopLevel = yield* callWith(topLevel, foreignThreadId);
         expect(allowedTopLevel.issues.map((issue) => issue.key)).toEqual(["99"]);
+
+        // Caller's own thread must still honor the invocation's non-private audience fence.
+        const privateFenceDeps = Layer.mergeAll(
+          projectLayer,
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (id) =>
+              Effect.gen(function* () {
+                const isPrivateAudience = yield* PrivateThreadAudience;
+                if (id === THREAD_ID && !isPrivateAudience) return null;
+                return shells.get(id) ?? null;
+              }),
+            listThreadDescendantIds: () => Effect.succeed([]),
+          }),
+          Layer.mock(IssueService.IssueService)({}),
+          Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+          McpToolAccessTestkit.liveThreadsLayer,
+        );
+        const fencedToolkit = yield* IssuesToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(IssuesHandlers.layer).pipe(
+              Layer.provide(privateFenceDeps),
+            ),
+          ),
+        );
+        const privateOwnDenied = yield* fencedToolkit
+          .handle("list_thread_issues", {})
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provideService(McpInvocationContext.McpInvocationContext, topLevel),
+            Effect.provide(privateFenceDeps),
+            Effect.flip,
+          );
+        expect(privateOwnDenied).toMatchObject({ _tag: "IssueThreadNotFoundError" });
       }),
   );
 });

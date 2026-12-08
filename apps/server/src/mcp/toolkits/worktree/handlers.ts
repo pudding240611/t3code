@@ -24,7 +24,9 @@ const handlers = {
           projection: { thread },
         } = yield* readThread(threadId);
         const projects = yield* Project.ProjectService;
-        const project = yield* projects.getById(thread.projectId).pipe(Effect.mapError(unavailable));
+        const project = yield* projects
+          .getById(thread.projectId)
+          .pipe(Effect.mapError(unavailable));
         if (Option.isNone(project))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",

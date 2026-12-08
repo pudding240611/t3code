@@ -246,6 +246,8 @@ export function proposalHandoffModels(
     if (
       !enabled ||
       !provider.installed ||
+      provider.status === "error" ||
+      provider.status === "disabled" ||
       provider.auth.status === "unauthenticated" ||
       provider.availability === "unavailable" ||
       !isManagedDriverAllowed(managedPolicy, provider.driver)

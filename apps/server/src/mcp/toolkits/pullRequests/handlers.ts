@@ -379,13 +379,10 @@ const make = Effect.gen(function* () {
             Effect.map((shell) => (shell !== null && shell.deletedAt === null ? shell : undefined)),
             Effect.mapError((cause) => new Failure({ cause })),
           );
-    const thread =
-      caller !== undefined && threadId === caller.id
-        ? Option.some(caller)
-        : yield* engine.getThreadShell(threadId).pipe(
-            Effect.map(Option.fromNullishOr),
-            Effect.mapError((cause) => new Failure({ cause })),
-          );
+    const thread = yield* engine.getThreadShell(threadId).pipe(
+      Effect.map(Option.fromNullishOr),
+      Effect.mapError((cause) => new Failure({ cause })),
+    );
     const allowed = yield* canSubagentReadThread(
       scope,
       caller,

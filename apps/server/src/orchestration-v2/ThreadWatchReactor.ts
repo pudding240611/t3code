@@ -56,6 +56,31 @@ function truncateExcerpt(text: string): string {
   return `${trimmed.slice(0, MAX_EXCERPT_CHARS - 1).trimEnd()}…`;
 }
 
+function isContinuousRunEligible(
+  watch: ThreadWatchEntry,
+  run: OrchestrationV2Run,
+  allRuns: ReadonlyArray<OrchestrationV2Run>,
+): boolean {
+  if (watch.lastNotifiedRunId !== undefined) {
+    const lastNotifiedRun = allRuns.find((candidate) => candidate.id === watch.lastNotifiedRunId);
+    if (lastNotifiedRun !== undefined) {
+      return run.ordinal > lastNotifiedRun.ordinal;
+    }
+  }
+  if (watch.runId !== undefined) {
+    const anchorRun = allRuns.find((candidate) => candidate.id === watch.runId);
+    if (anchorRun !== undefined) {
+      return run.ordinal >= anchorRun.ordinal;
+    }
+  }
+  const watchMs = DateTime.toEpochMillis(DateTime.makeUnsafe(watch.createdAt));
+  const completedMs =
+    run.completedAt !== null
+      ? DateTime.toEpochMillis(run.completedAt)
+      : DateTime.toEpochMillis(run.requestedAt);
+  return completedMs > watchMs;
+}
+
 function resolveContinuationTail(
   runs: ReadonlyArray<OrchestrationV2Run>,
   startRun: OrchestrationV2Run,
@@ -141,6 +166,8 @@ const make = Effect.gen(function* () {
         const tail = resolveContinuationTail(allRuns, watchedRun);
         if (tail.id !== run.id) return;
       }
+    } else if (watch.mode === "continuous" && !isContinuousRunEligible(watch, run, allRuns)) {
+      return;
     }
     const excerpt = yield* readLatestAssistantExcerpt(run.threadId, run.id);
     const label = targetTitle.trim() || watch.targetTitle || run.threadId;
@@ -313,28 +340,10 @@ const make = Effect.gen(function* () {
     }
 
     // Continuous watch: recover every missed terminal run in ascending ordinal order.
-    const lastNotifiedRun =
-      watch.lastNotifiedRunId === undefined
-        ? undefined
-        : runs.find((run) => run.id === watch.lastNotifiedRunId);
-    const anchorRun =
-      watch.runId === undefined ? undefined : runs.find((run) => run.id === watch.runId);
-    const watchMs = DateTime.toEpochMillis(DateTime.makeUnsafe(watch.createdAt));
-
     const missedRuns = runs.filter((run) => {
       if (!TERMINAL_STATUSES.has(run.status)) return false;
       if (supersededRunIds.has(run.id)) return false;
-      if (lastNotifiedRun !== undefined) {
-        return run.ordinal > lastNotifiedRun.ordinal;
-      }
-      if (anchorRun !== undefined) {
-        return run.ordinal >= anchorRun.ordinal;
-      }
-      const completedMs =
-        run.completedAt !== null
-          ? DateTime.toEpochMillis(run.completedAt)
-          : DateTime.toEpochMillis(run.requestedAt);
-      return completedMs > watchMs;
+      return isContinuousRunEligible(watch, run, runs);
     });
 
     for (const run of missedRuns) {

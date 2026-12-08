@@ -309,5 +309,17 @@ it.effect("requires the host archive and SHA256SUMS for GitHub track and exact-t
     expect(yield* service.get({ spec: "1.0.5" })).toBeNull();
     expect(yield* service.get({ spec: "1.0.4" })).toBeNull();
     expect(yield* service.get({ spec: "1.0.3" })).toEqual({ version: "1.0.3" });
+
+    // Hosts without a published CLI archive platform key (e.g. Intel macOS) fail closed.
+    const unsupportedHostService = yield* makeService(
+      () => Effect.die("unexpected npm lookup"),
+      HttpClient.make(() => Effect.die("unsupported host must not query GitHub releases")),
+      true,
+      false,
+      { platform: "darwin", arch: "x64" },
+    );
+    expect(yield* unsupportedHostService.get({ spec: "latest" })).toBeNull();
+    expect(yield* unsupportedHostService.get({ spec: "nightly" })).toBeNull();
+    expect(yield* unsupportedHostService.get({ spec: "1.0.3" })).toBeNull();
   }),
 );

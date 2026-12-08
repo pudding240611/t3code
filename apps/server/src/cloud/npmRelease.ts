@@ -75,7 +75,7 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
     yield* HostProcess.Architecture,
   );
   const hasHostAssets = (release: (typeof CliReleaseIndex.Type)[number], version: string) => {
-    if (platformKey === undefined) return true;
+    if (platformKey === undefined) return false;
     const archive = cliArchiveFileName(version, platformKey);
     return (
       Boolean(release.assets?.some(({ name }) => name === archive)) &&
@@ -92,6 +92,7 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
     return yield* response.json;
   });
   const lookupGitHub = Effect.fn("NpmRelease.lookupGitHub")(function* (spec: string) {
+    if (platformKey === undefined) return null;
     if (spec !== "latest" && spec !== "nightly") {
       const json = yield* readGitHub(cliReleaseTagUrl(spec));
       if (json === null) return null;

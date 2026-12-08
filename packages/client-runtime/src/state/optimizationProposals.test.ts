@@ -377,21 +377,27 @@ it("offers enabled models from the selected project across provider drivers", ()
   const muse = provider("muse");
   const opencode = provider("opencode");
   const antigravity = provider("antigravity", { auth: { status: "unauthenticated" } });
+  const errored = provider("claudeAgent", { status: "error" });
+  const disabled = provider("pi", { status: "disabled" });
   const settings = {
     ...DEFAULT_SERVER_SETTINGS,
     providerInstances: {
       [muse.instanceId]: { driver: muse.driver, enabled: true },
       [opencode.instanceId]: { driver: opencode.driver, enabled: true },
       [antigravity.instanceId]: { driver: antigravity.driver, enabled: true },
+      [errored.instanceId]: { driver: errored.driver, enabled: true },
+      [disabled.instanceId]: { driver: disabled.driver, enabled: true },
     },
     projectSettingsOverrides: {
       [projectId]: { providerInstances: { [opencode.instanceId]: { enabled: false } } },
     },
   };
   expect(
-    proposalHandoffModels([codex, muse, opencode, antigravity], settings, projectId).map(
-      ({ model }) => model,
-    ),
+    proposalHandoffModels(
+      [codex, muse, opencode, antigravity, errored, disabled],
+      settings,
+      projectId,
+    ).map(({ model }) => model),
   ).toEqual([
     { instanceId: codex.instanceId, model: "default" },
     { instanceId: muse.instanceId, model: "default" },

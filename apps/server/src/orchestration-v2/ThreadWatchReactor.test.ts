@@ -438,8 +438,31 @@ describe("ThreadWatchReactor", () => {
         } satisfies OrchestrationV2DomainEvent);
         expect(yield* Ref.get(dispatched)).toHaveLength(0);
 
-        // A run completing after createdAt is still recovered on reconcile.
+        // A live run.updated event for run-1 completed at NOW must also be ignored by the implicit watch.
+        yield* reactor.handle({
+          id: EventId.make("evt-stale-live-run"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: NOW,
+          type: "run.updated",
+          payload: completedAtNow,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+        // A live run.updated event for run-2 completing after createdAt wakes the implicit watch.
         yield* Ref.set(runsRef, [completedAtNow, completedLater]);
+        yield* reactor.handle({
+          id: EventId.make("evt-later-live-run"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+          type: "run.updated",
+          payload: completedLater,
+        } satisfies OrchestrationV2DomainEvent);
+        const afterLiveLater = yield* Ref.get(dispatched);
+        expect(afterLiveLater).toHaveLength(1);
+        expect(afterLiveLater[0]).toMatchObject({ terminalRunId: RunId.make("run-2") });
+
+        // A run completing after createdAt is still recovered on reconcile.
+        yield* Ref.set(dispatched, []);
         yield* reactor.reconcileAll();
         const afterLater = yield* Ref.get(dispatched);
         expect(afterLater).toHaveLength(1);
