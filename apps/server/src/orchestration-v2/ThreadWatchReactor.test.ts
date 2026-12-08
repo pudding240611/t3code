@@ -353,4 +353,114 @@ describe("ThreadWatchReactor", () => {
         expect(afterContinuous[2]).toMatchObject({ terminalRunId: RunId.make("run-3") });
       }),
   );
+
+  it.effect(
+    "does not wake an implicit continuous watch on an already-completed run while keeping inclusive anchored wakes",
+    () =>
+      Effect.gen(function* () {
+        const dispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const completedAtNow = makeRun("run-1", "completed", 1);
+        const completedLater: OrchestrationV2Run = {
+          ...makeRun("run-2", "completed", 2),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+        };
+        const runsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([completedAtNow]);
+        const implicitWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Idle Target",
+          mode: "continuous",
+          createdAt: "2026-12-05T06:00:00.000Z",
+        };
+        const anchoredWatch: ThreadWatchEntry = {
+          targetThreadId: TARGET_THREAD_ID,
+          targetTitle: "Idle Target",
+          mode: "continuous",
+          runId: RunId.make("run-1"),
+          createdAt: "2026-12-05T06:00:00.000Z",
+        };
+
+        const reactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  streamDomainEvents: Stream.empty,
+                  restartContinuationPending: () => Effect.succeed(false),
+                  awaitRestartContinuation: () => Effect.void,
+                  dispatch: (command) =>
+                    Ref.update(dispatched, (items) => [...items, command]).pipe(
+                      Effect.as({ sequence: 1, events: [] } as never),
+                    ),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [implicitWatch],
+                      },
+                    ]),
+                  getThread: () =>
+                    Effect.succeed({
+                      id: TARGET_THREAD_ID,
+                      title: "Idle Target",
+                      archivedAt: null,
+                      deletedAt: null,
+                    } as OrchestrationV2AppThread),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(runsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        // Registering an implicit continuous watch at NOW must not wake on run-1 completed at NOW.
+        yield* reactor.handle({
+          id: EventId.make("evt-implicit-watch"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [implicitWatch],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+        // A run completing after createdAt is still recovered on reconcile.
+        yield* Ref.set(runsRef, [completedAtNow, completedLater]);
+        yield* reactor.reconcileAll();
+        const afterLater = yield* Ref.get(dispatched);
+        expect(afterLater).toHaveLength(1);
+        expect(afterLater[0]).toMatchObject({ terminalRunId: RunId.make("run-2") });
+
+        // An explicit/live anchor still wakes inclusively on the anchored run.
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(runsRef, [completedAtNow]);
+        yield* reactor.handle({
+          id: EventId.make("evt-anchored-watch"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [anchoredWatch],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        const afterAnchored = yield* Ref.get(dispatched);
+        expect(afterAnchored).toHaveLength(1);
+        expect(afterAnchored[0]).toMatchObject({ terminalRunId: RunId.make("run-1") });
+      }),
+  );
 });

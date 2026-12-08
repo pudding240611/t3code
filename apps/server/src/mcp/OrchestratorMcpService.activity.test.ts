@@ -1736,3 +1736,146 @@ it("requestSecret delivers a fields card as one file per field", async () => {
     });
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
+
+it("watchThread clears anchor for implicit continuous watch on idle targets and keeps it for explicit or live runs", async () => {
+  const targetThreadId = ThreadId.make("thread-mcp-watch-target");
+  const completedRunId = RunId.make("run-completed-1");
+  const liveRunId = RunId.make("run-live-2");
+  let targetRuns: ReadonlyArray<unknown> = [
+    makeRun({ id: completedRunId, ordinal: 1, status: "completed" }),
+  ];
+  const dispatched: Array<Record<string, unknown>> = [];
+
+  const targetThread = baseThread({
+    threadId: targetThreadId,
+    title: "Watch target",
+    instanceId: parentInstanceId,
+    model: "gpt-5.4",
+  });
+  const parentProjection = {
+    thread: baseThread({
+      threadId: parentThreadId,
+      title: "Watcher",
+      instanceId: parentInstanceId,
+      model: "gpt-5.4",
+    }),
+    runs: [makeRun({ id: RunId.make("run-parent"), ordinal: 1, status: "running" })],
+    visibleTurnItems: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    messages: [],
+    contextTransfers: [],
+    subagents: [],
+    updatedAt: now,
+  } as unknown as OrchestrationV2ThreadProjection;
+
+  const layer = layerOrchestratorService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          listThreadDescendantIds: () => Effect.succeed([]),
+          getThreadRecords: (threadId) =>
+            threadId === parentThreadId
+              ? Effect.succeed(parentProjection)
+              : Effect.die(`unexpected thread ${threadId}`),
+          getThreadShell: (threadId) =>
+            Effect.succeed(
+              threadId === targetThreadId
+                ? (targetThread as unknown as OrchestrationV2ThreadShell)
+                : threadId === parentThreadId
+                  ? (parentProjection.thread as unknown as OrchestrationV2ThreadShell)
+                  : null,
+            ),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: targetThread,
+              runs: targetRuns,
+              providerTurns: [],
+              runtimeRequests: [],
+              messages: [],
+              contextTransfers: [],
+              subagents: [],
+              updatedAt: now,
+            } as unknown as OrchestrationV2ThreadProjection),
+          getRunCount: () => Effect.sync(() => targetRuns.length),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command as unknown as Record<string, unknown>);
+              return { sequence: dispatched.length, storedEvents: [] };
+            }),
+        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+        } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        } satisfies Partial<ProviderAdapterRegistry.ProviderAdapterRegistryV2["Service"]>),
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+
+  await Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+    // 1. Implicit continuous watch on an idle target does not anchor on the completed run.
+    const implicitIdle = yield* service.watchThread(makeScope(), {
+      threadId: targetThreadId,
+      mode: "continuous",
+    });
+    expect(implicitIdle).toMatchObject({
+      watching: true,
+      mode: "continuous",
+      runId: null,
+      status: "completed",
+    });
+    expect(dispatched.at(-1)).toMatchObject({
+      type: "thread.watch",
+      watching: true,
+      mode: "continuous",
+    });
+    expect(dispatched.at(-1)).not.toHaveProperty("runId");
+
+    // 2. Explicit runId on an idle target keeps inclusive anchoring.
+    const explicitIdle = yield* service.watchThread(makeScope(), {
+      threadId: targetThreadId,
+      mode: "continuous",
+      runId: completedRunId,
+    });
+    expect(explicitIdle).toMatchObject({
+      watching: true,
+      mode: "continuous",
+      runId: completedRunId,
+      status: "completed",
+    });
+    expect(dispatched.at(-1)).toMatchObject({
+      type: "thread.watch",
+      runId: completedRunId,
+    });
+
+    // 3. Implicit continuous watch on a live target keeps anchoring on the live run.
+    targetRuns = [
+      makeRun({ id: completedRunId, ordinal: 1, status: "completed" }),
+      makeRun({ id: liveRunId, ordinal: 2, status: "running" }),
+    ];
+    const implicitLive = yield* service.watchThread(makeScope(), {
+      threadId: targetThreadId,
+      mode: "continuous",
+    });
+    expect(implicitLive).toMatchObject({
+      watching: true,
+      mode: "continuous",
+      runId: liveRunId,
+      status: "running",
+    });
+    expect(dispatched.at(-1)).toMatchObject({
+      type: "thread.watch",
+      runId: liveRunId,
+    });
+  }).pipe(Effect.provide(layer), Effect.runPromise);
+});

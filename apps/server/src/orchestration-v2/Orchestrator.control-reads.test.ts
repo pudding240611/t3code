@@ -3302,3 +3302,62 @@ it.each([
     assert.isAtMost(reads.count, 2 * (size + size));
   },
 );
+
+it.effect(
+  "clears any retained anchor when re-registering an implicit continuous thread watch",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const watcherId = ThreadId.make("thread:watcher-continuous");
+      const targetId = ThreadId.make("thread:target-continuous");
+      const projectId = ProjectId.make("project:watch-continuous");
+      for (const [threadId, title] of [
+        [watcherId, "Watcher"],
+        [targetId, "Target"],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${threadId}`),
+          threadId,
+          projectId,
+          title,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+
+      const oldRunId = RunId.make("run:old-anchor");
+      yield* orchestrator.dispatch({
+        type: "thread.watch",
+        commandId: CommandId.make("watch:anchored"),
+        threadId: watcherId,
+        targetThreadId: targetId,
+        watching: true,
+        mode: "continuous",
+        runId: oldRunId,
+        targetTitle: "Target",
+      });
+      const anchored = yield* projections.getThread(watcherId);
+      assert.strictEqual(anchored.threadWatches?.[0]?.runId, oldRunId);
+
+      yield* orchestrator.dispatch({
+        type: "thread.watch",
+        commandId: CommandId.make("watch:implicit-idle"),
+        threadId: watcherId,
+        targetThreadId: targetId,
+        watching: true,
+        mode: "continuous",
+        targetTitle: "Target",
+      });
+      const implicit = yield* projections.getThread(watcherId);
+      assert.strictEqual(implicit.threadWatches?.[0]?.mode, "continuous");
+      assert.strictEqual(implicit.threadWatches?.[0]?.runId, undefined);
+      assert.strictEqual(implicit.threadWatches?.[0]?.lastNotifiedRunId, undefined);
+    }).pipe(Effect.provide(layerTest)),
+);

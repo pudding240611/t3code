@@ -334,7 +334,7 @@ const make = Effect.gen(function* () {
         run.completedAt !== null
           ? DateTime.toEpochMillis(run.completedAt)
           : DateTime.toEpochMillis(run.requestedAt);
-      return completedMs >= watchMs;
+      return completedMs > watchMs;
     });
 
     for (const run of missedRuns) {

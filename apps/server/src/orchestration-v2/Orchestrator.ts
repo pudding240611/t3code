@@ -5695,10 +5695,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const createdAt = DateTime.formatIso(
             previousMs !== null && nowMs <= previousMs ? DateTime.makeUnsafe(previousMs + 1) : now,
           );
-          const runChanged =
-            command.runId !== undefined &&
-            previous?.runId !== undefined &&
-            command.runId !== previous.runId;
+          const nextMode = command.mode ?? previous?.mode ?? ("once" as const);
+          const clearAnchor = nextMode === "continuous" && command.runId === undefined;
+          const nextRunId =
+            command.runId !== undefined ? command.runId : clearAnchor ? undefined : previous?.runId;
+          const runChanged = clearAnchor || nextRunId !== previous?.runId;
           const nextEntry = {
             targetThreadId: command.targetThreadId,
             ...(command.targetTitle !== undefined
@@ -5706,12 +5707,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : previous?.targetTitle !== undefined
                 ? { targetTitle: previous.targetTitle }
                 : {}),
-            mode: command.mode ?? previous?.mode ?? ("once" as const),
-            ...(command.runId !== undefined
-              ? { runId: command.runId }
-              : previous?.runId !== undefined
-                ? { runId: previous.runId }
-                : {}),
+            mode: nextMode,
+            ...(nextRunId !== undefined ? { runId: nextRunId } : {}),
             createdAt,
             ...(!runChanged && previous?.lastNotifiedRunId !== undefined
               ? { lastNotifiedRunId: previous.lastNotifiedRunId }

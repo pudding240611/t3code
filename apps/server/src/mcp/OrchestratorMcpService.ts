@@ -4176,6 +4176,12 @@ const make = Effect.gen(function* () {
           status,
         } satisfies OrchestratorMcpThreadWatchResult;
       }
+      const anchorRunId =
+        input.runId !== undefined
+          ? (targetRun?.id ?? input.runId)
+          : targetIsLive
+            ? targetRun.id
+            : undefined;
       const key = yield* requestKey(undefined);
       yield* threadManagement
         .dispatch({
@@ -4189,7 +4195,7 @@ const make = Effect.gen(function* () {
           targetThreadId: target.thread.id,
           watching: true,
           mode,
-          ...(targetRun === undefined ? {} : { runId: targetRun.id }),
+          ...(anchorRunId === undefined ? {} : { runId: anchorRunId }),
           targetTitle: target.thread.title,
         })
         .pipe(
@@ -4205,7 +4211,7 @@ const make = Effect.gen(function* () {
         link: threadLinkFor(scope, input.threadId, target.thread.title),
         watching: true,
         mode,
-        runId: targetRun?.id ?? null,
+        runId: anchorRunId ?? null,
         status,
         next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
       } satisfies OrchestratorMcpThreadWatchResult;
