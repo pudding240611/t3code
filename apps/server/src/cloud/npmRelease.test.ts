@@ -37,6 +37,7 @@ const makeService = Effect.fnUntraced(function* (
   publicRegistry: HttpClient.HttpClient = noPublicRegistry,
   npmInstalled = true,
   useNpmRegistry = true,
+  host: { readonly platform?: NodeJS.Platform; readonly arch?: NodeJS.Architecture } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -47,6 +48,8 @@ const makeService = Effect.fnUntraced(function* (
   return yield* NpmRelease.make().pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, { run }),
     Effect.provideService(HttpClient.HttpClient, publicRegistry),
+    Effect.provideService(HostProcess.Platform, host.platform ?? "linux"),
+    Effect.provideService(HostProcess.Architecture, host.arch ?? "arm64"),
     Effect.provideService(HostProcess.Environment, {
       PATH: npmInstalled ? npmBin : "",
       ...(useNpmRegistry ? { ZXCZ_CODE_NPM_RELEASES: "1" } : {}),
@@ -199,13 +202,18 @@ it.effect.each(["--registry=https://example.com", "../other", "other-package@lat
     }),
 );
 
+const releaseAssets = (relVersion: string, platformKey = "linux-arm64") => [
+  { name: `t3-${relVersion}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}` },
+  { name: "SHA256SUMS" },
+];
+
 it.effect("reads the fork's releases by default without invoking any npm registry", () =>
   Effect.gen(function* () {
     const urls: string[] = [];
     const releases = [
-      { tag_name: "v1.0.2" },
-      { tag_name: "v2.0.0", draft: true },
-      { tag_name: `v${version}` },
+      { tag_name: "v1.0.2", assets: releaseAssets("1.0.2") },
+      { tag_name: "v2.0.0", draft: true, assets: releaseAssets("2.0.0") },
+      { tag_name: `v${version}`, assets: releaseAssets(version) },
     ];
     const service = yield* makeService(
       () => Effect.die("unexpected npm lookup"),
@@ -230,5 +238,76 @@ it.effect("reads the fork's releases by default without invoking any npm registr
         url.startsWith("https://api.github.com/repos/pudding240611/t3code/releases"),
       ),
     ).toBe(true);
+  }),
+);
+
+it.effect("requires the host archive and SHA256SUMS for GitHub track and exact-tag lookups", () =>
+  Effect.gen(function* () {
+    const releasesByTag = new Map([
+      [
+        "v1.0.5",
+        {
+          tag_name: "v1.0.5",
+          assets: releaseAssets("1.0.5", "linux-x64"),
+        },
+      ],
+      [
+        "v1.0.4",
+        {
+          tag_name: "v1.0.4",
+          assets: [{ name: "t3-1.0.4-linux-arm64.tar.gz" }],
+        },
+      ],
+      [
+        "v1.0.3",
+        {
+          tag_name: "v1.0.3",
+          assets: releaseAssets("1.0.3", "linux-arm64"),
+        },
+      ],
+      [
+        "v1.0.5-nightly.20261208.2",
+        {
+          tag_name: "v1.0.5-nightly.20261208.2",
+          assets: releaseAssets("1.0.5-nightly.20261208.2", "darwin-arm64"),
+        },
+      ],
+      [
+        "v1.0.5-nightly.20261208.1",
+        {
+          tag_name: "v1.0.5-nightly.20261208.1",
+          assets: releaseAssets("1.0.5-nightly.20261208.1", "linux-arm64"),
+        },
+      ],
+    ]);
+    const service = yield* makeService(
+      () => Effect.die("unexpected npm lookup"),
+      HttpClient.make((request) => {
+        if (request.url.includes("/releases?")) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, Response.json([...releasesByTag.values()])),
+          );
+        }
+        const tag = request.url.split("/tags/")[1];
+        const found = tag ? releasesByTag.get(decodeURIComponent(tag)) : undefined;
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            found ? Response.json(found) : new Response(null, { status: 404 }),
+          ),
+        );
+      }),
+      true,
+      false,
+      { platform: "linux", arch: "arm64" },
+    );
+
+    expect(yield* service.get({ spec: "latest" })).toEqual({ version: "1.0.3" });
+    expect(yield* service.get({ spec: "nightly" })).toEqual({
+      version: "1.0.5-nightly.20261208.1",
+    });
+    expect(yield* service.get({ spec: "1.0.5" })).toBeNull();
+    expect(yield* service.get({ spec: "1.0.4" })).toBeNull();
+    expect(yield* service.get({ spec: "1.0.3" })).toEqual({ version: "1.0.3" });
   }),
 );

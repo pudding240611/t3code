@@ -4,7 +4,10 @@ import {
   type ServerNpmRelease,
 } from "@t3tools/contracts";
 import {
+  CLI_RELEASE_CHECKSUMS_FILE,
   CliReleaseIndex,
+  cliArchiveFileName,
+  cliArchivePlatformKey,
   cliReleaseIndexPageUrl,
   cliReleaseTagUrl,
   newestCliReleaseVersion,
@@ -67,6 +70,18 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
   const useNpmRegistry = (yield* HostProcess.Environment).ZXCZ_CODE_NPM_RELEASES === "1";
+  const platformKey = cliArchivePlatformKey(
+    yield* HostProcess.Platform,
+    yield* HostProcess.Architecture,
+  );
+  const hasHostAssets = (release: (typeof CliReleaseIndex.Type)[number], version: string) => {
+    if (platformKey === undefined) return true;
+    const archive = cliArchiveFileName(version, platformKey);
+    return (
+      Boolean(release.assets?.some(({ name }) => name === archive)) &&
+      Boolean(release.assets?.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE))
+    );
+  };
   const readGitHub = Effect.fn("NpmRelease.readGitHub")(function* (url: string) {
     const failure = new ServerNpmReleaseError({
       reason: "Could not read the zxcz Code GitHub releases.",
@@ -81,13 +96,19 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
       const json = yield* readGitHub(cliReleaseTagUrl(spec));
       if (json === null) return null;
       const [release] = yield* decodeReleaseIndex([json]);
-      return release?.tag_name === `v${spec}` && !release.draft ? { version: spec } : null;
+      return release?.tag_name === `v${spec}` && !release.draft && hasHostAssets(release, spec)
+        ? { version: spec }
+        : null;
     }
     for (let page = 1; page <= 10; page++) {
       const json = yield* readGitHub(cliReleaseIndexPageUrl(page));
       if (json === null) return null;
       const releases = yield* decodeReleaseIndex(json);
-      const version = newestCliReleaseVersion(releases, spec === "latest" ? "stable" : "nightly");
+      const version = newestCliReleaseVersion(
+        releases,
+        spec === "latest" ? "stable" : "nightly",
+        platformKey,
+      );
       if (version !== undefined) return { version };
       if (releases.length < 100) break;
     }
