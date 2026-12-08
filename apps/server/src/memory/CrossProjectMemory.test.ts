@@ -10,7 +10,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as CrossProjectMemory from "./CrossProjectMemory.ts";
-import { hasSensitiveMemoryContent, redactSensitiveExcerpt } from "./MemoryContent.ts";
+import {
+  hasSensitiveMemoryContent,
+  redactSensitiveExcerpt,
+  renderMemoryDigest,
+} from "./MemoryContent.ts";
 
 const projectId = ProjectId.make("memory-project");
 const otherId = ProjectId.make("other-project");
@@ -819,6 +823,136 @@ describe("CrossProjectMemory", () => {
             ),
           );
           assert.equal(driftError.reason, "revision_conflict");
+        }),
+      ),
+  );
+
+  it("fits long ASCII, CJK, and emoji memories into the per-entry digest budget after checking full sensitivity", () => {
+    const longAscii = "Keep builds incremental with cached artifacts. ".repeat(20);
+    const longCjk = "中文记忆内容测试🚀".repeat(50);
+    const hiddenSecretTail = `${"safe prefix ".repeat(60)}ghp_123456789012345678901234567890`;
+    const digest = renderMemoryDigest(
+      [
+        {
+          scope: "project",
+          kind: "convention",
+          title: "Secret tail",
+          content: hiddenSecretTail,
+          topics: [],
+        },
+        {
+          scope: "project",
+          kind: "convention",
+          title: "Long ASCII",
+          content: longAscii,
+          topics: [],
+        },
+        {
+          scope: "global",
+          kind: "convention",
+          title: "Long CJK",
+          content: longCjk,
+          topics: [],
+        },
+      ],
+      2_048,
+    );
+    assert.isAbove(digest.bytes, 0);
+    assert.isAtMost(digest.bytes, 2_048);
+    assert.notInclude(digest.text, "Secret tail");
+    const lines = digest.text
+      .split("\n")
+      .filter((line) => line.startsWith("{") && line.endsWith("}"));
+    assert.equal(lines.length, 2);
+    for (const line of lines) {
+      assert.isAtMost(new TextEncoder().encode(`${line}\n`).length, 480);
+      const parsed = JSON.parse(line) as { title: string; content: string };
+      assert.isTrue(parsed.content.isWellFormed());
+      assert.isTrue(parsed.content.endsWith("…"));
+    }
+    // Global budget (768 bytes) still caps multiple long global entries.
+    const globalOnly = renderMemoryDigest(
+      [
+        { scope: "global", kind: "convention", title: "G1", content: longAscii, topics: [] },
+        { scope: "global", kind: "convention", title: "G2", content: longAscii, topics: [] },
+      ],
+      2_048,
+    );
+    const globalLines = globalOnly.text
+      .split("\n")
+      .filter((line) => line.startsWith("{") && line.endsWith("}"));
+    assert.equal(globalLines.length, 1);
+  });
+
+  it.effect(
+    "injects long pinned references and falls back to eligible pins when matches render nothing",
+    () =>
+      withMemory(
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          yield* bank.setPolicy({
+            ...environment,
+            expectedRevision: 0,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          yield* bank.setPolicy({
+            ...project,
+            expectedRevision: 0,
+            patch: { recallMode: "project-and-global" },
+          });
+
+          const longPin = yield* bank.save(
+            {
+              ...project,
+              kind: "convention",
+              title: "Pinned long CJK",
+              content: "构建缓存必须复用现有产物并保持增量更新。".repeat(25),
+              pinned: true,
+            },
+            "user",
+          );
+          const pinnedDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-only" },
+            { query: "unrelated query without hits", byteBudget: 2_048 },
+          );
+          assert.include(pinnedDigest.text, "Pinned long CJK");
+          assert.include(pinnedDigest.text, "…");
+
+          // Archive the long pin and add a short pin + a longer matching note, then use a tight
+          // budget where the matched row does not fit but the shorter pin does.
+          yield* bank.archive({ id: longPin.memory.id, expectedRevision: 1 }, "user");
+          yield* bank.save(
+            {
+              ...project,
+              kind: "convention",
+              title: "Pin",
+              content: "Short pin.",
+              pinned: true,
+            },
+            "user",
+          );
+          yield* bank.save(
+            {
+              ...project,
+              kind: "convention",
+              title: "Deploying releases safely across clusters",
+              content: "Always check deployment cluster health and canary metrics first. ".repeat(
+                6,
+              ),
+            },
+            "user",
+          );
+          const shortPinOnly = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-only" },
+            { query: "no match here", byteBudget: 2_048 },
+          );
+          assert.include(shortPinOnly.text, "Short pin.");
+
+          const fallback = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-only" },
+            { query: "deployment cluster canary", byteBudget: shortPinOnly.bytes },
+          );
+          assert.include(fallback.text, "Short pin.");
         }),
       ),
   );

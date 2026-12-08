@@ -1171,7 +1171,8 @@ const make = Effect.gen(function* () {
       const projectMatches = yield* matchRows(target, {}, terms, true);
       const globalMatches = includeGlobal ? yield* matchRows(global, {}, terms, true) : [];
       if (projectMatches.length + globalMatches.length > 0) {
-        return renderMemoryDigest(digestRows(projectMatches, globalMatches), byteBudget);
+        const matched = renderMemoryDigest(digestRows(projectMatches, globalMatches), byteBudget);
+        if (matched.bytes > 0) return matched;
       }
       const projectPins = yield* pinnedReferences(target);
       const globalPins =

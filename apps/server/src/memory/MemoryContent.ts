@@ -238,6 +238,32 @@ const jsonEscapes: Readonly<Record<string, string>> = {
   "\u2029": "\\u2029",
 };
 
+const DIGEST_ENTRY_BYTE_LIMIT = 480;
+const DIGEST_GLOBAL_BYTE_LIMIT = 768;
+
+const escapeDigestJson = (json: string) =>
+  json.replace(/[<>&\u2028\u2029]/gu, (char) => jsonEscapes[char] ?? char);
+
+function fitDigestString(text: string, maxJsonBytes: number): string {
+  const full = escapeDigestJson(JSON.stringify(text));
+  if (utf8(full).length <= maxJsonBytes) return text;
+  const ellipsis = "…";
+  const ellipsisBytes = utf8(ellipsis).length;
+  // Surrounding JSON quotes take 2 bytes.
+  if (maxJsonBytes < 2 + ellipsisBytes) return "";
+  let excerpt = "";
+  let used = 2 + ellipsisBytes;
+  for (const char of text) {
+    if (!char.isWellFormed()) break;
+    const encoded = escapeDigestJson(JSON.stringify(char)).slice(1, -1);
+    const charBytes = utf8(encoded).length;
+    if (used + charBytes > maxJsonBytes) break;
+    excerpt += char;
+    used += charBytes;
+  }
+  return excerpt.trimEnd() + ellipsis;
+}
+
 export function renderMemoryDigest(
   memories: Iterable<Pick<MemoryDetail, "scope" | "kind" | "title" | "content" | "topics">>,
   byteBudget: number,
@@ -252,15 +278,35 @@ export function renderMemoryDigest(
   for (const { scope, kind, title, content, topics } of memories) {
     if (bytes >= budget || entries.length === 6) break;
     if ([title, content, ...topics].some(hasSensitiveMemoryContent)) continue;
-    const entry =
-      JSON.stringify({
-        scope,
-        kind,
-        title: title.replace(invisible, ""),
-        content: content.replace(invisible, ""),
-      }).replace(/[<>&\u2028\u2029]/gu, (char) => jsonEscapes[char] ?? char) + "\n";
-    const cost = utf8(entry).length;
-    if (cost > 480 || bytes + cost > budget || (scope === "global" && globalBytes + cost > 768))
+    const cleanTitle = title.replace(invisible, "");
+    const cleanContent = content.replace(invisible, "");
+    const serialize = (entryTitle: string, entryContent: string) =>
+      escapeDigestJson(
+        JSON.stringify({
+          scope,
+          kind,
+          title: entryTitle,
+          content: entryContent,
+        }),
+      ) + "\n";
+    let entry = serialize(cleanTitle, cleanContent);
+    let cost = utf8(entry).length;
+    if (cost > DIGEST_ENTRY_BYTE_LIMIT) {
+      const emptyShellCost = utf8(serialize("", "")).length;
+      const maxTitleJsonBytes = Math.max(2, DIGEST_ENTRY_BYTE_LIMIT - emptyShellCost - 64);
+      const fittedTitle = fitDigestString(cleanTitle, maxTitleJsonBytes);
+      const titleCost = utf8(serialize(fittedTitle, "")).length;
+      // `serialize(fittedTitle, "")` already counts the 2 quotes of `""`.
+      const maxContentJsonBytes = DIGEST_ENTRY_BYTE_LIMIT - titleCost + 2;
+      const fittedContent = fitDigestString(cleanContent, maxContentJsonBytes);
+      entry = serialize(fittedTitle, fittedContent);
+      cost = utf8(entry).length;
+    }
+    if (
+      cost > DIGEST_ENTRY_BYTE_LIMIT ||
+      bytes + cost > budget ||
+      (scope === "global" && globalBytes + cost > DIGEST_GLOBAL_BYTE_LIMIT)
+    )
       continue;
     if (scope === "global") globalBytes += cost;
     entries.push(entry);
