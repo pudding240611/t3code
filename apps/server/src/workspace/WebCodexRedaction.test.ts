@@ -621,35 +621,34 @@ describe("WebCodex identity fallback", () => {
       "real offsets 14:32:05[redacted-timezone] and 14:32 [redacted-timezone]",
     );
 
-    // 6(c): Strict-mode paths containing spaces are masked whole without over-consuming prose or sibling paths.
+    // 6(c): Strict-mode quoted paths (double, single, backtick) are masked whole including spaces,
+    // while unquoted paths stop at the first whitespace so trailing prose is never swallowed.
     const spacedIdentity = compileWebCodexIdentity([
       ["host-path", "/Users/alice"],
       ["host-path", "C:\\Users\\alice"],
     ]);
     const spacedOut = redactWebCodexText(
       [
-        "/Users/alice/Library/Application Support/My App/secret.plist",
-        "/Users/alice/My Documents/tax return.pdf",
-        "/Users/alice/My\\ Documents/secret\\ note.txt",
-        'cat "/Users/alice/My Documents/My Notes"',
+        "/Users/alice/My Documents report generated successfully",
+        'cat "/Users/alice/Desktop/My Notes"',
         "ls '/Users/alice/My App/Work In Progress'",
-        "/Users/alice/Desktop/My Notes",
-        "C:\\Users\\alice\\My Documents\\Q4 Plan\\tax return.pdf",
+        "echo `/Users/alice/My Documents/tax return.pdf`",
+        'open "C:\\Users\\alice\\My Documents\\Q4 Plan\\tax return.pdf"',
         "reading /Users/alice/secret/id_rsa with token123",
         "ignored /Users/alice/secret/env.local on 100.73.34.20",
         "/Users/alice/personal/file.txt /var/folders/ab/cdef123/T/tmp.log",
       ].join("\n"),
       { mode: "strict", redactIdentity: spacedIdentity },
     );
-    expect(spacedOut).not.toContain("Application Support");
-    expect(spacedOut).not.toContain("secret.plist");
-    expect(spacedOut).not.toContain("tax return.pdf");
-    expect(spacedOut).not.toContain("secret\\ note.txt");
-    expect(spacedOut).not.toContain("My Notes");
+    expect(spacedOut).toContain(`${p("host-path", 1)} Documents report generated successfully`);
+    expect(spacedOut).not.toContain("Desktop/My Notes");
     expect(spacedOut).not.toContain("Work In Progress");
+    expect(spacedOut).not.toContain("tax return.pdf");
     expect(spacedOut).not.toContain("Q4 Plan");
-    expect(spacedOut).toContain('cat "[redacted-host-path-');
-    expect(spacedOut).toContain("ls '[redacted-host-path-");
+    expect(spacedOut).toContain(`cat "${p("host-path", 2)}"`);
+    expect(spacedOut).toContain(`ls '${p("host-path", 3)}'`);
+    expect(spacedOut).toContain(`echo \`${p("host-path", 4)}\``);
+    expect(spacedOut).toContain(`open "${p("host-path", 5)}"`);
     expect(spacedOut).toContain("with token123");
     expect(spacedOut).toContain("on 100.73.34.20");
     expect(spacedOut).toMatch(/\[redacted-host-path-\d+-[a-z0-9]+\] \[redacted-host-path\]/);

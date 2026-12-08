@@ -556,22 +556,12 @@ export const compileWebCodexIdentity = (
     if (maskHostPathSubpaths && kind === "host-path") {
       const escaped = RegExp.escape(value);
       if (value.startsWith("/")) {
-        const seg = "(?:\\\\ |[^\\s/\\\\:\"'<>),;\\]`])+";
-        const noDotSeg = "(?:\\\\ |[^\\s/\\\\.:\"'<>),;\\]`])+";
-        const spacedWord = "[^\\s/\\\\:\"'<>),;\\]`-]+";
-        const unquotedSubpath = `(?:\\/${seg}(?: ${spacedWord})*(?=\\/))*\\/(?:${noDotSeg}(?: ${spacedWord}){1,4}\\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[\\s:"'<>),;\\]\`])|${seg})?`;
         const quoted = `(?<=")${escaped}\\/[^"\\r\\n]+(?=")|(?<=')${escaped}\\/[^'\\r\\n]+(?=')|(?<=\`)${escaped}\\/[^\`\\r\\n]+(?=\`)`;
-        const standaloneLine = `(?<=^|\\n)${escaped}\\/(?:[^\\r\\n:"'<>),;\\]\`=](?! [/\\-]))+(?=$|\\r|\\n)`;
-        return `${quoted}|${standaloneLine}|(?<!${token})${escaped}(?:${unquotedSubpath}|(?!${token}|\\.${token}))`;
+        return `${quoted}|(?<!${token})${escaped}(?:\\/[^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
       }
       if (/^[a-z]:(?:\\|\/)/i.test(value)) {
-        const seg = "[^\\s/\\\\:\"'<>),;\\]`]+";
-        const noDotSeg = "[^\\s/\\\\.:\"'<>),;\\]`]+";
-        const spacedWord = "[^\\s/\\\\:\"'<>),;\\]`-]+";
-        const unquotedSubpath = `(?:[\\\\/]${seg}(?: ${spacedWord})*(?=[\\\\/]))*[\\\\/](?:${noDotSeg}(?: ${spacedWord}){1,4}\\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[\\s:"'<>),;\\]\`])|${seg})?`;
         const quoted = `(?<=")${escaped}[\\\\/][^"\\r\\n]+(?=")|(?<=')${escaped}[\\\\/][^'\\r\\n]+(?=')|(?<=\`)${escaped}[\\\\/][^\`\\r\\n]+(?=\`)`;
-        const standaloneLine = `(?<=^|\\n)${escaped}[\\\\/](?:[^\\r\\n:"'<>),;\\]\`=](?! [/\\\\\\-]))+(?=$|\\r|\\n)`;
-        return `${quoted}|${standaloneLine}|(?<!${token})${escaped}(?:${unquotedSubpath}|(?!${token}|\\.${token}))`;
+        return `${quoted}|(?<!${token})${escaped}(?:[\\\\/][^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
       }
       if (value.startsWith("%2f")) {
         return `(?<!${token})${escaped}(?:%2[fF][^\\s:"'<>),;\\]\`&?#]*|(?!${token}|\\.${token}))`;
