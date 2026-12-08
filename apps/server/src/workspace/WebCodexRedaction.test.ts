@@ -368,6 +368,62 @@ describe("WebCodex identity fallback", () => {
     expect(redactWebCodexText(source, { mode: "code" })).toBe(source);
   });
 
+  it("keeps code-mode URIs verbatim, uses reversible placeholders for .local hosts, and only tracks emitted placeholders from code mode", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const redactIdentity = compileWebCodexIdentity([["host", "serv"]], [], placeholders);
+
+    // 1. Diagnostics emitting [redacted-secret] / [redacted-host] must NOT block writing literal placeholders in source.
+    const diag = redactWebCodexText(
+      "OPENAI=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345 host=nas.local",
+      { mode: "strict", redactIdentity },
+    );
+    expect(diag).toContain("[redacted-secret]");
+    expect(diag).toContain("[redacted-host]");
+    expect(placeholders.restore('export const REDACTED = "[redacted-secret]";')).toBe(
+      'export const REDACTED = "[redacted-secret]";',
+    );
+    expect(placeholders.restore('export const HOST = "[redacted-host]";')).toBe(
+      'export const HOST = "[redacted-host]";',
+    );
+
+    // 2. Code-mode read preserves webcodex-resource URIs in file content (while routing uri fields still rewrite)
+    //    and turns private-suffix .local names into reversible numbered placeholders.
+    const boundProject = "agent:runner-1:repo-a";
+    const fileContent = [
+      'const uri = "webcodex-resource://project/other-project/README.md";',
+      'const nas = "http://my-nas.local:8080/api";',
+    ].join("\n");
+    const response = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          structuredContent: {
+            files: [
+              {
+                path: "src/fixture.ts",
+                uri: `webcodex-resource://file/${Buffer.from(boundProject).toString("base64url")}/src/fixture.ts`,
+                text: fileContent,
+              },
+            ],
+          },
+        },
+      },
+      { mode: "code", boundProject, redactIdentity },
+    ) as {
+      result: { structuredContent: { files: Array<{ uri: string; text: string }> } };
+    };
+
+    const file = response.result.structuredContent.files[0]!;
+    expect(file.uri).toBe("webcodex-resource://file/workspace/src/fixture.ts");
+    expect(file.text).toContain(
+      'const uri = "webcodex-resource://project/other-project/README.md";',
+    );
+    expect(file.text).not.toContain("my-nas.local");
+    expect(file.text).toMatch(/\[redacted-host-\d+\]/);
+    expect(placeholders.restore(file.text)).toBe(fileContent);
+  });
+
   effectIt.effect(
     "joins concurrent identity refreshes and ignores stale session probe results",
     () =>

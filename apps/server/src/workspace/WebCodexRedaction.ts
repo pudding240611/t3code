@@ -7,6 +7,7 @@ import {
   canonicalizeIpv6,
   EMITTED_PLACEHOLDER_PATTERN,
   isLoopbackOrUnspecifiedIpv6,
+  type IdentityKind,
   type RedactWebCodexIdentity,
 } from "./WebCodexIdentityDictionary.ts";
 import { parseWebCodexJson } from "./WebCodexReadRevision.ts";
@@ -392,11 +393,23 @@ const decodeBase64Segment = (segment: string): string | undefined => {
   }
 };
 
+const RESPONSE_RESOURCE_URI_KEYS = new Set([
+  "uri",
+  "uris",
+  "resource",
+  "resources",
+  "resource_uri",
+  "resource_uris",
+  "target_uri",
+  "source_uri",
+]);
+
 export const redactSecretAndOrigin = (
   text: string,
   token: string | undefined,
   origin: string | undefined,
   boundProject?: string,
+  rewriteResourceUris = true,
 ): string => {
   let out = redactTokenText(text, token);
   if (origin !== undefined && origin.length > 0) {
@@ -410,18 +423,20 @@ export const redactSecretAndOrigin = (
     boundProject !== undefined && boundProject.length >= 6
       ? Buffer.from(boundProject, "utf8").toString("base64")
       : undefined;
-  out = out.replace(WEBCODEX_RESOURCE_URI_RE, (_full, kind: string, segment: string) => {
-    if (segment === "workspace" || segment === "[remote-project]") {
-      return `webcodex-resource://${kind}/${segment}`;
-    }
-    const matchesBound =
-      boundProject !== undefined &&
-      (segment === b64Url ||
-        segment === b64Std ||
-        segment === boundProject ||
-        decodeBase64Segment(segment) === boundProject);
-    return `webcodex-resource://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
-  });
+  if (rewriteResourceUris) {
+    out = out.replace(WEBCODEX_RESOURCE_URI_RE, (_full, kind: string, segment: string) => {
+      if (segment === "workspace" || segment === "[remote-project]") {
+        return `webcodex-resource://${kind}/${segment}`;
+      }
+      const matchesBound =
+        boundProject !== undefined &&
+        (segment === b64Url ||
+          segment === b64Std ||
+          segment === boundProject ||
+          decodeBase64Segment(segment) === boundProject);
+      return `webcodex-resource://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
+    });
+  }
   out = out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/gi, "[remote project]");
   if (boundProject !== undefined && boundProject.length >= 6) {
     if (b64Url !== undefined && b64Url.length >= 8) {
@@ -458,7 +473,7 @@ const extractNonLoopbackHost = (origin: string | undefined): string | undefined 
 const redactKnownIdentifiers = (
   text: string,
   values: ReadonlyArray<string>,
-  replacement: string,
+  replacement: string | ((match: string) => string),
 ): string => {
   let out = text;
   const sorted = [...new Set(values)]
@@ -470,7 +485,10 @@ const redactKnownIdentifiers = (
       `(?<![A-Za-z0-9_.-])${escapeRegExp(val)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`,
       "gi",
     );
-    out = out.replace(pattern, replacement);
+    out =
+      typeof replacement === "string"
+        ? out.replace(pattern, replacement)
+        : out.replace(pattern, (match) => replacement(match));
   }
   return out;
 };
@@ -478,6 +496,7 @@ const redactKnownIdentifiers = (
 const redactShortHostsInEndpointPositions = (
   text: string,
   shortHosts: ReadonlyArray<string>,
+  replaceHost: (host: string) => string = () => "[redacted-host]",
 ): string => {
   let out = text;
   const sorted = [...new Set(shortHosts)]
@@ -489,11 +508,20 @@ const redactShortHostsInEndpointPositions = (
     // Only redact short single-label hostnames in URL authority, SSH target, or host:port positions
     // so prose/headings like `# seattle-dev` remain exact for apply_patch context.
     const endpointPattern = new RegExp(
-      `((?::\\/\\/|@))${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])|(?<![A-Za-z0-9_.-])${escaped}(?=:\\d{1,5}\\b)`,
+      `((?::\\/\\/|@))(${escaped})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])|(?<![A-Za-z0-9_.-])(${escaped})(?=:\\d{1,5}\\b)`,
       "gi",
     );
-    out = out.replace(endpointPattern, (_full, prefix: string | undefined) =>
-      prefix ? `${prefix}[redacted-host]` : "[redacted-host]",
+    out = out.replace(
+      endpointPattern,
+      (
+        _full,
+        prefix: string | undefined,
+        withPrefix: string | undefined,
+        bare: string | undefined,
+      ) =>
+        prefix !== undefined && withPrefix !== undefined
+          ? `${prefix}${replaceHost(withPrefix)}`
+          : replaceHost(bare ?? ""),
     );
   }
   return out;
@@ -692,9 +720,11 @@ export const redactWebCodexText = (
   text: string,
   context: WebCodexRedactionContext,
   pathReference = false,
+  rewriteResourceUris?: boolean,
 ): string => {
   const mode = context.mode ?? "strict";
   const isStrictOrDiagnostic = mode === "strict" || mode === "diagnostic";
+  const shouldRewriteResourceUris = rewriteResourceUris ?? mode !== "code";
   // Strip ANSI escape sequences BEFORE secret/origin redaction in diagnostic/strict modes so
   // color codes inserted mid-token can never split a secret past matching and reassemble it.
   const normalizedInput =
@@ -704,6 +734,7 @@ export const redactWebCodexText = (
     context.token,
     context.origin,
     context.boundProject,
+    shouldRewriteResourceUris,
   );
   if (mode !== "code") {
     out = scrubSecrets(out);
@@ -735,7 +766,13 @@ export const redactWebCodexText = (
   if (context.redactIdentity !== undefined) {
     out = context.redactIdentity(out, { maskHostPathSubpaths: isStrictOrDiagnostic });
   }
-  if (!probed) out = out.replace(HOST_PATH_LITERAL, "[redacted-host-path]");
+  if (!probed) {
+    const codePlaceholderFor = mode === "code" ? context.redactIdentity?.placeholderFor : undefined;
+    out =
+      codePlaceholderFor === undefined
+        ? out.replace(HOST_PATH_LITERAL, "[redacted-host-path]")
+        : out.replace(HOST_PATH_LITERAL, (match) => codePlaceholderFor("host-path", match));
+  }
 
   const hosts: string[] = [];
   const originHost = extractNonLoopbackHost(context.origin);
@@ -749,22 +786,29 @@ export const redactWebCodexText = (
   }
 
   if (mode === "code") {
-    // Source code preservation: fold project roots and strip secrets, FQDNs, endpoint hostnames, and host paths
-    // without rewriting ordinary prose/headings or config filenames like `.env.local`, so apply_patch matches disk.
+    // Source code preservation: every substitution in code mode uses a reversible numbered
+    // placeholder when redactIdentity is present so read -> edit -> write round trips stay exact.
+    const placeholderFor = context.redactIdentity?.placeholderFor;
+    const replaceHost = (match: string) =>
+      placeholderFor === undefined ? "[redacted-host]" : placeholderFor("host", match);
     const fqdnHosts = hosts.filter((h) => h.includes("."));
     const shortHosts = hosts.filter((h) => !h.includes("."));
     if (fqdnHosts.length > 0) {
-      out = redactKnownIdentifiers(out, fqdnHosts, "[redacted-host]");
+      out = redactKnownIdentifiers(out, fqdnHosts, replaceHost);
     }
     if (shortHosts.length > 0) {
-      out = redactShortHostsInEndpointPositions(out, shortHosts);
+      out = redactShortHostsInEndpointPositions(out, shortHosts, replaceHost);
     }
     if (!probed && context.redactIdentity !== undefined) {
-      out = redactLegacyTimeZoneLiterals(redactLegacyNetworkLiterals(out), context.serverTimeZone);
+      out = redactLegacyTimeZoneLiterals(
+        redactLegacyNetworkLiterals(out, placeholderFor),
+        context.serverTimeZone,
+        placeholderFor,
+      );
     }
     return recordNewlyEmittedPlaceholders(
       text,
-      out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]"),
+      out.replace(PRIVATE_FQDN_LITERAL, (match) => replaceHost(match)),
       context.redactIdentity?.recordEmitted,
     );
   }
@@ -780,11 +824,7 @@ export const redactWebCodexText = (
     if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
       out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
     }
-    return recordNewlyEmittedPlaceholders(
-      text,
-      out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]"),
-      context.redactIdentity?.recordEmitted,
-    );
+    return out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
   }
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
@@ -826,39 +866,61 @@ export const redactWebCodexText = (
     out = out.replace(token, normalized);
   }
 
-  return recordNewlyEmittedPlaceholders(text, out, context.redactIdentity?.recordEmitted);
+  return out;
 };
 
-const redactLegacyNetworkLiterals = (text: string): string =>
+const redactLegacyNetworkLiterals = (
+  text: string,
+  placeholderFor?: (kind: IdentityKind, value: string) => string,
+): string =>
   text
     .replace(IPV6_COMPRESSED_OR_FULL, (ip) => {
       const canonical = canonicalizeIpv6(ip);
       return canonical !== undefined && isLoopbackOrUnspecifiedIpv6(canonical)
         ? ip
-        : "[redacted-ip]";
+        : placeholderFor === undefined
+          ? "[redacted-ip]"
+          : placeholderFor("ip", ip);
     })
-    .replace(IPV4_LITERAL, (ip) => (ip === "127.0.0.1" || ip === "0.0.0.0" ? ip : "[redacted-ip]"))
-    .replace(MAC_ADDRESS_LITERAL, "[redacted-mac]");
+    .replace(IPV4_LITERAL, (ip) =>
+      ip === "127.0.0.1" || ip === "0.0.0.0"
+        ? ip
+        : placeholderFor === undefined
+          ? "[redacted-ip]"
+          : placeholderFor("ip", ip),
+    )
+    .replace(MAC_ADDRESS_LITERAL, (mac) =>
+      placeholderFor === undefined ? "[redacted-mac]" : placeholderFor("mac", mac),
+    );
 
-const redactLegacyTimeZoneLiterals = (text: string, serverTimeZone: string | undefined): string =>
-  redactNonZeroUtcGmtOffset(
-    text
-      .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
-        if (
-          value === "UTC" ||
-          value === "Etc/UTC" ||
-          value === "GMT" ||
-          value === "Z" ||
-          (serverTimeZone !== undefined && value === serverTimeZone)
-        ) {
-          return full;
-        }
-        return `${key}=[redacted-timezone]`;
-      })
-      .replace(IANA_TIMEZONE, (tz) =>
-        serverTimeZone !== undefined && tz === serverTimeZone ? tz : "[redacted-timezone]",
-      ),
-  ).replace(TIME_CONTEXT_TZ_ABBR, "[redacted-timezone]");
+const redactLegacyTimeZoneLiterals = (
+  text: string,
+  serverTimeZone: string | undefined,
+  placeholderFor?: (kind: IdentityKind, value: string) => string,
+): string => {
+  const replaceTz = (value: string) =>
+    placeholderFor === undefined ? "[redacted-timezone]" : placeholderFor("timezone", value);
+  return text
+    .replace(TIMEZONE_ASSIGNMENT, (full, key: string, value: string) => {
+      if (
+        value === "UTC" ||
+        value === "Etc/UTC" ||
+        value === "GMT" ||
+        value === "Z" ||
+        (serverTimeZone !== undefined && value === serverTimeZone)
+      ) {
+        return full;
+      }
+      return `${key}=${replaceTz(value)}`;
+    })
+    .replace(IANA_TIMEZONE, (tz) =>
+      serverTimeZone !== undefined && tz === serverTimeZone ? tz : replaceTz(tz),
+    )
+    .replace(UTC_GMT_OFFSET, (full, offset: string) =>
+      ZERO_TZ_OFFSET.test(offset) ? full : replaceTz(full),
+    )
+    .replace(TIME_CONTEXT_TZ_ABBR, (abbr) => replaceTz(abbr));
+};
 
 const asJsonObject = (value: unknown): JsonObject | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -1042,7 +1104,12 @@ const redactValueRecursive = (
         if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
       }
     }
-    return redactWebCodexText(value, context, parentKey === "path");
+    return redactWebCodexText(
+      value,
+      context,
+      parentKey === "path",
+      parentKey !== undefined && RESPONSE_RESOURCE_URI_KEYS.has(parentKey),
+    );
   }
   if (typeof value === "number" && context.redactIdentity !== undefined) {
     const text = String(value);
@@ -1099,16 +1166,12 @@ const redactValueRecursive = (
       !IPV4_CONTAINS_CHECK.test(child)
     ) {
       const secretSafe = scrubSecrets(
-        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject, false),
       );
-      next[key] = recordNewlyEmittedPlaceholders(
-        child,
-        redactKnownIdentifiers(
-          context.redactIdentity?.(secretSafe) ?? secretSafe,
-          context.knownRunnerClientIds ?? [],
-          "[redacted-host]",
-        ),
-        context.redactIdentity?.recordEmitted,
+      next[key] = redactKnownIdentifiers(
+        context.redactIdentity?.(secretSafe) ?? secretSafe,
+        context.knownRunnerClientIds ?? [],
+        "[redacted-host]",
       );
       continue;
     }
@@ -1127,9 +1190,6 @@ const redactValueRecursive = (
       (RUNNER_PLACEHOLDER_KEYS.has(normalized) || policy?.hostAliases?.has(normalized)) &&
       typeof child === "string"
     ) {
-      if (child !== "[redacted-host]") {
-        context.redactIdentity?.recordEmitted("[redacted-host]");
-      }
       next[key] = "[redacted-host]";
       continue;
     }
@@ -1160,24 +1220,20 @@ const redactValueRecursive = (
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
       const secretSafe = scrubSecrets(
-        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
+        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject, false),
       );
-      next[key] = recordNewlyEmittedPlaceholders(
-        child,
+      next[key] = redactKnownIdentifiers(
         redactKnownIdentifiers(
-          redactKnownIdentifiers(
-            context.redactIdentity?.(secretSafe) ?? secretSafe,
-            [
-              ...(context.knownHostnames ?? []),
-              ...(context.knownRunnerClientIds ?? []),
-              extractNonLoopbackHost(context.origin) ?? "",
-            ],
-            "[redacted-host]",
-          ),
-          context.knownUsernames ?? [],
-          "[redacted-user]",
+          context.redactIdentity?.(secretSafe) ?? secretSafe,
+          [
+            ...(context.knownHostnames ?? []),
+            ...(context.knownRunnerClientIds ?? []),
+            extractNonLoopbackHost(context.origin) ?? "",
+          ],
+          "[redacted-host]",
         ),
-        context.redactIdentity?.recordEmitted,
+        context.knownUsernames ?? [],
+        "[redacted-user]",
       );
       continue;
     }

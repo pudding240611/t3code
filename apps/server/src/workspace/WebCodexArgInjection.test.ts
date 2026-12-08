@@ -244,6 +244,60 @@ describe("WebCodex argument preparation", () => {
         ["src"],
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("Cross-project") });
+
+    // Edit text fields such as insert_after's anchor_text, old_text, and search all restore placeholders.
+    const localHostToken = placeholders.forValue("host", "my-nas.local");
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          changes: [
+            {
+              kind: "edit",
+              path: "src/config.ts",
+              edits: [
+                {
+                  kind: "insert_after",
+                  anchor_text: `const nas = "${localHostToken}";`,
+                  text: `const backup = "${ipToken}";`,
+                },
+                {
+                  kind: "search_replace",
+                  search: `host=${localHostToken}`,
+                  replace: `host=${localHostToken}:9000`,
+                },
+              ],
+            },
+          ],
+        },
+        "edit_project_files",
+        "edit",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore },
+      ),
+    ).toEqual({
+      ok: true,
+      args: {
+        changes: [
+          {
+            kind: "edit",
+            path: "src/config.ts",
+            edits: [
+              {
+                kind: "insert_after",
+                anchor_text: 'const nas = "my-nas.local";',
+                text: 'const backup = "10.253.19.45";',
+              },
+              {
+                kind: "search_replace",
+                search: "host=my-nas.local",
+                replace: "host=my-nas.local:9000",
+              },
+            ],
+          },
+        ],
+      },
+    });
   });
 
   it.each([

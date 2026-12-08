@@ -15,6 +15,17 @@ const FILE_CONTENT_WRITE_TOOLS = new Set([
   "apply_patch",
   "apply_unified_diff",
   "write_project_file",
+  "edit_file",
+  "write_file",
+  "create_file",
+  "update_file",
+  "insert_text",
+  "insert_after",
+  "insert_before",
+  "append_file",
+  "replace_in_file",
+  "apply_diff",
+  "patch_file",
 ]);
 
 const RESOURCE_URI_ROUTING_KEYS = new Set([
@@ -420,17 +431,63 @@ const restoreStringFields = (
   return true;
 };
 
-const EDIT_CONTENT_FIELDS = [
+const FILE_EDIT_TEXT_FIELDS = [
   "content",
+  "contents",
   "text",
+  "body",
   "old_text",
   "new_text",
+  "old_string",
+  "new_string",
+  "anchor_text",
+  "anchor",
+  "insert_text",
+  "search",
+  "replace",
   "replacement",
+  "find",
+  "target_text",
+  "expected_text",
+  "before",
+  "after",
+  "prefix",
+  "suffix",
   "patch",
   "diff",
+  "unified_diff",
+  "input",
 ] as const;
 
-const EDIT_ITEM_FIELDS = ["old_text", "new_text", "content", "text", "replacement"] as const;
+const EDIT_CONTAINER_ARRAY_KEYS = [
+  "changes",
+  "edits",
+  "operations",
+  "hunks",
+  "replacements",
+] as const;
+
+const restoreTextAndLines = (
+  record: Record<string, unknown>,
+  restore: (text: string) => string | undefined,
+): boolean => {
+  if (!restoreStringFields(record, FILE_EDIT_TEXT_FIELDS, restore)) return false;
+  const lines = record.lines;
+  if (typeof lines === "string") {
+    const restored = restore(lines);
+    if (restored === undefined) return false;
+    record.lines = restored;
+  } else if (Array.isArray(lines)) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (typeof line !== "string") continue;
+      const restored = restore(line);
+      if (restored === undefined) return false;
+      lines[i] = restored;
+    }
+  }
+  return true;
+};
 
 const restoreFileWriteArguments = (
   toolName: string,
@@ -439,27 +496,33 @@ const restoreFileWriteArguments = (
 ): boolean => {
   switch (toolName) {
     case "write_project_file":
-      return restoreStringFields(args, ["content", "text"], restore);
+    case "write_file":
+    case "create_file":
+    case "append_file":
+      return restoreTextAndLines(args, restore);
     case "apply_patch":
-      return restoreStringFields(args, ["patch"], restore);
+    case "patch_file":
+      return restoreStringFields(args, ["patch", "input", "diff", "content"], restore);
     case "apply_unified_diff":
-      return restoreStringFields(args, ["diff", "patch"], restore);
-    case "edit_project_files": {
-      if (!restoreStringFields(args, EDIT_CONTENT_FIELDS, restore)) return false;
-      if (Array.isArray(args.edits)) {
-        for (const edit of args.edits) {
-          if (isRecord(edit) && !restoreStringFields(edit, EDIT_ITEM_FIELDS, restore)) {
-            return false;
-          }
-        }
-      }
-      if (Array.isArray(args.changes)) {
-        for (const change of args.changes) {
-          if (!isRecord(change)) continue;
-          if (!restoreStringFields(change, EDIT_CONTENT_FIELDS, restore)) return false;
-          if (Array.isArray(change.edits)) {
-            for (const edit of change.edits) {
-              if (isRecord(edit) && !restoreStringFields(edit, EDIT_ITEM_FIELDS, restore)) {
+    case "apply_diff":
+      return restoreStringFields(
+        args,
+        ["diff", "patch", "unified_diff", "input", "content"],
+        restore,
+      );
+    default: {
+      if (!restoreTextAndLines(args, restore)) return false;
+      for (const arrayKey of EDIT_CONTAINER_ARRAY_KEYS) {
+        const items = args[arrayKey];
+        if (!Array.isArray(items)) continue;
+        for (const item of items) {
+          if (!isRecord(item)) continue;
+          if (!restoreTextAndLines(item, restore)) return false;
+          for (const nestedKey of ["edits", "operations", "hunks", "replacements"] as const) {
+            const nested = item[nestedKey];
+            if (!Array.isArray(nested)) continue;
+            for (const sub of nested) {
+              if (isRecord(sub) && !restoreTextAndLines(sub, restore)) {
                 return false;
               }
             }
@@ -468,8 +531,6 @@ const restoreFileWriteArguments = (
       }
       return true;
     }
-    default:
-      return true;
   }
 };
 

@@ -146,7 +146,7 @@ const IDENTITY_KINDS = {
   private: true,
 } as const;
 
-type IdentityKind = keyof typeof IDENTITY_KINDS;
+export type IdentityKind = keyof typeof IDENTITY_KINDS;
 type IdentityEntry = readonly [IdentityKind, string];
 export type WebCodexRunnerPlatform = "unix" | "windows";
 export type RedactWebCodexIdentity = ((
@@ -156,6 +156,7 @@ export type RedactWebCodexIdentity = ((
   // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
   readonly probed: boolean;
   readonly pathPlaceholder: (path: string) => string;
+  readonly placeholderFor: (kind: IdentityKind, value: string) => string;
   readonly recordEmitted: (placeholder: string) => void;
 };
 
@@ -490,11 +491,13 @@ export const compileWebCodexIdentity = (
   }
   const probed = entries.length > 0;
   const pathPlaceholder = (path: string) => placeholders.forValue("host-path", path);
+  const placeholderFor = placeholders.forValue;
   const recordEmitted = placeholders.recordEmitted;
   if (replacements.size === 0 && ipv6Targets.size === 0)
     return Object.assign((text: string) => stripProbeOutput(text), {
       probed,
       pathPlaceholder,
+      placeholderFor,
       recordEmitted,
     });
   const token = "[\\p{L}\\p{N}_-]";
@@ -603,7 +606,7 @@ export const compileWebCodexIdentity = (
       }
       return out;
     },
-    { probed, pathPlaceholder, recordEmitted },
+    { probed, pathPlaceholder, placeholderFor, recordEmitted },
   );
 };
 
