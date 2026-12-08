@@ -13,9 +13,12 @@ import {
   type RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import { FetchHttpClient, HttpServerRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse, HttpServerRequest } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 import { afterAll, beforeAll, describe, expect } from "vite-plus/test";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RedactingWebCodexMcpProxy, make as makeProxy } from "./RedactingWebCodexMcpProxy.ts";
@@ -4264,6 +4267,336 @@ describe("RedactingWebCodexMcpProxy", () => {
               }),
           );
         }
+      }),
+  );
+
+  it.effect(
+    "retries project-root discovery after cooldown independently of identity discovery and never evicts active scopes",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://stub-webcodex.invalid";
+        let listProjectsCalls = 0;
+        let failListProjects = true;
+        let probeCallsByProject = new Map<string, number>();
+        const slowStarted = yield* Deferred.make<void>();
+        const slowRelease = yield* Deferred.make<void>();
+        const writesByProject = new Map<string, unknown>();
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: unknown;
+              method?: string;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            const id = parsed.id ?? null;
+            const toolName = parsed.params?.name ?? "";
+            const args = parsed.params?.arguments ?? {};
+            const project = typeof args.project === "string" ? args.project : "";
+
+            if (id === IDENTITY_PROBE_ID) {
+              probeCallsByProject.set(project, (probeCallsByProject.get(project) ?? 0) + 1);
+              const stdout = probeOutput(String(args.command), [
+                ["platform", "Darwin"],
+                ["host", "stub-host"],
+                ["ip", "10.253.19.45"],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "list_projects") {
+              listProjectsCalls += 1;
+              if (failListProjects) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(JSON.stringify({ error: "temporary failure" }), {
+                    status: 500,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+              }
+              const leaf = project.split(":").at(-1) ?? "repo";
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        output: {
+                          projects: [{ id: project, path: `/Users/operator/dev/${leaf}` }],
+                        },
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "slow_read") {
+              yield* Deferred.succeed(slowStarted, undefined);
+              yield* Deferred.await(slowRelease);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { ok: true } } },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": `sess-${project}`,
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (toolName === "read_files") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        files: [{ path: "a.ts", text: 'const ip = "10.253.19.45";\n' }],
+                      },
+                    },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": `sess-${project}`,
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (toolName === "write_project_file") {
+              writesByProject.set(project, args.content);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { ok: true } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            const leaf = project.split(":").at(-1) ?? "repo";
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      output: { stdout: `/Users/operator/dev/${leaf}/src/app.ts` },
+                    },
+                  },
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": `sess-${project}`,
+                  },
+                },
+              ),
+            );
+          }),
+        );
+
+        let activeProject = "agent:runner-1:proj-1";
+        let activeBinding = ProjectId.make("binding-1");
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-1" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: activeProject,
+                bindingId: activeBinding,
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({
+            serverTimeZone: "Etc/UTC",
+            idleTtlMs: 60_000,
+            maxTrackedScopes: 1,
+            maxTrackedSessions: 1,
+          }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const makeInvocation = (threadName: string): McpInvocationContext.McpInvocationScope => ({
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: `req-${threadName}`,
+          thread: {
+            threadId: ThreadId.make(threadName),
+            providerSessionId: `psess-${threadName}`,
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        });
+
+        const send = (threadName: string, body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return {
+              status: response.status,
+              text,
+              json: JSON.parse(text) as Record<string, unknown>,
+            };
+          }).pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              makeInvocation(threadName),
+            ),
+          );
+
+        yield* Effect.gen(function* () {
+          // 1. Identity probe succeeds, list_projects fails -> projectRoot is not found yet.
+          const first = yield* send("thread-1", toolCall("p1", "run_shell", { command: "pwd" }));
+          expect(listProjectsCalls).toBe(1);
+          expect(first.text).not.toContain("/workspace/src/app.ts");
+
+          // 2. Within cooldown, list_projects is not spammed.
+          yield* send("thread-1", toolCall("p2", "run_shell", { command: "pwd" }));
+          expect(listProjectsCalls).toBe(1);
+
+          // 3. After cooldown (31s), list_projects retries even though identity entries already exist,
+          //    discovers projectRoot, and projects in-project paths to /workspace.
+          failListProjects = false;
+          yield* TestClock.adjust("31 seconds");
+          const afterRetry = yield* send(
+            "thread-1",
+            toolCall("p3", "run_shell", { command: "pwd" }),
+          );
+          expect(listProjectsCalls).toBe(2);
+          expect(probeCallsByProject.get("agent:runner-1:proj-1")).toBe(1);
+          expect(afterRetry.text).toContain("/workspace/src/app.ts");
+
+          // 4. Prime placeholder [redacted-ip-1] in scope 1, then hold an active in-flight request on scope 1.
+          const readRes = yield* send(
+            "thread-1",
+            toolCall("read-1", "read_files", { paths: ["a.ts"] }),
+          );
+          expect(readRes.text).toContain("[redacted-ip-1]");
+          const slowFiber = yield* Effect.forkChild(
+            send("thread-1", toolCall("slow-1", "slow_read", {})),
+          );
+          yield* Deferred.await(slowStarted);
+
+          // While scope 1 is active, advance past idleTtlMs AND run requests for scope 2 (exceeding maxTrackedScopes: 1).
+          yield* TestClock.adjust("65 seconds");
+          activeProject = "agent:runner-1:proj-2";
+          activeBinding = ProjectId.make("binding-2");
+          yield* send("thread-2", toolCall("other-scope", "run_shell", { command: "echo hi" }));
+
+          // Release active request on scope 1 and verify scope 1's placeholder map was NOT evicted.
+          yield* Deferred.succeed(slowRelease, undefined);
+          yield* Fiber.join(slowFiber);
+          activeProject = "agent:runner-1:proj-1";
+          activeBinding = ProjectId.make("binding-1");
+          const writeWhileAlive = yield* send(
+            "thread-1",
+            toolCall("write-1", "write_project_file", {
+              path: "a.ts",
+              content: 'const ip = "[redacted-ip-1]";\n',
+            }),
+          );
+          expect(writeWhileAlive.json).not.toHaveProperty("error");
+          expect(writesByProject.get("agent:runner-1:proj-1")).toBe('const ip = "10.253.19.45";\n');
+
+          // 5. Once scope 1 is idle past idleTtlMs and another scope runs, scope 1 is evicted.
+          yield* TestClock.adjust("65 seconds");
+          activeProject = "agent:runner-1:proj-2";
+          activeBinding = ProjectId.make("binding-2");
+          yield* send("thread-2", toolCall("trigger-evict", "run_shell", { command: "echo hi" }));
+
+          activeProject = "agent:runner-1:proj-1";
+          activeBinding = ProjectId.make("binding-1");
+          const writeAfterEvict = yield* send(
+            "thread-1",
+            toolCall("write-after-evict", "write_project_file", {
+              path: "a.ts",
+              content: 'const ip = "[redacted-ip-1]";\n',
+            }),
+          );
+          expect(writeAfterEvict.json).toMatchObject({
+            error: {
+              code: -32602,
+              message: expect.stringContaining("redaction placeholders"),
+            },
+          });
+        }).pipe(Effect.provide(proxyLayer));
       }),
   );
 });

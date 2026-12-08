@@ -1,11 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off - constructs synthetic PNG/JPEG chunks for metadata stripping tests.
+import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
+import { it as effectIt } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { describe, expect, it } from "vite-plus/test";
 import {
   compileWebCodexIdentity,
   getIdentityProbeCommand,
+  IDENTITY_PROBE_ID,
+  invalidateWebCodexIdentity,
   makeWebCodexIdentityPlaceholders,
+  refreshWebCodexIdentity,
   webCodexIdentityFromProjectRoot,
+  type WebCodexIdentityCache,
 } from "./WebCodexIdentityDictionary.ts";
 import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
@@ -357,4 +367,110 @@ describe("WebCodex identity fallback", () => {
     const source = `export const fixture = "${openAiKey}";\n`;
     expect(redactWebCodexText(source, { mode: "code" })).toBe(source);
   });
+
+  effectIt.effect(
+    "joins concurrent identity refreshes and ignores stale session probe results",
+    () =>
+      Effect.gen(function* () {
+        const encryptProbeEntries = (entries: ReadonlyArray<readonly [string, string]>) => {
+          const command = getIdentityProbeCommand();
+          const publicKey = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
+            command,
+          )?.[0];
+          if (publicKey === undefined) throw new Error("missing probe public key");
+          const key = Buffer.alloc(32, 9);
+          const iv = Buffer.alloc(16, 5);
+          const cipher = NodeCrypto.createCipheriv("aes-256-cbc", key, iv);
+          const plaintext = entries
+            .map(([kind, value]) => `t3-webcodex-identity\t${kind}\t${value}`)
+            .join("\n");
+          const body = NodeZlib.gzipSync(plaintext);
+          const ciphertext = Buffer.concat([cipher.update(body), cipher.final()]);
+          const wrapped = NodeCrypto.publicEncrypt(
+            publicKey,
+            Buffer.from(key.toString("hex") + iv.toString("hex")),
+          );
+          return [
+            {
+              jsonrpc: "2.0",
+              id: IDENTITY_PROBE_ID,
+              result: {
+                structuredContent: {
+                  output: {
+                    stdout_tail: `t3-webcodex-identity-encrypted\t${wrapped.toString("base64")}\t${ciphertext.toString("base64")}`,
+                  },
+                },
+              },
+            },
+          ];
+        };
+
+        // 1. Concurrent refresh joins the in-flight probe instead of returning empty immediately.
+        const cache: WebCodexIdentityCache = { entries: [], expiresAt: 0 };
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let probeCalls = 0;
+        const probe = Effect.gen(function* () {
+          probeCalls += 1;
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
+          return encryptProbeEntries([
+            ["platform", "Darwin"],
+            ["host", "joined-host"],
+          ]);
+        });
+
+        const first = yield* Effect.forkChild(refreshWebCodexIdentity(cache, probe));
+        yield* Deferred.await(started);
+        const secondDone = yield* Deferred.make<boolean>();
+        const second = yield* Effect.forkChild(
+          refreshWebCodexIdentity(cache, probe).pipe(
+            Effect.andThen(() => Deferred.succeed(secondDone, cache.entries.length > 0)),
+          ),
+        );
+        yield* Effect.yieldNow;
+        expect(yield* Deferred.isDone(secondDone)).toBe(false);
+        expect(probeCalls).toBe(1);
+
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(first);
+        yield* Fiber.join(second);
+        expect(yield* Deferred.await(secondDone)).toBe(true);
+        expect(cache.entries).toEqual([["host", "joined-host"]]);
+        expect(cache.platform).toBe("unix");
+
+        // 2. Stale probe from an invalidated session must not overwrite a newer refresh or its expiry.
+        const staleCache: WebCodexIdentityCache = { entries: [], expiresAt: 0 };
+        const staleStarted = yield* Deferred.make<void>();
+        const staleRelease = yield* Deferred.make<void>();
+        const staleProbe = Effect.gen(function* () {
+          yield* Deferred.succeed(staleStarted, undefined);
+          yield* Deferred.await(staleRelease);
+          return [] as ReadonlyArray<unknown>;
+        });
+        const staleFiber = yield* Effect.forkChild(refreshWebCodexIdentity(staleCache, staleProbe));
+        yield* Deferred.await(staleStarted);
+
+        invalidateWebCodexIdentity(staleCache);
+        const freshNow = yield* Clock.currentTimeMillis;
+        yield* refreshWebCodexIdentity(
+          staleCache,
+          Effect.succeed(
+            encryptProbeEntries([
+              ["platform", "Linux"],
+              ["host", "fresh-host"],
+            ]),
+          ),
+        );
+        const freshExpiry = staleCache.expiresAt;
+        expect(freshExpiry).toBeGreaterThanOrEqual(freshNow + 10 * 60_000);
+        expect(staleCache.entries).toEqual([["host", "fresh-host"]]);
+
+        // Now let the obsolete probe finish returning empty; it must not overwrite entries or install a 30s retry expiry.
+        yield* Deferred.succeed(staleRelease, undefined);
+        yield* Fiber.join(staleFiber);
+        expect(staleCache.entries).toEqual([["host", "fresh-host"]]);
+        expect(staleCache.expiresAt).toBe(freshExpiry);
+      }),
+  );
 });

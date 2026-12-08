@@ -612,19 +612,31 @@ export interface WebCodexIdentityCache {
   platform?: WebCodexRunnerPlatform;
   expiresAt: number;
   inFlight?: Deferred.Deferred<void>;
+  generation?: number;
 }
+
+export const invalidateWebCodexIdentity = (cache: WebCodexIdentityCache): void => {
+  cache.generation = (cache.generation ?? 0) + 1;
+  cache.expiresAt = 0;
+  delete cache.inFlight;
+};
 
 export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   cache: WebCodexIdentityCache,
   probe: Effect.Effect<ReadonlyArray<unknown>>,
 ) {
+  if (cache.inFlight !== undefined) {
+    yield* Deferred.await(cache.inFlight);
+    return;
+  }
   const now = yield* Clock.currentTimeMillis;
-  if (cache.inFlight !== undefined) return;
   if (cache.expiresAt > now) return;
+  const generation = cache.generation ?? 0;
   const pending = yield* Deferred.make<void>();
   cache.inFlight = pending;
   yield* Effect.gen(function* () {
     const { entries, platform } = collectProbeIdentity(yield* probe);
+    if ((cache.generation ?? 0) !== generation) return;
     if (entries.length > 0) cache.entries = entries;
     if (platform !== undefined) cache.platform = platform;
     cache.expiresAt =
@@ -632,7 +644,7 @@ export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   }).pipe(
     Effect.ensuring(
       Effect.sync(() => {
-        delete cache.inFlight;
+        if (cache.inFlight === pending) delete cache.inFlight;
       }).pipe(Effect.andThen(Deferred.succeed(pending, undefined))),
     ),
   );
