@@ -173,12 +173,12 @@ export const REDACTION_PLACEHOLDER_NONCE = generatePlaceholderNonce();
 
 const REDACTION_PLACEHOLDER = /\[redacted-[a-z][a-z0-9-]*\]/gi;
 export const EMITTED_PLACEHOLDER_PATTERN = /\[redacted-[a-z][a-z0-9-]*\]|⟦redacted⟧/gi;
-const PROCESS_NUMBERED_PLACEHOLDER = new RegExp(
-  `\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-${REDACTION_PLACEHOLDER_NONCE}\\]`,
+const ANY_NONCED_NUMBERED_PLACEHOLDER = new RegExp(
+  `\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-[0-9a-z]{6}\\]`,
   "gi",
 );
-const PROCESS_NUMBERED_PLACEHOLDER_EXACT = new RegExp(
-  `^\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-${REDACTION_PLACEHOLDER_NONCE}\\]$`,
+const ANY_NONCED_NUMBERED_PLACEHOLDER_EXACT = new RegExp(
+  `^\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-[0-9a-z]{6}\\]$`,
   "i",
 );
 
@@ -214,8 +214,8 @@ export const makeWebCodexIdentityPlaceholders = (
     },
     recordEmitted: (placeholder: string): void => {
       const lower = placeholder.toLowerCase();
-      // Process-nonced numbered placeholders are validated via PROCESS_NUMBERED_PLACEHOLDER directly.
-      if (PROCESS_NUMBERED_PLACEHOLDER_EXACT.test(lower)) return;
+      // Nonced numbered placeholders (current or pre-restart) are validated via ANY_NONCED_NUMBERED_PLACEHOLDER.
+      if (ANY_NONCED_NUMBERED_PLACEHOLDER_EXACT.test(lower)) return;
       if (emittedUnresolved.has(lower)) {
         emittedUnresolved.delete(lower);
       } else {
@@ -228,16 +228,16 @@ export const makeWebCodexIdentityPlaceholders = (
       emittedUnresolved.add(lower);
     },
     restore: (text: string): string | undefined => {
-      let hasUnknownProcessPlaceholder = false;
-      const restored = text.replace(PROCESS_NUMBERED_PLACEHOLDER, (match) => {
+      let hasUnknownNoncedPlaceholder = false;
+      const restored = text.replace(ANY_NONCED_NUMBERED_PLACEHOLDER, (match) => {
         const original = values.get(match.toLowerCase());
         if (original === undefined) {
-          hasUnknownProcessPlaceholder = true;
+          hasUnknownNoncedPlaceholder = true;
           return match;
         }
         return original;
       });
-      if (hasUnknownProcessPlaceholder) {
+      if (hasUnknownNoncedPlaceholder) {
         return undefined;
       }
       EMITTED_PLACEHOLDER_PATTERN.lastIndex = 0;

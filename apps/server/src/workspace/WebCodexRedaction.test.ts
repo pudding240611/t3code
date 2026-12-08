@@ -731,6 +731,8 @@ describe("WebCodex identity fallback", () => {
       'const x = "[redacted-ip-1]"; const y = "[redacted-ip-99]";',
     );
     expect(placeholders.restore(`const unknown = "${p("ip", 99)}";`)).toBeUndefined();
+    const otherNonce = REDACTION_PLACEHOLDER_NONCE === "000000" ? "111111" : "000000";
+    expect(placeholders.restore(`const stale = "[redacted-ip-1-${otherNonce}]";`)).toBeUndefined();
   });
 
   it("applies the identity dictionary only to description/title strings in tool schemas so host name 'test' preserves enums, properties, defaults, and patterns", () => {
