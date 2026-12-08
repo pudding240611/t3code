@@ -24,6 +24,14 @@ on:
         description: "Optional changelog shown in SideStore"
         required: false
         type: string
+      runner:
+        description: "macOS runner label (use macos-26-intel when arm64 capacity is short)"
+        required: false
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
 
 permissions:
   contents: write
@@ -35,7 +43,7 @@ concurrency:
 jobs:
   build-ios-sidestore:
     name: iOS SideStore IPA (arm64, iOS 26+)
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     env:
       APP_VARIANT: production
