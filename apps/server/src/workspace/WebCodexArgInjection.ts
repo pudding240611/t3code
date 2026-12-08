@@ -236,6 +236,35 @@ export interface PathRestoreContext {
   readonly projectRoots?: ReadonlyArray<string> | undefined;
 }
 
+const decodeRestoredUriToken = (text: string): string => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
+
+const restoreUriSegmentPlaceholders = (
+  segment: string,
+  restore: (text: string) => string | undefined,
+):
+  | { readonly ok: true; readonly value: string; readonly changed: boolean }
+  | { readonly ok: false } => {
+  let changed = false;
+  let failed = false;
+  const value = segment.replace(/\[redacted-[^\]]+\]/gi, (token) => {
+    const restored = restore(token);
+    if (restored === undefined) {
+      failed = true;
+      return token;
+    }
+    if (restored !== token) changed = true;
+    return decodeRestoredUriToken(restored);
+  });
+  if (failed) return { ok: false };
+  return { ok: true, value, changed };
+};
+
 const restoreResourceUriPathSegments = (
   rawUri: string,
   rawPathPart: string,
@@ -284,16 +313,16 @@ const restoreResourceUriPathSegments = (
       const seg = candidateSegments[i]!;
       let next = seg;
       if (/\[redacted-/i.test(next)) {
-        const restored = pathRestore.restore(next);
-        if (restored === undefined) {
+        const restored = restoreUriSegmentPlaceholders(next, pathRestore.restore);
+        if (!restored.ok) {
           return {
             ok: false,
             error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
           };
         }
-        if (restored !== next) {
+        if (restored.changed) {
           anyRestored = true;
-          next = restored;
+          next = restored.value;
         }
       }
       expanded.push(next);
@@ -358,8 +387,15 @@ export const rewriteResourceUri = (
         } catch {
           return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
         }
+        const restoredUri = restoreUriSegmentPlaceholders(decodedPath, pathRestore.restore);
+        if (!restoredUri.ok) {
+          return {
+            ok: false,
+            error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+          };
+        }
         const restored = restoreAndNormalizePathEntry(
-          decodedPath,
+          restoredUri.value,
           pathRestore.restore,
           pathRestore.projectRoots,
         );

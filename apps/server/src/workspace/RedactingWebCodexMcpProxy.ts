@@ -97,6 +97,31 @@ const IDENTITY_PENDING_ERROR_TEXT =
 const isIdentityRequiredTool = (toolName: string | undefined): boolean =>
   toolName !== undefined && IDENTITY_REQUIRED_TOOL_NAMES.has(toolName);
 
+const messageToolName = (msg: unknown): string | undefined => {
+  if (!isRecord(msg) || msg.method !== "tools/call" || !isRecord(msg.params)) return undefined;
+  return typeof msg.params.name === "string" ? msg.params.name : undefined;
+};
+
+const partitionUnprobedIdentityRequiredMessages = (
+  messages: ReadonlyArray<unknown>,
+  probed: boolean,
+): {
+  readonly remaining: Array<unknown>;
+  readonly blocked: Array<Record<string, Schema.Json>>;
+} => {
+  if (probed) return { remaining: [...messages], blocked: [] };
+  const remaining: Array<unknown> = [];
+  const blocked: Array<Record<string, Schema.Json>> = [];
+  for (const msg of messages) {
+    if (isIdentityRequiredTool(messageToolName(msg))) {
+      blocked.push(identityPendingToolErrorPayload(isRecord(msg) ? msg.id : null));
+    } else {
+      remaining.push(msg);
+    }
+  }
+  return { remaining, blocked };
+};
+
 const identityPendingToolErrorPayload = (id: unknown): Record<string, Schema.Json> => ({
   jsonrpc: "2.0",
   id: typeof id === "string" || typeof id === "number" || id === null ? (id as Schema.Json) : null,
@@ -1672,7 +1697,34 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       if (needsIdentity && !isInitialize)
         yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
 
-      const sendPayload = isBatch ? preparedMessages : preparedMessages[0];
+      const gateUnprobedIdentityRequiredDispatch = Effect.fnUntraced(function* () {
+        if (!preparedMessages.some((msg) => isIdentityRequiredTool(messageToolName(msg)))) {
+          return undefined;
+        }
+        yield* awaitPendingIdentityForResponse(scopeMemory);
+        const probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+        if (probed) return undefined;
+        const gated = partitionUnprobedIdentityRequiredMessages(preparedMessages, false);
+        immediateErrors.push(...gated.blocked);
+        preparedMessages.length = 0;
+        preparedMessages.push(...gated.remaining);
+        if (preparedMessages.length > 0) return undefined;
+        const errors = redactLocalErrors(
+          immediateErrors,
+          resolvedAccess,
+          yield* Clock.currentTimeMillis,
+          pinScope,
+        );
+        return HttpServerResponse.jsonUnsafe(isBatch ? errors : errors[0], {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+        });
+      });
+
+      const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch();
+      if (preDispatchGateResponse !== undefined) return preDispatchGateResponse;
+
+      let sendPayload = isBatch ? preparedMessages : preparedMessages[0];
       let upstream = yield* forwardUpstream({
         origin: resolvedAccess.origin,
         token: resolvedAccess.token,
@@ -1703,6 +1755,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           scopeMemory.projectLookupRetryAt = 0;
           delete scopeMemory.projectLookup;
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+          const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch();
+          if (retryGateResponse !== undefined) return retryGateResponse;
+          sendPayload = isBatch ? preparedMessages : preparedMessages[0];
         }
         upstream = yield* forwardUpstream({
           origin: resolvedAccess.origin,

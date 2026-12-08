@@ -423,6 +423,7 @@ const CODE_MODE_CONTENT_KEYS = new Set([
 ]);
 
 const SCHEMA_HUMAN_TEXT_KEYS = new Set(["description", "title"]);
+const SCHEMA_LITERAL_VALUE_KEYS = new Set(["default", "const", "enum", "examples"]);
 
 export const redactSecretAndOrigin = (
   text: string,
@@ -1143,6 +1144,7 @@ const harvestFromString = (
 export const collectPayloadRedactionHints = (
   value: unknown,
   inferUserFromPath = true,
+  codeMode = false,
 ): HarvestedRedactionHints => {
   const projectRoots = new Set<string>();
   const hostnames = new Set<string>();
@@ -1151,6 +1153,13 @@ export const collectPayloadRedactionHints = (
 
   const visit = (node: unknown, parentKey?: string, embeddedDepth = 0): void => {
     if (typeof node === "string") {
+      if (
+        codeMode &&
+        (parentKey === "mcpContentText" ||
+          (parentKey !== undefined && CODE_MODE_CONTENT_KEYS.has(parentKey)))
+      ) {
+        return;
+      }
       const parsed =
         embeddedDepth < MAX_EMBEDDED_JSON_DEPTH ? tryParseJsonContainer(node) : undefined;
       if (parsed !== undefined) visit(parsed, parentKey, embeddedDepth + 1);
@@ -1182,7 +1191,15 @@ export const collectPayloadRedactionHints = (
           usernames.add(child.trim());
         }
       }
-      visit(child, normalized, embeddedDepth);
+      const nextParentKey =
+        key === "content" &&
+        Array.isArray(child) &&
+        (parentKey === "result" || "structuredContent" in obj || "isError" in obj)
+          ? "mcpContent"
+          : parentKey === "mcpContent" && key === "text"
+            ? "mcpContentText"
+            : normalized;
+      visit(child, nextParentKey, embeddedDepth);
     }
   };
 
@@ -1229,22 +1246,44 @@ export const redactMcpResponsePayload = (
   options?: { readonly isToolsList?: boolean },
 ): Schema.Json => {
   const isToolsList = options?.isToolsList ?? false;
+  const effectiveMode = isToolsList ? "schema" : (context.mode ?? "strict");
   const enrichedContext = withPayloadRedactionHints(
-    { ...context, mode: isToolsList ? "schema" : (context.mode ?? "strict") },
-    collectPayloadRedactionHints(payload, context.redactIdentity?.probed !== true),
+    { ...context, mode: effectiveMode },
+    collectPayloadRedactionHints(
+      payload,
+      context.redactIdentity?.probed !== true,
+      effectiveMode === "code",
+    ),
   );
   const root = asJsonObject(payload);
   const result = asJsonObject(root?.result);
   if (root !== undefined && result !== undefined && Array.isArray(result.content)) {
+    const structuredJson =
+      result.structuredContent !== undefined ? JSON.stringify(result.structuredContent) : undefined;
     const redactedResult: Record<string, Schema.Json> = {};
     for (const [key, child] of Object.entries(result)) {
       if (enrichedContext.token && key.includes(enrichedContext.token)) continue;
       if (isPrivateEnvironmentKey(key, enrichedContext.stripScopeMetadata ?? false)) continue;
       redactedResult[key] =
         key === "content" && Array.isArray(child)
-          ? child.map((item) =>
-              redactValueRecursive(item, enrichedContext, false, false, "mcpContent"),
-            )
+          ? child.map((item) => {
+              const itemObj = asJsonObject(item);
+              const isCodeStructuredMirror =
+                enrichedContext.mode === "code" &&
+                structuredJson !== undefined &&
+                typeof itemObj?.text === "string" &&
+                (() => {
+                  const parsed = tryParseJsonContainer(itemObj.text);
+                  return parsed !== undefined && JSON.stringify(parsed) === structuredJson;
+                })();
+              return redactValueRecursive(
+                item,
+                enrichedContext,
+                false,
+                false,
+                isCodeStructuredMirror ? "mcpContentMirror" : "mcpContent",
+              );
+            })
           : redactValueRecursive(child, enrichedContext, isToolsList, false, normalizedKey(key));
     }
     return Object.fromEntries(
@@ -1280,25 +1319,39 @@ const redactValueRecursive = (
   insidePropertiesMap: boolean,
   parentKey?: string,
   embeddedDepth = 0,
+  insideSchemaLiteral = false,
 ): Schema.Json => {
   if (typeof value === "string") {
-    const contentText = parentKey === "mcpContentText";
+    const isMirrorText = parentKey === "mcpContentMirrorText";
+    const isStructuredContentText = parentKey === "mcpContentText" && context.mode !== "code";
     if (
       embeddedDepth < MAX_EMBEDDED_JSON_DEPTH &&
-      (contentText ||
+      (isMirrorText ||
+        isStructuredContentText ||
         ((context.mode === "strict" || context.mode === "diagnostic") && !insidePropertiesMap))
     ) {
       const parsed = tryParseJsonContainer(value);
       if (parsed !== undefined) {
         const redacted = JSON.stringify(
-          redactValueRecursive(parsed, context, false, false, parentKey, embeddedDepth + 1),
+          redactValueRecursive(
+            parsed,
+            context,
+            false,
+            false,
+            parentKey,
+            embeddedDepth + 1,
+            insideSchemaLiteral,
+          ),
         );
-        if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
+        if (isMirrorText || isStructuredContentText || redacted !== JSON.stringify(parsed)) {
+          return redacted;
+        }
       }
     }
     const isSchemaStructuralField =
-      (insidePropertiesMap || context.mode === "schema") &&
-      !(parentKey !== undefined && SCHEMA_HUMAN_TEXT_KEYS.has(parentKey));
+      insideSchemaLiteral ||
+      ((insidePropertiesMap || context.mode === "schema") &&
+        !(parentKey !== undefined && SCHEMA_HUMAN_TEXT_KEYS.has(parentKey)));
     if (isSchemaStructuralField) {
       return scrubSecrets(
         redactSecretAndOrigin(
@@ -1341,6 +1394,7 @@ const redactValueRecursive = (
         insidePropertiesMap,
         parentKey,
         embeddedDepth,
+        insideSchemaLiteral,
       ),
     );
   }
@@ -1356,7 +1410,12 @@ const redactValueRecursive = (
     }
     const normalized = normalizedKey(key);
     const outputKey =
-      envelope || insidePropertiesMap || parentKey === "mcpContent"
+      envelope ||
+      insidePropertiesMap ||
+      insideSchemaLiteral ||
+      context.mode === "schema" ||
+      parentKey === "mcpContent" ||
+      parentKey === "mcpContentMirror"
         ? key
         : (context.redactIdentity?.(key) ?? key);
     if (envelope && key === "id") {
@@ -1432,6 +1491,9 @@ const redactValueRecursive = (
       key === "input_schema" ||
       key === "output_schema" ||
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
+    const nextInsideSchemaLiteral =
+      insideSchemaLiteral ||
+      ((nextInsideSchema || context.mode === "schema") && SCHEMA_LITERAL_VALUE_KEYS.has(key));
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
       const secretSafe = scrubSecrets(
@@ -1457,8 +1519,13 @@ const redactValueRecursive = (
       context,
       preserveSchemaPropertyKeys,
       nextInsideSchema,
-      parentKey === "mcpContent" && key === "text" ? "mcpContentText" : normalized,
+      (parentKey === "mcpContent" || parentKey === "mcpContentMirror") && key === "text"
+        ? parentKey === "mcpContentMirror"
+          ? "mcpContentMirrorText"
+          : "mcpContentText"
+        : normalized,
       embeddedDepth,
+      nextInsideSchemaLiteral,
     );
   }
   return next;

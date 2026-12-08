@@ -759,6 +759,12 @@ describe("WebCodex identity fallback", () => {
                   default: "test",
                   pattern: "^(build|test|operation)$",
                 },
+                metadata: {
+                  type: "object",
+                  description: "Metadata on test",
+                  default: { title: "test", description: "test" },
+                  examples: [{ title: "test" }],
+                },
               },
             },
           },
@@ -785,6 +791,11 @@ describe("WebCodex identity fallback", () => {
                 default: string;
                 pattern: string;
               };
+              metadata: {
+                description: string;
+                default: { title: string; description: string };
+                examples: Array<{ title: string }>;
+              };
             };
           };
         }>;
@@ -805,5 +816,64 @@ describe("WebCodex identity fallback", () => {
     expect(tool.inputSchema.properties.purpose.enum).toEqual(["build", "test", "operation"]);
     expect(tool.inputSchema.properties.purpose.default).toBe("test");
     expect(tool.inputSchema.properties.purpose.pattern).toBe("^(build|test|operation)$");
+    expect(tool.inputSchema.properties.metadata.description).toBe(`Metadata on ${p("host", 1)}`);
+    expect(tool.inputSchema.properties.metadata.default).toEqual({
+      title: "test",
+      description: "test",
+    });
+    expect(tool.inputSchema.properties.metadata.examples).toEqual([{ title: "test" }]);
+
+    // A runner named "tools" must not rename protocol keys like result.tools in tools/list.
+    const toolsHostIdentity = compileWebCodexIdentity([["host", "tools"]]);
+    const toolsHostRedacted = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          tools: [{ name: "run_shell", description: "Runs on tools runner" }],
+        },
+      },
+      { mode: "schema", redactIdentity: toolsHostIdentity },
+      { isToolsList: true },
+    ) as { result: { tools: Array<{ name: string; description: string }> } };
+    expect(toolsHostRedacted.result).toHaveProperty("tools");
+    expect(toolsHostRedacted.result.tools[0]?.name).toBe("run_shell");
+    expect(toolsHostRedacted.result.tools[0]?.description).toBe(`Runs on ${p("host", 1)} runner`);
+  });
+
+  it("preserves raw JSON file content in code-mode MCP text blocks for byte-exact round trips", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const redactIdentity = compileWebCodexIdentity([["ip", "192.0.2.44"]], [], placeholders);
+    const boundProject = "agent:runner-alpha:demo-repo";
+    const rawJsonFile = JSON.stringify(
+      {
+        project_id: boundProject,
+        uri: `webcodex-resource://project/${Buffer.from(boundProject).toString("base64url")}/src/a.ts`,
+        hostname: "app.example.com",
+        endpoint: "http://192.0.2.44:8080",
+      },
+      null,
+      2,
+    );
+
+    const payload = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        result: {
+          content: [{ type: "text", text: rawJsonFile }],
+        },
+      },
+      { mode: "code", boundProject, redactIdentity },
+    ) as { result: { content: Array<{ type: string; text: string }> } };
+
+    const redactedText = payload.result.content[0]!.text;
+    expect(redactedText).toContain(`"project_id": "${boundProject}"`);
+    expect(redactedText).toContain(
+      `"uri": "webcodex-resource://project/${Buffer.from(boundProject).toString("base64url")}/src/a.ts"`,
+    );
+    expect(redactedText).toContain('"hostname": "app.example.com"');
+    expect(redactedText).toContain(`"endpoint": "http://${p("ip", 1)}:8080"`);
+    expect(placeholders.restore(redactedText)).toBe(rawJsonFile);
   });
 });

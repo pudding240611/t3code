@@ -332,12 +332,27 @@ describe("RedactingWebCodexMcpProxy", () => {
           const toolName = params?.name ?? "";
 
           if (id === IDENTITY_PROBE_ID) {
-            if (
-              params?.arguments?.project === FIRST_CALL_PROJECT ||
-              params?.arguments?.project === WINDOWS_PROJECT
-            ) {
+            if (params?.arguments?.project === FIRST_CALL_PROJECT) {
               res.writeHead(200, { "content-type": "application/json" });
               res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }));
+              return;
+            }
+            if (params?.arguments?.project === WINDOWS_PROJECT) {
+              // Probed without a POSIX platform entry so runnerPlatform is inferred from the Windows project root.
+              const stdout = probeOutput(String(params?.arguments?.command), [
+                ["host", "win-runner"],
+                ["user", "runner-operator"],
+              ]);
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: { output: { stdout_tail: stdout } },
+                  },
+                }),
+              );
               return;
             }
             const defaultRunner = params?.arguments?.project === BOUND_PROJECT;
@@ -4788,14 +4803,12 @@ describe("RedactingWebCodexMcpProxy", () => {
             ),
           );
 
-          // Probe starts, and the tool call forwards immediately with POSIX TZ without waiting for the probe.
+          // Probe starts, and run_shell waits for the in-flight probe (up to 10s) before dispatching.
           yield* Deferred.await(probeStarted);
-          const sentCommand = yield* Deferred.await(forwardedUname);
-          expect(sentCommand).toBe("export TZ='Etc/UTC' NO_COLOR=1; uname -a");
-
-          // Response path awaits the in-flight probe (up to 10s), then redacts the short hostname in uname -a output.
           yield* TestClock.adjust("5 seconds");
           yield* Deferred.succeed(probeRelease, undefined);
+          const sentCommand = yield* Deferred.await(forwardedUname);
+          expect(sentCommand).toBe("export TZ='Etc/UTC' NO_COLOR=1; uname -a");
           const response = yield* Fiber.join(reqFiber);
           const text =
             response.body._tag === "Uint8Array" ? new TextDecoder().decode(response.body.body) : "";
@@ -5055,9 +5068,9 @@ describe("RedactingWebCodexMcpProxy", () => {
         const origin = "http://fail-closed.invalid";
         const slowProbeStarted = yield* Deferred.make<void>();
         const slowProbeRelease = yield* Deferred.make<void>();
-        const forwardedShell = yield* Deferred.make<void>();
         const forwardedRead = yield* Deferred.make<void>();
         let failProbe = false;
+        let shellDispatchCount = 0;
         let activeProject = "agent:slow-runner:repo-slow";
         let activeBinding = ProjectId.make("binding-slow");
 
@@ -5131,7 +5144,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               );
             }
 
-            yield* Deferred.succeed(forwardedShell, undefined);
+            shellDispatchCount += 1;
             return HttpClientResponse.fromWeb(
               req,
               new Response(
@@ -5228,15 +5241,15 @@ describe("RedactingWebCodexMcpProxy", () => {
           );
 
         yield* Effect.gen(function* () {
-          // 1. Slow probe (> 10s): run_shell fails closed without leaking secret-host.
+          // 1. Slow probe (> 10s): run_shell fails closed BEFORE dispatching to the runner so retry cannot execute twice.
           const slowFiber = yield* Effect.forkChild(
             send("thread-slow", toolCall("slow-uname", "run_shell", { command: "uname -a" })),
           );
           yield* Deferred.await(slowProbeStarted);
-          yield* Deferred.await(forwardedShell);
           yield* Effect.yieldNow;
           yield* TestClock.adjust("11 seconds");
           const slowResult = yield* Fiber.join(slowFiber);
+          expect(shellDispatchCount).toBe(0);
           expect(slowResult.json).toMatchObject({
             result: {
               isError: true,
@@ -5260,20 +5273,21 @@ describe("RedactingWebCodexMcpProxy", () => {
           const readResult = yield* Fiber.join(readWhilePending);
           expect(readResult.text).toContain("export const ok = true;");
 
-          // Once the slow probe finishes, retrying run_shell returns redacted output.
+          // Once the slow probe finishes, retrying run_shell dispatches once and returns redacted output.
           yield* Deferred.succeed(slowProbeRelease, undefined);
           yield* Effect.yieldNow;
           const retryResult = yield* send(
             "thread-slow",
             toolCall("retry-uname", "run_shell", { command: "uname -a" }),
           );
+          expect(shellDispatchCount).toBe(1);
           expect(retryResult.json).not.toMatchObject({ result: { isError: true } });
           expect(retryResult.text).not.toContain("secret-host");
           expect(retryResult.text).toMatch(
             /Darwin \[redacted-host-\d+(?:-[a-z0-9]+)?\] 24\.5\.0 arm64/,
           );
 
-          // 2. Failed probe: run_shell and run_process both fail closed, including during cooldown.
+          // 2. Failed probe: run_shell and run_process both fail closed without reaching the runner.
           failProbe = true;
           activeProject = "agent:failed-runner:repo-failed";
           activeBinding = ProjectId.make("binding-failed");
@@ -5281,6 +5295,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             "thread-failed",
             toolCall("failed-shell", "run_shell", { command: "uname -a" }),
           );
+          expect(shellDispatchCount).toBe(1);
           expect(failedShell.json).toMatchObject({
             result: {
               isError: true,
@@ -5298,6 +5313,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             "thread-failed",
             toolCall("failed-proc", "run_process", { executable: "uname", args: ["-a"] }),
           );
+          expect(shellDispatchCount).toBe(1);
           expect(failedProcess.json).toMatchObject({
             result: {
               isError: true,

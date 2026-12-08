@@ -467,5 +467,27 @@ describe("WebCodex argument preparation", () => {
         { wrapped: false, restore: placeholders.restore, projectRoots },
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
+    // Percent-encoded placeholder values (e.g. "Work%20Station" captured from a listed URI)
+    // must restore to single-encoded "Work%20Station.js" rather than double-encoded "Work%2520Station.js".
+    const spacedHostToken = placeholders.forValue("host", "Work%20Station");
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `webcodex-resource://project/workspace/files/src/${spacedHostToken}.js`,
+          uris: [`file:///workspace/src/${spacedHostToken}.js`],
+        },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toEqual({
+      ok: true,
+      args: {
+        uri: `webcodex-resource://project/${encodedProject}/files/src/Work%20Station.js`,
+        uris: ["file:///workspace/src/Work%20Station.js"],
+      },
+    });
   });
 });
