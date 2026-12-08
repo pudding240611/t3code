@@ -1322,6 +1322,15 @@ export const redactMcpResponsePayload = (
   return redactValueRecursive(payload, enrichedContext, isToolsList, false);
 };
 
+const BASE64_MEDIA_PAYLOAD_RE = /^(?:data:audio\/[a-z0-9.+-]+;base64,)?[A-Za-z0-9+/=\s]+$/i;
+
+const isLikelyBase64AudioPayload = (raw: string): boolean => {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !BASE64_MEDIA_PAYLOAD_RE.test(trimmed)) return false;
+  const payload = trimmed.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+  return payload.length >= 4 && payload.length % 4 === 0;
+};
+
 const sanitizeImageBase64 = (raw: string): string => {
   const dataUrlMatch = /^(data:image\/[^;]+;base64,)([\s\S]+)$/i.exec(raw);
   const prefix = dataUrlMatch?.[1] ?? "";
@@ -1492,21 +1501,27 @@ const redactValueRecursive = (
       next[key] = "[redacted-host]";
       continue;
     }
-    // Preserve binary media blobs (e.g. resources/read contents[].blob or image/audio data blocks),
+    // Preserve binary media blobs only on actual MCP resource contents or content blocks,
     // stripping EXIF/GPS/text metadata from image payloads before forwarding.
     if (typeof child === "string") {
       const mimeType = typeof obj.mimeType === "string" ? obj.mimeType.toLowerCase() : "";
+      const hasToken =
+        context.token !== undefined && context.token.length > 0 && child.includes(context.token);
       const isImageBlob =
-        (key === "blob" && parentKey !== "mcpContent" && mimeType.startsWith("image/")) ||
-        (key === "data" && obj.type === "image");
-      if (isImageBlob) {
+        (key === "blob" &&
+          (parentKey === "contents" || parentKey === "resource") &&
+          mimeType.startsWith("image/")) ||
+        (key === "data" && parentKey === "mcpContent" && obj.type === "image");
+      if (isImageBlob && !hasToken) {
         next[key] = sanitizeImageBase64(child);
         continue;
       }
       const isAudioBlob =
-        (key === "blob" && parentKey !== "mcpContent" && mimeType.startsWith("audio/")) ||
-        (key === "data" && obj.type === "audio");
-      if (isAudioBlob) {
+        (key === "blob" &&
+          (parentKey === "contents" || parentKey === "resource") &&
+          mimeType.startsWith("audio/")) ||
+        (key === "data" && parentKey === "mcpContent" && obj.type === "audio");
+      if (isAudioBlob && !hasToken && isLikelyBase64AudioPayload(child)) {
         next[key] = child;
         continue;
       }

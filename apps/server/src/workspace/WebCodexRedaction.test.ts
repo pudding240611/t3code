@@ -946,5 +946,25 @@ describe("WebCodex identity fallback", () => {
       "webcodex://projects/workspace/files/src/b.ts",
       "webcodex://projects/[remote-project]/files/src/c.ts",
     ]);
+
+    // Ordinary JSON `{ type: "audio", data: <token> }` in structuredContent and mirrored text
+    // must never bypass token/secret redaction.
+    const secretToken = "wc_pat_synthetic_audio_leak_9876543210";
+    const structuredAudio = { event: { type: "audio", data: secretToken } };
+    const redactedAudioJson = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        result: {
+          structuredContent: structuredAudio,
+          content: [
+            { type: "text", text: JSON.stringify(structuredAudio) },
+            { type: "audio", mimeType: "audio/wav", data: secretToken },
+          ],
+        },
+      },
+      { mode: "strict", token: secretToken, boundProject, redactIdentity },
+    );
+    expect(JSON.stringify(redactedAudioJson)).not.toContain(secretToken);
   });
 });

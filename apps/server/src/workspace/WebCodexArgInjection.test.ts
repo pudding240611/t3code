@@ -497,10 +497,18 @@ describe("WebCodex argument preparation", () => {
         ],
       },
     });
-    // Plain webcodex:// URIs without placeholders are also rewritten by tool URI argument rewriting.
+    // Plain webcodex:// and project-level URIs with query or fragment also round-trip cleanly.
     expect(
       validateAndRewriteToolArguments(
-        { uri: "webcodex://projects/workspace/files/src/app.ts" },
+        {
+          uri: "webcodex://projects/workspace/files/src/app.ts",
+          uris: [
+            "webcodex://projects/workspace?filter=ts",
+            "webcodex://projects/workspace#readme",
+            "webcodex-resource://projects/workspace?v=1",
+            "webcodex-resource://project/workspace#section",
+          ],
+        },
         "read_resource",
         "read",
         project,
@@ -511,6 +519,12 @@ describe("WebCodex argument preparation", () => {
       ok: true,
       args: {
         uri: `webcodex://projects/${encodedProject}/files/src/app.ts`,
+        uris: [
+          `webcodex://projects/${encodedProject}?filter=ts`,
+          `webcodex://projects/${encodedProject}#readme`,
+          `webcodex-resource://projects/${encodedProject}?v=1`,
+          `webcodex-resource://project/${encodedProject}#section`,
+        ],
       },
     });
   });

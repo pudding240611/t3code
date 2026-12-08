@@ -5644,11 +5644,16 @@ describe("RedactingWebCodexMcpProxy", () => {
       Effect.gen(function* () {
         const origin = "https://hub-round4.internal.example:8443";
         const project = "agent:round4-runner:repo-r4";
+        const privateTerm = "secret-r6-project-codename";
         let activeSession: string | null = "sess-v1";
         let currentHost = "r4-secret-host";
+        let currentProjectRoot = "/srv/checkout/v1";
         let failProbe = false;
         let shellExecutions = 0;
         let sseMode: false | "separate" | "batch-frame" = false;
+        let includeSseNotification = false;
+        let initAckStarted: Deferred.Deferred<void> | undefined;
+        let releaseInitAck: Deferred.Deferred<void> | undefined;
         const writtenFiles: Array<{ path: string; text: string }> = [];
         const rawJsonFile = JSON.stringify(
           {
@@ -5661,7 +5666,7 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
 
         const stubHttpClient = HttpClient.make((req) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             const rawBody =
               req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
             const parsed = JSON.parse(rawBody) as
@@ -5672,7 +5677,12 @@ describe("RedactingWebCodexMcpProxy", () => {
             const first = list[0]!;
 
             if (first.method === "initialize") {
-              activeSession = activeSession === "sess-v1" ? "sess-v2" : "sess-v3";
+              activeSession =
+                activeSession === "sess-v1"
+                  ? "sess-v2"
+                  : activeSession === "sess-v2"
+                    ? "sess-v3"
+                    : "sess-v4";
               return HttpClientResponse.fromWeb(
                 req,
                 new Response(
@@ -5692,6 +5702,12 @@ describe("RedactingWebCodexMcpProxy", () => {
               );
             }
             if (first.method === "notifications/initialized") {
+              if (initAckStarted !== undefined) {
+                yield* Deferred.succeed(initAckStarted, undefined);
+              }
+              if (releaseInitAck !== undefined) {
+                yield* Deferred.await(releaseInitAck);
+              }
               return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
             }
 
@@ -5706,8 +5722,15 @@ describe("RedactingWebCodexMcpProxy", () => {
             }
 
             const respond = (payload: unknown) => {
+              const notificationFrame = includeSseNotification
+                ? `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    method: "notifications/message",
+                    params: { level: "info", data: `notice about ${privateTerm}` },
+                  })}\n\n`
+                : "";
               if (sseMode === "batch-frame") {
-                const body = `data: ${JSON.stringify(payload)}\n\n`;
+                const body = `${notificationFrame}data: ${JSON.stringify(payload)}\n\n`;
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(body, {
@@ -5721,7 +5744,9 @@ describe("RedactingWebCodexMcpProxy", () => {
               }
               if (sseMode === "separate") {
                 const items = Array.isArray(payload) ? payload : [payload];
-                const body = items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
+                const body =
+                  notificationFrame +
+                  items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(body, {
@@ -5781,7 +5806,15 @@ describe("RedactingWebCodexMcpProxy", () => {
                 };
               }
               if (toolName === "list_projects") {
-                return { jsonrpc: "2.0", id, result: { content: [] } };
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      output: { projects: [{ id: project, path: currentProjectRoot }] },
+                    },
+                  },
+                };
               }
               if (toolName === "read_files") {
                 return {
@@ -5804,7 +5837,11 @@ describe("RedactingWebCodexMcpProxy", () => {
                   jsonrpc: "2.0",
                   id,
                   result: {
-                    structuredContent: { output: { stdout: `Linux ${currentHost} 6.8.0\n` } },
+                    structuredContent: {
+                      output: {
+                        stdout: `Linux ${currentHost} 6.8.0 at ${currentProjectRoot}/src/app.ts\n`,
+                      },
+                    },
                   },
                 };
               }
@@ -5839,6 +5876,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 token: TEST_PAT,
                 project,
                 bindingId: ProjectId.make("binding-r4"),
+                privateTerms: [privateTerm],
               }),
           }),
         );
@@ -5926,6 +5964,7 @@ describe("RedactingWebCodexMcpProxy", () => {
           //    do not harvest code-mode JSON file content as runner metadata, and configured-origin round-trips byte-exact.
           for (const mode of [false, "separate", "batch-frame"] as const) {
             sseMode = mode;
+            includeSseNotification = mode !== false;
             const batch = yield* send([
               { jsonrpc: "2.0", id: `list-${String(mode)}`, method: "tools/list", params: {} },
               toolCall(`read-${String(mode)}`, "read_files", { paths: ["config.json"] }),
@@ -5935,6 +5974,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             expect(batch.text).toContain(project);
             expect(batch.text).not.toContain(origin);
             expect(batch.text).not.toContain("[WebCodex origin]");
+            expect(batch.text).not.toContain(privateTerm);
             if (mode === false) {
               const items = JSON.parse(batch.text) as Array<{
                 id: string;
@@ -5952,21 +5992,48 @@ describe("RedactingWebCodexMcpProxy", () => {
             }
           }
           sseMode = false;
+          includeSseNotification = false;
           // Follow-up standalone read still preserves app.example.com (never learned into scopeMemory.hostnames).
           const followUpRead = yield* send(
             toolCall("read-after-sse-batch", "read_files", { paths: ["config.json"] }),
           );
           expect(followUpRead.text).toContain("app.example.com");
 
-          // 4. Non-identity request (ping) recovering from upstream 404 invalidates old identity so the next
-          //    run_shell re-probes the replacement runner and redacts its new hostname.
+          // 4. Non-identity request (ping) recovering from upstream 404 invalidates old identity and
+          //    project root BEFORE publishing the replacement session, so concurrent and subsequent
+          //    run_shell calls re-probe the new host and map a moved checkout root to /workspace.
           activeSession = "sess-rotated-ping";
           currentHost = "r5-replacement-host";
-          yield* send({ jsonrpc: "2.0", id: "ping-recover", method: "ping", params: {} });
+          currentProjectRoot = "/srv/checkout/v2-moved";
+          initAckStarted = yield* Deferred.make<void>();
+          releaseInitAck = yield* Deferred.make<void>();
+          const pingFiber = yield* Effect.forkChild(
+            send({ jsonrpc: "2.0", id: "ping-recover", method: "ping", params: {} }),
+          );
+          yield* Deferred.await(initAckStarted);
+          failProbe = true;
+          const beforeConcurrentShells = shellExecutions;
+          const concurrentShell = yield* send(
+            toolCall("shell-during-init", "run_shell", { command: "uname -a" }),
+          );
+          expect(shellExecutions).toBe(beforeConcurrentShells);
+          expect(JSON.parse(concurrentShell.text)).toMatchObject({
+            id: "shell-during-init",
+            result: { isError: true },
+          });
+          yield* Deferred.succeed(releaseInitAck, undefined);
+          yield* Fiber.join(pingFiber);
+          initAckStarted = undefined;
+          releaseInitAck = undefined;
+
+          failProbe = false;
+          yield* TestClock.adjust("31 seconds");
           const afterPingShell = yield* send(
             toolCall("shell-after-ping", "run_shell", { command: "uname -a" }),
           );
           expect(afterPingShell.text).not.toContain("r5-replacement-host");
+          expect(afterPingShell.text).not.toContain("/srv/checkout/v2-moved");
+          expect(afterPingShell.text).toContain("/workspace/src/app.ts");
           expect(afterPingShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
 
           // 5. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,

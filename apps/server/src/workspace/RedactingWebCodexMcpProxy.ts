@@ -452,8 +452,9 @@ const sanitizeSseBody = (
           return undefined;
         }
         const itemToolName =
-          (itemId !== undefined ? attentionOptions?.toolNameById?.get(itemId) : undefined) ??
-          attentionOptions?.singleToolName;
+          itemId !== undefined
+            ? (attentionOptions?.toolNameById?.get(itemId) ?? attentionOptions?.singleToolName)
+            : undefined;
         const itemContext = attentionOptions?.contextForId?.(itemId) ?? context;
         if (isIdentityRequiredTool(itemToolName) && itemContext.redactIdentity?.probed !== true) {
           return identityPendingToolErrorPayload(isRecord(item) ? item.id : null);
@@ -1827,16 +1828,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       ) {
         sessionIds.delete(key);
         clearSessionJobTrackers(key);
+        // Invalidate cached identity and project root BEFORE publishing the replacement
+        // session ID so concurrent requests cannot dispatch against stale identity state.
+        invalidateWebCodexIdentity(scopeMemory.identity);
+        delete scopeMemory.projectRoot;
+        scopeMemory.projectLookupGeneration += 1;
+        scopeMemory.projectLookupRetryAt = 0;
+        delete scopeMemory.projectLookup;
         upstreamSession = yield* initializeUpstreamSession(
           threadId,
           resolvedAccess.origin,
           resolvedAccess.token,
           protocolVersion,
         );
-        invalidateWebCodexIdentity(scopeMemory.identity);
-        scopeMemory.projectLookupGeneration += 1;
-        scopeMemory.projectLookupRetryAt = 0;
-        delete scopeMemory.projectLookup;
         if (needsIdentity) {
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
@@ -1899,6 +1903,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           previousSession !== upstream.success.upstreamSessionId
         ) {
           clearSessionJobTrackers(key);
+          invalidateWebCodexIdentity(scopeMemory.identity);
+          delete scopeMemory.projectRoot;
+          scopeMemory.projectLookupGeneration += 1;
+          scopeMemory.projectLookupRetryAt = 0;
+          delete scopeMemory.projectLookup;
         }
         sessionIds.set(key, upstream.success.upstreamSessionId, responseNow);
       }
@@ -2093,7 +2102,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           : [];
         const sanitizedSse = sanitizeSseBody(
           upstream.success.text,
-          { ...buildRedactionContext(), knownRunnerClientIds: frameHints.runnerClientIds },
+          { ...buildRedactionContext("strict"), knownRunnerClientIds: frameHints.runnerClientIds },
           isToolsList,
           resolvedAccess.origin,
           toolMetaCache,
@@ -2113,7 +2122,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               shapeToolResponse(payload, toolName, resolvedAccess),
             contextForId: (id) => ({
               ...buildRedactionContext(
-                isBatch && id !== undefined ? (requestModeById.get(id) ?? "strict") : undefined,
+                id === undefined
+                  ? "strict"
+                  : isBatch
+                    ? (requestModeById.get(id) ?? "strict")
+                    : undefined,
               ),
               knownRunnerClientIds: frameHints.runnerClientIds,
             }),

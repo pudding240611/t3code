@@ -101,7 +101,7 @@ const RUNNER_ALIASES = new Set([
 ]);
 
 const WEBCODEX_RESOURCE_URI_PREFIX =
-  /^(webcodex-resource|webcodex):\/\/(projects?|files?)\/([^/\s]+)([\s\S]*)$/;
+  /^(webcodex-resource|webcodex):\/\/(projects?|files?)\/([^/?#\s]+)([\s\S]*)$/;
 
 const encodeProjectBase64Url = (boundProject: string): string =>
   Buffer.from(boundProject, "utf8").toString("base64url");
