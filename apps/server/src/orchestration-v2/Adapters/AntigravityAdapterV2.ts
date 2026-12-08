@@ -148,6 +148,9 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
   };
 };
 
+const ANTIGRAVITY_INACTIVITY_RESUME_PROMPT =
+  "Continue where you left off. Your previous response stalled before finishing, so zxcz Code restarted Antigravity and resumed this session. If a command or state-changing action may already have run, verify its state before repeating it.";
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
@@ -366,6 +369,10 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "5 minutes",
+    promptInactivityRecovery: {
+      maxAttempts: 2,
+      resumePrompt: ANTIGRAVITY_INACTIVITY_RESUME_PROMPT,
+    },
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
     ...(usageEstimate === undefined

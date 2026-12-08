@@ -204,6 +204,12 @@ describe("AntigravityAdapterV2 flavor", () => {
       assert.notStrictEqual(question.header, question.question);
     }
   });
+
+  it("configures automatic restart recovery for silent 5-minute prompt stalls", () => {
+    assert.equal(flavor.promptInactivityTimeout, "5 minutes");
+    assert.equal(flavor.promptInactivityRecovery?.maxAttempts, 2);
+    assert.isAbove(flavor.promptInactivityRecovery?.resumePrompt.trim().length ?? 0, 0);
+  });
 });
 
 const layerSession = Layer.mergeAll(

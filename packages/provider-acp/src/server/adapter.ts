@@ -260,6 +260,15 @@ const ACP_PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
   "compaction_summary_chunk",
 ]);
 
+// Session-level metadata kept while a resumed recovery runtime replays history before commit.
+const ACP_INACTIVITY_RECOVERY_STAGED_UPDATES: ReadonlySet<string> = new Set([
+  "available_commands_update",
+  "config_option_update",
+  "current_mode_update",
+  "usage_update",
+  "session_info_update",
+]);
+
 export interface AcpAdapterV2RuntimeInput {
   readonly cwd: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
@@ -450,6 +459,13 @@ type AcpPromptTurnObserver = (input: {
   readonly promptCount: number;
   readonly quotaEvidence: AcpPromptOutcomeFailure["quotaEvidence"];
 }) => Effect.Effect<void>;
+
+export interface AcpPromptInactivityRecovery {
+  /** Maximum automatic restarts per turn after silent inactivity timeouts. */
+  readonly maxAttempts: number;
+  /** Prompt sent after restarting and resuming the session to continue the turn. */
+  readonly resumePrompt: string;
+}
 
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
@@ -789,6 +805,11 @@ export interface AcpAdapterV2Flavor {
    * agent request, tool or subagent is open, and replaces the agent before the next turn.
    */
   readonly promptInactivityTimeout?: Duration.Input;
+  /**
+   * Restarts the agent, resumes the session, and sends `resumePrompt` in-place when
+   * `promptInactivityTimeout` fires without a recorded non-resumable prompt failure.
+   */
+  readonly promptInactivityRecovery?: AcpPromptInactivityRecovery;
   /** Grok can retain task_already_running until process exit. */
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** Prompt failures after which the agent process keeps failing until replaced. */
@@ -1959,6 +1980,13 @@ interface ActiveAcpTurn {
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
   lastProgressAt: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
+  /** Automatic runtime restarts already attempted for silent stalls in this turn. */
+  inactivityRecoveryAttempts: number;
+  /** In-progress runtime restart and session resume after a silent prompt timeout. */
+  inactivityRecovery: {
+    fiber: Fiber.Fiber<void> | undefined;
+    readonly settled: Deferred.Deferred<void>;
+  } | null;
 }
 
 const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
@@ -3593,6 +3621,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const reportProviderRetry = Effect.fnUntraced(function* (notice: {
           readonly sessionId: string;
           readonly failure: OrchestrationV2ProviderFailure;
+          readonly attempt?: number;
+          readonly maxAttempts?: number | null;
         }) {
           const context = yield* Ref.get(activeTurn);
           if (
@@ -3607,8 +3637,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context.providerRetry = {
             failure: notice.failure,
             retry: {
-              attempt: (previous?.retry.attempt ?? 0) + 1,
-              maxAttempts: null,
+              attempt: notice.attempt ?? (previous?.retry.attempt ?? 0) + 1,
+              maxAttempts:
+                notice.maxAttempts !== undefined
+                  ? notice.maxAttempts
+                  : (previous?.retry.maxAttempts ?? null),
               retryDelayMs: null,
             },
             startedAt: previous?.startedAt ?? (yield* DateTime.now),
@@ -9645,6 +9678,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (watchdog !== undefined) {
             yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
           }
+          const recovery = context.inactivityRecovery;
+          context.inactivityRecovery = null;
+          if (recovery !== null) {
+            if (recovery.fiber !== undefined) {
+              yield* Fiber.interrupt(recovery.fiber).pipe(Effect.forkDetach, Effect.asVoid);
+            }
+            yield* Deferred.succeed(recovery.settled, undefined).pipe(Effect.ignore);
+          }
           const directStopQuarantine = yield* Ref.get(stoppedRunQuarantine);
           if (flavor.subagentsIdleOnTurnCompletion === true) {
             for (const subagent of context.subagents.values()) {
@@ -9919,23 +9960,398 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
          * Holds the transition permit from the deadline check through process teardown,
          * so Stop and the next turn see either a running prompt or a replaced runtime.
          */
+        let watchPromptInactivity!: (
+          context: ActiveAcpTurn,
+          generation: number,
+          timeoutMillis: number,
+          checkPromptOutcome: PromptOutcomeCheck | undefined,
+          dispatched?: Deferred.Deferred<void, never>,
+        ) => Effect.Effect<void>;
+
+        const recoverInactivePrompt = Effect.fn("AcpAdapterV2.recoverInactivePrompt")(function* (
+          context: ActiveAcpTurn,
+          inputRecovery: {
+            readonly recoveryHandle: {
+              fiber: Fiber.Fiber<void> | undefined;
+              readonly settled: Deferred.Deferred<void>;
+            };
+            readonly resumeText: string;
+            readonly fallbackFailure: OrchestrationV2ProviderFailure;
+            readonly threadDisposition: "reusable" | "broken" | undefined;
+            readonly timeoutMillis: number;
+            readonly attempt: number;
+          },
+        ) {
+          const candidateGeneration = yield* allocateRuntimeCallbackGeneration;
+          const candidateScope = yield* Scope.make();
+          const candidateAgentRequests = new Set<string>();
+          type CandidateLifecycle =
+            | { readonly _tag: "Starting" }
+            | { readonly _tag: "Terminated"; readonly error: EffectAcpErrors.AcpError }
+            | { readonly _tag: "Committed" };
+          const candidateLifecycle = yield* Ref.make<CandidateLifecycle>({ _tag: "Starting" });
+          const handleCandidateTermination: AcpAdapterV2RuntimeInput["onTermination"] = (error) =>
+            Ref.modify(
+              candidateLifecycle,
+              (current): readonly [Effect.Effect<void>, CandidateLifecycle] => {
+                if (current._tag === "Committed") {
+                  return [handleRuntimeTerminationAtGeneration(candidateGeneration), current];
+                }
+                return [
+                  Effect.void,
+                  current._tag === "Terminated"
+                    ? current
+                    : ({ _tag: "Terminated", error } as const),
+                ];
+              },
+            ).pipe(Effect.flatten);
+          const stagedSessionUpdates: Array<EffectAcpSchema.SessionNotification> = [];
+          let handleCandidateSessionUpdate: (
+            notification: EffectAcpSchema.SessionNotification,
+          ) => Effect.Effect<void, EffectAcpErrors.AcpError> = (notification) =>
+            Effect.sync(() => {
+              if (ACP_INACTIVITY_RECOVERY_STAGED_UPDATES.has(notification.update.sessionUpdate)) {
+                stagedSessionUpdates.push(notification);
+              }
+            });
+          let candidateMcpBridge: AcpMcpOverAcpBridge | undefined;
+          let committed = false;
+
+          const cleanupUncommittedCandidate = Effect.gen(function* () {
+            if (committed) return;
+            yield* runtimeCallbackPermit.withPermit(
+              quarantineNativeTransportAtGeneration(candidateGeneration),
+            );
+            yield* Scope.close(candidateScope, Exit.void).pipe(Effect.ignore);
+          });
+
+          const failRecovery = Effect.fnUntraced(function* (cause: Cause.Cause<unknown>) {
+            yield* Effect.logWarning("orchestration-v2.acp-prompt-inactivity-recovery-failed", {
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerTurnId: context.providerTurnId,
+              recoveryAttempt: inputRecovery.attempt,
+              cause,
+            });
+            yield* runtimeTransitionPermit.withPermit(
+              runtimeCallbackPermit.withPermit(
+                Effect.gen(function* () {
+                  if (
+                    context.finalized ||
+                    context.interrupted ||
+                    (yield* Ref.get(activeTurn)) !== context
+                  ) {
+                    return;
+                  }
+                  context.inactivityRecovery = null;
+                  yield* Ref.set(runtimeRestartRequired, true);
+                  yield* finalizeTurn(
+                    context,
+                    "failed",
+                    inputRecovery.fallbackFailure,
+                    inputRecovery.threadDisposition === undefined
+                      ? undefined
+                      : { threadDisposition: inputRecovery.threadDisposition },
+                  );
+                }),
+              ),
+            );
+          });
+
+          yield* Effect.gen(function* () {
+            const mcpContext = yield* readMcpContext(context.input.threadId);
+            prepareTerminalEnvironment(mcpContext, context.nativeThreadId);
+            const startup = Effect.gen(function* () {
+              candidateMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, candidateScope);
+              const candidateRuntime = yield* flavor
+                .makeRuntime(
+                  makeRuntimeInput(
+                    candidateGeneration,
+                    candidateAgentRequests,
+                    mcpContext,
+                    context.nativeThreadId,
+                    handleCandidateTermination,
+                  ),
+                )
+                .pipe(
+                  Effect.provideService(Scope.Scope, candidateScope),
+                  Effect.provideService(SecureRandom.SecureRandom, random),
+                  Effect.provideService(
+                    ChildProcessSpawner.ChildProcessSpawner,
+                    childProcessSpawner,
+                  ),
+                  Effect.provideService(AgentScope, agentScope),
+                  Effect.provideService(AgentScopeThreadId, context.input.threadId),
+                );
+              yield* candidateRuntime.handleSessionUpdate((notification) =>
+                Effect.suspend(() => handleCandidateSessionUpdate(notification)),
+              );
+              yield* wireAcpRuntimeMcpHandlers(candidateRuntime, candidateMcpBridge);
+              const started = yield* candidateRuntime.start();
+              if (started.sessionId !== context.nativeThreadId) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: `ACP inactivity recovery resumed session '${started.sessionId}' instead of '${context.nativeThreadId}'`,
+                });
+              }
+              return { candidateRuntime, started };
+            });
+
+            const startedExit = yield* Effect.exit(flavor.withRuntimeStartup?.(startup) ?? startup);
+            if (Exit.isFailure(startedExit)) {
+              yield* cleanupUncommittedCandidate;
+              if (Cause.hasInterruptsOnly(startedExit.cause)) return;
+              yield* failRecovery(startedExit.cause);
+              return;
+            }
+
+            const { candidateRuntime, started } = startedExit.value;
+            const commitExit = yield* Effect.exit(
+              runtimeTransitionPermit.withPermit(
+                Effect.gen(function* () {
+                  if (
+                    context.finalized ||
+                    context.interrupted ||
+                    context.inactivityRecovery !== inputRecovery.recoveryHandle ||
+                    (yield* Ref.get(activeTurn)) !== context
+                  ) {
+                    yield* cleanupUncommittedCandidate;
+                    return;
+                  }
+                  const previousScope = runtimeScope;
+                  const commitResult = yield* runtimeCallbackPermit.withPermit(
+                    Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        yield* awaitAdmittedNativeResponses;
+                        yield* wireAcpRuntimeHandlers(candidateRuntime, candidateGeneration, {
+                          sessionUpdates: false,
+                          terminals: false,
+                          mcp: false,
+                          scope: candidateScope,
+                        });
+                        const lifecycle = yield* Ref.modify(
+                          candidateLifecycle,
+                          (current): readonly [CandidateLifecycle, CandidateLifecycle] =>
+                            current._tag === "Terminated"
+                              ? [current, current]
+                              : [{ _tag: "Committed" }, { _tag: "Committed" }],
+                        );
+                        if (lifecycle._tag === "Terminated") {
+                          return yield* lifecycle.error;
+                        }
+                        runtime = candidateRuntime;
+                        runtimeScope = candidateScope;
+                        runtimeMcpBridge = candidateMcpBridge;
+                        openAgentRequests = candidateAgentRequests;
+                        committed = true;
+                        yield* Ref.set(runtimeCallbackGeneration, candidateGeneration);
+                        rememberTerminalEnvironment(
+                          started.sessionId,
+                          yield* readMcpContext(context.input.threadId),
+                        );
+                        yield* wireAcpRuntimeTerminalHandlers(candidateRuntime);
+                        yield* Ref.set(runtimeRestartRequired, false);
+                        yield* Ref.set(activeSessionId, started.sessionId);
+                        yield* Ref.set(loadingSessionId, null);
+                        yield* setActiveSessionSetup(started);
+                        yield* resetPublishedCatalogKey;
+                        yield* Ref.set(activeSelection, null);
+                        yield* Ref.set(activeInteractionMode, null);
+                        yield* Ref.set(promptInstructionStates, new Map());
+                        yield* Ref.set(promptRuntimeInstructions, new Map());
+                        yield* Ref.set(deliveredAppContext, new Map());
+                        yield* Ref.set(compactionMarkers, new Map());
+                        yield* Ref.set(completedCompactionIds, new Set());
+                        yield* Ref.set(snapshot, emptySnapshotState());
+                        while (true) {
+                          const buffered = stagedSessionUpdates.splice(
+                            0,
+                            stagedSessionUpdates.length,
+                          );
+                          if (buffered.length === 0) {
+                            handleCandidateSessionUpdate = (notification) =>
+                              projectAcpRuntimeSessionUpdate(candidateGeneration, notification);
+                            break;
+                          }
+                          yield* Effect.forEach(
+                            buffered,
+                            (notification) =>
+                              projectAcpRuntimeSessionUpdateEffect(notification).pipe(
+                                Effect.catchCause((cause) =>
+                                  Effect.logError(
+                                    "failed to replay staged ACP recovery session update",
+                                    { driver, cause },
+                                  ),
+                                ),
+                              ),
+                            { discard: true },
+                          );
+                        }
+                        if (previousScope !== undefined) {
+                          yield* Scope.close(previousScope, Exit.void).pipe(Effect.ignore);
+                        }
+                        return started;
+                      }),
+                    ),
+                  );
+                  const configureExit = yield* Effect.exit(
+                    Effect.gen(function* () {
+                      yield* configureSession(
+                        commitResult,
+                        context.input.modelSelection,
+                        context.input.runtimePolicy,
+                      );
+                      yield* Ref.set(activeSelection, context.input.modelSelection);
+                      yield* Ref.set(
+                        activeInteractionMode,
+                        context.input.runtimePolicy.interactionMode,
+                      );
+                      yield* validateModelSelection(context.input.modelSelection);
+                    }),
+                  );
+                  if (Exit.isFailure(configureExit)) {
+                    yield* runtimeCallbackPermit.withPermit(
+                      Effect.gen(function* () {
+                        yield* quarantineNativeTransportAtGeneration(candidateGeneration);
+                        yield* advanceRuntimeCallbackGeneration;
+                        yield* Ref.set(runtimeRestartRequired, true);
+                      }),
+                    );
+                    const failedScope = runtimeScope;
+                    runtimeScope = undefined;
+                    if (failedScope !== undefined) {
+                      yield* Scope.close(failedScope, Exit.void).pipe(Effect.ignore);
+                    }
+                    if (!Cause.hasInterruptsOnly(configureExit.cause)) {
+                      yield* Effect.logWarning(
+                        "orchestration-v2.acp-prompt-inactivity-recovery-failed",
+                        {
+                          driver,
+                          providerSessionId: input.providerSessionId,
+                          providerTurnId: context.providerTurnId,
+                          recoveryAttempt: inputRecovery.attempt,
+                          cause: configureExit.cause,
+                        },
+                      );
+                      yield* runtimeCallbackPermit.withPermit(
+                        Effect.gen(function* () {
+                          if (
+                            context.finalized ||
+                            context.interrupted ||
+                            (yield* Ref.get(activeTurn)) !== context
+                          ) {
+                            return;
+                          }
+                          context.inactivityRecovery = null;
+                          yield* finalizeTurn(
+                            context,
+                            "failed",
+                            inputRecovery.fallbackFailure,
+                            inputRecovery.threadDisposition === undefined
+                              ? undefined
+                              : { threadDisposition: inputRecovery.threadDisposition },
+                          );
+                        }),
+                      );
+                    }
+                    return;
+                  }
+
+                  const nextCheckPromptOutcome =
+                    flavor.watchPromptOutcome === undefined
+                      ? undefined
+                      : yield* flavor.watchPromptOutcome(context.nativeThreadId, {
+                          observeQuota: context.observePromptTurn !== undefined,
+                        });
+                  const dispatched = yield* Deferred.make<void, never>();
+                  const released = yield* Deferred.make<void>();
+                  context.foregroundIdle = released;
+                  if (yield* Deferred.isDone(context.promptWireSettled)) {
+                    context.promptWireSettled = yield* Deferred.make<void, never>();
+                  }
+                  context.promptSettled = false;
+                  context.promptSettledStatus = null;
+                  context.backgroundFinalizeGeneration += 1;
+                  context.replyOpen = false;
+                  context.promptSentAt = yield* Clock.currentTimeMillis;
+                  context.lastProgressAt = context.promptSentAt;
+                  const oldWatchdog = context.inactivityWatchdog;
+                  context.inactivityWatchdog = undefined;
+                  if (oldWatchdog !== undefined) {
+                    yield* Fiber.interrupt(oldWatchdog).pipe(Effect.forkDetach, Effect.asVoid);
+                  }
+                  context.inactivityWatchdog = yield* watchPromptInactivity(
+                    context,
+                    candidateGeneration,
+                    inputRecovery.timeoutMillis,
+                    nextCheckPromptOutcome,
+                    dispatched,
+                  ).pipe(Effect.forkIn(sessionScope));
+                  if (context.inactivityRecovery === inputRecovery.recoveryHandle) {
+                    context.inactivityRecovery = null;
+                  }
+                  const resumePrompt: ReadonlyArray<EffectAcpSchema.ContentBlock> = [
+                    { type: "text", text: inputRecovery.resumeText },
+                  ];
+                  yield* followPrompt(
+                    context,
+                    (superseded) =>
+                      sendPromptWhenIdle(
+                        context,
+                        () => runtime.prompt({ prompt: resumePrompt }, { dispatched, released }),
+                        superseded,
+                      ),
+                    {
+                      generation: candidateGeneration,
+                      checkPromptOutcome: nextCheckPromptOutcome,
+                      promptParts: null,
+                      compactSession: undefined,
+                    },
+                  ).pipe(Effect.forkIn(sessionScope));
+                }),
+              ),
+            );
+            if (Exit.isFailure(commitExit)) {
+              yield* cleanupUncommittedCandidate;
+              if (!Cause.hasInterruptsOnly(commitExit.cause)) {
+                yield* failRecovery(commitExit.cause);
+              }
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                if (!committed) {
+                  yield* cleanupUncommittedCandidate;
+                }
+                if (context.inactivityRecovery === inputRecovery.recoveryHandle) {
+                  context.inactivityRecovery = null;
+                }
+                yield* Deferred.succeed(inputRecovery.recoveryHandle.settled, undefined).pipe(
+                  Effect.ignore,
+                );
+              }),
+            ),
+          );
+        });
+
         const retireInactivePrompt = Effect.fn("AcpAdapterV2.retireInactivePrompt")(function* (
           context: ActiveAcpTurn,
           generation: number,
           timeoutMillis: number,
           checkPromptOutcome: PromptOutcomeCheck | undefined,
         ) {
-          const retired = yield* runRuntimeCallbackAtGeneration(
+          const decision = yield* runRuntimeCallbackAtGeneration(
             generation,
             Effect.gen(function* () {
-              if (context.finalized || context.interrupted) return "done" as const;
-              if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
-              if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
+              if (context.finalized || context.interrupted) return { kind: "done" as const };
+              if ((yield* Ref.get(activeTurn)) !== context) return { kind: "done" as const };
+              if (yield* Deferred.isDone(context.promptWireSettled))
+                return { kind: "done" as const };
               const now = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
+              if (context.lastProgressAt + timeoutMillis > now) return { kind: "rearm" as const };
               if (yield* promptInactivityPaused(context)) {
                 context.lastProgressAt = now;
-                return "rearm" as const;
+                return { kind: "rearm" as const };
               }
               context.inactivityWatchdog = undefined;
               openAgentRequests.clear();
@@ -9958,44 +10374,114 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ),
                     );
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              const recovery = flavor.promptInactivityRecovery;
+              const canRecover =
+                recovery !== undefined &&
+                recovery.maxAttempts > 0 &&
+                context.inactivityRecoveryAttempts < recovery.maxAttempts &&
+                (canLoadSession || canResumeSession) &&
+                !followsAgentWorkState &&
+                !isCompactionMessage(context.input.message) &&
+                (recorded === undefined || recorded.resumeWith !== undefined);
+              if (canRecover) {
+                context.inactivityRecoveryAttempts += 1;
+                // Supersede the dead runtime's followPrompt before tearing down its scope.
+                context.promptSequence += 1;
+                yield* closeTextStreams(context);
+                const retryFailure =
+                  recorded?.failure ??
+                  makeProviderFailure({
+                    class: "provider_error",
+                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}; restarting and continuing.`,
+                    retryable: true,
+                  });
+                const fallbackFailure =
+                  recorded?.failure ??
+                  makeProviderFailure({
+                    class: "provider_error",
+                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, and automatic restart failed. Send a message to continue.`,
+                    retryable: true,
+                  });
+                yield* reportProviderRetry({
+                  sessionId: context.nativeThreadId,
+                  failure: retryFailure,
+                  attempt: context.inactivityRecoveryAttempts,
+                  maxAttempts: recovery.maxAttempts,
+                });
+                return {
+                  kind: "recover" as const,
+                  resumeText: recorded?.resumeWith ?? recovery.resumePrompt,
+                  fallbackFailure,
+                  threadDisposition: recorded?.threadDisposition,
+                  attempt: context.inactivityRecoveryAttempts,
+                };
+              }
               context.quotaEvidence = recorded?.quotaEvidence;
+              const exhaustedNote =
+                recovery !== undefined && context.inactivityRecoveryAttempts > 0
+                  ? ` after ${context.inactivityRecoveryAttempts} automatic ${context.inactivityRecoveryAttempts === 1 ? "restart" : "restarts"}`
+                  : "";
               yield* finalizeTurn(
                 context,
                 "failed",
                 recorded?.failure ??
                   makeProviderFailure({
                     class: "provider_error",
-                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so zxcz Code stopped the turn and restarted the agent. Send a message to continue.`,
+                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}${exhaustedNote}, so zxcz Code stopped the turn and restarted the agent. Send a message to continue.`,
+                    retryable: true,
                   }),
                 recorded === undefined
                   ? undefined
                   : { threadDisposition: recorded.threadDisposition },
               );
-              return "retired" as const;
+              return { kind: "retired" as const };
             }),
           );
-          if (Option.isNone(retired) || retired.value !== "retired") {
-            return Option.getOrElse(retired, () => "done" as const);
+          if (Option.isNone(decision)) return "done" as const;
+          if (decision.value.kind === "done" || decision.value.kind === "rearm") {
+            return decision.value.kind;
           }
           yield* Effect.logWarning("orchestration-v2.acp-prompt-inactive", {
             driver,
             providerSessionId: input.providerSessionId,
             providerTurnId: context.providerTurnId,
             timeoutMillis,
+            recovering: decision.value.kind === "recover",
+            recoveryAttempt: context.inactivityRecoveryAttempts,
           });
-          if (runtimeScope !== undefined) {
-            yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+          const deadScope = runtimeScope;
+          runtimeScope = undefined;
+          if (deadScope !== undefined) {
+            yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
+          }
+          if (decision.value.kind === "recover") {
+            const settled = yield* Deferred.make<void>();
+            const recoveryHandle: {
+              fiber: Fiber.Fiber<void> | undefined;
+              readonly settled: Deferred.Deferred<void>;
+            } = { fiber: undefined, settled };
+            context.inactivityRecovery = recoveryHandle;
+            recoveryHandle.fiber = yield* recoverInactivePrompt(context, {
+              recoveryHandle,
+              resumeText: decision.value.resumeText,
+              fallbackFailure: decision.value.fallbackFailure,
+              threadDisposition: decision.value.threadDisposition,
+              timeoutMillis,
+              attempt: decision.value.attempt,
+            }).pipe(Effect.forkIn(sessionScope));
+            return "recovered" as const;
           }
           return "retired" as const;
         });
 
-        const watchPromptInactivity = Effect.fn("AcpAdapterV2.watchPromptInactivity")(function* (
+        watchPromptInactivity = Effect.fn("AcpAdapterV2.watchPromptInactivity")(function* (
           context: ActiveAcpTurn,
           generation: number,
           timeoutMillis: number,
           checkPromptOutcome: PromptOutcomeCheck | undefined,
+          dispatched: Deferred.Deferred<void, never> = context.promptDispatched,
         ) {
-          yield* Deferred.await(context.promptDispatched);
+          yield* Deferred.await(dispatched);
           context.lastProgressAt = yield* Clock.currentTimeMillis;
           while (true) {
             const sliceStartedAt = yield* Clock.currentTimeMillis;
@@ -10735,6 +11221,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               nativePromptId: undefined,
               lastProgressAt: 0,
               inactivityWatchdog: undefined,
+              inactivityRecoveryAttempts: 0,
+              inactivityRecovery: null,
             };
             const carryover = yield* Ref.getAndSet(carryoverSubagents, null);
             let rehydratedCarryoverSubagents: ReadonlyArray<ActiveAcpSubagent> = [];
@@ -10959,9 +11447,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return yield* runtimeTransitionPermit.withPermit(startTurnUnlocked(turnInput));
         });
 
+        const awaitInactivityRecovery = Effect.fnUntraced(function* (
+          providerTurnId: ActiveAcpTurn["providerTurnId"],
+        ) {
+          while (true) {
+            const current = yield* Ref.get(activeTurn);
+            const recovery =
+              current !== null && current.providerTurnId === providerTurnId
+                ? current.inactivityRecovery
+                : null;
+            if (recovery === null) return;
+            yield* Deferred.await(recovery.settled);
+          }
+        });
+
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
         ) {
+          yield* awaitInactivityRecovery(turnInput.providerTurnId);
           const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: turnInput.message.text,
@@ -10973,127 +11476,141 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             text,
             turnInput.message.attachments,
           );
-          const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
-            Effect.gen(function* () {
-              const context = yield* Ref.get(activeTurn);
-              if (
-                context === null ||
-                context.finalized ||
-                context.interrupted ||
-                context.providerTurnId !== turnInput.providerTurnId
-              ) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                });
-              }
-              const generation = yield* Ref.get(runtimeCallbackGeneration);
-              const checkPromptOutcome =
-                flavor.watchPromptOutcome === undefined
-                  ? undefined
-                  : yield* flavor.watchPromptOutcome(context.nativeThreadId, {
-                      observeQuota: context.observePromptTurn !== undefined,
-                    });
-              const dispatched = yield* Deferred.make<void, never>();
-              const steered = yield* runRuntimeCallbackAtGeneration(
-                generation,
-                Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return false;
-                  const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
-                    context.nativeThreadId,
-                  );
-                  const seenAppContext =
-                    context.appContextOffered ??
-                    (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
-                  const appContextEntries = unsentAcpAppContext(
-                    turnInput.appContext,
-                    seenAppContext,
-                    isNativeSlashCommand,
-                  );
-                  const appContextBefore = context.appContextOffered;
-                  const appContextOffered =
-                    appContextEntries.length === 0
-                      ? undefined
-                      : mergeAcpAppContext(seenAppContext, appContextEntries);
-                  const steerAppContext =
-                    appContextOffered === undefined
-                      ? undefined
-                      : {
-                          entries: appContextEntries,
-                          offered: appContextOffered,
-                          before: appContextBefore,
-                          compactionMarker,
-                          sequence: ++context.appContextSequence,
-                        };
-                  if (appContextOffered !== undefined) {
-                    context.appContextOffered = appContextOffered;
-                  }
-                  const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
-                    ...appContextEntries.map((entry) => ({
-                      type: "text" as const,
-                      text: formatAcpAppContextEntry(entry),
-                    })),
-                    { type: "text", text },
-                    ...attachmentBlocks,
-                  ];
-                  // The steer prompt carries the turn on, also past a prompt that already settled.
-                  const released = context.foregroundIdle;
-                  context.foregroundIdle = yield* Deferred.make<void>();
-                  if (yield* Deferred.isDone(context.promptWireSettled)) {
-                    context.promptWireSettled = yield* Deferred.make<void, never>();
-                  }
-                  context.promptSettled = false;
-                  context.promptSettledStatus = null;
-                  context.backgroundFinalizeGeneration += 1;
-                  context.promptSentAt = yield* Clock.currentTimeMillis;
-                  context.lastProgressAt = context.promptSentAt;
-                  const watchdog = context.inactivityWatchdog;
-                  context.inactivityWatchdog = undefined;
-                  if (watchdog !== undefined) {
-                    yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
-                  }
-                  if (promptInactivityTimeoutMillis !== undefined) {
-                    context.inactivityWatchdog = yield* watchPromptInactivity(
-                      context,
-                      generation,
-                      promptInactivityTimeoutMillis,
-                      checkPromptOutcome,
-                    ).pipe(Effect.forkIn(sessionScope));
-                  }
-                  const releasedForSteer = context.foregroundIdle;
-                  yield* followPrompt(
-                    context,
-                    (superseded) =>
-                      sendPromptWhenIdle(
+          let steerResult: readonly [Deferred.Deferred<void, never>, ActiveAcpTurn];
+          while (true) {
+            const attempt = yield* runtimeTransitionPermit.withPermit(
+              Effect.gen(function* () {
+                const context = yield* Ref.get(activeTurn);
+                if (
+                  context === null ||
+                  context.finalized ||
+                  context.interrupted ||
+                  context.providerTurnId !== turnInput.providerTurnId
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
+                  });
+                }
+                if (context.inactivityRecovery !== null) {
+                  return { kind: "wait" as const, settled: context.inactivityRecovery.settled };
+                }
+                const generation = yield* Ref.get(runtimeCallbackGeneration);
+                const checkPromptOutcome =
+                  flavor.watchPromptOutcome === undefined
+                    ? undefined
+                    : yield* flavor.watchPromptOutcome(context.nativeThreadId, {
+                        observeQuota: context.observePromptTurn !== undefined,
+                      });
+                const dispatched = yield* Deferred.make<void, never>();
+                const steered = yield* runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (context.finalized || context.interrupted) return false;
+                    const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
+                      context.nativeThreadId,
+                    );
+                    const seenAppContext =
+                      context.appContextOffered ??
+                      (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
+                    const appContextEntries = unsentAcpAppContext(
+                      turnInput.appContext,
+                      seenAppContext,
+                      isNativeSlashCommand,
+                    );
+                    const appContextBefore = context.appContextOffered;
+                    const appContextOffered =
+                      appContextEntries.length === 0
+                        ? undefined
+                        : mergeAcpAppContext(seenAppContext, appContextEntries);
+                    const steerAppContext =
+                      appContextOffered === undefined
+                        ? undefined
+                        : {
+                            entries: appContextEntries,
+                            offered: appContextOffered,
+                            before: appContextBefore,
+                            compactionMarker,
+                            sequence: ++context.appContextSequence,
+                          };
+                    if (appContextOffered !== undefined) {
+                      context.appContextOffered = appContextOffered;
+                    }
+                    const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
+                      ...appContextEntries.map((entry) => ({
+                        type: "text" as const,
+                        text: formatAcpAppContextEntry(entry),
+                      })),
+                      { type: "text", text },
+                      ...attachmentBlocks,
+                    ];
+                    // The steer prompt carries the turn on, also past a prompt that already settled.
+                    const released = context.foregroundIdle;
+                    context.foregroundIdle = yield* Deferred.make<void>();
+                    if (yield* Deferred.isDone(context.promptWireSettled)) {
+                      context.promptWireSettled = yield* Deferred.make<void, never>();
+                    }
+                    context.promptSettled = false;
+                    context.promptSettledStatus = null;
+                    context.backgroundFinalizeGeneration += 1;
+                    context.promptSentAt = yield* Clock.currentTimeMillis;
+                    context.lastProgressAt = context.promptSentAt;
+                    const watchdog = context.inactivityWatchdog;
+                    context.inactivityWatchdog = undefined;
+                    if (watchdog !== undefined) {
+                      yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
+                    }
+                    if (promptInactivityTimeoutMillis !== undefined) {
+                      context.inactivityWatchdog = yield* watchPromptInactivity(
                         context,
-                        () =>
-                          runtime.prompt(
-                            { prompt: steerPrompt },
-                            { dispatched, released: releasedForSteer },
-                          ),
-                        superseded,
-                      ),
-                    {
-                      generation,
-                      checkPromptOutcome,
-                      promptParts: null,
-                      appContext: steerAppContext,
-                      compactSession: undefined,
-                    },
-                  ).pipe(Effect.forkIn(sessionScope));
-                  yield* Deferred.succeed(released, undefined);
-                  return true;
-                }),
-              );
-              if (!Option.contains(steered, true)) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
-                });
-              }
-              return [dispatched, context] as const;
-            }),
-          );
+                        generation,
+                        promptInactivityTimeoutMillis,
+                        checkPromptOutcome,
+                        dispatched,
+                      ).pipe(Effect.forkIn(sessionScope));
+                    }
+                    const releasedForSteer = context.foregroundIdle;
+                    yield* followPrompt(
+                      context,
+                      (superseded) =>
+                        sendPromptWhenIdle(
+                          context,
+                          () =>
+                            runtime.prompt(
+                              { prompt: steerPrompt },
+                              { dispatched, released: releasedForSteer },
+                            ),
+                          superseded,
+                        ),
+                      {
+                        generation,
+                        checkPromptOutcome,
+                        promptParts: null,
+                        appContext: steerAppContext,
+                        compactSession: undefined,
+                      },
+                    ).pipe(Effect.forkIn(sessionScope));
+                    yield* Deferred.succeed(released, undefined);
+                    return true;
+                  }),
+                );
+                if (!Option.contains(steered, true)) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
+                  });
+                }
+                return { kind: "done" as const, value: [dispatched, context] as const };
+              }),
+            );
+            if (attempt.kind === "wait") {
+              yield* Deferred.await(attempt.settled);
+              continue;
+            }
+            steerResult = attempt.value;
+            break;
+          }
+          const [dispatched, context] = steerResult;
           yield* Deferred.await(dispatched);
           // A wake run sent no prompt, so its inactivity watchdog waits for this one.
           yield* Deferred.succeed(context.promptDispatched, undefined);
@@ -11405,6 +11922,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerThreadId: turnInput.providerThread.id,
                 });
               }
+              yield* awaitInactivityRecovery(turnInput.providerTurnId);
               const context = yield* Ref.get(activeTurn);
               if (
                 context === null ||
@@ -11764,6 +12282,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       context.interrupted = true;
                       if (hardRestart || turnInput.requestRuntimeRestart === true) {
                         yield* quarantineStoppedRun();
+                      }
+                      const activeRecovery = context.inactivityRecovery;
+                      if (activeRecovery !== null) {
+                        context.inactivityRecovery = null;
+                        if (activeRecovery.fiber !== undefined) {
+                          yield* Fiber.interrupt(activeRecovery.fiber);
+                        }
+                        yield* Deferred.succeed(activeRecovery.settled, undefined).pipe(
+                          Effect.ignore,
+                        );
+                        yield* Ref.set(runtimeRestartRequired, true);
+                        yield* cancelPendingRuntimeRequests({ stopMcpCalls: true });
+                        if (!context.finalized) {
+                          yield* finalizeTurn(context, "interrupted");
+                        }
+                        if (teardownBarrier !== null) {
+                          yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
+                          yield* Deferred.succeed(teardownBarrier, undefined).pipe(Effect.ignore);
+                        }
+                        return;
                       }
                       // A settled soft interrupt keeps background subagents, and with them their MCP calls.
                       yield* cancelPendingRuntimeRequests({ stopMcpCalls: !settledSoftInterrupt });

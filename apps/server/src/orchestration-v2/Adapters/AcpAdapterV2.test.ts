@@ -630,6 +630,12 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly environment: (runtimeOrdinal: number) => Readonly<Record<string, string>>;
   readonly runtimeMode?: "full-access" | "approval-required";
   readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
+  readonly promptInactivityRecovery?: AcpAdapterV2Flavor["promptInactivityRecovery"];
+  readonly steersWithPrompt?: AcpAdapterV2Flavor["steersWithPrompt"];
+  readonly wrapRuntime?: (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+    runtimeOrdinal: number,
+  ) => AcpSessionRuntime.AcpSessionRuntime["Service"];
   readonly wrapPrompt?: (
     prompt: AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"],
   ) => AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"];
@@ -639,6 +645,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
 }) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const natives: Array<AcpSessionRuntime.AcpSessionRuntime["Service"]> = [];
+  const promptTexts: Array<string> = [];
   const instanceId = ProviderInstanceId.make("acp-prompt-inactivity");
   const adapter = yield* makeAcpAdapterV2({
     instanceId,
@@ -646,6 +653,10 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
       promptInactivityTimeout: "15 minutes",
+      ...(input.promptInactivityRecovery === undefined
+        ? {}
+        : { promptInactivityRecovery: input.promptInactivityRecovery }),
+      ...(input.steersWithPrompt === undefined ? {} : { steersWithPrompt: input.steersWithPrompt }),
       ...(input.watchPromptOutcome === undefined
         ? {}
         : { watchPromptOutcome: input.watchPromptOutcome }),
@@ -656,13 +667,25 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
         environment: input.environment,
         wrapRuntime: (runtime) => {
           natives.push(runtime);
+          const runtimeOrdinal = natives.length;
+          const wrappedBase = input.wrapRuntime?.(runtime, runtimeOrdinal) ?? runtime;
+          const basePrompt = input.wrapPrompt?.(wrappedBase.prompt) ?? wrappedBase.prompt;
           return {
-            ...runtime,
-            prompt: input.wrapPrompt?.(runtime.prompt) ?? runtime.prompt,
+            ...wrappedBase,
+            prompt: (payload, options) => {
+              promptTexts.push(
+                payload.prompt
+                  .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                  .join("\n"),
+              );
+              return basePrompt(payload, options);
+            },
             cancel:
               input.cancelled === undefined
-                ? runtime.cancel
-                : Deferred.succeed(input.cancelled, undefined).pipe(Effect.andThen(runtime.cancel)),
+                ? wrappedBase.cancel
+                : Deferred.succeed(input.cancelled, undefined).pipe(
+                    Effect.andThen(wrappedBase.cancel),
+                  ),
           };
         },
       }),
@@ -700,6 +723,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   return {
     runtime,
     natives,
+    promptTexts,
     providerThread,
     startTurn,
     /** A turn still running makes the next start fail, without waiting on time. */
@@ -6289,6 +6313,287 @@ describe("AcpAdapterV2", () => {
       const [silent] = yield* harness.terminals(1);
       assert.equal(silent?.status, "failed");
       assert.include(silent?.failure?.message, "15 minutes");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "automatically restarts, resumes, and continues a silent prompt when inactivity recovery is configured",
+    () =>
+      Effect.gen(function* () {
+        const recoveryPrompt = "Continue where you left off after restart.";
+        const harness = yield* makePromptInactivityHarness({
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+          promptInactivityRecovery: {
+            maxAttempts: 2,
+            resumePrompt: recoveryPrompt,
+          },
+        });
+        yield* harness.startTurn(1);
+        const collected = yield* harness.runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.map((events) => Array.from(events)),
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("15 minutes");
+        const events = yield* Fiber.join(collected);
+        const terminal = events.at(-1);
+        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+        assert.lengthOf(harness.natives, 2);
+        assert.deepEqual(harness.promptTexts.slice(1), [recoveryPrompt]);
+        const retryEvents = events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "error" &&
+          event.turnItem.retry !== undefined
+            ? [event.turnItem]
+            : [],
+        );
+        assert.isAtLeast(retryEvents.length, 2);
+        assert.equal(retryEvents[0]?.status, "running");
+        assert.equal(retryEvents[0]?.retry?.attempt, 1);
+        assert.equal(retryEvents[0]?.retry?.maxAttempts, 2);
+        assert.equal(retryEvents.at(-1)?.status, "completed");
+        // Historical replay emitted during session/load must not leak into the active turn.
+        const leakedReplay = events.some(
+          (event) => event.type === "message.updated" && event.message.text.includes("replay"),
+        );
+        assert.isFalse(leakedReplay);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("fails a silent prompt after exhausting automatic inactivity restarts", () =>
+    Effect.gen(function* () {
+      const dispatchedByOrdinal = new Map<number, Deferred.Deferred<void>>();
+      dispatchedByOrdinal.set(2, yield* Deferred.make<void>());
+      dispatchedByOrdinal.set(3, yield* Deferred.make<void>());
+      const harness = yield* makePromptInactivityHarness({
+        environment: (runtimeOrdinal) =>
+          runtimeOrdinal <= 3 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        promptInactivityRecovery: {
+          maxAttempts: 2,
+          resumePrompt: "continue",
+        },
+        wrapRuntime: (runtime, ordinal) => {
+          const signal = dispatchedByOrdinal.get(ordinal);
+          if (signal === undefined) return runtime;
+          return {
+            ...runtime,
+            prompt: (payload, options) =>
+              Deferred.succeed(signal, undefined).pipe(
+                Effect.andThen(runtime.prompt(payload, options)),
+              ),
+          };
+        },
+      });
+      yield* harness.startTurn(1);
+      yield* TestClock.adjust("15 minutes");
+      yield* Deferred.await(dispatchedByOrdinal.get(2)!);
+      yield* TestClock.adjust("15 minutes");
+      yield* Deferred.await(dispatchedByOrdinal.get(3)!);
+      yield* TestClock.adjust("15 minutes");
+      const [exhausted] = yield* harness.terminals(1);
+      assert.equal(exhausted?.status, "failed");
+      assert.isTrue(exhausted?.failure?.retryable);
+      assert.include(exhausted?.failure?.message, "after 2 automatic restarts");
+      assert.lengthOf(harness.natives, 3);
+
+      yield* harness.startTurn(2);
+      const [next] = yield* harness.terminals(1);
+      assert.equal(next?.status, "completed");
+      assert.lengthOf(harness.natives, 4);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "does not auto-recover a silent prompt when its outcome check recorded a non-resumable failure",
+    () =>
+      Effect.gen(function* () {
+        const badGateway = {
+          class: "provider_error",
+          message: "Bad Gateway: Failed to connect to backend API",
+          code: "502 Bad Gateway",
+          retryable: true,
+        } as const;
+        const harness = yield* makePromptInactivityHarness({
+          environment: () => ({ T3_ACP_HANG_PROMPT_FOREVER: "1" }),
+          promptInactivityRecovery: {
+            maxAttempts: 2,
+            resumePrompt: "continue",
+          },
+          watchPromptOutcome: () =>
+            Effect.succeed((_result, options) =>
+              Effect.succeed(
+                options?.retired === true
+                  ? { failure: badGateway, threadDisposition: "reusable" as const }
+                  : undefined,
+              ),
+            ),
+        });
+        yield* harness.startTurn(1);
+        yield* TestClock.adjust("15 minutes");
+        const [silent] = yield* harness.terminals(1);
+        assert.equal(silent?.status, "failed");
+        assert.deepEqual(silent?.failure, badGateway);
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "falls back to failing the turn when inactivity recovery cannot resume the session",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1
+              ? { T3_ACP_HANG_PROMPT_FOREVER: "1" }
+              : runtimeOrdinal === 2
+                ? { T3_ACP_FAIL_LOAD_SESSION: "1" }
+                : {},
+          promptInactivityRecovery: {
+            maxAttempts: 2,
+            resumePrompt: "continue",
+          },
+        });
+        yield* harness.startTurn(1);
+        yield* TestClock.adjust("15 minutes");
+        const [failed] = yield* harness.terminals(1);
+        assert.equal(failed?.status, "failed");
+        assert.isTrue(failed?.failure?.retryable);
+        assert.include(failed?.failure?.message, "automatic restart failed");
+        assert.lengthOf(harness.natives, 2);
+
+        yield* harness.startTurn(2);
+        const [recovered] = yield* harness.terminals(1);
+        assert.equal(recovered?.status, "completed");
+        assert.lengthOf(harness.natives, 3);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "stops cleanly when interrupted while inactivity recovery is restarting the runtime",
+    () =>
+      Effect.gen(function* () {
+        const secondRuntimeStarting = yield* Deferred.make<void>();
+        const secondRuntimeClosed = yield* Deferred.make<void>();
+        const harness = yield* makePromptInactivityHarness({
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+          promptInactivityRecovery: {
+            maxAttempts: 2,
+            resumePrompt: "continue",
+          },
+          wrapRuntime: (runtime, ordinal) =>
+            ordinal !== 2
+              ? runtime
+              : {
+                  ...runtime,
+                  start: () =>
+                    Deferred.succeed(secondRuntimeStarting, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() => Deferred.succeed(secondRuntimeClosed, undefined)),
+                    ),
+                },
+        });
+        yield* harness.startTurn(1);
+        yield* TestClock.adjust("15 minutes");
+        yield* Deferred.await(secondRuntimeStarting);
+
+        const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(
+            ProviderInstanceId.make("acp-prompt-inactivity"),
+            "mock-session-1:turn:1",
+          ),
+        });
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId,
+        });
+        yield* Deferred.await(secondRuntimeClosed);
+        const [stopped] = yield* harness.terminals(1);
+        assert.equal(stopped?.status, "interrupted");
+
+        yield* harness.startTurn(2);
+        const [next] = yield* harness.terminals(1);
+        assert.equal(next?.status, "completed");
+        assert.lengthOf(harness.natives, 3);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("waits for inactivity recovery before delivering a prompt steer", () =>
+    Effect.gen(function* () {
+      const secondRuntimeStarting = yield* Deferred.make<void>();
+      const allowSecondRuntimeStart = yield* Deferred.make<void>();
+      const harness = yield* makePromptInactivityHarness({
+        environment: (runtimeOrdinal) =>
+          runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        steersWithPrompt: () => true,
+        promptInactivityRecovery: {
+          maxAttempts: 2,
+          resumePrompt: "continue",
+        },
+        wrapRuntime: (runtime, ordinal) =>
+          ordinal !== 2
+            ? runtime
+            : {
+                ...runtime,
+                start: () =>
+                  Deferred.succeed(secondRuntimeStarting, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowSecondRuntimeStart)),
+                    Effect.andThen(runtime.start()),
+                  ),
+                prompt: (payload, options) => {
+                  const text = payload.prompt
+                    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                    .join("\n");
+                  if (text === "continue") {
+                    return Effect.gen(function* () {
+                      if (options?.dispatched) {
+                        yield* Deferred.succeed(options.dispatched, undefined);
+                      }
+                      if (options?.released) {
+                        yield* Deferred.await(options.released);
+                      }
+                      return { stopReason: "end_turn" as const };
+                    });
+                  }
+                  return runtime.prompt(payload, options);
+                },
+              },
+      });
+      yield* harness.startTurn(1);
+      yield* TestClock.adjust("15 minutes");
+      yield* Deferred.await(secondRuntimeStarting);
+
+      const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+        driver: ACP_TEST_DRIVER,
+        nativeTurnId: acpScopedNativeId(
+          ProviderInstanceId.make("acp-prompt-inactivity"),
+          "mock-session-1:turn:1",
+        ),
+      });
+      const steerFiber = yield* harness.runtime
+        .steerTurn({
+          threadId: ThreadId.make("thread-acp-prompt-inactivity"),
+          runId: RunId.make("run-acp-prompt-inactivity-1"),
+          providerThread: harness.providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("msg-steer-during-recovery"),
+            text: "focus on tests first",
+            attachments: [],
+          },
+        })
+        .pipe(Effect.forkScoped);
+
+      yield* Deferred.succeed(allowSecondRuntimeStart, undefined);
+      yield* Fiber.join(steerFiber);
+      const [completed] = yield* harness.terminals(1);
+      assert.equal(completed?.status, "completed");
+      assert.deepEqual(harness.promptTexts.slice(1), ["continue", "focus on tests first"]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
