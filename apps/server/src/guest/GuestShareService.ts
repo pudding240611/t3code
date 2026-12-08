@@ -463,7 +463,15 @@ const make = Effect.gen(function* () {
             Effect.uninterruptible,
           );
           yield* documents.ensure(path);
-        }).pipe(Effect.mapError(() => uploadFailed)),
+        }).pipe(
+          Effect.catchTags({
+            ImageMetadataStripError: () =>
+              Effect.fail(new GuestShareAccessError({ reason: "unsupported_file" })),
+          }),
+          Effect.mapError((error) =>
+            error instanceof GuestShareAccessError ? error : uploadFailed,
+          ),
+        ),
       { discard: true },
     ).pipe(Effect.onError(() => removeStored(stored)));
     return stored;

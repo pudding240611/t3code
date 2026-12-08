@@ -291,7 +291,15 @@ describe("AttachmentUpload", () => {
   it.effect("stores the expected bytes without leaving temporary files", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      const issued = yield* issueAttachmentUploadUrl(uploadInput);
+      const validPng = yield* Effect.promise(() =>
+        sharp({ create: { width: 1, height: 1, channels: 3, background: "#ffffff" } })
+          .png()
+          .toBuffer(),
+      );
+      const issued = yield* issueAttachmentUploadUrl({
+        ...uploadInput,
+        sizeBytes: validPng.byteLength,
+      });
       const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
       const claims = yield* validateAttachmentUploadToken(token);
       if (!claims) {
@@ -302,7 +310,7 @@ describe("AttachmentUpload", () => {
         ok: false,
         status: 400,
       });
-      expect(yield* storeAttachmentUpload(claims, new Uint8Array(6))).toEqual({ ok: true });
+      expect(yield* storeAttachmentUpload(claims, new Uint8Array(validPng))).toEqual({ ok: true });
       expect(
         NodeFS.existsSync(NodePath.join(config.attachmentsDir, `${issued.attachmentId}.png`)),
       ).toBe(true);
@@ -310,6 +318,49 @@ describe("AttachmentUpload", () => {
         NodeFS.readdirSync(config.attachmentsDir).filter((entry) => entry.endsWith(".part")),
       ).toEqual([]);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "rejects corrupt or unsanitizable images on HTTP upload and inline RPC without storing bytes",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const truncatedJpeg = (yield* Effect.promise(() =>
+          jpegWithMetadata("Private Camera"),
+        )).subarray(0, -1);
+        const issued = yield* issueAttachmentUploadUrl({
+          name: "corrupt.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: truncatedJpeg.byteLength,
+        });
+        const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+        const claims = yield* validateAttachmentUploadToken(token);
+        if (!claims) throw new Error("Expected valid upload claims.");
+
+        expect(yield* storeAttachmentUpload(claims, new Uint8Array(truncatedJpeg))).toMatchObject({
+          ok: false,
+          status: 422,
+        });
+        expect(NodeFS.readdirSync(config.attachmentsDir)).toEqual([]);
+
+        const inlineError = yield* Effect.flip(
+          persistChatAttachments({
+            threadId: ThreadId.make("inline-corrupt"),
+            messageId: MessageId.make("corrupt-message"),
+            attachments: [
+              {
+                type: "image",
+                name: "corrupt.jpg",
+                mimeType: "image/jpeg",
+                sizeBytes: truncatedJpeg.byteLength,
+                dataUrl: `data:image/jpeg;base64,${truncatedJpeg.toString("base64")}`,
+              },
+            ],
+          }),
+        );
+        expect(inlineError.message).toContain("could not be sanitized");
+        expect(NodeFS.readdirSync(config.attachmentsDir)).toEqual([]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("streams generic files to a path with their original extension", () =>

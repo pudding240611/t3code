@@ -315,6 +315,14 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     return { ok: true } satisfies StoreAttachmentUploadResult;
   }).pipe(
     Effect.scoped,
+    Effect.catchTags({
+      ImageMetadataStripError: (error) =>
+        Effect.succeed({
+          ok: false,
+          status: 422,
+          detail: error.message,
+        } satisfies StoreAttachmentUploadResult),
+    }),
     Effect.catch((cause) =>
       Effect.logError("Failed to persist attachment upload.", {
         attachmentId: claims.attachmentId,
@@ -365,7 +373,15 @@ export const persistChatAttachments = Effect.fn("AttachmentUpload.persistChatAtt
             message: `Attachment ${attachment.name} size does not match its payload.`,
           });
         }
-        const stripped = yield* stripImageMetadata(bytes);
+        const stripped = yield* stripImageMetadata(bytes).pipe(
+          Effect.mapError(
+            (cause) =>
+              new PersistChatAttachmentsError({
+                message: `Attachment ${attachment.name} could not be sanitized.`,
+                cause,
+              }),
+          ),
+        );
         const rawId = createDeterministicAttachmentId(
           input.threadId,
           chatAttachmentStableKey(input.messageId, index, stripped),

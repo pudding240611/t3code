@@ -835,12 +835,21 @@ it.effect("ends a running command's output once the owner stops sharing", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-const PNG = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13);
+const PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+const PNG_HEADER_ONLY = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13);
 const MIB = 1024 * 1024;
 
-const png = (name: string, sizeBytes = PNG.length) => {
+const png = (name: string, sizeBytes?: number) => {
+  if (sizeBytes === undefined) {
+    return { name, contentType: "image/png", bytes: PNG };
+  }
   const bytes = new Uint8Array(sizeBytes);
-  bytes.set(PNG);
+  bytes.set(PNG_HEADER_ONLY);
   return { name, contentType: "image/png", bytes };
 };
 
@@ -874,6 +883,20 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
       ["too_many_files", [1, 2, 3, 4, 5].map((index) => png(`${index}.png`))],
       ["too_large", [png("big.png", 10 * MIB + 1)]],
       ["unsupported_file", [{ name: "logo.svg", contentType: "image/svg+xml", bytes: PNG }]],
+      [
+        "unsupported_file",
+        [{ name: "corrupt.png", contentType: "image/png", bytes: PNG_HEADER_ONLY }],
+      ],
+      [
+        "unsupported_file",
+        [
+          {
+            name: "disguised.bin",
+            contentType: "application/octet-stream",
+            bytes: Uint8Array.of(0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00),
+          },
+        ],
+      ],
       [
         "unsupported_file",
         [{ name: "page.png", contentType: "image/png", bytes: new TextEncoder().encode("<html>") }],
@@ -949,7 +972,14 @@ it.effect("caps the bytes of files waiting in one share", () =>
   Effect.gen(function* () {
     const { guestShares, session, shareId } = yield* joinedGuest;
     const submit = (sizeBytes: number, ...more: ReadonlyArray<GuestUpload>) =>
-      guestShares.submit(session, { shareId, text: "Look" }, [png("big.png", sizeBytes), ...more]);
+      guestShares.submit(session, { shareId, text: "Look" }, [
+        {
+          name: "big.bin",
+          contentType: "application/octet-stream",
+          bytes: new Uint8Array(sizeBytes),
+        },
+        ...more,
+      ]);
     yield* submit(9 * MIB);
     yield* submit(9 * MIB);
     const before = yield* storedFiles;
