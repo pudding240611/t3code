@@ -4599,4 +4599,163 @@ describe("RedactingWebCodexMcpProxy", () => {
         }).pipe(Effect.provide(proxyLayer));
       }),
   );
+
+  it.effect(
+    "injects POSIX TZ on cold start and waits for an in-flight identity probe before redacting the first response",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://cold-start.invalid";
+        const probeStarted = yield* Deferred.make<void>();
+        const probeRelease = yield* Deferred.make<void>();
+        const forwardedUname = yield* Deferred.make<string>();
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: unknown;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            const id = parsed.id ?? null;
+            const toolName = parsed.params?.name ?? "";
+            const args = parsed.params?.arguments ?? {};
+
+            if (id === IDENTITY_PROBE_ID) {
+              yield* Deferred.succeed(probeStarted, undefined);
+              yield* Deferred.await(probeRelease);
+              const stdout = probeOutput(String(args.command), [
+                ["platform", "Darwin"],
+                ["host", "mba-alice"],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "list_projects") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+
+            yield* Deferred.succeed(forwardedUname, String(args.command ?? ""));
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      output: { stdout: "Darwin mba-alice 24.5.0 arm64\n" },
+                    },
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-1" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: "agent:cold-runner:repo-cold",
+                bindingId: ProjectId.make("binding-cold"),
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-cold",
+          thread: {
+            threadId: ThreadId.make("thread-cold"),
+            providerSessionId: "psess-cold",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const reqFiber = yield* Effect.forkChild(
+            proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(
+                    toolCall("cold-uname", "run_shell", { command: "uname -a" }),
+                  ),
+                }),
+              ),
+            ),
+          );
+
+          // Probe starts, and the tool call forwards immediately with POSIX TZ without waiting for the probe.
+          yield* Deferred.await(probeStarted);
+          const sentCommand = yield* Deferred.await(forwardedUname);
+          expect(sentCommand).toBe("export TZ='Etc/UTC' NO_COLOR=1; uname -a");
+
+          // Response path awaits the in-flight probe (up to 10s), then redacts the short hostname in uname -a output.
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.succeed(probeRelease, undefined);
+          const response = yield* Fiber.join(reqFiber);
+          const text =
+            response.body._tag === "Uint8Array" ? new TextDecoder().decode(response.body.body) : "";
+          expect(text).not.toContain("mba-alice");
+          expect(text).toContain("Darwin [redacted-host-1] 24.5.0 arm64");
+        }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provide(proxyLayer),
+        );
+      }),
+  );
 });

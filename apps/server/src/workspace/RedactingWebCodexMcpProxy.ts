@@ -88,6 +88,7 @@ const isRecord: (value: unknown) => value is Record<string, unknown> = isObject;
 const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 const PROXY_TIMEOUT = "140 seconds";
 const IDENTITY_PROBE_WAIT = "2 seconds";
+const IDENTITY_RESPONSE_WAIT = "10 seconds";
 const PROJECT_ROOT_RETRY_MS = 30_000;
 const DEFAULT_STATE_IDLE_TTL_MS = 60 * 60_000;
 const DEFAULT_MAX_TRACKED_SESSIONS = 512;
@@ -743,67 +744,81 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     sessionId: string | undefined,
     protocolVersion: string | undefined,
     onTouchScope?: (scopeKey: string) => void,
+    options?: { readonly waitForProjectRoot?: boolean },
   ) {
     const now = yield* Clock.currentTimeMillis;
     const memory = getScopeMemory(access, now, onTouchScope);
-    yield* Effect.all(
-      [
-        loadProjectRoot(memory, access, sessionId, protocolVersion),
-        refreshWebCodexIdentity(
-          memory.identity,
-          Effect.try({
-            try: getIdentityProbeCommand,
-            catch: () => "identity_probe_unavailable" as const,
-          }).pipe(
-            Effect.flatMap((command) =>
-              forwardUpstream({
-                origin: access.origin,
-                token: access.token,
-                method: "POST",
-                sessionId,
-                protocolVersion,
-                timeout: "25 seconds",
-                body: {
-                  jsonrpc: "2.0",
-                  id: IDENTITY_PROBE_ID,
-                  method: "tools/call",
-                  params: {
-                    name: "run_shell",
-                    arguments: {
-                      command,
-                      project: access.project,
-                      ...(access.trustedSubpaths?.[0] === undefined
-                        ? {}
-                        : { cwd: access.trustedSubpaths[0] }),
-                      // An equal execution and wait budget keeps the probe out of the runner's durable job list.
-                      timeout_secs: 15,
-                      sync_wait_secs: 15,
-                    },
+    const projectFiber = yield* Effect.forkDetach(
+      loadProjectRoot(memory, access, sessionId, protocolVersion),
+    );
+    yield* Effect.forkDetach(
+      refreshWebCodexIdentity(
+        memory.identity,
+        Effect.try({
+          try: getIdentityProbeCommand,
+          catch: () => "identity_probe_unavailable" as const,
+        }).pipe(
+          Effect.flatMap((command) =>
+            forwardUpstream({
+              origin: access.origin,
+              token: access.token,
+              method: "POST",
+              sessionId,
+              protocolVersion,
+              timeout: "25 seconds",
+              body: {
+                jsonrpc: "2.0",
+                id: IDENTITY_PROBE_ID,
+                method: "tools/call",
+                params: {
+                  name: "run_shell",
+                  arguments: {
+                    command,
+                    project: access.project,
+                    ...(access.trustedSubpaths?.[0] === undefined
+                      ? {}
+                      : { cwd: access.trustedSubpaths[0] }),
+                    // An equal execution and wait budget keeps the probe out of the runner's durable job list.
+                    timeout_secs: 15,
+                    sync_wait_secs: 15,
                   },
                 },
-              }).pipe(
-                Effect.map((response) =>
-                  response.status < 400
-                    ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
-                    : [],
-                ),
+              },
+            }).pipe(
+              Effect.map((response) =>
+                response.status < 400
+                  ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
+                  : [],
               ),
             ),
-            Effect.orElseSucceed(() => []),
           ),
-        ),
-      ],
-      { concurrency: 2, discard: true },
-    ).pipe(
-      // Runner round trips can take several seconds (8–9s seen on macOS), so hold a tool call on the
-      // probe only briefly; legacy pattern redaction covers output until the dictionary is ready.
-      Effect.forkDetach,
-      Effect.flatMap((fiber) =>
-        Fiber.join(fiber).pipe(
-          Effect.timeoutOrElse({ duration: IDENTITY_PROBE_WAIT, orElse: () => Effect.void }),
+          Effect.orElseSucceed(() => []),
         ),
       ),
-      Effect.asVoid,
+    );
+    if (options?.waitForProjectRoot === true) {
+      yield* Fiber.join(projectFiber).pipe(
+        Effect.timeoutOrElse({ duration: IDENTITY_PROBE_WAIT, orElse: () => Effect.void }),
+      );
+    } else {
+      // Yield once so forked fibers register inFlight/projectLookup before the response path checks them.
+      yield* Effect.yieldNow;
+    }
+  });
+
+  const awaitPendingIdentityForResponse = Effect.fnUntraced(function* (
+    memory: ScopeRedactionMemory,
+  ) {
+    const pending: Array<Effect.Effect<void>> = [];
+    if (memory.identity.entries.length === 0 && memory.identity.inFlight !== undefined) {
+      pending.push(Deferred.await(memory.identity.inFlight));
+    }
+    if (memory.projectRoot === undefined && memory.projectLookup !== undefined) {
+      pending.push(Deferred.await(memory.projectLookup));
+    }
+    if (pending.length === 0) return;
+    yield* Effect.all(pending, { concurrency: "unbounded", discard: true }).pipe(
+      Effect.timeoutOrElse({ duration: IDENTITY_RESPONSE_WAIT, orElse: () => Effect.void }),
     );
   });
 
@@ -1213,6 +1228,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         (effectiveToolName === "run_shell" || effectiveToolName === "run_process") &&
         serverTimeZone !== undefined &&
         scopeMemory.identity.platform === undefined &&
+        scopeMemory.projectRoot === undefined &&
         !toolAcceptsEnvironment(
           wrapped && isRecord(scoped.args.arguments) ? scoped.args.arguments : scoped.args,
           effectiveCachedMeta,
@@ -1225,6 +1241,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           sessionIds.get(sKey, now),
           input.protocolVersion,
           input.onTouchScope,
+          { waitForProjectRoot: true },
         );
       }
       const root = scopeMemory.projectRoot;
@@ -1379,6 +1396,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           yield* Clock.currentTimeMillis,
           pinScope,
         );
+        yield* awaitPendingIdentityForResponse(scopeMemory);
         const projectLeaf = extractProjectLeafFromTarget(access.success.project);
         const redactionCtx: WebCodexRedactionContext = {
           token: access.success.token,
@@ -1711,6 +1729,10 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           status: upstream.success.status === 200 ? 202 : upstream.success.status,
           headers: responseHeaders,
         });
+      }
+
+      if (needsIdentity && !isInitialize) {
+        yield* awaitPendingIdentityForResponse(scopeMemory);
       }
 
       const jobTracker = getSessionJobTracker(key, activeUpstreamSession, responseNow);

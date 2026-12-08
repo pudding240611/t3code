@@ -544,9 +544,7 @@ const resolveShellSyntax = (
     if (CSH_BASENAMES.has(base)) return "csh";
     return undefined;
   }
-  if (runnerPlatform === "unix") return "posix";
-  if (runnerPlatform === "windows") return "powershell";
-  return undefined;
+  return runnerPlatform === "windows" ? "powershell" : "posix";
 };
 
 const formatShellEnvPrefix = (syntax: ShellSyntax, serverTimeZone: string): string | undefined => {
@@ -588,7 +586,7 @@ const injectEnvironment = (
     }
     if (
       toolName === "run_process" &&
-      runnerPlatform === "unix" &&
+      runnerPlatform !== "windows" &&
       typeof args.executable === "string" &&
       args.executable.length > 0 &&
       !args.executable.includes("=") &&

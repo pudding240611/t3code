@@ -151,11 +151,12 @@ describe("WebCodex argument preparation", () => {
         command: "setenv TZ 'America/Los_Angeles'; setenv NO_COLOR 1; date",
       },
     });
-    // Unknown platform with omitted shell or unknown shell skips injection.
+    // Unknown platform with omitted shell defaults to POSIX export (Mac/Linux runners).
     expect(runShell({ command: "date" }, undefined)).toMatchObject({
       ok: true,
-      effectiveArgs: { command: "date" },
+      effectiveArgs: { command: "export TZ='America/Los_Angeles' NO_COLOR=1; date" },
     });
+    // Explicit unknown shell still skips injection.
     expect(runShell({ command: "date", shell: "nu" }, "unix")).toMatchObject({
       ok: true,
       effectiveArgs: { command: "date" },
@@ -248,6 +249,11 @@ describe("WebCodex argument preparation", () => {
   it.each([
     {
       platform: "unix",
+      executable: "node",
+      expected: { executable: "env", args: ["TZ=Etc/UTC", "NO_COLOR=1", "node", "a b", "--flag"] },
+    },
+    {
+      platform: undefined,
       executable: "node",
       expected: { executable: "env", args: ["TZ=Etc/UTC", "NO_COLOR=1", "node", "a b", "--flag"] },
     },
