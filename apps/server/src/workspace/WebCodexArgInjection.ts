@@ -452,73 +452,76 @@ export const rewriteResourceUri = (
             return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
           }
           if (hasRedactionPlaceholderCandidate(rawSeg)) {
-            const restoredSeg = restoreUriSegmentPlaceholders(decodedSeg, pathRestore.restore);
-            if (!restoredSeg.ok) {
-              return {
-                ok: false,
-                error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
-              };
-            }
-            if (restoredSeg.changed) anyChanged = true;
-            const hasEncodedSlash = /%2f/i.test(rawSeg);
-            if (hasEncodedSlash && !restoredSeg.changed) {
-              expandedSegments.push({ text: restoredSeg.value, fromPlaceholder: false });
-            } else if (hasEncodedSlash) {
-              // Preserve encoded `%2F` delimiters inside their segment while expanding only
-              // path separators introduced by restored multi-segment placeholders.
-              const subPieces = rawSeg.split(/(%2f)/i);
-              const segmentTexts: Array<string> = [""];
-              let expandedAny = false;
-              for (const piece of subPieces) {
-                if (/^%2f$/i.test(piece)) {
-                  segmentTexts[segmentTexts.length - 1] =
-                    `${segmentTexts[segmentTexts.length - 1] ?? ""}/`;
-                  continue;
+            // Split only restored placeholder replacements while keeping surrounding encoded URI
+            // characters (such as `%2F` and `%5C`) intact through validation and re-encoding.
+            const segmentTexts: Array<string> = [""];
+            let cursor = 0;
+            let segChanged = false;
+            let expandedPlaceholder = false;
+            for (const match of rawSeg.matchAll(BRACKET_PLACEHOLDER_SPAN_RE)) {
+              const matchIndex = match.index;
+              if (matchIndex > cursor) {
+                let decodedLit: string;
+                try {
+                  decodedLit = decodeURIComponent(rawSeg.slice(cursor, matchIndex));
+                } catch {
+                  return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
                 }
-                const decodedPiece = decodeURIComponent(piece);
-                const restoredPiece = restoreUriSegmentPlaceholders(
-                  decodedPiece,
-                  pathRestore.restore,
-                );
-                if (!restoredPiece.ok) {
+                segmentTexts[segmentTexts.length - 1] =
+                  `${segmentTexts[segmentTexts.length - 1] ?? ""}${decodedLit}`;
+              }
+              const tokenRaw = match[0];
+              let decodedToken: string;
+              try {
+                decodedToken = decodeURIComponent(tokenRaw);
+              } catch {
+                return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+              }
+              if (/^\[redacted-[^\]]+\]$/i.test(decodedToken)) {
+                const restored = pathRestore.restore(decodedToken);
+                if (restored === undefined) {
                   return {
                     ok: false,
                     error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
                   };
                 }
-                if (restoredPiece.changed && /[/\\]/.test(restoredPiece.value)) {
-                  expandedAny = true;
-                  const parts = restoredPiece.value.replace(/\\/g, "/").split("/");
-                  segmentTexts[segmentTexts.length - 1] =
-                    `${segmentTexts[segmentTexts.length - 1] ?? ""}${parts[0] ?? ""}`;
-                  for (const part of parts.slice(1)) {
-                    segmentTexts.push(part);
-                  }
-                } else {
-                  segmentTexts[segmentTexts.length - 1] =
-                    `${segmentTexts[segmentTexts.length - 1] ?? ""}${restoredPiece.value}`;
+                const decodedRestored = decodeRestoredUriToken(restored);
+                if (restored !== decodedToken) {
+                  segChanged = true;
+                  anyChanged = true;
                 }
-              }
-              if (expandedAny) {
-                const filteredParts = segmentTexts.filter(
-                  (part, idx, arr) => part.length > 0 || (idx > 0 && idx < arr.length - 1),
-                );
-                for (const part of filteredParts) {
-                  expandedSegments.push({ text: part, fromPlaceholder: true });
+                const parts = decodedRestored.replace(/\\/g, "/").split("/");
+                if (parts.length > 1) expandedPlaceholder = true;
+                segmentTexts[segmentTexts.length - 1] =
+                  `${segmentTexts[segmentTexts.length - 1] ?? ""}${parts[0] ?? ""}`;
+                for (const part of parts.slice(1)) {
+                  segmentTexts.push(part);
                 }
               } else {
-                expandedSegments.push({ text: segmentTexts[0] ?? "", fromPlaceholder: false });
+                segmentTexts[segmentTexts.length - 1] =
+                  `${segmentTexts[segmentTexts.length - 1] ?? ""}${decodedToken}`;
               }
-            } else {
-              const splitSource = restoredSeg.changed
-                ? restoredSeg.value.replace(/\\/g, "/")
-                : restoredSeg.value;
-              const parts = splitSource
-                .split("/")
-                .filter((p, idx, arr) => p.length > 0 || (idx > 0 && idx < arr.length - 1));
-              for (const part of parts) {
+              cursor = matchIndex + tokenRaw.length;
+            }
+            if (cursor < rawSeg.length) {
+              let decodedTail: string;
+              try {
+                decodedTail = decodeURIComponent(rawSeg.slice(cursor));
+              } catch {
+                return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+              }
+              segmentTexts[segmentTexts.length - 1] =
+                `${segmentTexts[segmentTexts.length - 1] ?? ""}${decodedTail}`;
+            }
+            if (expandedPlaceholder) {
+              const filteredParts = segmentTexts.filter(
+                (part, idx, arr) => part.length > 0 || (idx > 0 && idx < arr.length - 1),
+              );
+              for (const part of filteredParts) {
                 expandedSegments.push({ text: part, fromPlaceholder: true });
               }
+            } else {
+              expandedSegments.push({ text: segmentTexts[0] ?? "", fromPlaceholder: segChanged });
             }
           } else {
             expandedSegments.push({ text: decodedSeg, fromPlaceholder: false });

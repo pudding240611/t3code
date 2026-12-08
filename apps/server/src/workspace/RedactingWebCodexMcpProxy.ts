@@ -714,19 +714,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     readonly privateTerms?: ReadonlyArray<string>;
   };
 
-  const scopeKeyForAccess = ({
-    origin,
-    project,
-    bindingId,
-  }: Pick<ProxyAccess, "origin" | "project" | "bindingId">): string =>
-    JSON.stringify([bindingId, origin, project]);
+  const scopeKeyForAccess = (
+    threadId: ThreadId,
+    { origin, project, bindingId }: Pick<ProxyAccess, "origin" | "project" | "bindingId">,
+  ): string => JSON.stringify([threadId, bindingId, origin, project]);
 
   const getScopeMemory = (
+    threadId: ThreadId,
     access: ProxyAccess,
     now: number,
     onTouchScope?: (scopeKey: string) => void,
   ): ScopeRedactionMemory => {
-    const scopeKey = scopeKeyForAccess(access);
+    const scopeKey = scopeKeyForAccess(threadId, access);
     // Look up before pinning so an expired idle entry is evicted instead of revived.
     let memory = scopeRedactionMemory.get(scopeKey, now);
     if (memory?.token !== access.token) {
@@ -799,6 +798,31 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     memory.projectLookupRetryAt = 0;
     delete memory.projectLookup;
   };
+
+  const ensureScopeIdentityForSession = (
+    memory: ScopeRedactionMemory,
+    sessionId: string | undefined,
+    sessionGeneration: number,
+  ): void => {
+    if (
+      memory.identity.sessionId !== sessionId ||
+      memory.identity.sessionGeneration !== sessionGeneration
+    ) {
+      rotateScopeIdentity(memory);
+      memory.identity.sessionId = sessionId;
+      memory.identity.sessionGeneration = sessionGeneration;
+    }
+  };
+
+  const isIdentityProbedForSession = (
+    compiledIdentity: ReturnType<typeof compileScopeIdentity> | undefined,
+    identityCache: WebCodexIdentityCache,
+    sessionId: string | undefined,
+    sessionGeneration: number,
+  ): boolean =>
+    compiledIdentity?.probed === true &&
+    identityCache.sessionId === sessionId &&
+    identityCache.sessionGeneration === sessionGeneration;
 
   const compileScopeIdentity = (
     memory: ScopeRedactionMemory,
@@ -985,14 +1009,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
   });
 
   const loadIdentity = Effect.fnUntraced(function* (
+    threadId: ThreadId,
     access: ProxyAccess,
     sessionId: string | undefined,
+    sessionGeneration: number,
     protocolVersion: string | undefined,
     onTouchScope?: (scopeKey: string) => void,
     options?: { readonly waitForProjectRoot?: boolean },
   ) {
     const now = yield* Clock.currentTimeMillis;
-    const memory = getScopeMemory(access, now, onTouchScope);
+    const memory = getScopeMemory(threadId, access, now, onTouchScope);
+    ensureScopeIdentityForSession(memory, sessionId, sessionGeneration);
     const targetIdentity = memory.identity;
     const projectFiber = yield* Effect.forkDetach(
       loadProjectRoot(memory, access, sessionId, protocolVersion),
@@ -1364,11 +1391,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const ackNow = yield* Clock.currentTimeMillis;
       if (getSessionGeneration(key, ackNow) === initStartGen) {
         if (nextSessionId !== undefined) {
-          setTrackedSession(key, nextSessionId, ackNow, false);
+          setTrackedSession(key, nextSessionId, ackNow, true);
         }
         resolvedSession = nextSessionId;
       } else {
-        // A concurrent DELETE or explicit initialize invalidated this recovery while in flight.
+        // A concurrent DELETE, explicit initialize, or response-header publication invalidated this recovery.
         resolvedSession = getTrackedSession(key, ackNow);
       }
       return resolvedSession;
@@ -1385,12 +1412,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
   });
 
   const redactLocalErrors = (
+    threadId: ThreadId,
     errors: ReadonlyArray<Record<string, Schema.Json>>,
     access: ProxyAccess,
     now: number,
     onTouchScope?: (scopeKey: string) => void,
   ) => {
-    const memory = getScopeMemory(access, now, onTouchScope);
+    const memory = getScopeMemory(threadId, access, now, onTouchScope);
     const context = {
       token: access.token,
       origin: access.origin,
@@ -1443,7 +1471,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           typeof input.message.params.uri === "string"
         ) {
           const now = yield* Clock.currentTimeMillis;
-          const scopeMemory = getScopeMemory(access.success, now, input.onTouchScope);
+          const scopeMemory = getScopeMemory(
+            input.threadId,
+            access.success,
+            now,
+            input.onTouchScope,
+          );
           const rewritten = rewriteResourceUri(
             input.message.params.uri,
             access.success.project,
@@ -1575,7 +1608,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       const access = checkedAccess.success;
       const now = yield* Clock.currentTimeMillis;
-      const scopeMemory = getScopeMemory(access, now, input.onTouchScope);
+      const scopeMemory = getScopeMemory(input.threadId, access, now, input.onTouchScope);
       const wrapped = toolName === "call_runtime_tool";
       const scoped = validateAndRewriteToolArguments(
         incomingArgs,
@@ -1607,10 +1640,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       ) {
         const sKey = sessionKey(input.threadId, access.origin);
         const currentSession = getTrackedSession(sKey, now);
+        const currentSessionGen = getSessionGeneration(sKey, now);
         input.onTouchSession?.(sKey);
-        yield* loadIdentity(access, currentSession, input.protocolVersion, input.onTouchScope, {
-          waitForProjectRoot: true,
-        });
+        yield* loadIdentity(
+          input.threadId,
+          access,
+          currentSession,
+          currentSessionGen,
+          input.protocolVersion,
+          input.onTouchScope,
+          {
+            waitForProjectRoot: true,
+          },
+        );
       }
       const root = scopeMemory.projectRoot;
       const runnerPlatform =
@@ -1742,19 +1784,26 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         let upstreamSession = getTrackedSession(key, now);
         if (request.method === "DELETE") {
           markSessionDeleted(key, now);
-          rotateScopeIdentity(getScopeMemory(access.success, now, pinScope));
+          rotateScopeIdentity(getScopeMemory(threadId, access.success, now, pinScope));
         } else {
           pinSession(key);
         }
         if (request.method === "GET")
-          yield* loadIdentity(access.success, upstreamSession, protocolVersion, pinScope);
+          yield* loadIdentity(
+            threadId,
+            access.success,
+            upstreamSession,
+            getSessionGeneration(key, now),
+            protocolVersion,
+            pinScope,
+          );
         // Take session ID, generation, and identity cache atomically right before dispatch so
         // pre-dispatch yields cannot pair an older session with a replacement runner's dictionary.
         const dispatchNow = yield* Clock.currentTimeMillis;
         if (request.method === "GET") {
           upstreamSession = getTrackedSession(key, dispatchNow);
         }
-        const initialScopeMemory = getScopeMemory(access.success, dispatchNow, pinScope);
+        const initialScopeMemory = getScopeMemory(threadId, access.success, dispatchNow, pinScope);
         const dispatchedIdentityCache = initialScopeMemory.identity;
         const dispatchedProjectLookupGen = initialScopeMemory.projectLookupGeneration;
         const dispatchedProjectRoot = initialScopeMemory.projectRoot;
@@ -1777,7 +1826,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           return jsonRpcErrorResponse(null, -32002, "WebCodex upstream request failed.", 502);
         }
         const getResponseNow = yield* Clock.currentTimeMillis;
-        const scopeMemory = getScopeMemory(access.success, getResponseNow, pinScope);
+        const scopeMemory = getScopeMemory(threadId, access.success, getResponseNow, pinScope);
         if (
           request.method === "GET" &&
           forwarded.success.status < 400 &&
@@ -1790,14 +1839,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               currentSession !== dispatchedSessionId &&
               currentSession !== forwarded.success.upstreamSessionId);
           if (!staleConcurrentGet) {
-            const replaced =
-              currentSession !== undefined &&
-              currentSession !== forwarded.success.upstreamSessionId;
-            if (replaced) {
+            const changed = currentSession !== forwarded.success.upstreamSessionId;
+            if (changed) {
               clearSessionJobTrackers(key);
               rotateScopeIdentity(scopeMemory);
             }
-            setTrackedSession(key, forwarded.success.upstreamSessionId, getResponseNow, replaced);
+            setTrackedSession(key, forwarded.success.upstreamSessionId, getResponseNow, changed);
           }
         }
         if (forwarded.success.text.trim().length === 0) {
@@ -1812,15 +1859,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
             ? scopeMemory.projectRoot
             : dispatchedProjectRoot;
-        const responseIdentity =
-          dispatchedIdentity.probed === true
-            ? dispatchedIdentity
-            : compileScopeIdentity(scopeMemory, access.success, dispatchedIdentityCache, {
-                projectRootOverride: responseProjectRoot ?? null,
-                ...(scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
-                  ? {}
-                  : { projectRootsOverride: dispatchedProjectRoots }),
-              });
+        const responseIdentity = isIdentityProbedForSession(
+          dispatchedIdentity,
+          dispatchedIdentityCache,
+          dispatchedSessionId,
+          dispatchedSessionGen,
+        )
+          ? dispatchedIdentity
+          : compileScopeIdentity(scopeMemory, access.success, dispatchedIdentityCache, {
+              projectRootOverride: responseProjectRoot ?? null,
+              ...(scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
+                ? {}
+                : { projectRootsOverride: dispatchedProjectRoots }),
+            });
         const projectLeaf = extractProjectLeafFromTarget(access.success.project);
         const redactionCtx: WebCodexRedactionContext = {
           token: access.success.token,
@@ -2013,6 +2064,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         const errors =
           access._tag === "Success"
             ? redactLocalErrors(
+                threadId,
                 immediateErrors,
                 access.success,
                 yield* Clock.currentTimeMillis,
@@ -2035,9 +2087,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       let upstreamSession = isInitialize ? undefined : getTrackedSession(key, now);
       pinSession(key);
 
-      const scopeMemory = getScopeMemory(resolvedAccess, now, pinScope);
+      const scopeMemory = getScopeMemory(threadId, resolvedAccess, now, pinScope);
       if (needsIdentity && !isInitialize)
-        yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+        yield* loadIdentity(
+          threadId,
+          resolvedAccess,
+          upstreamSession,
+          requestEntryGen,
+          protocolVersion,
+          pinScope,
+        );
 
       const gateUnprobedIdentityRequiredDispatch = Effect.fnUntraced(function* (
         allowSessionRecovery: boolean,
@@ -2045,8 +2104,32 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!preparedEntries.some((entry) => isIdentityRequiredTool(entry.toolName))) {
           return undefined;
         }
+        const checkNow = yield* Clock.currentTimeMillis;
+        const checkSession = isInitialize ? undefined : getTrackedSession(key, checkNow);
+        const checkSessionGen = getSessionGeneration(key, checkNow);
+        if (
+          scopeMemory.identity.sessionId !== checkSession ||
+          scopeMemory.identity.sessionGeneration !== checkSessionGen
+        ) {
+          yield* loadIdentity(
+            threadId,
+            resolvedAccess,
+            checkSession,
+            checkSessionGen,
+            protocolVersion,
+            pinScope,
+          );
+        }
         yield* awaitPendingIdentityForResponse(scopeMemory);
-        let probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+        const postAwaitNow = yield* Clock.currentTimeMillis;
+        const postAwaitSession = isInitialize ? undefined : getTrackedSession(key, postAwaitNow);
+        const postAwaitSessionGen = getSessionGeneration(key, postAwaitNow);
+        let probed = isIdentityProbedForSession(
+          compileScopeIdentity(scopeMemory, resolvedAccess),
+          scopeMemory.identity,
+          postAwaitSession,
+          postAwaitSessionGen,
+        );
         if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
           const probeRecoverNow = yield* Clock.currentTimeMillis;
           if (!wasDeletedSince(key, requestEntryGen, probeRecoverNow)) {
@@ -2072,10 +2155,27 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 );
               }
             }
-            if (!wasDeletedSince(key, requestEntryGen, yield* Clock.currentTimeMillis)) {
-              yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+            const postRecoverNow = yield* Clock.currentTimeMillis;
+            if (!wasDeletedSince(key, requestEntryGen, postRecoverNow)) {
+              const postRecoverSession = getTrackedSession(key, postRecoverNow);
+              const postRecoverSessionGen = getSessionGeneration(key, postRecoverNow);
+              upstreamSession = postRecoverSession;
+              yield* loadIdentity(
+                threadId,
+                resolvedAccess,
+                postRecoverSession,
+                postRecoverSessionGen,
+                protocolVersion,
+                pinScope,
+              );
               yield* awaitPendingIdentityForResponse(scopeMemory);
-              probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
+              const afterRecoverAwaitNow = yield* Clock.currentTimeMillis;
+              probed = isIdentityProbedForSession(
+                compileScopeIdentity(scopeMemory, resolvedAccess),
+                scopeMemory.identity,
+                getTrackedSession(key, afterRecoverAwaitNow),
+                getSessionGeneration(key, afterRecoverAwaitNow),
+              );
             }
           }
         }
@@ -2092,6 +2192,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           });
         }
         const errors = redactLocalErrors(
+          threadId,
           immediateErrors,
           resolvedAccess,
           yield* Clock.currentTimeMillis,
@@ -2147,6 +2248,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           });
         }
         const errors = redactLocalErrors(
+          threadId,
           immediateErrors,
           resolvedAccess,
           yield* Clock.currentTimeMillis,
@@ -2160,10 +2262,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       const blockUnprobedSnapshotEntries = (
         compiledIdentity: ReturnType<typeof compileScopeIdentity>,
+        identityCache: WebCodexIdentityCache,
+        sessionId: string | undefined,
+        sessionGeneration: number,
         nowMs: number,
       ): HttpServerResponse.HttpServerResponse | undefined => {
         if (
-          compiledIdentity?.probed === true ||
+          isIdentityProbedForSession(
+            compiledIdentity,
+            identityCache,
+            sessionId,
+            sessionGeneration,
+          ) ||
           !preparedEntries.some((entry) => isIdentityRequiredTool(entry.toolName))
         ) {
           return undefined;
@@ -2179,7 +2289,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             headers: { "cache-control": "no-store" },
           });
         }
-        const errors = redactLocalErrors(immediateErrors, resolvedAccess, nowMs, pinScope);
+        const errors = redactLocalErrors(
+          threadId,
+          immediateErrors,
+          resolvedAccess,
+          nowMs,
+          pinScope,
+        );
         return HttpServerResponse.jsonUnsafe(isBatch ? errors : errors[0], {
           status: 200,
           headers: { "cache-control": "no-store" },
@@ -2230,7 +2346,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             headers: { "cache-control": "no-store" },
           });
         }
-        const errors = redactLocalErrors(immediateErrors, resolvedAccess, nowMs, pinScope);
+        const errors = redactLocalErrors(
+          threadId,
+          immediateErrors,
+          resolvedAccess,
+          nowMs,
+          pinScope,
+        );
         return HttpServerResponse.jsonUnsafe(isBatch ? errors : errors[0], {
           status: 200,
           headers: { "cache-control": "no-store" },
@@ -2283,6 +2405,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
       const preDispatchSnapshotGateResponse = blockUnprobedSnapshotEntries(
         dispatchedIdentity,
+        dispatchedIdentityCache,
+        dispatchedSessionId,
+        dispatchedSessionGen,
         dispatchNow,
       );
       if (preDispatchSnapshotGateResponse !== undefined) return preDispatchSnapshotGateResponse;
@@ -2343,9 +2468,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           }
           const recoveredNow = yield* Clock.currentTimeMillis;
           const recoveredSessionGen = getSessionGeneration(key, recoveredNow);
+          upstreamSession = getTrackedSession(key, recoveredNow);
           if (!wasDeletedSince(key, dispatchedSessionGen, recoveredNow)) {
             if (needsIdentity) {
-              yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
+              yield* loadIdentity(
+                threadId,
+                resolvedAccess,
+                upstreamSession,
+                recoveredSessionGen,
+                protocolVersion,
+                pinScope,
+              );
               const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
               if (retryGateResponse !== undefined) return retryGateResponse;
               for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -2388,6 +2521,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
                 const retrySnapshotGateResponse = blockUnprobedSnapshotEntries(
                   dispatchedIdentity,
+                  dispatchedIdentityCache,
+                  dispatchedSessionId,
+                  dispatchedSessionGen,
                   dispatchNow,
                 );
                 if (retrySnapshotGateResponse !== undefined) return retrySnapshotGateResponse;
@@ -2424,6 +2560,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         immediateErrors.length === 0
           ? []
           : redactLocalErrors(
+              threadId,
               immediateErrors,
               resolvedAccess,
               yield* Clock.currentTimeMillis,
@@ -2474,17 +2611,15 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               currentSession !== upstream.success.upstreamSessionId);
           if (!staleConcurrentResponse) {
             if (upstream.success.upstreamSessionId !== undefined) {
-              const replaced =
-                currentSession !== undefined &&
-                currentSession !== upstream.success.upstreamSessionId;
-              if (replaced) {
-                // Rotate cached identity/projectRoot BEFORE publishing the rotated session ID
-                // on every response path (including empty/notification replies). This response keeps
-                // its dispatch-time identity snapshot so completed commands never turn into retries.
+              const changed = currentSession !== upstream.success.upstreamSessionId;
+              if (changed) {
+                // Rotate cached identity/projectRoot and advance generation BEFORE publishing a new
+                // or replacement session ID so concurrent recovery cannot overwrite it. This reply
+                // keeps its dispatch-time identity snapshot so completed commands never turn into retries.
                 clearSessionJobTrackers(key);
                 rotateScopeIdentity(scopeMemory);
               }
-              setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, replaced);
+              setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, changed);
               acceptedSessionId = upstream.success.upstreamSessionId;
             } else {
               acceptedSessionId = upstreamSession;
@@ -2546,15 +2681,19 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
             ? scopeMemory.projectRoot
             : dispatchedProjectRoot;
-        redactIdentity =
-          dispatchedIdentity?.probed === true
-            ? dispatchedIdentity
-            : compileScopeIdentity(scopeMemory, resolvedAccess, dispatchedIdentityCache, {
-                projectRootOverride: responseProjectRoot ?? null,
-                ...(scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
-                  ? {}
-                  : { projectRootsOverride: dispatchedProjectRoots }),
-              });
+        redactIdentity = isIdentityProbedForSession(
+          dispatchedIdentity,
+          dispatchedIdentityCache,
+          dispatchedSessionId,
+          dispatchedSessionGen,
+        )
+          ? dispatchedIdentity
+          : compileScopeIdentity(scopeMemory, resolvedAccess, dispatchedIdentityCache, {
+              projectRootOverride: responseProjectRoot ?? null,
+              ...(scopeMemory.projectLookupGeneration === dispatchedProjectLookupGen
+                ? {}
+                : { projectRootsOverride: dispatchedProjectRoots }),
+            });
         return redactIdentity;
       };
       const buildRedactionContext = (
@@ -2581,6 +2720,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         "RedactingWebCodexMcpProxy.tryAutoWaitPendingRunProcess",
       )(function* (pendingPayload: unknown) {
         if (!singleRunProcessAutoWait) return pendingPayload;
+        const autoWaitNow = yield* Clock.currentTimeMillis;
+        if (
+          activeUpstreamSession !== dispatchedSessionId ||
+          getSessionGeneration(key, autoWaitNow) !== dispatchedSessionGen
+        ) {
+          return pendingPayload;
+        }
         const jobId = extractPendingRunProcessJobId(pendingPayload);
         if (jobId === undefined) return pendingPayload;
         const waited = yield* forwardUpstream({
@@ -2606,7 +2752,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             },
           },
         }).pipe(Effect.result);
-        if (waited._tag === "Failure" || waited.success.status >= 400) {
+        if (
+          waited._tag === "Failure" ||
+          waited.success.status >= 400 ||
+          (waited.success.upstreamSessionId !== undefined &&
+            waited.success.upstreamSessionId !== dispatchedSessionId)
+        ) {
           return pendingPayload;
         }
         const observedPayloads = parseJsonRpcPayloadsFromText(
@@ -2630,7 +2781,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       });
 
       const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
-      const isIdentityProbed = buildRedactionContext().redactIdentity?.probed === true;
+      const isIdentityProbed = isIdentityProbedForSession(
+        buildRedactionContext().redactIdentity,
+        dispatchedIdentityCache,
+        dispatchedSessionId,
+        dispatchedSessionGen,
+      );
 
       const hintModeOptions = {
         modeForItem: (item: unknown) => {

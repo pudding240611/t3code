@@ -4330,6 +4330,26 @@ describe("RedactingWebCodexMcpProxy", () => {
             const args = parsed.params?.arguments ?? {};
             const project = typeof args.project === "string" ? args.project : "";
 
+            if (parsed.method === "initialize") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": `sess-${activeProject}`,
+                    },
+                  },
+                ),
+              );
+            }
+
             if (id === IDENTITY_PROBE_ID) {
               probeCallsByProject.set(project, (probeCallsByProject.get(project) ?? 0) + 1);
               const stdout = probeOutput(String(args.command), [
@@ -4557,6 +4577,14 @@ describe("RedactingWebCodexMcpProxy", () => {
           );
 
         yield* Effect.gen(function* () {
+          // Establish session on thread-1 before probing so p1..p3 share one session.
+          yield* send("thread-1", {
+            jsonrpc: "2.0",
+            id: "init-1",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+
           // 1. Identity probe succeeds, list_projects fails -> projectRoot is not found yet.
           const first = yield* send("thread-1", toolCall("p1", "run_shell", { command: "pwd" }));
           expect(listProjectsCalls).toBe(1);
@@ -7234,6 +7262,378 @@ describe("RedactingWebCodexMcpProxy", () => {
             expect(cmd).not.toContain("$env:TZ");
             expect(cmd).toContain("export TZ='Etc/UTC'");
           }
+        }).pipe(Effect.provide(proxyLayer));
+      }),
+  );
+
+  it.effect(
+    "isolates probe caches across threads on the same binding, skips run_process auto-wait on session change, and fences recovery against concurrent POST header publication",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://127.0.0.1:41236";
+        const project = "agent:shared-binding-runner:app";
+        const bindingId = ProjectId.make("binding-shared-r16");
+        let nextInitSession = "sess-runner-1";
+        let observeJobsCalls = 0;
+        const probesBySession = new Map<string, number>();
+        const shellSessions: Array<string | undefined> = [];
+        let holdRecoveryAckStarted: Deferred.Deferred<void> | undefined;
+        let holdRecoveryAckRelease: Deferred.Deferred<void> | undefined;
+        let forceShell404Once = false;
+        let rotatePingHeaderTo: string | undefined;
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: string;
+              method?: string;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            const sid = req.headers["mcp-session-id"];
+
+            if (parsed.method === "initialize") {
+              const assigned = nextInitSession;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "init",
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": assigned,
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (parsed.method === "notifications/initialized") {
+              if (holdRecoveryAckStarted !== undefined && holdRecoveryAckRelease !== undefined) {
+                yield* Deferred.succeed(holdRecoveryAckStarted, undefined);
+                yield* Deferred.await(holdRecoveryAckRelease);
+                holdRecoveryAckStarted = undefined;
+                holdRecoveryAckRelease = undefined;
+              }
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+            }
+
+            if (parsed.method === "ping") {
+              const headerSid = rotatePingHeaderTo;
+              rotatePingHeaderTo = undefined;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} }), {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    ...(headerSid === undefined ? {} : { "mcp-session-id": headerSid }),
+                  },
+                }),
+              );
+            }
+
+            if (parsed.id === IDENTITY_PROBE_ID) {
+              const keySid = sid ?? "<none>";
+              probesBySession.set(keySid, (probesBySession.get(keySid) ?? 0) + 1);
+              const machineId =
+                sid === "sess-runner-2"
+                  ? "machine-id-runner-two-secret"
+                  : sid === "sess-b-rot"
+                    ? "machine-id-runner-b-secret"
+                    : "machine-id-runner-one-secret";
+              const stdout = probeOutput(String(parsed.params?.arguments?.command ?? ""), [
+                ["platform", "Linux"],
+                ["host", `host-${keySid}`],
+                ["machine-id", machineId],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (parsed.params?.name === "list_projects") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: {
+                      structuredContent: { output: { projects: [{ id: project, path: "/repo" }] } },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (parsed.params?.name === "observe_jobs") {
+              observeJobsCalls += 1;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: {
+                      structuredContent: {
+                        items: [
+                          {
+                            job_id: "job-rot-1",
+                            status: "completed",
+                            exit_code: 0,
+                            stdout_tail: "machine-id-runner-b-secret",
+                          },
+                        ],
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (parsed.params?.name === "run_process") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: {
+                      structuredContent: {
+                        job_id: "job-rot-1",
+                        status: "running",
+                      },
+                    },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": "sess-b-rot",
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (parsed.params?.name === "run_shell") {
+              if (forceShell404Once) {
+                forceShell404Once = false;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("Unknown session", { status: 404 }),
+                );
+              }
+              shellSessions.push(sid);
+              const out =
+                sid === "sess-runner-2"
+                  ? "machine-id-runner-two-secret"
+                  : "machine-id-runner-one-secret";
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: { structuredContent: { output: { stdout: out, exit_code: 0 } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-r16" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project,
+                bindingId,
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const send = (threadName: string, body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { status: response.status, text, headers: response.headers };
+          }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("env-r16"),
+              capabilities: new Set(),
+              issuedAt: 1_700_000_000_000,
+              requestNamespace: `req-${threadName}`,
+              thread: {
+                threadId: ThreadId.make(threadName),
+                providerSessionId: `psess-${threadName}`,
+                providerInstanceId: PROVIDER_INSTANCE_ID,
+                attemptId: ATTEMPT_ID,
+              },
+              client: undefined,
+            } satisfies McpInvocationContext.McpInvocationScope),
+          );
+
+        yield* Effect.gen(function* () {
+          // 1. Two threads sharing the same binding hit different runners; warming thread-1's
+          //    cache must NOT allow thread-2 to skip its own probe or leak runner-2's machine ID.
+          nextInitSession = "sess-runner-1";
+          yield* send("thread-shared-1", {
+            jsonrpc: "2.0",
+            id: "init-t1",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          const t1Res = yield* send(
+            "thread-shared-1",
+            toolCall("sh-t1", "run_shell", { command: "echo 1" }),
+          );
+          expect(t1Res.text).not.toContain("machine-id-runner-one-secret");
+
+          nextInitSession = "sess-runner-2";
+          yield* send("thread-shared-2", {
+            jsonrpc: "2.0",
+            id: "init-t2",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          const t2Res = yield* send(
+            "thread-shared-2",
+            toolCall("sh-t2", "run_shell", { command: "echo 2" }),
+          );
+          expect(probesBySession.get("sess-runner-2")).toBe(1);
+          expect(t2Res.text).not.toContain("machine-id-runner-two-secret");
+
+          // 2. Pending run_process reply that rotates mcp-session-id skips auto-wait observe_jobs
+          //    so the replacement runner's output is never merged under the old session's dictionary.
+          nextInitSession = "sess-a-autowait";
+          yield* send("thread-autowait", {
+            jsonrpc: "2.0",
+            id: "init-aw",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          const awRes = yield* send(
+            "thread-autowait",
+            toolCall("rp-aw", "run_process", { command: "sleep 1" }),
+          );
+          expect(observeJobsCalls).toBe(0);
+          expect(awRes.text).not.toContain("machine-id-runner-b-secret");
+          expect(awRes.headers["mcp-session-id"]).toBe("sess-b-rot");
+
+          // 3. Recovery ACK held while concurrent POST publishes a new session header:
+          //    header publication advances generation, so releasing recovery ACK cannot overwrite
+          //    the published session or retry against the superseded recovery session ID.
+          nextInitSession = "sess-old-rec";
+          yield* send("thread-rec-race", {
+            jsonrpc: "2.0",
+            id: "init-rec",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          yield* send(
+            "thread-rec-race",
+            toolCall("sh-warm", "run_shell", { command: "echo warm" }),
+          );
+          shellSessions.length = 0;
+
+          forceShell404Once = true;
+          nextInitSession = "sess-recovery-loser";
+          const ackStarted = yield* Deferred.make<void>();
+          const ackRelease = yield* Deferred.make<void>();
+          holdRecoveryAckStarted = ackStarted;
+          holdRecoveryAckRelease = ackRelease;
+
+          const recoverFiber = yield* Effect.forkChild(
+            send("thread-rec-race", toolCall("sh-rec", "run_shell", { command: "echo rec" })),
+          );
+          yield* Deferred.await(ackStarted);
+
+          rotatePingHeaderTo = "sess-post-winner";
+          const pingRes = yield* send("thread-rec-race", {
+            jsonrpc: "2.0",
+            id: "ping-win",
+            method: "ping",
+          });
+          expect(pingRes.headers["mcp-session-id"]).toBe("sess-post-winner");
+
+          yield* Deferred.succeed(ackRelease, undefined);
+          yield* Fiber.join(recoverFiber);
+          expect(shellSessions).not.toContain("sess-recovery-loser");
+
+          shellSessions.length = 0;
+          yield* send(
+            "thread-rec-race",
+            toolCall("sh-after", "run_shell", { command: "echo after" }),
+          );
+          expect(shellSessions).toEqual(["sess-post-winner"]);
         }).pipe(Effect.provide(proxyLayer));
       }),
   );

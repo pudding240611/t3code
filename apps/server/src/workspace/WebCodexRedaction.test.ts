@@ -1169,4 +1169,82 @@ describe("WebCodex identity fallback", () => {
       "",
     ]);
   });
+
+  it("redacts configured private terms in tools/list schema literals without clobbering probed hostnames", () => {
+    const redactIdentity = compileWebCodexIdentity(
+      [["host", "test"]],
+      ["acme-internal", "secret-corp.example"],
+    );
+    const response = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: "list-private",
+        result: {
+          tools: [
+            {
+              name: "run_query",
+              description: "Query acme-internal on test",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  mode: {
+                    type: "string",
+                    description: "Use acme-internal or test mode",
+                    default: "acme-internal",
+                    enum: ["acme-internal", "test", "build"],
+                    examples: ["https://secret-corp.example/v1", "test"],
+                  },
+                  fixed: {
+                    type: "string",
+                    const: "acme-internal",
+                  },
+                  test: {
+                    type: "string",
+                    default: "test",
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+      { mode: "schema", redactIdentity },
+      { isToolsList: true },
+    );
+    const serialized = JSON.stringify(response);
+    expect(serialized).not.toContain("acme-internal");
+    expect(serialized).not.toContain("secret-corp.example");
+    const tool = (
+      response as {
+        result: {
+          tools: Array<{
+            description: string;
+            inputSchema: {
+              properties: {
+                mode: {
+                  description: string;
+                  default: string;
+                  enum: Array<string>;
+                  examples: Array<string>;
+                };
+                fixed: { const: string };
+                test: { default: string };
+              };
+            };
+          }>;
+        };
+      }
+    ).result.tools[0]!;
+    expect(tool.inputSchema.properties.mode.default).toMatch(
+      /^\[redacted-private-\d+-[0-9a-z]{6}\]$/,
+    );
+    expect(tool.inputSchema.properties.fixed.const).toBe(tool.inputSchema.properties.mode.default);
+    expect(tool.inputSchema.properties.mode.enum).toEqual([
+      tool.inputSchema.properties.mode.default,
+      "test",
+      "build",
+    ]);
+    expect(tool.inputSchema.properties.mode.examples[1]).toBe("test");
+    expect(tool.inputSchema.properties.test.default).toBe("test");
+  });
 });

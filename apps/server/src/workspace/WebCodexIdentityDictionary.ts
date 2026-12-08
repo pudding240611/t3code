@@ -191,7 +191,7 @@ type IdentityEntry = readonly [IdentityKind, string];
 export type WebCodexRunnerPlatform = "unix" | "windows";
 export type RedactWebCodexIdentity = ((
   text: string,
-  options?: { readonly maskHostPathSubpaths?: boolean },
+  options?: { readonly maskHostPathSubpaths?: boolean; readonly privateTermsOnly?: boolean },
 ) => string) & {
   // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
   readonly probed: boolean;
@@ -527,6 +527,8 @@ export const compileWebCodexIdentity = (
 ): RedactWebCodexIdentity => {
   const replacements = new Map<string, IdentityKind>();
   const ipv6Targets = new Map<string, IdentityKind>();
+  const privateTermKeys = new Set<string>();
+  const privateIpv6Targets = new Map<string, IdentityKind>();
   const probedEntries = entries.filter(([, value]) => !GENERIC_IDENTITIES.has(value.toLowerCase()));
   const probeKinds = new Set(probedEntries.map(([kind]) => kind));
   for (const [kind, rawValue] of [
@@ -554,11 +556,17 @@ export const compileWebCodexIdentity = (
         const canonicalMapped = canonicalizeIpv6(mapped);
         if (canonicalMapped !== undefined && !isLoopbackOrUnspecifiedIpv6(canonicalMapped)) {
           ipv6Targets.set(canonicalMapped, kind);
+          if (kind === "private") {
+            privateIpv6Targets.set(canonicalMapped, ipv6Targets.get(canonicalMapped) ?? kind);
+          }
         }
       } else {
         const canonical = canonicalizeIpv6(value);
         if (canonical !== undefined && !isLoopbackOrUnspecifiedIpv6(canonical)) {
           ipv6Targets.set(canonical, kind);
+          if (kind === "private") {
+            privateIpv6Targets.set(canonical, ipv6Targets.get(canonical) ?? kind);
+          }
         }
       }
     }
@@ -575,6 +583,7 @@ export const compileWebCodexIdentity = (
       ]) {
         const key = variant.toLowerCase();
         if (!replacements.has(key)) replacements.set(key, kind);
+        if (kind === "private") privateTermKeys.add(key);
       }
     }
   }
@@ -591,8 +600,12 @@ export const compileWebCodexIdentity = (
     });
   const token = "[\\p{L}\\p{N}_-]";
   const sortedKeys = [...replacements.keys()].toSorted((a, b) => b.length - a.length);
-  const buildAlternative = (value: string, maskHostPathSubpaths: boolean): string => {
-    const kind = replacements.get(value);
+  const buildAlternative = (
+    value: string,
+    maskHostPathSubpaths: boolean,
+    treatAsPrivateTerm = false,
+  ): string => {
+    const kind = treatAsPrivateTerm ? "private" : replacements.get(value);
     if (maskHostPathSubpaths && kind === "host-path") {
       const escaped = RegExp.escape(value);
       if (value.startsWith("/")) {
@@ -623,8 +636,15 @@ export const compileWebCodexIdentity = (
     const alternatives = sortedKeys.map((value) => buildAlternative(value, maskHostPathSubpaths));
     return new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
   };
+  const sortedPrivateTermKeys = [...privateTermKeys].toSorted((a, b) => b.length - a.length);
+  const compilePrivateTermsPattern = (): RegExp | undefined => {
+    if (sortedPrivateTermKeys.length === 0) return undefined;
+    const alternatives = sortedPrivateTermKeys.map((value) => buildAlternative(value, false, true));
+    return new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
+  };
   const basePattern = compilePattern(false);
   let subpathPattern: RegExp | undefined;
+  let privateTermsPattern: RegExp | undefined;
   const hostPathKeys = sortedKeys.filter((key) => replacements.get(key) === "host-path");
 
   const resolveMatch = (
@@ -651,10 +671,14 @@ export const compileWebCodexIdentity = (
     return rawMatch;
   };
 
-  const resolveIpv6Match = (plainMatch: string, rawMatch: string): string => {
+  const resolveIpv6Match = (
+    plainMatch: string,
+    rawMatch: string,
+    targets: ReadonlyMap<string, IdentityKind> = ipv6Targets,
+  ): string => {
     const normalized = plainMatch.replace(/%3a/gi, ":");
     const canonical = canonicalizeIpv6(normalized);
-    const ipv6Kind = canonical === undefined ? undefined : ipv6Targets.get(canonical);
+    const ipv6Kind = canonical === undefined ? undefined : targets.get(canonical);
     return ipv6Kind === undefined ? rawMatch : placeholders.forValue(ipv6Kind, rawMatch);
   };
 
@@ -685,10 +709,32 @@ export const compileWebCodexIdentity = (
   };
 
   return Object.assign(
-    (text: string, options?: { readonly maskHostPathSubpaths?: boolean }) => {
+    (
+      text: string,
+      options?: { readonly maskHostPathSubpaths?: boolean; readonly privateTermsOnly?: boolean },
+    ) => {
       let out = stripProbeOutput(text);
+      if (options?.privateTermsOnly === true) {
+        if (privateIpv6Targets.size > 0 && (out.includes(":") || /%3a/i.test(out))) {
+          out = replacePreservingAnsi(out, IPV6_CANDIDATE_RE, (plainMatch, rawMatch) =>
+            resolveIpv6Match(plainMatch, rawMatch, privateIpv6Targets),
+          );
+        }
+        const pattern =
+          sortedPrivateTermKeys.length > 0
+            ? (privateTermsPattern ??= compilePrivateTermsPattern())
+            : undefined;
+        if (pattern !== undefined) {
+          out = replacePreservingAnsi(out, pattern, (plainMatch, rawMatch) =>
+            resolveMatch(plainMatch, rawMatch, false),
+          );
+        }
+        return out;
+      }
       if (ipv6Targets.size > 0 && (out.includes(":") || /%3a/i.test(out))) {
-        out = replacePreservingAnsi(out, IPV6_CANDIDATE_RE, resolveIpv6Match);
+        out = replacePreservingAnsi(out, IPV6_CANDIDATE_RE, (plainMatch, rawMatch) =>
+          resolveIpv6Match(plainMatch, rawMatch),
+        );
       }
       const maskSubpaths = options?.maskHostPathSubpaths === true && hostPathKeys.length > 0;
       const pattern = maskSubpaths ? (subpathPattern ??= compilePattern(true)) : basePattern;
@@ -710,6 +756,8 @@ export interface WebCodexIdentityCache {
   inFlight?: Deferred.Deferred<void>;
   generation?: number;
   sessionRejected?: boolean;
+  sessionId?: string | undefined;
+  sessionGeneration?: number | undefined;
 }
 
 export const invalidateWebCodexIdentity = (cache: WebCodexIdentityCache): void => {

@@ -1701,7 +1701,7 @@ const redactValueRecursive = (
       ((insidePropertiesMap || context.mode === "schema") &&
         !(parentKey !== undefined && SCHEMA_HUMAN_TEXT_KEYS.has(parentKey)));
     if (isSchemaStructuralField) {
-      return scrubSecrets(
+      const base = scrubSecrets(
         redactSecretAndOrigin(
           value,
           context.token,
@@ -1711,6 +1711,9 @@ const redactValueRecursive = (
           true,
         ),
       );
+      return insideSchemaLiteral && context.redactIdentity !== undefined
+        ? context.redactIdentity(base, { privateTermsOnly: true })
+        : base;
     }
     const isCodeContentField =
       context.mode === "code" && (parentKey === undefined || CODE_MODE_CONTENT_KEYS.has(parentKey));
@@ -1722,15 +1725,17 @@ const redactValueRecursive = (
       !isCodeContentField,
     );
   }
-  if (
-    typeof value === "number" &&
-    !insidePropertiesMap &&
-    context.mode !== "schema" &&
-    context.redactIdentity !== undefined
-  ) {
-    const text = String(value);
-    const redacted = context.redactIdentity(text);
-    return redacted === text ? value : redacted;
+  if (typeof value === "number" && context.redactIdentity !== undefined) {
+    if (!insidePropertiesMap && context.mode !== "schema") {
+      const text = String(value);
+      const redacted = context.redactIdentity(text);
+      return redacted === text ? value : redacted;
+    }
+    if (insideSchemaLiteral) {
+      const text = String(value);
+      const redacted = context.redactIdentity(text, { privateTermsOnly: true });
+      return redacted === text ? value : redacted;
+    }
   }
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (Array.isArray(value)) {
@@ -1759,14 +1764,16 @@ const redactValueRecursive = (
     }
     const normalized = normalizedKey(key);
     const outputKey =
-      envelope ||
-      insidePropertiesMap ||
-      insideSchemaLiteral ||
-      context.mode === "schema" ||
-      parentKey === "mcpContent" ||
-      parentKey === "mcpContentMirror"
-        ? key
-        : (context.redactIdentity?.(key) ?? key);
+      insideSchemaLiteral && context.redactIdentity !== undefined
+        ? context.redactIdentity(key, { privateTermsOnly: true })
+        : envelope ||
+            insidePropertiesMap ||
+            insideSchemaLiteral ||
+            context.mode === "schema" ||
+            parentKey === "mcpContent" ||
+            parentKey === "mcpContentMirror"
+          ? key
+          : (context.redactIdentity?.(key) ?? key);
     if (envelope && key === "id") {
       next[key] = child;
       continue;

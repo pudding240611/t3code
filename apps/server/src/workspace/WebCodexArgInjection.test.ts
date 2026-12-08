@@ -663,5 +663,30 @@ describe("WebCodex argument preparation", () => {
         ],
       },
     });
+    // Encoded surrounding characters like `%5C` are kept intact through validation (never turned
+    // into `/` path separators), while `%2F` on either side of a multi-segment placeholder is preserved.
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: `file:///workspace/a%5Cb${multiSegSubpathToken}%2Fc.ts` },
+        "read_resource",
+        "read",
+        project,
+        undefined,
+        { wrapped: false, restore: placeholders.restore, projectRoots: ["C:\\Users\\Alice\\repo"] },
+      ),
+    ).toMatchObject({ ok: false });
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: `file:///workspace/a%2Fb${multiSegSubpathToken}%2Fc.ts` },
+        "read_resource",
+        "read",
+        project,
+        undefined,
+        { wrapped: false, restore: placeholders.restore, projectRoots: ["C:\\Users\\Alice\\repo"] },
+      ),
+    ).toEqual({
+      ok: true,
+      args: { uri: "file:///workspace/a%2Fbsrc/lib%2Fc.ts" },
+    });
   });
 });
