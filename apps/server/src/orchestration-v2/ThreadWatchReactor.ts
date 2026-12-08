@@ -586,7 +586,10 @@ const make = Effect.gen(function* () {
         const watchers = yield* projections
           .getThreadsWithThreadWatches(event.threadId)
           .pipe(Effect.orElseSucceed(() => []));
-        if (watchers.length === 0) return;
+        if (watchers.length === 0) {
+          reopenedRunIds.delete(event.payload.id);
+          return;
+        }
         const restartPending = yield* engine
           .restartContinuationPending(event.payload)
           .pipe(Effect.orElseSucceed(() => false));
@@ -610,6 +613,7 @@ const make = Effect.gen(function* () {
           if (watch === undefined) continue;
           yield* wakeWatcherForRun(watcher.id, watch, targetTitle, event.payload);
         }
+        reopenedRunIds.delete(event.payload.id);
         return;
       }
 

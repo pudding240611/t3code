@@ -922,6 +922,47 @@ describe("ThreadWatchReactor", () => {
           { terminalRunId: retriedRun.id },
         ]);
 
+        // A workspace-preparation retry that already completed BEFORE a new watch is registered
+        // must not replay when that later watch reconciles.
+        const preWatchRetriedRun: OrchestrationV2Run = {
+          ...makeRun("run-prewatch-retry", "completed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+        };
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-prewatch-retry-preparing"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          type: "run.updated",
+          payload: { ...preWatchRetriedRun, status: "preparing", completedAt: null },
+        } satisfies OrchestrationV2DomainEvent);
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-prewatch-retry-done"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:08.000Z"),
+          type: "run.updated",
+          payload: preWatchRetriedRun,
+        } satisfies OrchestrationV2DomainEvent);
+        yield* Ref.set(baselineSameMsRunsRef, [preWatchRetriedRun]);
+        yield* Ref.set(baselineSameMsWakes, []);
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-later-watch-after-retry"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:09.000Z"),
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [
+              {
+                targetThreadId: TARGET_THREAD_ID,
+                mode: "continuous",
+                createdAt: "2026-12-05T06:00:09.000Z",
+                baselineMaxRunOrdinal: 1,
+              },
+            ],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(baselineSameMsWakes)).toEqual([]);
+
         // Stale cursor advance on watch A must not suppress newly registered watch B.
         const targetA = ThreadId.make("thread-cursor-a");
         const targetB = ThreadId.make("thread-cursor-b");

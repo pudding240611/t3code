@@ -5719,20 +5719,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             previous?.createdAt !== undefined
               ? DateTime.toEpochMillis(DateTime.makeUnsafe(previous.createdAt))
               : null;
-          const createdAt = DateTime.formatIso(
-            previousMs !== null && nowMs <= previousMs ? DateTime.makeUnsafe(previousMs + 1) : now,
-          );
           const nextMode = command.mode ?? previous?.mode ?? ("once" as const);
           const clearAnchor = nextMode === "continuous" && command.runId === undefined;
           const nextRunId =
             command.runId !== undefined ? command.runId : clearAnchor ? undefined : previous?.runId;
           const runChanged = clearAnchor || nextRunId !== previous?.runId;
-          // Refresh the baseline whenever a continuous watch writes a new createdAt so
-          // runs already terminal at re-registration are never replayed under the new message ID.
+          const isUnchangedContinuous =
+            nextMode === "continuous" &&
+            previous !== undefined &&
+            previous.mode === "continuous" &&
+            !runChanged;
+          // Preserve createdAt and baseline on an unchanged continuous re-registration so
+          // wakeRunMessageId deduplication stays intact and terminal anchors never replay.
+          const createdAt = isUnchangedContinuous
+            ? previous.createdAt
+            : DateTime.formatIso(
+                previousMs !== null && nowMs <= previousMs
+                  ? DateTime.makeUnsafe(previousMs + 1)
+                  : now,
+              );
           const baselineMaxRunOrdinal =
-            nextMode === "continuous" ? watchBaseline?.maxRunOrdinal : undefined;
+            nextMode !== "continuous"
+              ? undefined
+              : isUnchangedContinuous
+                ? (previous.baselineMaxRunOrdinal ?? watchBaseline?.maxRunOrdinal)
+                : watchBaseline?.maxRunOrdinal;
           const baselineActiveRunIds =
-            nextMode === "continuous" ? watchBaseline?.activeRunIds : undefined;
+            nextMode !== "continuous"
+              ? undefined
+              : isUnchangedContinuous
+                ? (previous.baselineActiveRunIds ?? watchBaseline?.activeRunIds)
+                : watchBaseline?.activeRunIds;
           const nextEntry = {
             targetThreadId: command.targetThreadId,
             ...(command.targetTitle !== undefined

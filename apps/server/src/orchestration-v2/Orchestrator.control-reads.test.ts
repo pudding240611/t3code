@@ -3345,6 +3345,22 @@ it.effect(
       });
       const anchored = yield* projections.getThread(watcherId);
       assert.strictEqual(anchored.threadWatches?.[0]?.runId, oldRunId);
+      const anchoredCreatedAt = anchored.threadWatches?.[0]?.createdAt;
+
+      // Re-registering the same continuous anchor keeps createdAt intact so prior wake
+      // deduplication IDs remain valid and terminal anchors never replay.
+      yield* orchestrator.dispatch({
+        type: "thread.watch",
+        commandId: CommandId.make("watch:anchored-repeat"),
+        threadId: watcherId,
+        targetThreadId: targetId,
+        watching: true,
+        mode: "continuous",
+        runId: oldRunId,
+        targetTitle: "Target",
+      });
+      const anchoredRepeat = yield* projections.getThread(watcherId);
+      assert.strictEqual(anchoredRepeat.threadWatches?.[0]?.createdAt, anchoredCreatedAt);
 
       yield* orchestrator.dispatch({
         type: "thread.watch",
