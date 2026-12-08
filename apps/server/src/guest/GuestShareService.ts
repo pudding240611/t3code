@@ -119,6 +119,8 @@ export class GuestShareAccessError extends Schema.TaggedError<GuestShareAccessEr
   }
 }
 
+const isGuestShareAccessError = Schema.is(GuestShareAccessError);
+
 const guestFailureReason = (cause: unknown): GuestShareAccessError["reason"] =>
   cause === GUEST_FAILURE.inactive
     ? "inactive"
@@ -468,9 +470,7 @@ const make = Effect.gen(function* () {
             ImageMetadataStripError: () =>
               Effect.fail(new GuestShareAccessError({ reason: "unsupported_file" })),
           }),
-          Effect.mapError((error) =>
-            error instanceof GuestShareAccessError ? error : uploadFailed,
-          ),
+          Effect.mapError((error) => (isGuestShareAccessError(error) ? error : uploadFailed)),
         ),
       { discard: true },
     ).pipe(Effect.onError(() => removeStored(stored)));
