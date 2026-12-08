@@ -101,6 +101,7 @@ function makeContinuousWatchCriteria(
 function isContinuousRunWithinBaseline(
   criteria: ContinuousWatchCriteria,
   run: OrchestrationV2Run,
+  reopenedRunIds?: ReadonlySet<RunId>,
 ): boolean {
   if (
     criteria.anchorRun !== undefined &&
@@ -110,7 +111,11 @@ function isContinuousRunWithinBaseline(
   }
   if (criteria.baselineMaxRunOrdinal !== undefined) {
     if (run.ordinal > criteria.baselineMaxRunOrdinal) return true;
-    return criteria.baselineActiveRunIds.has(run.id);
+    if (criteria.baselineActiveRunIds.has(run.id)) return true;
+    if (reopenedRunIds?.has(run.id) === true) return true;
+    // A workspace-preparation retry reopens an older failed run with the same ordinal;
+    // its subsequent completion occurs strictly after watch.createdAt.
+    return runCompletionMillis(run) > criteria.watchMs;
   }
   if (criteria.anchorRun !== undefined) {
     if (run.ordinal < criteria.anchorRun.ordinal) return false;
@@ -159,6 +164,7 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   let reconcileSeq = 0;
+  const reopenedRunIds = new Set<RunId>();
   const reconciledWatches = new Map<
     string,
     {
@@ -246,7 +252,11 @@ const make = Effect.gen(function* () {
     } else if (
       watch.mode === "continuous" &&
       preloaded?.skipContinuousBaselineCheck !== true &&
-      !isContinuousRunWithinBaseline(makeContinuousWatchCriteria(watch, allRuns), run)
+      !isContinuousRunWithinBaseline(
+        makeContinuousWatchCriteria(watch, allRuns),
+        run,
+        reopenedRunIds,
+      )
     ) {
       return;
     }
@@ -447,7 +457,7 @@ const make = Effect.gen(function* () {
         if (!TERMINAL_STATUSES.has(run.status)) return false;
         if (supersededRunIds.has(run.id)) return false;
         if (watch.lastNotifiedRunId === run.id) return false;
-        return isContinuousRunWithinBaseline(criteria, run);
+        return isContinuousRunWithinBaseline(criteria, run, reopenedRunIds);
       })
       .toSorted((a, b) => runCompletionMillis(a) - runCompletionMillis(b) || a.ordinal - b.ordinal);
 
@@ -563,7 +573,16 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "run.updated") {
-        if (!TERMINAL_STATUSES.has(event.payload.status)) return;
+        if (!TERMINAL_STATUSES.has(event.payload.status)) {
+          if (event.payload.status === "preparing") {
+            if (reopenedRunIds.size >= 512) {
+              const oldest = reopenedRunIds.values().next().value;
+              if (oldest !== undefined) reopenedRunIds.delete(oldest);
+            }
+            reopenedRunIds.add(event.payload.id);
+          }
+          return;
+        }
         const watchers = yield* projections
           .getThreadsWithThreadWatches(event.threadId)
           .pipe(Effect.orElseSucceed(() => []));

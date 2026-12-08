@@ -5727,21 +5727,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const nextRunId =
             command.runId !== undefined ? command.runId : clearAnchor ? undefined : previous?.runId;
           const runChanged = clearAnchor || nextRunId !== previous?.runId;
-          const resetBaseline =
-            nextMode === "continuous" &&
-            (previous === undefined || previous.mode !== "continuous" || runChanged);
+          // Refresh the baseline whenever a continuous watch writes a new createdAt so
+          // runs already terminal at re-registration are never replayed under the new message ID.
           const baselineMaxRunOrdinal =
-            nextMode !== "continuous"
-              ? undefined
-              : resetBaseline
-                ? watchBaseline?.maxRunOrdinal
-                : (previous?.baselineMaxRunOrdinal ?? watchBaseline?.maxRunOrdinal);
+            nextMode === "continuous" ? watchBaseline?.maxRunOrdinal : undefined;
           const baselineActiveRunIds =
-            nextMode !== "continuous"
-              ? undefined
-              : resetBaseline
-                ? watchBaseline?.activeRunIds
-                : (previous?.baselineActiveRunIds ?? watchBaseline?.activeRunIds);
+            nextMode === "continuous" ? watchBaseline?.activeRunIds : undefined;
           const nextEntry = {
             targetThreadId: command.targetThreadId,
             ...(command.targetTitle !== undefined

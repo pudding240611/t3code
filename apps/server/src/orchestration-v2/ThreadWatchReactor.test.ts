@@ -897,6 +897,31 @@ describe("ThreadWatchReactor", () => {
           { terminalRunId: sameMsNewRun.id },
         ]);
 
+        // Idle continuous watch wakes when an older failed run (ordinal <= baselineMaxRunOrdinal)
+        // is reopened by a workspace-preparation retry and later finishes after watch.createdAt.
+        const retriedRun: OrchestrationV2Run = {
+          ...makeRun("run-1", "completed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"),
+        };
+        yield* Ref.set(baselineSameMsRunsRef, [retriedRun]);
+        yield* Ref.set(baselineSameMsWakes, []);
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-retried-run-live"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"),
+          type: "run.updated",
+          payload: retriedRun,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(baselineSameMsWakes)).toMatchObject([
+          { terminalRunId: retriedRun.id },
+        ]);
+
+        yield* Ref.set(baselineSameMsWakes, []);
+        yield* baselineSameMsReactor.reconcileAll();
+        expect(yield* Ref.get(baselineSameMsWakes)).toMatchObject([
+          { terminalRunId: retriedRun.id },
+        ]);
+
         // Stale cursor advance on watch A must not suppress newly registered watch B.
         const targetA = ThreadId.make("thread-cursor-a");
         const targetB = ThreadId.make("thread-cursor-b");
