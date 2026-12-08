@@ -464,13 +464,15 @@ export const rewriteResourceUri = (
             if (hasEncodedSlash && !restoredSeg.changed) {
               expandedSegments.push({ text: restoredSeg.value, fromPlaceholder: false });
             } else if (hasEncodedSlash) {
-              // Preserve encoded `%2F` delimiters while still expanding multi-segment restored paths.
+              // Preserve encoded `%2F` delimiters inside their segment while expanding only
+              // path separators introduced by restored multi-segment placeholders.
               const subPieces = rawSeg.split(/(%2f)/i);
-              let joined = "";
+              const segmentTexts: Array<string> = [""];
               let expandedAny = false;
               for (const piece of subPieces) {
                 if (/^%2f$/i.test(piece)) {
-                  joined += "/";
+                  segmentTexts[segmentTexts.length - 1] =
+                    `${segmentTexts[segmentTexts.length - 1] ?? ""}/`;
                   continue;
                 }
                 const decodedPiece = decodeURIComponent(piece);
@@ -486,18 +488,26 @@ export const rewriteResourceUri = (
                 }
                 if (restoredPiece.changed && /[/\\]/.test(restoredPiece.value)) {
                   expandedAny = true;
+                  const parts = restoredPiece.value.replace(/\\/g, "/").split("/");
+                  segmentTexts[segmentTexts.length - 1] =
+                    `${segmentTexts[segmentTexts.length - 1] ?? ""}${parts[0] ?? ""}`;
+                  for (const part of parts.slice(1)) {
+                    segmentTexts.push(part);
+                  }
+                } else {
+                  segmentTexts[segmentTexts.length - 1] =
+                    `${segmentTexts[segmentTexts.length - 1] ?? ""}${restoredPiece.value}`;
                 }
-                joined += restoredPiece.value;
               }
               if (expandedAny) {
-                for (const part of joined
-                  .replace(/\\/g, "/")
-                  .split("/")
-                  .filter((p, idx, arr) => p.length > 0 || (idx > 0 && idx < arr.length - 1))) {
+                const filteredParts = segmentTexts.filter(
+                  (part, idx, arr) => part.length > 0 || (idx > 0 && idx < arr.length - 1),
+                );
+                for (const part of filteredParts) {
                   expandedSegments.push({ text: part, fromPlaceholder: true });
                 }
               } else {
-                expandedSegments.push({ text: joined, fromPlaceholder: false });
+                expandedSegments.push({ text: segmentTexts[0] ?? "", fromPlaceholder: false });
               }
             } else {
               const splitSource = restoredSeg.changed

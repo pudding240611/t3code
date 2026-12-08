@@ -1790,14 +1790,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               currentSession !== dispatchedSessionId &&
               currentSession !== forwarded.success.upstreamSessionId);
           if (!staleConcurrentGet) {
-            if (
+            const replaced =
               currentSession !== undefined &&
-              currentSession !== forwarded.success.upstreamSessionId
-            ) {
+              currentSession !== forwarded.success.upstreamSessionId;
+            if (replaced) {
               clearSessionJobTrackers(key);
               rotateScopeIdentity(scopeMemory);
             }
-            setTrackedSession(key, forwarded.success.upstreamSessionId, getResponseNow, false);
+            setTrackedSession(key, forwarded.success.upstreamSessionId, getResponseNow, replaced);
           }
         }
         if (forwarded.success.text.trim().length === 0) {
@@ -2131,7 +2131,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             keptEntries.push({
               ...entry,
               message: rep.preparedMessage,
-              preparedPlatform: currentPlatform,
+              preparedPlatform: "preparedPlatform" in rep ? rep.preparedPlatform : currentPlatform,
             });
             continue;
           }
@@ -2186,16 +2186,60 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       };
 
+      const resolvePlatformFromSnapshot = (
+        platform: typeof scopeMemory.identity.platform,
+        projectRoot: string | undefined,
+      ) =>
+        platform ??
+        (projectRoot?.startsWith("/")
+          ? ("unix" as const)
+          : /^[A-Za-z]:[\\/]/.test(projectRoot ?? "")
+            ? ("windows" as const)
+            : undefined);
+
+      const blockMismatchedPlatformEntries = (
+        expectedPlatform: ReturnType<typeof resolvePlatformFromSnapshot>,
+        nowMs: number,
+      ): HttpServerResponse.HttpServerResponse | undefined => {
+        const remaining: PreparedRpcMessageEntry[] = [];
+        let blockedAny = false;
+        for (const entry of preparedEntries) {
+          if (entry.originalMessage !== undefined && entry.preparedPlatform !== expectedPlatform) {
+            blockedAny = true;
+            if (expectsJsonRpcResponse(entry.originalMessage)) {
+              const id = isRecord(entry.originalMessage) ? entry.originalMessage.id : null;
+              immediateErrors.push(
+                jsonRpcErrorObject(
+                  id,
+                  -32001,
+                  "WebCodex runner session rotated while preparing this command; retry the request.",
+                ),
+              );
+            }
+            continue;
+          }
+          remaining.push(entry);
+        }
+        if (!blockedAny) return undefined;
+        preparedEntries.length = 0;
+        preparedEntries.push(...remaining);
+        if (preparedEntries.length > 0) return undefined;
+        if (immediateErrors.length === 0) {
+          return HttpServerResponse.empty({
+            status: 202,
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        const errors = redactLocalErrors(immediateErrors, resolvedAccess, nowMs, pinScope);
+        return HttpServerResponse.jsonUnsafe(isBatch ? errors : errors[0], {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+        });
+      };
+
       const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch(true);
       if (preDispatchGateResponse !== undefined) return preDispatchGateResponse;
-      const preDispatchReprepResponse = yield* refreshPlatformSensitiveEntries();
-      if (preDispatchReprepResponse !== undefined) return preDispatchReprepResponse;
-      // Re-snapshot session ID, generation, and identity cache atomically right before dispatch
-      // so pre-dispatch yields cannot pair an older session with a replacement runner's dictionary.
       let dispatchNow = yield* Clock.currentTimeMillis;
-      if (!isInitialize) {
-        upstreamSession = getTrackedSession(key, dispatchNow);
-      }
       let dispatchedIdentityCache = scopeMemory.identity;
       let dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
       let dispatchedProjectRoot = scopeMemory.projectRoot;
@@ -2207,11 +2251,46 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       );
       let dispatchedSessionId = upstreamSession;
       let dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const preDispatchReprepResponse = yield* refreshPlatformSensitiveEntries();
+        if (preDispatchReprepResponse !== undefined) return preDispatchReprepResponse;
+        // Re-snapshot session ID, generation, and identity cache atomically right before dispatch
+        // so pre-dispatch yields cannot pair an older session with a replacement runner's dictionary.
+        dispatchNow = yield* Clock.currentTimeMillis;
+        if (!isInitialize) {
+          upstreamSession = getTrackedSession(key, dispatchNow);
+        }
+        dispatchedIdentityCache = scopeMemory.identity;
+        dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
+        dispatchedProjectRoot = scopeMemory.projectRoot;
+        dispatchedProjectRoots = [...scopeMemory.projectRoots];
+        dispatchedIdentity = compileScopeIdentity(
+          scopeMemory,
+          resolvedAccess,
+          dispatchedIdentityCache,
+        );
+        dispatchedSessionId = upstreamSession;
+        dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
+        const snapshotPlatform = resolvePlatformFromSnapshot(
+          dispatchedIdentityCache.platform,
+          dispatchedProjectRoot,
+        );
+        const platformDrifted = preparedEntries.some(
+          (entry) =>
+            entry.originalMessage !== undefined && entry.preparedPlatform !== snapshotPlatform,
+        );
+        if (!platformDrifted) break;
+      }
       const preDispatchSnapshotGateResponse = blockUnprobedSnapshotEntries(
         dispatchedIdentity,
         dispatchNow,
       );
       if (preDispatchSnapshotGateResponse !== undefined) return preDispatchSnapshotGateResponse;
+      const preDispatchPlatformGateResponse = blockMismatchedPlatformEntries(
+        resolvePlatformFromSnapshot(dispatchedIdentityCache.platform, dispatchedProjectRoot),
+        dispatchNow,
+      );
+      if (preDispatchPlatformGateResponse !== undefined) return preDispatchPlatformGateResponse;
 
       let sendPayload = isBatch
         ? preparedEntries.map((entry) => entry.message)
@@ -2269,8 +2348,23 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
               const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
               if (retryGateResponse !== undefined) return retryGateResponse;
-              const retryReprepResponse = yield* refreshPlatformSensitiveEntries();
-              if (retryReprepResponse !== undefined) return retryReprepResponse;
+              for (let attempt = 0; attempt < 3; attempt += 1) {
+                const retryReprepResponse = yield* refreshPlatformSensitiveEntries();
+                if (retryReprepResponse !== undefined) return retryReprepResponse;
+                const retrySnapshotPlatform = resolvePlatformFromSnapshot(
+                  scopeMemory.identity.platform,
+                  scopeMemory.projectRoot,
+                );
+                if (
+                  !preparedEntries.some(
+                    (entry) =>
+                      entry.originalMessage !== undefined &&
+                      entry.preparedPlatform !== retrySnapshotPlatform,
+                  )
+                ) {
+                  break;
+                }
+              }
             }
             // Re-check DELETE and rotation fences right before dispatching the retry after all waits.
             dispatchNow = yield* Clock.currentTimeMillis;
@@ -2297,6 +2391,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                   dispatchNow,
                 );
                 if (retrySnapshotGateResponse !== undefined) return retrySnapshotGateResponse;
+                const retryPlatformGateResponse = blockMismatchedPlatformEntries(
+                  resolvePlatformFromSnapshot(
+                    dispatchedIdentityCache.platform,
+                    dispatchedProjectRoot,
+                  ),
+                  dispatchNow,
+                );
+                if (retryPlatformGateResponse !== undefined) return retryPlatformGateResponse;
                 sendPayload = isBatch
                   ? preparedEntries.map((entry) => entry.message)
                   : preparedEntries[0]?.message;
@@ -2372,17 +2474,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               currentSession !== upstream.success.upstreamSessionId);
           if (!staleConcurrentResponse) {
             if (upstream.success.upstreamSessionId !== undefined) {
-              if (
+              const replaced =
                 currentSession !== undefined &&
-                currentSession !== upstream.success.upstreamSessionId
-              ) {
+                currentSession !== upstream.success.upstreamSessionId;
+              if (replaced) {
                 // Rotate cached identity/projectRoot BEFORE publishing the rotated session ID
                 // on every response path (including empty/notification replies). This response keeps
                 // its dispatch-time identity snapshot so completed commands never turn into retries.
                 clearSessionJobTrackers(key);
                 rotateScopeIdentity(scopeMemory);
               }
-              setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, false);
+              setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, replaced);
               acceptedSessionId = upstream.success.upstreamSessionId;
             } else {
               acceptedSessionId = upstreamSession;

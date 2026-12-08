@@ -6824,6 +6824,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         let failProbe = false;
         let forceFirstShell404 = false;
         let shellExecutions = 0;
+        const executedShellCommands: string[] = [];
+        let rotateSessionHeaderOnPing: string | undefined;
         let resolveAccessCount = 0;
         let holdResolveOnCall: number | undefined;
         let resolveHeldStarted: Deferred.Deferred<void> | undefined;
@@ -6833,7 +6835,34 @@ describe("RedactingWebCodexMcpProxy", () => {
           Effect.sync(() => {
             const bodyText =
               req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
-            const payload = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+            const parsedBody = bodyText ? (JSON.parse(bodyText) as unknown) : {};
+            if (Array.isArray(parsedBody)) {
+              const responses = parsedBody.map((item) => {
+                const entry = item as {
+                  id?: unknown;
+                  params?: { name?: string; arguments?: Record<string, unknown> };
+                };
+                if (entry.params?.name === "run_shell") {
+                  shellExecutions += 1;
+                  if (typeof entry.params.arguments?.command === "string") {
+                    executedShellCommands.push(entry.params.arguments.command);
+                  }
+                }
+                return {
+                  jsonrpc: "2.0",
+                  id: entry.id ?? null,
+                  result: { content: [{ type: "text", text: "ran" }] },
+                };
+              });
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify(responses), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+            const payload = parsedBody as Record<string, unknown>;
             const method = payload.method;
             const id = payload.id ?? null;
 
@@ -6927,6 +6956,9 @@ describe("RedactingWebCodexMcpProxy", () => {
                   );
                 }
                 shellExecutions += 1;
+                if (typeof params.arguments?.command === "string") {
+                  executedShellCommands.push(params.arguments.command);
+                }
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(
@@ -6939,6 +6971,29 @@ describe("RedactingWebCodexMcpProxy", () => {
                   ),
                 );
               }
+            }
+            if (method === "ping") {
+              const rotated = rotateSessionHeaderOnPing;
+              rotateSessionHeaderOnPing = undefined;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id, result: {} }), {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    ...(rotated === undefined ? {} : { "mcp-session-id": rotated }),
+                  },
+                }),
+              );
+            }
+            if (method === "tools/list") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [] } }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
             }
             return HttpClientResponse.fromWeb(req, new Response("unexpected", { status: 500 }));
           }),
@@ -7108,6 +7163,77 @@ describe("RedactingWebCodexMcpProxy", () => {
             result: { isError: true },
           });
           expect(shellExecutions).toBe(0);
+
+          // 3. 404 retry when a concurrent POST response header replaces the tracked session ID
+          //    and the replacement is already probed: advancing generation blocks retry execution.
+          yield* TestClock.adjust("31 seconds");
+          failProbe = false;
+          probePlatform = "unix";
+          yield* post({ jsonrpc: "2.0", id: "tools-probe-d", method: "tools/list", params: {} });
+          forceFirstShell404 = true;
+          activeSession = "sess-e-recovered";
+          probePlatform = "windows";
+          resolveAccessCount = 0;
+          holdResolveOnCall = 3;
+          const heldStart3 = yield* Deferred.make<void>();
+          const heldRel3 = yield* Deferred.make<void>();
+          resolveHeldStarted = heldStart3;
+          resolveHeldRelease = heldRel3;
+          const shellFiber3 = yield* Effect.forkChild(
+            post(toolCall("shell-retry-header-rot", "run_shell", { command: "echo hi3" })),
+          );
+          yield* Deferred.await(heldStart3);
+          rotateSessionHeaderOnPing = "sess-f-rotated-by-header";
+          yield* post({ jsonrpc: "2.0", id: "ping-rotate-header", method: "ping" });
+          probePlatform = "unix";
+          yield* post({ jsonrpc: "2.0", id: "tools-probe-f", method: "tools/list", params: {} });
+          yield* Deferred.succeed(heldRel3, undefined);
+          const res3 = yield* Fiber.join(shellFiber3);
+          const text3 =
+            res3.body._tag === "Uint8Array" ? new TextDecoder().decode(res3.body.body) : "";
+          expect(JSON.parse(text3)).toMatchObject({
+            id: "shell-retry-header-rot",
+            result: { isError: true },
+          });
+          expect(shellExecutions).toBe(0);
+
+          // 4. Initial POST batch: runner switches from Windows to a probed Linux replacement
+          //    between re-prepared batch entries -> batch revalidates so NO PowerShell syntax
+          //    is sent to the Linux runner.
+          probePlatform = "unix";
+          yield* TestClock.adjust("11 minutes");
+          probePlatform = "windows";
+          resolveAccessCount = 0;
+          // Hold batch re-preparation right after the batch already prepared a Windows entry (call 5).
+          holdResolveOnCall = 5;
+          const heldStart4 = yield* Deferred.make<void>();
+          const heldRel4 = yield* Deferred.make<void>();
+          resolveHeldStarted = heldStart4;
+          resolveHeldRelease = heldRel4;
+          const batchFiber = yield* Effect.forkChild(
+            post([
+              toolCall("batch-shell-1", "run_shell", { command: "echo one" }),
+              toolCall("batch-shell-2", "run_shell", { command: "echo two" }),
+            ]),
+          );
+          yield* Deferred.await(heldStart4);
+          activeSession = "sess-g-linux-probed";
+          probePlatform = "unix";
+          yield* post({
+            jsonrpc: "2.0",
+            id: "init-g",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          yield* post({ jsonrpc: "2.0", id: "tools-probe-g", method: "tools/list", params: {} });
+          yield* Deferred.succeed(heldRel4, undefined);
+          const batchRes = yield* Fiber.join(batchFiber);
+          expect(batchRes.status).toBe(200);
+          expect(executedShellCommands).toHaveLength(2);
+          for (const cmd of executedShellCommands) {
+            expect(cmd).not.toContain("$env:TZ");
+            expect(cmd).toContain("export TZ='Etc/UTC'");
+          }
         }).pipe(Effect.provide(proxyLayer));
       }),
   );

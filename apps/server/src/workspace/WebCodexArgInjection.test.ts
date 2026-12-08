@@ -632,14 +632,19 @@ describe("WebCodex argument preparation", () => {
     ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
 
     // Windows project-root placeholders normalize backslashes and match roots case-insensitively
-    // while untouched segments preserve `%2F`.
+    // while untouched segments and multi-segment placeholders sharing a segment with `%2F` keep `%2F`.
     const winRootToken = placeholders.forValue("host-path", "C:\\Users\\Alice\\repo");
     const winLowerRootToken = placeholders.forValue("host-path", "c:\\users\\alice\\repo");
+    const multiSegSubpathToken = placeholders.forValue("host-path", "src/lib");
     expect(
       validateAndRewriteToolArguments(
         {
           uri: `file:///${winRootToken}/src/app.ts`,
-          uris: [`file:///${winRootToken}/src/a%2Fb.ts`, `file:///${winLowerRootToken}/src/app.ts`],
+          uris: [
+            `file:///${winRootToken}/src/a%2Fb.ts`,
+            `file:///${winLowerRootToken}/src/app.ts`,
+            `file:///workspace/${multiSegSubpathToken}%2Fa.ts`,
+          ],
         },
         "read_resource",
         "read",
@@ -651,7 +656,11 @@ describe("WebCodex argument preparation", () => {
       ok: true,
       args: {
         uri: "file:///workspace/src/app.ts",
-        uris: ["file:///workspace/src/a%2Fb.ts", "file:///workspace/src/app.ts"],
+        uris: [
+          "file:///workspace/src/a%2Fb.ts",
+          "file:///workspace/src/app.ts",
+          "file:///workspace/src/lib%2Fa.ts",
+        ],
       },
     });
   });
