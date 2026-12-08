@@ -1878,12 +1878,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       if (upstream.success.contentType.includes("text/event-stream")) {
         if (!isIdentityProbed && !isBatch && isIdentityRequiredTool(singleToolName)) {
-          const errorEvent = `data: ${JSON.stringify(identityPendingToolErrorPayload(fallbackId))}\n\n`;
+          const errorEvent = `data: ${encodeUnknownJson(identityPendingToolErrorPayload(fallbackId))}\n\n`;
           const body =
             sanitizedErrors.length === 0
               ? errorEvent
               : errorEvent +
-                sanitizedErrors.map((error) => `data: ${JSON.stringify(error)}\n\n`).join("");
+                sanitizedErrors.map((error) => `data: ${encodeUnknownJson(error)}\n\n`).join("");
           return HttpServerResponse.text(body, {
             status: 200,
             contentType: "text/event-stream",
