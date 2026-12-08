@@ -1024,5 +1024,71 @@ describe("WebCodex identity fallback", () => {
     expect(edgeMedia.result.content[0]?.data).toBe("");
     expect(edgeMedia.result.content[1]?.data).toBe("");
     expect(edgeMedia.result.content[2]?.data).toBe(largeAudioB64);
+
+    // Truncated/corrupted JPEG, bad-CRC PNG, VP8X-only WebP, truncated GIF, and unstripped AVIF
+    // must all fail closed (`""`) so unstripped metadata or smuggled bytes cannot pass through.
+    const truncatedJpegB64 = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9,
+    ]).toString("base64");
+    const badCrcPngB64 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([
+        0x00,
+        0x00,
+        0x00,
+        0x0d,
+        ...Buffer.from("IHDR"),
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        8,
+        2,
+        0,
+        0,
+        0,
+        0xde,
+        0xad,
+        0xbe,
+        0xef,
+      ]),
+      Buffer.from([0x00, 0x00, 0x00, 0x01, ...Buffer.from("IDAT"), 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.from([0x00, 0x00, 0x00, 0x00, ...Buffer.from("IEND"), 0xae, 0x42, 0x60, 0x82]),
+    ]).toString("base64");
+    const vp8xOnlyWebp = Buffer.alloc(30);
+    vp8xOnlyWebp.write("RIFF", 0);
+    vp8xOnlyWebp.writeUInt32LE(22, 4);
+    vp8xOnlyWebp.write("WEBP", 8);
+    vp8xOnlyWebp.write("VP8X", 12);
+    vp8xOnlyWebp.writeUInt32LE(10, 16);
+    const truncatedGifB64 = Buffer.from(
+      "GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b",
+      "latin1",
+    ).toString("base64");
+    const avifB64 = Buffer.from([
+      0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
+      0x00,
+    ]).toString("base64");
+    const malformedImages = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        result: {
+          content: [
+            { type: "image", mimeType: "image/jpeg", data: truncatedJpegB64 },
+            { type: "image", mimeType: "image/png", data: badCrcPngB64 },
+            { type: "image", mimeType: "image/webp", data: vp8xOnlyWebp.toString("base64") },
+            { type: "image", mimeType: "image/gif", data: truncatedGifB64 },
+            { type: "image", mimeType: "image/avif", data: avifB64 },
+          ],
+        },
+      },
+      { mode: "strict", token: secretToken, boundProject, redactIdentity },
+    ) as { result: { content: Array<{ data: string }> } };
+    expect(malformedImages.result.content.map((item) => item.data)).toEqual(["", "", "", "", ""]);
   });
 });

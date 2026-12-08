@@ -250,23 +250,24 @@ const restoreUriSuffixPlaceholders = (
   restore: (text: string) => string | undefined,
 ): { readonly ok: true; readonly value: string } | { readonly ok: false } => {
   let failed = false;
-  const value = suffix.replace(/\[redacted-[^\]]+\]|%5b(?:redacted-[^#&\s/]+?)%5d/gi, (match) => {
-    const encoded = match.toLowerCase().startsWith("%5b");
-    let token = match;
-    if (encoded) {
-      try {
-        token = decodeURIComponent(match);
-      } catch {
-        failed = true;
-        return match;
-      }
+  const value = suffix.replace(/(?:\[|%5b)(?:(?!%5[bd])[^[\]#&\s/])+?(?:\]|%5d)/gi, (match) => {
+    const encodedBrackets = match.toLowerCase().startsWith("%5b");
+    let decoded = match;
+    try {
+      decoded = decodeURIComponent(match);
+    } catch {
+      if (/redacted/i.test(match)) failed = true;
+      return match;
     }
-    const restored = restore(token);
+    if (!/^\[redacted-[^\]]+\]$/i.test(decoded)) {
+      return match;
+    }
+    const restored = restore(decoded);
     if (restored === undefined) {
       failed = true;
       return match;
     }
-    return encoded ? encodeURIComponent(decodeRestoredUriToken(restored)) : restored;
+    return encodedBrackets ? encodeURIComponent(decodeRestoredUriToken(restored)) : restored;
   });
   if (failed) return { ok: false };
   return { ok: true, value };
@@ -404,12 +405,12 @@ export const rewriteResourceUri = (
   const trimmed = rawUri.trim();
   const match = WEBCODEX_RESOURCE_URI_PREFIX.exec(trimmed);
   if (!match) {
-    if (pathRestore !== undefined && /\[redacted-|%5bredacted-/i.test(trimmed)) {
+    if (pathRestore !== undefined && /\[|%5b/i.test(trimmed)) {
       if (/^file:\/\//i.test(trimmed)) {
         const suffixIndex = trimmed.search(/[?#]/);
         const base = suffixIndex >= 0 ? trimmed.slice(0, suffixIndex) : trimmed;
         let suffix = suffixIndex >= 0 ? trimmed.slice(suffixIndex) : "";
-        if (suffix.length > 0 && /\[redacted-|%5bredacted-/i.test(suffix)) {
+        if (suffix.length > 0 && /\[|%5b/i.test(suffix)) {
           const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
           if (!restoredSuffix.ok) {
             return {
@@ -483,11 +484,7 @@ export const rewriteResourceUri = (
     const suffixIndex = rest.search(/[?#]/);
     const rawPathPart = suffixIndex >= 0 ? rest.slice(0, suffixIndex) : rest;
     let suffix = suffixIndex >= 0 ? rest.slice(suffixIndex) : "";
-    if (
-      suffix.length > 0 &&
-      pathRestore !== undefined &&
-      /\[redacted-|%5bredacted-/i.test(suffix)
-    ) {
+    if (suffix.length > 0 && pathRestore !== undefined && /\[|%5b/i.test(suffix)) {
       const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
       if (!restoredSuffix.ok) {
         return {

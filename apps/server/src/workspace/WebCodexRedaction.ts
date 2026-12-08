@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- PNG checksums use Node's native CRC32.
+import * as NodeZlib from "node:zlib";
+
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
@@ -1347,7 +1350,6 @@ export const redactMcpResponsePayload = (
 const DATA_URL_IMAGE_PREFIX_RE = /^(data:image\/[a-z0-9.+-]+;base64,)/i;
 const DATA_URL_AUDIO_PREFIX_RE = /^(data:audio\/[a-z0-9.+-]+;base64,)/i;
 const PLAINTEXT_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i;
-const PNG_IEND_HEADER = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44]);
 
 // Iterative O(n) canonical RFC 4648 base64 decoder (avoids RegExp stack overflow on large WAVs
 // and rejects spaces, invalid characters, and noncanonical padding bits).
@@ -1374,59 +1376,167 @@ const decodeStrictCanonicalBase64 = (rawBody: string): Buffer | undefined => {
   return bytes;
 };
 
-const isRecognizedImageBytes = (bytes: Buffer): boolean => {
-  if (bytes.length < 4) return false;
-  // JPEG (SOI + marker + EOI)
+const isValidPngStructure = (bytes: Buffer): boolean => {
   if (
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff &&
-    bytes[bytes.length - 2] === 0xff &&
-    bytes[bytes.length - 1] === 0xd9
+    bytes.length < 33 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
   ) {
-    return true;
+    return false;
   }
-  // PNG (signature + IHDR + trailing IEND chunk with 4-byte CRC)
+  let offset = 8;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString("latin1");
+    const nextOffset = offset + 12 + length;
+    if (length > 0x7fffffff || nextOffset > bytes.length) return false;
+    if (
+      NodeZlib.crc32(bytes.subarray(offset + 4, nextOffset - 4)) !==
+      bytes.readUInt32BE(nextOffset - 4)
+    ) {
+      return false;
+    }
+    if (!sawIhdr) {
+      if (type !== "IHDR" || length !== 13) return false;
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      sawIdat = true;
+    } else if (type === "IEND") {
+      if (length !== 0) return false;
+      sawIend = true;
+      offset = nextOffset;
+      break;
+    }
+    offset = nextOffset;
+  }
+  return sawIhdr && sawIdat && sawIend && offset === bytes.length;
+};
+
+const isValidJpegStructure = (bytes: Buffer): boolean => {
   if (
-    bytes.length >= 33 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a &&
-    bytes.subarray(12, 16).toString("ascii") === "IHDR" &&
-    bytes.subarray(bytes.length - 12, bytes.length - 4).equals(PNG_IEND_HEADER)
+    bytes.length < 6 ||
+    bytes[0] !== 0xff ||
+    bytes[1] !== 0xd8 ||
+    bytes[bytes.length - 2] !== 0xff ||
+    bytes[bytes.length - 1] !== 0xd9
   ) {
-    return true;
+    return false;
   }
-  // GIF87a / GIF89a with trailer byte
-  if (
-    bytes.length >= 14 &&
-    (bytes.subarray(0, 6).toString("ascii") === "GIF87a" ||
-      bytes.subarray(0, 6).toString("ascii") === "GIF89a") &&
-    bytes[bytes.length - 1] === 0x3b
-  ) {
-    return true;
-  }
-  // WebP with bounded RIFF chunk size
-  if (
-    bytes.length >= 16 &&
-    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
-    bytes.subarray(8, 12).toString("ascii") === "WEBP"
-  ) {
-    const riffSize = bytes.readUInt32LE(4);
-    if (riffSize >= 8 && riffSize + 8 <= bytes.length) return true;
-  }
-  // ISOBMFF (HEIF/AVIF) with valid ftyp box
-  if (bytes.length >= 16 && bytes.subarray(4, 8).toString("ascii") === "ftyp") {
-    const ftypSize = bytes.readUInt32BE(0);
-    if (ftypSize >= 12 && ftypSize <= bytes.length) return true;
+  let offset = 2;
+  let inScan = false;
+  let sawScan = false;
+  while (offset < bytes.length) {
+    const start = inScan ? bytes.indexOf(0xff, offset) : offset;
+    if (start < 0 || bytes[start] !== 0xff) return false;
+    offset = start + 1;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+    const marker = bytes[offset++];
+    if (inScan && (marker === 0 || (marker !== undefined && marker >= 0xd0 && marker <= 0xd7))) {
+      continue;
+    }
+    if (marker === 0xd9) return sawScan && offset === bytes.length;
+    if (marker === 0x01) continue;
+    if (marker === undefined || marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd8)) return false;
+    if (offset + 2 > bytes.length) return false;
+    const length = bytes.readUInt16BE(offset);
+    const end = offset + length;
+    if (length < 2 || end > bytes.length) return false;
+    const payload = bytes.subarray(offset + 2, end);
+    if (marker === 0xe0 && payload.toString("latin1", 0, 5) === "JFIF\0" && payload.length < 14) {
+      return false;
+    }
+    inScan = marker === 0xda || (inScan && marker === 0xdc);
+    sawScan ||= inScan;
+    offset = end;
   }
   return false;
 };
+
+const isValidWebpStructure = (bytes: Buffer): boolean => {
+  if (
+    bytes.length < 20 ||
+    bytes.subarray(0, 4).toString("latin1") !== "RIFF" ||
+    bytes.subarray(8, 12).toString("latin1") !== "WEBP"
+  ) {
+    return false;
+  }
+  const riffEnd = 8 + bytes.readUInt32LE(4);
+  if (riffEnd < 20 || riffEnd !== bytes.length) return false;
+  let offset = 12;
+  let sawImageChunk = false;
+  while (offset < riffEnd) {
+    if (offset + 8 > riffEnd) return false;
+    const fourcc = bytes.subarray(offset, offset + 4).toString("latin1");
+    const size = bytes.readUInt32LE(offset + 4);
+    const nextOffset = offset + 8 + size + (size % 2);
+    if (nextOffset > riffEnd) return false;
+    if (fourcc === "VP8X" && (offset !== 12 || size !== 10)) return false;
+    if (fourcc === "VP8 " || fourcc === "VP8L" || fourcc === "ANMF") {
+      sawImageChunk = true;
+    }
+    offset = nextOffset;
+  }
+  return sawImageChunk && offset === riffEnd;
+};
+
+const isValidGifStructure = (bytes: Buffer): boolean => {
+  if (bytes.length < 15) return false;
+  const header = bytes.subarray(0, 6).toString("latin1");
+  if (header !== "GIF87a" && header !== "GIF89a") return false;
+  const packed = bytes[10]!;
+  let offset = 13 + ((packed & 0x80) === 0 ? 0 : 3 * (2 << (packed & 0x07)));
+  if (offset >= bytes.length) return false;
+  let sawImage = false;
+  const skipSubBlocks = (): boolean => {
+    while (offset < bytes.length) {
+      const subLen = bytes[offset]!;
+      offset += 1;
+      if (subLen === 0) return true;
+      offset += subLen;
+      if (offset > bytes.length) return false;
+    }
+    return false;
+  };
+  while (offset < bytes.length) {
+    const introducer = bytes[offset]!;
+    offset += 1;
+    if (introducer === 0x3b) {
+      return sawImage && offset === bytes.length;
+    }
+    if (introducer === 0x2c) {
+      if (offset + 9 >= bytes.length) return false;
+      const imgPacked = bytes[offset + 8]!;
+      offset += 10 + ((imgPacked & 0x80) === 0 ? 0 : 3 * (2 << (imgPacked & 0x07)));
+      if (!skipSubBlocks()) return false;
+      sawImage = true;
+      continue;
+    }
+    if (introducer === 0x21) {
+      if (offset >= bytes.length) return false;
+      offset += 1;
+      if (!skipSubBlocks()) return false;
+      continue;
+    }
+    return false;
+  }
+  return false;
+};
+
+// Only admit structurally valid formats that stripImageMetadata actually strips (JPEG/PNG/WebP/GIF).
+const isRecognizedImageBytes = (bytes: Buffer): boolean =>
+  isValidJpegStructure(bytes) ||
+  isValidPngStructure(bytes) ||
+  isValidWebpStructure(bytes) ||
+  isValidGifStructure(bytes);
 
 const isLikelyBase64AudioPayload = (raw: string, token: string | undefined): boolean => {
   if (PLAINTEXT_BEARER_RE.test(raw) || scrubSecrets(raw) !== raw) return false;

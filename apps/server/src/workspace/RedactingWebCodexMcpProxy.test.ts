@@ -5658,6 +5658,9 @@ describe("RedactingWebCodexMcpProxy", () => {
         let sawWindowsProbe = false;
         let initAckStarted: Deferred.Deferred<void> | undefined;
         let releaseInitAck: Deferred.Deferred<void> | undefined;
+        let holdNextShellStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldShell: Deferred.Deferred<void> | undefined;
+        let lastPingSessionSeen: string | null = null;
         const writtenFiles: Array<{ path: string; text: string }> = [];
         const rawJsonFile = JSON.stringify(
           {
@@ -5814,13 +5817,16 @@ describe("RedactingWebCodexMcpProxy", () => {
                     jsonrpc: "2.0",
                     id,
                     result: {
-                      isError: true,
-                      structuredContent: {
-                        output: {
-                          exit_code: 9009,
-                          stderr_tail: "'sh' is not recognized as an internal or external command.",
+                      content: [
+                        {
+                          type: "text",
+                          text: JSON.stringify({
+                            exit_code: 9009,
+                            stderr_tail:
+                              "'sh' is not recognized as an internal or external command.",
+                          }),
                         },
-                      },
+                      ],
                     },
                   };
                 }
@@ -5927,6 +5933,47 @@ describe("RedactingWebCodexMcpProxy", () => {
               return { jsonrpc: "2.0", id, result: { content: [] } };
             };
 
+            if (
+              first.method === "tools/call" &&
+              (first.params as { name?: string } | undefined)?.name === "run_shell" &&
+              first.id !== IDENTITY_PROBE_ID &&
+              holdNextShellStarted !== undefined &&
+              releaseHeldShell !== undefined
+            ) {
+              const started = holdNextShellStarted;
+              const release = releaseHeldShell;
+              const heldHost = currentHost;
+              const heldSession = activeSession ?? "";
+              holdNextShellStarted = undefined;
+              releaseHeldShell = undefined;
+              shellExecutions += 1;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: first.id,
+                    result: {
+                      structuredContent: {
+                        output: { stdout: `Linux ${heldHost} 6.8.0\n` },
+                      },
+                    },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": heldSession,
+                    },
+                  },
+                ),
+              );
+            }
+            if (first.method === "ping") {
+              lastPingSessionSeen = reqSession;
+            }
             const replies = list.map(handleOne);
             return respond(Array.isArray(parsed) ? replies : replies[0]);
           }),
@@ -6147,6 +6194,30 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(winShell.text).not.toContain("win-native-host");
           expect(winShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
           rejectPosixShellOnProbe = false;
+
+          // 6b. Concurrent session rotation + fresh probe for Runner B must not cause an in-flight
+          //     Runner A response to use Runner B's dictionary or overwrite the newer session ID.
+          const heldShellStarted = yield* Deferred.make<void>();
+          const heldShellRelease = yield* Deferred.make<void>();
+          holdNextShellStarted = heldShellStarted;
+          releaseHeldShell = heldShellRelease;
+          const runnerAShellFiber = yield* Effect.forkChild(
+            send(toolCall("shell-runner-a-held", "run_shell", { command: "uname -a" })),
+          );
+          yield* Deferred.await(heldShellStarted);
+          activeSession = "sess-runner-b-404";
+          currentHost = "runner-b-host";
+          const runnerBShell = yield* send(
+            toolCall("shell-runner-b", "run_shell", { command: "uname -a" }),
+          );
+          expect(runnerBShell.text).not.toContain("runner-b-host");
+          const sessionAfterRunnerB = activeSession;
+          yield* Deferred.succeed(heldShellRelease, undefined);
+          const runnerAResult = yield* Fiber.join(runnerAShellFiber);
+          expect(runnerAResult.text).not.toContain("win-native-host");
+          expect(runnerAResult.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
+          yield* send({ jsonrpc: "2.0", id: "ping-after-late-reply", method: "ping", params: {} });
+          expect(lastPingSessionSeen).toBe(sessionAfterRunnerB);
 
           // 7. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
           //    retry dispatch fails closed without executing run_shell.
