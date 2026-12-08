@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseChecksums } from "@t3tools/shared/cliRelease";
+import { WEBCODEX_PAIR_TOKEN_RE, WEBCODEX_PAT_TOKEN_RE } from "@t3tools/shared/secretScrubber";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -1128,7 +1129,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     const extractedPat =
       (typeof parsed?.token === "string" ? parsed.token.trim() : undefined) ??
       (typeof parsed?.pat === "string" ? parsed.pat.trim() : undefined) ??
-      /\bwc_pat_[A-Za-z0-9._-]{8,}\b/.exec(tokenRes.stdout)?.[0];
+      WEBCODEX_PAT_TOKEN_RE.exec(tokenRes.stdout)?.[0];
     const nextTokenId =
       typeof parsed?.token_id === "string" && parsed.token_id.trim().length > 0
         ? parsed.token_id.trim()
@@ -1867,7 +1868,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       const parsed = asRecord(parseJsonSafe(res.stdout));
       const pairingCode =
         (typeof parsed?.pairing_code === "string" ? parsed.pairing_code.trim() : undefined) ??
-        /\bwc_pair_[A-Za-z0-9._-]{8,}\b/.exec(res.stdout)?.[0];
+        WEBCODEX_PAIR_TOKEN_RE.exec(res.stdout)?.[0];
       if (!pairingCode) {
         return yield* new WebCodexHubRpcError({
           reason: "pairing_failed",

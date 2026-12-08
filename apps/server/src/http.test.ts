@@ -15,8 +15,17 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
-import { HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http";
+import {
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+  HttpRouter,
+  HttpServerResponse,
+} from "effect/http";
+import { OtlpSerialization } from "effect/observability";
 import { openMediaFile } from "./assets/MediaFile.ts";
+import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 
 import {
   injectMcpAppCsp,
@@ -1047,4 +1056,220 @@ describe("downloadContentDisposition", () => {
       `attachment; filename="bad_name.pdf"; filename*=UTF-8''bad%EF%BF%BDname.pdf`,
     );
   });
+});
+
+describe("browser OTLP traces proxy", () => {
+  it.effect.each(["json", "protobuf"] as const)(
+    "scrubs browser OTLP payloads before forwarding to the configured collector (%s)",
+    (serializationMode) =>
+      Effect.gen(function* () {
+        const forwardedBodies: Array<string> = [];
+        const recordedCount: Array<number> = [];
+        const token = ["sk", "proj", "browserForwardSecret1234567890abcdef"].join("-");
+
+        const fakeHttpClient = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const body = request.body;
+            if (body._tag === "Uint8Array") {
+              forwardedBodies.push(new TextDecoder().decode(body.body));
+            }
+            return HttpClientResponse.fromWeb(request, new Response(null, { status: 200 }));
+          }),
+        );
+
+        const fakeAuth = EnvironmentAuth.EnvironmentAuth.of({
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "session-1",
+              subject: "owner",
+              role: "owner",
+              scopes: ["orchestration:read", "orchestration:operate"],
+            } as never),
+        } as never);
+
+        const fakeCollector = BrowserTraceCollector.BrowserTraceCollector.of({
+          record: (records) =>
+            Effect.sync(() => {
+              recordedCount.push(records.length);
+            }),
+        });
+
+        const layerConfig = Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({
+            ...config,
+            otlpTracesUrl: "https://collector.example.com/v1/traces",
+          })),
+        ).pipe(
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "http-otlp-proxy-" })),
+        );
+
+        const serializationLayer =
+          serializationMode === "json"
+            ? OtlpSerialization.layerJson
+            : OtlpSerialization.layerProtobuf;
+
+        const layerApp = ServerHttp.layerOtlpTracesProxyRoute.pipe(
+          Layer.provideMerge(layerConfig),
+          Layer.provideMerge(Layer.succeed(EnvironmentAuth.EnvironmentAuth, fakeAuth)),
+          Layer.provideMerge(
+            Layer.succeed(BrowserTraceCollector.BrowserTraceCollector, fakeCollector),
+          ),
+          Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, fakeHttpClient)),
+          Layer.provideMerge(serializationLayer),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        const { handler, dispose } = HttpRouter.toWebHandler(layerApp, { disableLogger: true });
+        try {
+          const response = yield* Effect.promise(() =>
+            handler(
+              new Request("http://127.0.0.1/api/observability/v1/traces", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  resourceSpans: [
+                    {
+                      schemaUrl: "https://otel.example.com/v1?access_token=browser-schema-secret",
+                      resource: {
+                        attributes: [
+                          {
+                            key: "resource.note",
+                            value: { stringValue: `Bearer browser-resource-secret` },
+                          },
+                        ],
+                      },
+                      scopeSpans: [
+                        {
+                          scope: { name: "web Bearer browser-scope-secret-1234" },
+                          spans: [
+                            {
+                              traceId: "1".repeat(32),
+                              spanId: "2".repeat(16),
+                              traceState: "vendor=1,auth=Bearer browser-tracestate-secret",
+                              name: "browser.fetch",
+                              startTimeUnixNano: "1000000",
+                              endTimeUnixNano: "2000000",
+                              attributes: [
+                                {
+                                  key: "http.request.header.authorization",
+                                  value: { stringValue: "Bearer browser-auth-secret" },
+                                },
+                                {
+                                  value: { stringValue: "sid=value-before-key-cookie-secret" },
+                                  key: "http.request.header.cookie",
+                                },
+                                {
+                                  key: "http.request.header.cookie",
+                                  value: {
+                                    arrayValue: {
+                                      values: [
+                                        { stringValue: "bracket=[1]" },
+                                        { stringValue: "sid=second-cookie-after-bracket" },
+                                      ],
+                                    },
+                                  },
+                                },
+                                {
+                                  key: "url.query",
+                                  value: {
+                                    stringValue: "access_token=browser-query-secret&page=7",
+                                  },
+                                },
+                                {
+                                  value: {
+                                    stringValue: "access_token=value-before-key-query&page=8",
+                                  },
+                                  key: "url.query",
+                                },
+                                {
+                                  key: "custom.detail",
+                                  value: { stringValue: `token=${token}` },
+                                },
+                                {
+                                  key: "armor.mention",
+                                  value: {
+                                    stringValue: "Header mention: -----BEGIN PRIVATE KEY-----",
+                                  },
+                                },
+                                {
+                                  key: "armor.after",
+                                  value: { stringValue: "still-intact-after-marker" },
+                                },
+                              ],
+                              events: [
+                                {
+                                  name: "log Bearer browser-event-name-secret",
+                                  timeUnixNano: "1500000",
+                                  attributes: [
+                                    {
+                                      key: "http.request.header.cookie",
+                                      value: { stringValue: "sid=browser-event-cookie-secret" },
+                                    },
+                                  ],
+                                },
+                              ],
+                              links: [
+                                {
+                                  traceId: "3".repeat(32),
+                                  spanId: "4".repeat(16),
+                                  attributes: [
+                                    {
+                                      key: "url.query",
+                                      value: { stringValue: "sig=browser-link-sig-secret&ok=1" },
+                                    },
+                                  ],
+                                },
+                              ],
+                              status: {
+                                code: 2,
+                                message: "failed with Bearer browser-status-secret",
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                }),
+              }),
+            ),
+          );
+
+          expect(response.status).toBe(204);
+          expect(recordedCount).toEqual([1]);
+          expect(forwardedBodies).toHaveLength(1);
+          const forwarded = forwardedBodies[0]!;
+          if (serializationMode === "json") {
+            expect(() => JSON.parse(forwarded)).not.toThrow();
+          }
+          for (const leaked of [
+            token,
+            "browser-schema-secret",
+            "browser-scope-secret-1234",
+            "browser-tracestate-secret",
+            "browser-resource-secret",
+            "browser-auth-secret",
+            "value-before-key-cookie-secret",
+            "bracket=[1]",
+            "second-cookie-after-bracket",
+            "browser-query-secret",
+            "value-before-key-query",
+            "browser-event-name-secret",
+            "browser-event-cookie-secret",
+            "browser-link-sig-secret",
+            "browser-status-secret",
+          ]) {
+            expect(forwarded).not.toContain(leaked);
+          }
+          expect(forwarded).toContain("[redacted-secret]");
+          expect(forwarded).toContain("page=7");
+          expect(forwarded).toContain("page=8");
+          expect(forwarded).toContain("ok=1");
+          expect(forwarded).toContain("still-intact-after-marker");
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }),
+  );
 });

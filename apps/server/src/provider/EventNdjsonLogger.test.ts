@@ -760,4 +760,62 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         }
       }),
   );
+
+  it.effect("keeps NDJSON valid when an event mentions an unmatched BEGIN PRIVATE KEY marker", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-pem-json-"));
+      const basePath = NodePath.join(tempDir, "events.log");
+      try {
+        const store = yield* makeEventNdjsonLogStore(basePath, { batchWindowMs: 0 });
+        yield* store.logger("native").write(
+          {
+            msg: "saw -----BEGIN PRIVATE KEY----- in tool output",
+            preserved: "still-here",
+          },
+          null,
+        );
+        yield* store.close();
+
+        const lines = NodeFS.readFileSync(NodePath.join(tempDir, "events._global.log"), "utf8")
+          .trim()
+          .split("\n");
+        assert.equal(lines.length, 1);
+        const jsonPart = lines[0]!.slice(lines[0]!.indexOf("{"));
+        assert.deepEqual(JSON.parse(jsonPart), {
+          msg: "saw [redacted-secret]",
+          preserved: "still-here",
+        });
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("redacts tokens that start a line inside multiline tool output", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-multiline-"));
+      const basePath = NodePath.join(tempDir, "events.log");
+      const bearer = ["auth", "abcdefghijklmnop"].join(".");
+      const apiKey = ["sk", "proj", "A1b2C3d4E5f6G7h8I9j0"].join("-");
+      try {
+        const store = yield* makeEventNdjsonLogStore(basePath, { batchWindowMs: 0 });
+        yield* store
+          .logger("native")
+          .write({ output: `first line\nbearer ${bearer}\n${apiKey}\tdone` }, null);
+        yield* store.close();
+
+        const raw = NodeFS.readFileSync(NodePath.join(tempDir, "events._global.log"), "utf8");
+        assert.notInclude(raw, bearer);
+        assert.notInclude(raw, apiKey);
+        const line = raw.trim();
+        const parsed = JSON.parse(line.slice(line.indexOf("{"))) as { output: string };
+        assert.equal(
+          parsed.output,
+          "first line\nbearer [redacted-secret]\n[redacted-secret]\tdone",
+        );
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
 });

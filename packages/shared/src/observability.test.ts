@@ -14,7 +14,9 @@ import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
-import type { OtlpTracer } from "effect/observability";
+import { FetchHttpClient } from "effect/http";
+import { OtlpExporter, OtlpSerialization, OtlpTracer } from "effect/observability";
+import { vi } from "vite-plus/test";
 
 import {
   causeErrorTag,
@@ -551,45 +553,335 @@ describe("observability", () => {
           const uuid = "9db3ea44-556b-4f2f-a0e0-4c0e21b64be0";
           const gitSha = "e750cdb251ae38dda5aca09518de5b1234567890";
           const token = "sk-proj-" + "secretValue1234567890abcdef";
+          const boundaryToken = ["sk", "proj", "boundarySecret1234567890abcdef"].join("-");
           const pem =
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----";
+          const linkedSpan = Tracer.externalSpan({
+            traceId: "1".repeat(32),
+            spanId: "2".repeat(16),
+          });
 
-          yield* Effect.annotateCurrentSpan({
-            "url.full":
-              "https://api.example.com/oauth?token=tok1&access_token=acc2&key=k3&sig=s4&code=c5&password=p6&page=1",
-            "url.query": "access_token=acc2&sig=s4&page=1",
-            "http.request.header.authorization": "Bearer super-secret-auth-123",
-            "http.request.header.cookie": ["sid=cookie-secret-456"],
-            "http.request.header.cf-access-client-secret": "cf-secret-789",
-            "custom.detail": `token=${token} commit=${gitSha} id=${uuid} pem=${pem}`,
-          }).pipe(Effect.withSpan("HTTP.scrub"), Effect.provideService(Tracer.Tracer, tracer));
+          yield* Effect.gen(function* () {
+            const span = yield* Effect.currentSpan;
+            yield* Effect.annotateCurrentSpan({
+              "url.full":
+                "https://api.example.com/oauth?token=tok1-secret&access_token=acc2-secret&key=key3-secret&sig=sig4-secret&code=code5-secret&password=pass6-secret&page=1",
+              "url.query": "access_token=acc2-secret&sig=sig4-secret&page=1",
+              "http.request.header.authorization": "Bearer super-secret-auth-123",
+              "http.request.header.cookie": ["sid=cookie-secret-456"],
+              "http.request.header.cf-access-client-secret": "cf-secret-789",
+              "custom.detail": `token=${token} commit=${gitSha} id=${uuid} pem=${pem}`,
+              "custom.nested": {
+                authorization: "nested-auth-secret-111",
+                "url.query": "access_token=nested-q-secret-222&page=2",
+                items: [`Bearer nested-bearer-secret-333`, { detail: `k=${token}` }],
+              },
+              "custom.boundary": `${"a".repeat(485)} ${boundaryToken}`,
+              "custom.nestedBoundary": { text: `${"b".repeat(485)} ${boundaryToken}` },
+            });
+            span.event("audit.event", 1n, {
+              "http.request.header.x-api-key": "event-api-key-444",
+              nested: {
+                detail: "Bearer event-bearer-secret-555",
+                "url.query": "token=event-query-secret-666&ok=1",
+              },
+            });
+            span.addLinks([
+              {
+                span: linkedSpan,
+                attributes: {
+                  "url.query": "sig=added-link-query-secret-777&page=4",
+                  nested: ["Bearer added-link-bearer-888"],
+                },
+              },
+            ]);
+          }).pipe(
+            Effect.withSpan("HTTP.scrub", {
+              links: [
+                {
+                  span: linkedSpan,
+                  attributes: {
+                    "url.query": "access_token=init-link-query-secret-999&page=3",
+                    "http.request.header.authorization": "init-link-auth-secret-000",
+                    nested: { detail: token },
+                  },
+                },
+              ],
+            }),
+            Effect.provideService(Tracer.Tracer, tracer),
+          );
           yield* sink.close();
 
           const written = yield* fileSystem.readFileString(tracePath);
           const records = yield* readTraceRecords(tracePath);
           assert.lengthOf(records, 1);
+          const exported = JSON.stringify({
+            attributes: Object.fromEntries(delegates[0]!.attributes),
+            events: delegates[0]!.events.map(([, , attributes]) => attributes),
+            links: delegates[0]!.links.map((link) => link.attributes),
+          });
 
           for (const leaked of [
-            "tok1",
-            "acc2",
-            "k3",
-            "s4",
-            "c5",
-            "p6",
+            "tok1-secret",
+            "acc2-secret",
+            "key3-secret",
+            "sig4-secret",
+            "code5-secret",
+            "pass6-secret",
             "super-secret-auth-123",
             "cookie-secret-456",
             "cf-secret-789",
             token,
+            "sk-proj-bounda",
+            "boundarySecret",
             "MIIEowIBAAKCAQEA1234567890abcdef",
+            "nested-auth-secret-111",
+            "nested-q-secret-222",
+            "nested-bearer-secret-333",
+            "event-api-key-444",
+            "event-bearer-secret-555",
+            "event-query-secret-666",
+            "added-link-query-secret-777",
+            "added-link-bearer-888",
+            "init-link-query-secret-999",
+            "init-link-auth-secret-000",
           ]) {
             assert.notInclude(written, leaked);
-            assert.notInclude(JSON.stringify(Object.fromEntries(delegates[0]!.attributes)), leaked);
+            assert.notInclude(exported, leaked);
           }
 
           assert.include(written, "page=1");
+          assert.include(written, "page=2");
+          assert.include(written, "page=3");
+          assert.include(written, "page=4");
           assert.include(written, uuid);
           assert.include(written, gitSha);
           assert.include(written, "[redacted-secret]");
+          assert.include(exported, "page=3");
+          assert.include(exported, "page=4");
+        }),
+    );
+
+    it.effect(
+      "serializes and scrubs non-primitive attributes once before OTLP export and local sink",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-otlp-export-" });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+          const sentBodies: Array<string> = [];
+          const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
+            sentBodies.push(new TextDecoder().decode(init?.body as Uint8Array));
+            return new Response(null, { status: 200 });
+          });
+
+          let deep: Record<string, unknown> = { leaf: "Bearer deep-leaf-secret-999" };
+          for (let index = 0; index < 3_000; index++) {
+            deep = { next: deep };
+          }
+
+          let dag: Record<string, unknown> = { leaf: "Bearer dag-leaf-secret-777777" };
+          for (let index = 0; index < 20; index++) {
+            dag = { left: dag, right: dag };
+          }
+
+          const longObject = {
+            prefix: "a".repeat(520),
+            secret: "Bearer long-object-secret-666666",
+          };
+
+          const throwingHolder: Record<string, unknown> = {
+            detail: "Bearer getter-sibling-secret-333",
+          };
+          Object.defineProperty(throwingHolder, "boom", {
+            enumerable: true,
+            get() {
+              throw new Error("getter-boom");
+            },
+          });
+
+          let authArrayGetterReads = 0;
+          const throwingAuthArray: Array<unknown> = [];
+          Object.defineProperty(throwingAuthArray, "0", {
+            enumerable: true,
+            get() {
+              authArrayGetterReads += 1;
+              throw new Error("auth-array-getter-boom");
+            },
+          });
+
+          let errorCauseReads = 0;
+          const causeOnceError = new Error("request failed with cause getter");
+          Object.defineProperty(causeOnceError, "cause", {
+            enumerable: false,
+            get() {
+              errorCauseReads += 1;
+              return errorCauseReads === 1
+                ? new Error("Authorization: Bearer cause-first-read-secret-222")
+                : new Error("Authorization: Bearer cause-second-read-secret-223");
+            },
+          });
+
+          const nonEnumerableHolder: Record<string, unknown> = { ok: true };
+          Object.defineProperty(nonEnumerableHolder, "authorization", {
+            enumerable: false,
+            value: "Bearer non-enum-secret-444444",
+          });
+
+          let secondReadCount = 0;
+          const secondReadHolder: Record<string, unknown> = {};
+          Object.defineProperty(secondReadHolder, "detail", {
+            enumerable: true,
+            get() {
+              secondReadCount += 1;
+              return secondReadCount === 1 ? "safe-first-read" : "Bearer second-read-secret-555555";
+            },
+          });
+
+          const makeSecondReadRecord = (label: string) => {
+            let reads = 0;
+            const record: Record<string, unknown> = {};
+            Object.defineProperty(record, "detail", {
+              enumerable: true,
+              get() {
+                reads += 1;
+                return reads === 1
+                  ? `${label}-first-read`
+                  : `Bearer ${label}-second-read-secret-888888`;
+              },
+            });
+            return { record, getReads: () => reads };
+          };
+
+          const initLinkReader = makeSecondReadRecord("init-link");
+          const addedLinkReader = makeSecondReadRecord("added-link");
+          const eventReader = makeSecondReadRecord("event-record");
+          Object.defineProperty(eventReader.record, "unreadable", {
+            enumerable: true,
+            get() {
+              throw new Error("event-attr-boom");
+            },
+          });
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const otlpTracer = yield* OtlpTracer.make({
+                url: "https://collector.example.com/v1/traces",
+                resource: { serviceName: "t3-test" },
+              }).pipe(
+                Effect.provide(
+                  Layer.mergeAll(
+                    OtlpExporter.layerFlusher,
+                    OtlpSerialization.layerJson,
+                    FetchHttpClient.layer.pipe(
+                      Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchFn)),
+                    ),
+                  ),
+                ),
+              );
+              const tracer = yield* makeLocalFileTracer({
+                filePath: tracePath,
+                maxBytes: 1024 * 1024,
+                maxFiles: 2,
+                batchWindowMs: 10_000,
+                delegate: otlpTracer,
+              });
+
+              const linkedExternalSpan = Tracer.externalSpan({
+                traceId: "a".repeat(32),
+                spanId: "b".repeat(16),
+                sampled: true,
+              });
+
+              yield* Effect.gen(function* () {
+                const span = yield* Effect.currentSpan;
+                span.event("record-check", 1_000n, eventReader.record);
+                span.addLinks([
+                  {
+                    span: linkedExternalSpan,
+                    attributes: addedLinkReader.record,
+                  },
+                ]);
+                yield* Effect.annotateCurrentSpan({
+                  "request.url": new URL(
+                    "https://api.example.com/oauth?access_token=url-export-secret-111&page=1",
+                  ),
+                  "request.error": causeOnceError,
+                  "request.deep": deep,
+                  "request.dag": dag,
+                  "request.longObject": longObject,
+                  "request.getter": throwingHolder,
+                  "request.nonEnumerable": nonEnumerableHolder,
+                  "request.secondRead": secondReadHolder,
+                  "http.request.header.authorization": throwingAuthArray,
+                  "armor.mention": "Example header: -----BEGIN PRIVATE KEY-----",
+                  "armor.after": "kept-after-armor-mention",
+                });
+              }).pipe(
+                Effect.withSpan("HTTP.export-scrub", {
+                  links: [
+                    {
+                      span: linkedExternalSpan,
+                      attributes: initLinkReader.record,
+                    },
+                  ],
+                }),
+                Effect.provideService(Tracer.Tracer, tracer),
+              );
+            }),
+          );
+
+          const written = yield* fileSystem.readFileString(tracePath);
+          assert.isAtLeast(sentBodies.length, 1);
+          const exported = sentBodies.join("\n");
+
+          for (const line of written.trim().split("\n")) {
+            assert.doesNotThrow(() => JSON.parse(line));
+          }
+          for (const body of sentBodies) {
+            assert.doesNotThrow(() => JSON.parse(body));
+          }
+
+          for (const leaked of [
+            "url-export-secret-111",
+            "cause-first-read-secret-222",
+            "cause-second-read-secret-223",
+            "deep-leaf-secret-999",
+            "dag-leaf-secret-777777",
+            "long-object-secret-666666",
+            "getter-sibling-secret-333",
+            "non-enum-secret-444444",
+            "second-read-secret-555555",
+            "init-link-second-read-secret-888888",
+            "added-link-second-read-secret-888888",
+            "event-record-second-read-secret-888888",
+          ]) {
+            assert.notInclude(written, leaked);
+            assert.notInclude(exported, leaked);
+          }
+
+          assert.strictEqual(secondReadCount, 1);
+          assert.strictEqual(authArrayGetterReads, 0);
+          assert.strictEqual(errorCauseReads, 1);
+          assert.strictEqual(initLinkReader.getReads(), 1);
+          assert.strictEqual(addedLinkReader.getReads(), 1);
+          assert.strictEqual(eventReader.getReads(), 1);
+          assert.include(written, "page=1");
+          assert.include(exported, "page=1");
+          assert.include(exported, "request failed with cause getter");
+          assert.include(exported, "safe-first-read");
+          assert.include(written, "init-link-first-read");
+          assert.include(written, "added-link-first-read");
+          assert.include(written, "event-record-first-read");
+          assert.include(written, "[Unreadable]");
+          assert.include(exported, "[Unreadable]");
+          assert.include(written, "[TooLarge]");
+          assert.include(exported, "[TooLarge]");
+          assert.include(written, "kept-after-armor-mention");
+          assert.include(exported, "kept-after-armor-mention");
+          assert.include(written, "…[truncated]");
+          assert.include(exported, "…[truncated]");
         }),
     );
 
@@ -756,6 +1048,90 @@ describe("decodeOtlpTraceRecords", () => {
         status: { code: "0" },
       },
     ]);
+  });
+
+  it("scrubs secrets before truncating decoded OTLP span, event, and link attributes", () => {
+    const boundaryToken = ["sk", "proj", "otlpBoundary1234567890abcdef"].join("-");
+    const payload = cast<unknown, OtlpTracer.TraceData>({
+      resourceSpans: [
+        {
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  traceId: "trace-2",
+                  spanId: "span-2",
+                  name: "browser.fetch",
+                  startTimeUnixNano: "1000000",
+                  endTimeUnixNano: "2000000",
+                  attributes: [
+                    {
+                      key: "detail",
+                      value: { stringValue: `${"x".repeat(485)} ${boundaryToken}` },
+                    },
+                    {
+                      key: "http.request.header.authorization",
+                      value: { stringValue: "Bearer otlp-auth-secret" },
+                    },
+                  ],
+                  events: [
+                    {
+                      name: "fetch.error Bearer otlp-event-name-secret",
+                      timeUnixNano: "1500000",
+                      attributes: [
+                        {
+                          key: "http.request.header.cookie",
+                          value: { stringValue: "sid=otlp-event-cookie-secret" },
+                        },
+                        {
+                          key: "nested",
+                          value: {
+                            kvlistValue: {
+                              values: [
+                                {
+                                  key: "url.query",
+                                  value: { stringValue: "token=otlp-event-query-secret&ok=1" },
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                  links: [
+                    {
+                      traceId: "trace-1",
+                      spanId: "span-1",
+                      attributes: [
+                        {
+                          key: "url.query",
+                          value: { stringValue: "access_token=otlp-link-secret&page=1" },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const [record] = decodeOtlpTraceRecords(payload);
+    assert.isDefined(record);
+    const serialized = JSON.stringify(record);
+    assert.notInclude(serialized, "sk-proj-otlp");
+    assert.notInclude(serialized, "otlpBoundary");
+    assert.notInclude(serialized, "otlp-auth-secret");
+    assert.notInclude(serialized, "otlp-event-name-secret");
+    assert.notInclude(serialized, "otlp-event-cookie-secret");
+    assert.notInclude(serialized, "otlp-event-query-secret");
+    assert.notInclude(serialized, "otlp-link-secret");
+    assert.include(serialized, "page=1");
+    assert.include(serialized, "ok=1");
+    assert.include(serialized, "[redacted-secret]");
   });
 });
 

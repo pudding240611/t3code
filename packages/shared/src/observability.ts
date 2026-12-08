@@ -22,6 +22,7 @@ import {
   REDACTED_SECRET,
   scrubSecrets,
   scrubUrlQuerySecrets,
+  type ScrubSecretsOptions,
 } from "./secretScrubber.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
@@ -424,46 +425,134 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
 // WebSocket tickets and their DPoP proofs ride in URL queries and stay valid after the request.
 const URL_CREDENTIAL_PARAMS = /(^|[?&"\s])(wsTicket|dpop)=[^&#"\\\s]*/g;
 
-const redactUrlCredentials = (text: string) =>
-  scrubSecrets(text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>"));
+const redactUrlCredentials = (text: string, options?: ScrubSecretsOptions) =>
+  scrubSecrets(text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>"), options);
 
 const redactUrlQuery = (query: string) =>
   scrubUrlQuerySecrets(query.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>"));
 
+function redactSensitiveHeaderValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.trim().length === 0 ? value : REDACTED_SECRET;
+  }
+  if (value === null || value === undefined) {
+    return value;
+  }
+  // Non-primitive (array or object): replace with scalar without reading or serializing entries.
+  return REDACTED_SECRET;
+}
+
+const SERIALIZE_MAX_NODES = 2_000;
+const SERIALIZE_TOO_LARGE = Symbol("t3.observability.tooLarge");
+
+function stringifyBounded(value: unknown): string | undefined {
+  let visited = 0;
+  return JSON.stringify(value, (_key, entry) => {
+    if (++visited > SERIALIZE_MAX_NODES) {
+      throw SERIALIZE_TOO_LARGE;
+    }
+    return entry;
+  });
+}
+
+function serializeNonPrimitiveAttribute(value: unknown): {
+  readonly text: string;
+  readonly isJson: boolean;
+} {
+  try {
+    if (value instanceof Error) {
+      const base = String(value);
+      // Read Error.cause once so a getter cannot return a different value on a second read.
+      const cause = (value as { cause?: unknown }).cause;
+      if (cause === undefined) {
+        return { text: base, isJson: false };
+      }
+      const causeText =
+        cause instanceof Error
+          ? String(cause)
+          : typeof cause === "string"
+            ? cause
+            : (stringifyBounded(cause) ?? String(cause));
+      return { text: `${base} (cause: ${causeText})`, isJson: false };
+    }
+    const json = stringifyBounded(value);
+    if (typeof json === "string") {
+      return { text: json, isJson: true };
+    }
+  } catch (error) {
+    if (error === SERIALIZE_TOO_LARGE) {
+      return { text: "[TooLarge]", isJson: false };
+    }
+  }
+  try {
+    return { text: String(value), isJson: false };
+  } catch {
+    return { text: "[Unserializable]", isJson: false };
+  }
+}
+
+function capScrubbedAttribute(value: string, key: string): string {
+  const maxLength = ALWAYS_TRUNCATED_TRACE_ATTRIBUTES.has(key)
+    ? TRACE_ATTRIBUTE_TRUNCATED_LENGTH
+    : TRACE_ATTRIBUTE_MAX_LENGTH;
+  return value.length <= maxLength ? value : truncateTraceString(value, maxLength);
+}
+
 function redactSpanAttributeValue(key: string, value: unknown): unknown {
   if (isSensitiveHeaderAttribute(key)) {
-    if (typeof value === "string") {
-      return value.trim().length === 0 ? value : REDACTED_SECRET;
-    }
-    if (Array.isArray(value)) {
-      return value.map((entry) =>
-        typeof entry === "string" && entry.trim().length > 0 ? REDACTED_SECRET : entry,
-      );
-    }
-    return value === null || value === undefined ? value : REDACTED_SECRET;
+    return redactSensitiveHeaderValue(value);
   }
-  if (key === "url.query" && typeof value === "string") {
-    return redactUrlQuery(value);
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "bigint"
+  ) {
+    return value;
   }
   if (typeof value === "string") {
-    return redactUrlCredentials(value);
+    return key.toLowerCase() === "url.query" ? redactUrlQuery(value) : redactUrlCredentials(value);
   }
-  return value;
+  const { text: serialized, isJson } = serializeNonPrimitiveAttribute(value);
+  const scrubbed =
+    key.toLowerCase() === "url.query"
+      ? redactUrlQuery(serialized)
+      : redactUrlCredentials(serialized, isJson ? { json: true } : undefined);
+  return capScrubbedAttribute(scrubbed, key);
 }
 
 function redactSpanAttributes(
-  attributes: Record<string, unknown> | undefined,
+  attributes: Readonly<Record<string, unknown>> | undefined,
 ): Record<string, unknown> {
   if (!attributes) return {};
-  let next: Record<string, unknown> | undefined;
-  for (const [key, value] of Object.entries(attributes)) {
-    const redacted = redactSpanAttributeValue(key, value);
-    if (redacted !== value) {
-      next ??= { ...attributes };
-      next[key] = redacted;
-    }
+  let keys: ReadonlyArray<string>;
+  try {
+    keys = Object.keys(attributes);
+  } catch {
+    return {};
   }
-  return next ?? attributes;
+  // Always build a fresh plain record reading each own enumerable property once inside a guard.
+  const next: Record<string, unknown> = {};
+  for (const key of keys) {
+    let value: unknown;
+    try {
+      value = attributes[key];
+    } catch {
+      next[key] = "[Unreadable]";
+      continue;
+    }
+    next[key] = redactSpanAttributeValue(key, value);
+  }
+  return next;
+}
+
+function redactSpanLinks(links: ReadonlyArray<Tracer.SpanLink>): Array<Tracer.SpanLink> {
+  if (links.length === 0) return [];
+  return links.map((link) => ({
+    ...link,
+    attributes: redactSpanAttributes(link.attributes),
+  }));
 }
 
 export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: TraceSinkOptions) {
@@ -583,7 +672,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     filePath: options.filePath,
     push(record) {
       try {
-        const text = `${redactUrlCredentials(JSON.stringify(record))}\n`;
+        const text = `${redactUrlCredentials(JSON.stringify(record), { json: true })}\n`;
         const bytes = Buffer.byteLength(text);
         if (bytes > options.maxBytes) return;
         if (bufferBytes + bytes > maxBufferBytes) {
@@ -724,14 +813,16 @@ class LocalFileSpan implements Tracer.Span {
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
+    const nextName = redactUrlCredentials(name);
     const nextAttributes = redactSpanAttributes(attributes);
-    this.events.push([name, startTime, nextAttributes]);
-    this.delegate.event(name, startTime, nextAttributes);
+    this.events.push([nextName, startTime, nextAttributes]);
+    this.delegate.event(nextName, startTime, nextAttributes);
   }
 
   addLinks(links: ReadonlyArray<Tracer.SpanLink>): void {
-    this.links.push(...links);
-    this.delegate.addLinks(links);
+    const redactedLinks = redactSpanLinks(links);
+    this.links.push(...redactedLinks);
+    this.delegate.addLinks(redactedLinks);
   }
 }
 
@@ -756,9 +847,13 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   return Tracer.make({
     span(spanOptions) {
+      const nextOptions =
+        spanOptions.links.length === 0
+          ? spanOptions
+          : { ...spanOptions, links: redactSpanLinks(spanOptions.links) };
       return new LocalFileSpan(
-        spanOptions,
-        delegate.span(spanOptions),
+        nextOptions,
+        delegate.span(nextOptions),
         sink.push,
         options.sampleRoutineSpans === true,
       );
@@ -841,7 +936,7 @@ function otlpSpanToTraceRecord(input: {
 
 function decodeStatus(input: OtlpSpanStatus | undefined): OtlpTraceRecord["status"] {
   const code = String(input?.code ?? 0);
-  const message = input?.message;
+  const message = input?.message ? redactUrlCredentials(input.message) : undefined;
 
   return {
     code,
@@ -853,7 +948,7 @@ function decodeEvents(
   input: ReadonlyArray<OtlpSpanEvent> | undefined,
 ): ReadonlyArray<TraceRecordEvent> {
   return (input ?? []).map((current) => ({
-    name: current.name,
+    name: redactUrlCredentials(current.name),
     timeUnixNano: current.timeUnixNano,
     attributes: decodeAttributes(current.attributes),
   }));
@@ -876,21 +971,34 @@ function decodeLinks(
 function decodeAttributes(
   input: ReadonlyArray<OtlpResource.KeyValue> | undefined,
 ): Readonly<Record<string, unknown>> {
+  return truncateTraceAttributes(decodeRawAttributes(input));
+}
+
+function decodeRawAttributes(
+  input: ReadonlyArray<OtlpResource.KeyValue> | undefined,
+): Record<string, unknown> {
   const entries: Record<string, unknown> = {};
 
   for (const attribute of input ?? []) {
-    entries[attribute.key] = decodeValue(attribute.value);
+    entries[attribute.key] = isSensitiveHeaderAttribute(attribute.key)
+      ? redactSensitiveHeaderValue(decodeRawValue(attribute.value, false))
+      : decodeRawValue(attribute.value, attribute.key.toLowerCase() === "url.query");
   }
 
-  return truncateTraceAttributes(compactTraceAttributes(entries));
+  return entries;
 }
 
-function decodeValue(input: OtlpResource.AnyValue | null | undefined): unknown {
+function decodeRawValue(
+  input: OtlpResource.AnyValue | null | undefined,
+  isUrlQuery: boolean,
+): unknown {
   if (input == null) {
     return null;
   }
   if ("stringValue" in input) {
-    return input.stringValue;
+    const value = input.stringValue;
+    if (typeof value !== "string") return value;
+    return isUrlQuery ? redactUrlQuery(value) : redactUrlCredentials(value);
   }
   if ("boolValue" in input) {
     return input.boolValue;
@@ -905,10 +1013,10 @@ function decodeValue(input: OtlpResource.AnyValue | null | undefined): unknown {
     return input.bytesValue;
   }
   if (input.arrayValue) {
-    return (input.arrayValue.values ?? []).map((entry) => decodeValue(entry));
+    return (input.arrayValue.values ?? []).map((entry) => decodeRawValue(entry, isUrlQuery));
   }
   if (input.kvlistValue) {
-    return decodeAttributes(input.kvlistValue.values);
+    return decodeRawAttributes(input.kvlistValue.values);
   }
   return null;
 }

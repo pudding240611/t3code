@@ -785,7 +785,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
         payload = yield* serializeEvent(summarizeProviderEvent(event));
         if (payload === undefined) return;
       }
-      payload = scrubSecrets(payload);
+      payload = scrubSecrets(payload, { json: true });
 
       const observedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
       const line = `[${observedAt}] ${resolveStreamLabel(stream)}: ${payload}\n`;

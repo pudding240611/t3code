@@ -1,5 +1,9 @@
 export const REDACTED_SECRET = "[redacted-secret]";
 
+export interface ScrubSecretsOptions {
+  readonly json?: boolean;
+}
+
 const ALREADY_REDACTED = new Set([REDACTED_SECRET, "<redacted>"]);
 
 const SENSITIVE_HEADER_NAMES = [
@@ -73,18 +77,31 @@ const SECRET_QUERY_PARAM_GROUP = [
   "dpop",
 ].join("|");
 
-const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9]+ ){0,6}PRIVATE KEY(?: BLOCK)?-----/g;
-const PEM_END_RE = /-----END (?:[A-Z0-9]+ ){0,6}PRIVATE KEY(?: BLOCK)?-----/;
-const PEM_BODY_CHARS_RE = /^[A-Za-z0-9+/=\s\\rn:,-]+$/;
-const PEM_MAX_BLOCK_CHARS = 64 * 1024;
+const PEM_BEGIN_RE = /-----BEGIN ((?:[A-Z0-9]+ ){0,6}PRIVATE KEY(?: BLOCK)?)-----/g;
 
-// Linear scan so arbitrarily long or malformed PEM text cannot backtrack.
-function scrubPemPrivateKeys(text: string): string {
+function findJsonFieldEnd(text: string, from: number): number {
+  let pos = from;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch === "\\") {
+      pos += 2;
+      continue;
+    }
+    if (ch === '"') return pos;
+    pos += 1;
+  }
+  return text.length;
+}
+
+// Linear scan: in raw mode an unmatched BEGIN redacts to end of text; in json mode each block is bounded by the next unescaped quote.
+function scrubPemPrivateKeys(text: string, json: boolean): string {
   if (!text.includes("PRIVATE KEY")) return text;
 
   PEM_BEGIN_RE.lastIndex = 0;
   let result = "";
   let cursor = 0;
+  let cachedFieldEnd = -1;
+  let nextAnyEnd = json ? text.indexOf("-----END ") : -1;
 
   for (;;) {
     const match = PEM_BEGIN_RE.exec(text);
@@ -94,66 +111,42 @@ function scrubPemPrivateKeys(text: string): string {
     const afterBegin = start + match[0].length;
     if (start < cursor) continue;
 
-    let end = afterBegin;
-    const endMarkerStart = text.indexOf("-----END ", afterBegin);
-    if (endMarkerStart !== -1 && endMarkerStart - afterBegin <= PEM_MAX_BLOCK_CHARS) {
-      const endTail = text.slice(endMarkerStart, endMarkerStart + 96);
-      const endMatch = PEM_END_RE.exec(endTail);
-      if (endMatch !== null) {
-        const body = text.slice(afterBegin, endMarkerStart);
-        if (body.length === 0 || PEM_BODY_CHARS_RE.test(body)) {
-          end = endMarkerStart + endMatch[0].length;
+    const endMarker = `-----END ${match[1]!}-----`;
+    if (json) {
+      if (afterBegin >= cachedFieldEnd) {
+        cachedFieldEnd = findJsonFieldEnd(text, afterBegin);
+      }
+      const fieldEnd = cachedFieldEnd;
+      if (nextAnyEnd !== -1 && nextAnyEnd < afterBegin) {
+        nextAnyEnd = text.indexOf("-----END ", afterBegin);
+      }
+      let blockEnd = fieldEnd;
+      let probe = nextAnyEnd;
+      while (probe !== -1 && probe + endMarker.length <= fieldEnd) {
+        if (text.startsWith(endMarker, probe)) {
+          blockEnd = probe + endMarker.length;
+          break;
         }
+        probe = text.indexOf("-----END ", probe + 9);
       }
+      result += text.slice(cursor, start) + REDACTED_SECRET;
+      cursor = blockEnd;
+      PEM_BEGIN_RE.lastIndex = blockEnd;
+      continue;
     }
 
-    if (end === afterBegin) {
-      // Truncated PEM block without an END marker: consume trailing base64 lines if present.
-      const trailing = consumeTruncatedPemBody(text, afterBegin);
-      if (trailing > afterBegin) {
-        end = trailing;
-      }
+    const endIndex = text.indexOf(endMarker, afterBegin);
+    if (endIndex === -1) {
+      return result + text.slice(cursor, start) + REDACTED_SECRET;
     }
 
+    const blockEnd = endIndex + endMarker.length;
     result += text.slice(cursor, start) + REDACTED_SECRET;
-    cursor = end;
-    PEM_BEGIN_RE.lastIndex = end;
+    cursor = blockEnd;
+    PEM_BEGIN_RE.lastIndex = blockEnd;
   }
 
   return cursor === 0 ? text : result + text.slice(cursor);
-}
-
-function consumeTruncatedPemBody(text: string, from: number): number {
-  let index = from;
-  const limit = Math.min(text.length, from + PEM_MAX_BLOCK_CHARS);
-
-  while (index < limit) {
-    let lineStart = index;
-    if (text.startsWith("\\r\\n", lineStart)) lineStart += 4;
-    else if (text.startsWith("\\n", lineStart) || text.startsWith("\\r", lineStart)) lineStart += 2;
-    else if (text.startsWith("\r\n", lineStart)) lineStart += 2;
-    else if (text[lineStart] === "\n" || text[lineStart] === "\r") lineStart += 1;
-    else break;
-
-    let lineEnd = lineStart;
-    while (lineEnd < limit) {
-      const ch = text[lineEnd]!;
-      if (ch === "\r" || ch === "\n" || ch === '"' || ch === "'") break;
-      if (
-        ch === "\\" &&
-        (text[lineEnd + 1] === "n" || text[lineEnd + 1] === "r" || text[lineEnd + 1] === '"')
-      ) {
-        break;
-      }
-      lineEnd += 1;
-    }
-
-    const line = text.slice(lineStart, lineEnd);
-    if (line.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(line)) break;
-    index = lineEnd;
-  }
-
-  return index;
 }
 
 const JSON_HEADER_STRING_RE = new RegExp(
@@ -178,6 +171,8 @@ const RAW_HEADER_LINE_RE = new RegExp(
   "gi",
 );
 
+const JSON_URL_QUERY_STRING_RE = /("url\.query"[ \t]*:[ \t]*)"((?:[^"\\]|\\.)*)"/gi;
+
 const URL_QUERY_VALUE_PATTERN = `(?:\\[redacted-secret\\]|<redacted>|[^&#"'\\s\\\\<>}\\])]+)`;
 
 const URL_QUERY_SECRET_RE = new RegExp(
@@ -193,10 +188,22 @@ const BARE_QUERY_SECRET_RE = new RegExp(
 const URL_USERINFO_SECRET_RE = /((?:https?|wss?):\/\/[^/@"'\s\\:]+:)([^/@"'\s\\]+)(@)/gi;
 
 const BEARER_TOKEN_RE =
-  /(?<![A-Za-z0-9_-])(Bearer[ \t]+)(?!(?:token|auth|authentication|authorization|credentials|scheme|header)\b)([A-Za-z0-9._~+/=-]{8,})/g;
+  /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))(Bearer(?:[ \t]|\\t)+)([A-Za-z0-9._~+/-]{16,}=*)/gi;
 
-const KNOWN_TOKEN_RE =
-  /(?<![A-Za-z0-9_-])(?:sk-(?:proj-|svcacct-|admin-|ant-(?:api\d+-)?)?[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bpasr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g;
+const WEBCODEX_TOKEN_SUFFIX_PATTERN = "[A-Za-z0-9._-]{7,}[A-Za-z0-9_-]";
+
+export const WEBCODEX_PAT_TOKEN_RE = new RegExp(
+  `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))wc_pat_${WEBCODEX_TOKEN_SUFFIX_PATTERN}(?![A-Za-z0-9_-])`,
+);
+
+export const WEBCODEX_PAIR_TOKEN_RE = new RegExp(
+  `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))wc_pair_${WEBCODEX_TOKEN_SUFFIX_PATTERN}(?![A-Za-z0-9_-])`,
+);
+
+const KNOWN_TOKEN_RE = new RegExp(
+  `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))(?:sk-(?:proj-|svcacct-|admin-|ant-(?:api\\d+-)?)?[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bpasr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|wc_(?:pat|pair|agent)_${WEBCODEX_TOKEN_SUFFIX_PATTERN}|AIza[A-Za-z0-9_-]{35}|xai-[A-Za-z0-9]{16,128})(?![A-Za-z0-9_-])`,
+  "g",
+);
 
 const AWS_SECRET_KEY_JSON_RE =
   /("(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|awsSecretAccessKey|secret[_-]?access[_-]?key|secretAccessKey)"[ \t]*:[ \t]*)"([A-Za-z0-9/+=_-]{20,80})"/gi;
@@ -205,10 +212,10 @@ const AWS_SECRET_KEY_ESCAPED_JSON_RE =
   /(\\"(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|awsSecretAccessKey|secret[_-]?access[_-]?key|secretAccessKey)\\"[ \t]*:[ \t]*\\")([A-Za-z0-9/+=_-]{20,80})(\\")/gi;
 
 const AWS_SECRET_KEY_ASSIGN_RE =
-  /(?<![A-Za-z0-9_-])((?:aws[_-]?secret(?:[_-]?access)?[_-]?key|awsSecretAccessKey|secret[_-]?access[_-]?key|secretAccessKey)[ \t]*[:=][ \t]*['"]?)([A-Za-z0-9/+=_-]{20,80})(?=['"]?(?:[^A-Za-z0-9/+=_-]|$))/gi;
+  /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))((?:aws[_-]?secret(?:[_-]?access)?[_-]?key|awsSecretAccessKey|secret[_-]?access[_-]?key|secretAccessKey)[ \t]*[:=][ \t]*['"]?)([A-Za-z0-9/+=_-]{20,80})(?=['"]?(?:[^A-Za-z0-9/+=_-]|$))/gi;
 
 const JWT_RE =
-  /(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
+  /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_.-]))eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
 
 function shouldSkipValue(value: string): boolean {
   const trimmed = value.trim();
@@ -225,10 +232,10 @@ export function scrubUrlQuerySecrets(query: string): string {
   return scrubSecrets(scrubQueryParams(query, BARE_QUERY_SECRET_RE));
 }
 
-export function scrubSecrets(text: string): string {
+export function scrubSecrets(text: string, options?: ScrubSecretsOptions): string {
   if (text.length === 0) return text;
 
-  let result = scrubPemPrivateKeys(text);
+  let result = scrubPemPrivateKeys(text, options?.json === true);
 
   result = result.replace(JSON_HEADER_STRING_RE, (full, prefix: string, value: string) =>
     shouldSkipValue(value) ? full : `${prefix}"${REDACTED_SECRET}"`,
@@ -256,6 +263,11 @@ export function scrubSecrets(text: string): string {
       shouldSkipValue(value) ? full : `${name}${separator}${REDACTED_SECRET}`,
   );
 
+  result = result.replace(JSON_URL_QUERY_STRING_RE, (_full, prefix: string, value: string) => {
+    const scrubbed = scrubQueryParams(value, BARE_QUERY_SECRET_RE);
+    return `${prefix}"${scrubbed}"`;
+  });
+
   result = scrubQueryParams(result, URL_QUERY_SECRET_RE);
 
   result = result.replace(
@@ -278,9 +290,8 @@ export function scrubSecrets(text: string): string {
     shouldSkipValue(value) ? full : `${prefix}${REDACTED_SECRET}`,
   );
 
-  result = result.replace(
-    BEARER_TOKEN_RE,
-    (_full, prefix: string) => `${prefix}${REDACTED_SECRET}`,
+  result = result.replace(BEARER_TOKEN_RE, (full, prefix: string, value: string) =>
+    shouldSkipValue(value) ? full : `${prefix}${REDACTED_SECRET}`,
   );
   result = result.replace(KNOWN_TOKEN_RE, REDACTED_SECRET);
   result = result.replace(JWT_RE, REDACTED_SECRET);

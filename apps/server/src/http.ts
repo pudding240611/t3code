@@ -19,6 +19,12 @@ import {
   desktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
 import { decodeOtlpTraceRecords } from "@t3tools/shared/observability";
+import {
+  isSensitiveHeaderAttribute,
+  REDACTED_SECRET,
+  scrubSecrets,
+  scrubUrlQuerySecrets,
+} from "@t3tools/shared/secretScrubber";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -31,6 +37,7 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { cast, pipe } from "effect/Function";
 import {
+  HttpBody,
   HttpClient,
   HttpClientResponse,
   HttpEffect,
@@ -437,6 +444,70 @@ class DecodeOtlpTraceRecordsError extends Schema.TaggedError<DecodeOtlpTraceReco
   { cause: Schema.Defect() },
 ) {}
 
+const OtlpUnknownJson = Schema.fromJsonString(Schema.Unknown);
+const encodeOtlpUnknownJson = Schema.encodeUnknownEffect(OtlpUnknownJson);
+const decodeOtlpUnknownJson = Schema.decodeEffect(OtlpUnknownJson);
+
+function scrubOtlpQueryAnyValue(root: Record<string, unknown>): void {
+  const stack: Array<Record<string, unknown>> = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (typeof current.stringValue === "string") {
+      current.stringValue = scrubUrlQuerySecrets(current.stringValue);
+    }
+    const arrayValue = current.arrayValue;
+    if (arrayValue !== null && typeof arrayValue === "object" && !Array.isArray(arrayValue)) {
+      const values = (arrayValue as Record<string, unknown>).values;
+      if (Array.isArray(values)) {
+        for (const entry of values) {
+          if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+            stack.push(entry as Record<string, unknown>);
+          }
+        }
+      }
+    }
+    const kvlistValue = current.kvlistValue;
+    if (kvlistValue !== null && typeof kvlistValue === "object" && !Array.isArray(kvlistValue)) {
+      scrubParsedOtlpAttributes(kvlistValue);
+    }
+  }
+}
+
+function scrubParsedOtlpAttributes(root: unknown): void {
+  const stack: Array<unknown> = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (let index = 0; index < current.length; index++) {
+        stack.push(current[index]);
+      }
+      continue;
+    }
+    const record = current as Record<string, unknown>;
+    if (
+      typeof record.key === "string" &&
+      record.value !== null &&
+      typeof record.value === "object" &&
+      !Array.isArray(record.value)
+    ) {
+      if (isSensitiveHeaderAttribute(record.key)) {
+        record.value = { stringValue: REDACTED_SECRET };
+        continue;
+      }
+      if (record.key.toLowerCase() === "url.query") {
+        scrubOtlpQueryAnyValue(record.value as Record<string, unknown>);
+        continue;
+      }
+    }
+    for (const value of Object.values(record)) {
+      if (value !== null && typeof value === "object") {
+        stack.push(value);
+      }
+    }
+  }
+}
+
 // Tracing once-per-second renderer exports would create more spans than it forwards.
 export const layerOtlpTracesProxyRoute = HttpRouter.add(
   "POST",
@@ -453,7 +524,10 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
     const bodyJson = cast<unknown, OtlpTracer.TraceData>(yield* request.json);
 
     yield* Effect.try({
-      try: () => decodeOtlpTraceRecords(bodyJson),
+      try: () => {
+        scrubParsedOtlpAttributes(bodyJson);
+        return decodeOtlpTraceRecords(bodyJson);
+      },
       catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
     }).pipe(
       Effect.flatMap((records) => browserTraceCollector.record(records)),
@@ -464,24 +538,51 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
       return HttpServerResponse.empty({ status: 204 });
     }
 
-    return yield* httpClient
-      .post(otlpTracesUrl, {
-        body: serialization.traces(bodyJson),
-        headers: otlpHeaders,
-      })
-      .pipe(
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.as(HttpServerResponse.empty({ status: 204 })),
-        Effect.tapError((cause) =>
-          Effect.logWarning("Failed to export browser OTLP traces", {
-            cause,
-            otlpTracesUrl,
-          }),
-        ),
-        Effect.orElseSucceed(() =>
-          HttpServerResponse.text("Trace export failed.", { status: 502 }),
-        ),
-      );
+    return yield* Effect.gen(function* () {
+      yield* Effect.try({
+        try: () => scrubParsedOtlpAttributes(bodyJson),
+        catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
+      });
+      const outgoing = yield* Effect.try({
+        try: () => serialization.traces(bodyJson),
+        catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
+      });
+      if (outgoing._tag === "Uint8Array" && outgoing.contentType?.includes("json")) {
+        return yield* Effect.try({
+          try: () => {
+            const scrubbed = scrubSecrets(new TextDecoder().decode(outgoing.body), { json: true });
+            return HttpBody.text(scrubbed, outgoing.contentType);
+          },
+          catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
+        });
+      }
+      const encoded = yield* encodeOtlpUnknownJson(bodyJson);
+      const scrubbedText = yield* Effect.try({
+        try: () => scrubSecrets(encoded, { json: true }),
+        catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
+      });
+      const scrubbedPayload = yield* decodeOtlpUnknownJson(scrubbedText);
+      return yield* Effect.try({
+        try: () => serialization.traces(cast<unknown, OtlpTracer.TraceData>(scrubbedPayload)),
+        catch: (cause) => new DecodeOtlpTraceRecordsError({ cause }),
+      });
+    }).pipe(
+      Effect.flatMap((body) =>
+        httpClient.post(otlpTracesUrl, {
+          body,
+          headers: otlpHeaders,
+        }),
+      ),
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.as(HttpServerResponse.empty({ status: 204 })),
+      Effect.tapError((cause) =>
+        Effect.logWarning("Failed to export browser OTLP traces", {
+          cause,
+          otlpTracesUrl,
+        }),
+      ),
+      Effect.orElseSucceed(() => HttpServerResponse.text("Trace export failed.", { status: 502 })),
+    );
   }).pipe(
     Effect.catchTags({
       EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
