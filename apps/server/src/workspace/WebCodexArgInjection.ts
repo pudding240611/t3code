@@ -438,32 +438,73 @@ export const rewriteResourceUri = (
         if (!hasRedactionPlaceholderCandidate(base)) {
           return { ok: true, uri: `${base}${suffix}` };
         }
-        let decodedPath: string;
-        try {
-          decodedPath = decodeURIComponent(base.slice("file://".length));
-        } catch {
-          return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+        const rawSegments = base.slice("file://".length).split("/");
+        const expandedSegments: Array<{
+          readonly text: string;
+          readonly fromPlaceholder: boolean;
+        }> = [];
+        let anyChanged = false;
+        for (const rawSeg of rawSegments) {
+          let decodedSeg: string;
+          try {
+            decodedSeg = decodeURIComponent(rawSeg);
+          } catch {
+            return { ok: false, error: `Invalid resource URI path encoding: "${rawUri}"` };
+          }
+          if (hasRedactionPlaceholderCandidate(rawSeg)) {
+            const restoredSeg = restoreUriSegmentPlaceholders(decodedSeg, pathRestore.restore);
+            if (!restoredSeg.ok) {
+              return {
+                ok: false,
+                error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+              };
+            }
+            if (restoredSeg.changed) anyChanged = true;
+            for (const part of restoredSeg.value.split("/")) {
+              expandedSegments.push({ text: part, fromPlaceholder: true });
+            }
+          } else {
+            expandedSegments.push({ text: decodedSeg, fromPlaceholder: false });
+          }
         }
-        const restoredUri = restoreUriSegmentPlaceholders(decodedPath, pathRestore.restore);
-        if (!restoredUri.ok) {
-          return {
-            ok: false,
-            error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
-          };
+        // Strip leading empty segments and match either `/workspace` or a bound project root prefix,
+        // keeping non-placeholder segments (which may contain decoded `%2F`) intact as single segments.
+        let pathSegments = expandedSegments;
+        if (pathSegments[0]?.text === "") {
+          pathSegments = pathSegments.slice(1);
         }
-        let normalized = normalizeWorkspaceVirtualPathEntry(restoredUri.value);
-        if (restoredUri.changed) {
-          normalized = normalizeBoundProjectRootPath(normalized, pathRestore.projectRoots);
+        if (pathSegments[0]?.text === "workspace") {
+          pathSegments = pathSegments.slice(1);
+        } else if (anyChanged && pathRestore.projectRoots !== undefined) {
+          for (const root of pathRestore.projectRoots) {
+            const rootParts = root
+              .replace(/\\/g, "/")
+              .replace(/^\/+|\/+$/g, "")
+              .split("/");
+            if (
+              rootParts.length > 0 &&
+              pathSegments.length >= rootParts.length &&
+              rootParts.every((part, idx) => pathSegments[idx]?.text === part)
+            ) {
+              pathSegments = pathSegments.slice(rootParts.length);
+              break;
+            }
+          }
         }
-        const pathError = validatePathValue("path", normalized, trustedSubpaths, false);
+        const finalSegments = pathSegments.filter(
+          (seg, idx) => !(seg.text === "" && idx === pathSegments.length - 1),
+        );
+        if (finalSegments.some((seg) => seg.text === "" || seg.text === "." || seg.text === "..")) {
+          return { ok: false, error: `Invalid resource URI path: "${rawUri}"` };
+        }
+        const validationPath =
+          finalSegments.length === 0 ? "." : finalSegments.map((seg) => seg.text).join("/");
+        const pathError = validatePathValue("path", validationPath, trustedSubpaths, false);
         if (pathError !== undefined) return { ok: false, error: pathError };
         const encoded =
-          normalized === "."
+          finalSegments.length === 0
             ? ""
-            : normalized
-                .split("/")
-                .map((seg) => encodeURIComponent(seg))
-                .join("/");
+            : finalSegments.map((seg) => encodeURIComponent(seg.text)).join("/");
         return {
           ok: true,
           uri: `file:///workspace${encoded.length > 0 ? `/${encoded}` : ""}${suffix}`,

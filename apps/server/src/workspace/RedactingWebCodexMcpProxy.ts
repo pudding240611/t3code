@@ -1188,6 +1188,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     return fetched.filter((entry): entry is Record<string, unknown> => entry !== null);
   });
 
+  const pendingSessionInits = new Map<string, Deferred.Deferred<string | undefined>>();
+
   const initializeUpstreamSession = Effect.fn(
     "RedactingWebCodexMcpProxy.initializeUpstreamSession",
   )(function* (
@@ -1196,63 +1198,82 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     token: string,
     protocolVersion: string | undefined,
   ) {
-    const initResult = yield* forwardUpstream({
-      origin,
-      token,
-      method: "POST",
-      protocolVersion,
-      body: {
-        jsonrpc: "2.0",
-        id: "t3-proxy-init",
-        method: "initialize",
-        params: {
-          protocolVersion: protocolVersion ?? "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "zxcz-code-webcodex-proxy", version: "1.0.0" },
-        },
-      },
-    }).pipe(Effect.result);
-    if (initResult._tag === "Failure" || initResult.success.status >= 400) {
-      return undefined;
-    }
-    recordServerVersionFromPayloads(
-      origin,
-      parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
-    );
     const key = sessionKey(threadId, origin);
-    let nextSessionId = initResult.success.upstreamSessionId;
-    if (nextSessionId !== undefined) {
-      const now = yield* Clock.currentTimeMillis;
-      sessionIds.set(key, nextSessionId, now);
+    const existingInit = pendingSessionInits.get(key);
+    if (existingInit !== undefined) {
+      return yield* Deferred.await(existingInit);
     }
-    const initAckResult = yield* forwardUpstream({
-      origin,
-      token,
-      method: "POST",
-      sessionId: nextSessionId,
-      protocolVersion,
-      body: {
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-      },
-    }).pipe(Effect.result);
-    if (
-      initAckResult._tag === "Success" &&
-      initAckResult.success.status < 400 &&
-      initAckResult.success.upstreamSessionId !== undefined &&
-      initAckResult.success.upstreamSessionId !== nextSessionId
-    ) {
-      const ackNow = yield* Clock.currentTimeMillis;
-      const currentSession = sessionIds.get(key, ackNow);
-      if (currentSession === undefined || currentSession === nextSessionId) {
-        nextSessionId = initAckResult.success.upstreamSessionId;
-        sessionIds.set(key, nextSessionId, ackNow);
-      } else {
-        // Another request already published a newer session while this ack was in flight.
-        nextSessionId = currentSession;
+    const initDeferred = yield* Deferred.make<string | undefined>();
+    pendingSessionInits.set(key, initDeferred);
+    let resolvedSession: string | undefined;
+    return yield* Effect.gen(function* () {
+      const initResult = yield* forwardUpstream({
+        origin,
+        token,
+        method: "POST",
+        protocolVersion,
+        body: {
+          jsonrpc: "2.0",
+          id: "t3-proxy-init",
+          method: "initialize",
+          params: {
+            protocolVersion: protocolVersion ?? "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "zxcz-code-webcodex-proxy", version: "1.0.0" },
+          },
+        },
+      }).pipe(Effect.result);
+      if (initResult._tag === "Failure" || initResult.success.status >= 400) {
+        return undefined;
       }
-    }
-    return nextSessionId;
+      recordServerVersionFromPayloads(
+        origin,
+        parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
+      );
+      let nextSessionId = initResult.success.upstreamSessionId;
+      if (nextSessionId !== undefined) {
+        const now = yield* Clock.currentTimeMillis;
+        sessionIds.set(key, nextSessionId, now);
+      }
+      const initAckResult = yield* forwardUpstream({
+        origin,
+        token,
+        method: "POST",
+        sessionId: nextSessionId,
+        protocolVersion,
+        body: {
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        },
+      }).pipe(Effect.result);
+      if (
+        initAckResult._tag === "Success" &&
+        initAckResult.success.status < 400 &&
+        initAckResult.success.upstreamSessionId !== undefined &&
+        initAckResult.success.upstreamSessionId !== nextSessionId
+      ) {
+        const ackNow = yield* Clock.currentTimeMillis;
+        const currentSession = sessionIds.get(key, ackNow);
+        if (currentSession === undefined || currentSession === nextSessionId) {
+          nextSessionId = initAckResult.success.upstreamSessionId;
+          sessionIds.set(key, nextSessionId, ackNow);
+        } else {
+          // Another request already published a newer session while this ack was in flight.
+          nextSessionId = currentSession;
+        }
+      }
+      resolvedSession = nextSessionId;
+      return nextSessionId;
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (pendingSessionInits.get(key) === initDeferred) {
+            pendingSessionInits.delete(key);
+          }
+          yield* Deferred.succeed(initDeferred, resolvedSession);
+        }),
+      ),
+    );
   });
 
   const redactLocalErrors = (
@@ -1897,6 +1918,13 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           const currentSession = sessionIds.get(key, probeRecoverNow);
           if (currentSession !== undefined && currentSession !== upstreamSession) {
             upstreamSession = currentSession;
+          } else if (pendingSessionInits.has(key)) {
+            upstreamSession = yield* initializeUpstreamSession(
+              threadId,
+              resolvedAccess.origin,
+              resolvedAccess.token,
+              protocolVersion,
+            );
           } else {
             sessionIds.delete(key);
             clearSessionJobTrackers(key);
@@ -2026,6 +2054,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (currentSession !== undefined && currentSession !== dispatchedSessionId) {
           // A concurrent request already replaced the expired session; reuse it instead of evicting it.
           upstreamSession = currentSession;
+        } else if (pendingSessionInits.has(key)) {
+          // Coalesce onto an already-running session recovery without re-invalidating state.
+          upstreamSession = yield* initializeUpstreamSession(
+            threadId,
+            resolvedAccess.origin,
+            resolvedAccess.token,
+            protocolVersion,
+          );
         } else {
           sessionIds.delete(key);
           clearSessionJobTrackers(key);

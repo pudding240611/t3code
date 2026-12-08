@@ -584,6 +584,7 @@ describe("WebCodex argument preparation", () => {
             `file:///workspace/src/app.ts?host=[foo%5B${hostToken.slice(1, -1)}%5D`,
             "file:///workspace/src/a%2Fb.ts?view=[compact]",
             `file:///workspace/src/a%2Fb.ts?host=${mixedHostPlaceholder}`,
+            `file:///workspace/src/${mixedHostPlaceholder}/a%2Fb.ts`,
           ],
         },
         "read_resource",
@@ -601,6 +602,7 @@ describe("WebCodex argument preparation", () => {
           "file:///workspace/src/app.ts?host=[footest",
           "file:///workspace/src/a%2Fb.ts?view=[compact]",
           "file:///workspace/src/a%2Fb.ts?host=test",
+          "file:///workspace/src/test/a%2Fb.ts",
         ],
       },
     });
