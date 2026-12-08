@@ -191,7 +191,12 @@ const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Arr
       const rawData = dataLines.join("\n").trim();
       if (rawData.length === 0 || rawData === "[DONE]") continue;
       try {
-        payloads.push(parseWebCodexJson(rawData));
+        const parsed = parseWebCodexJson(rawData);
+        if (Array.isArray(parsed)) {
+          payloads.push(...parsed);
+        } else {
+          payloads.push(parsed);
+        }
       } catch {
         // Ignore malformed SSE event payload.
       }
@@ -439,46 +444,59 @@ const sanitizeSseBody = (
       continue;
     }
     try {
-      let parsed = parseWebCodexJson(rawData);
-      if (isRecord(parsed) && parsed.id === IDENTITY_PROBE_ID) continue;
-      const itemId = isRecord(parsed) ? jsonRpcIdKey(parsed.id) : undefined;
-      if (attentionOptions?.omitUnstructuredFrames === true && itemId === undefined) continue;
-      const itemToolName =
-        (itemId !== undefined ? attentionOptions?.toolNameById?.get(itemId) : undefined) ??
-        attentionOptions?.singleToolName;
-      const itemContext = attentionOptions?.contextForId?.(itemId) ?? context;
-      if (isIdentityRequiredTool(itemToolName) && itemContext.redactIdentity?.probed !== true) {
-        outputBlocks.push(
-          [
-            ...prefixLines,
-            `data: ${JSON.stringify(identityPendingToolErrorPayload(isRecord(parsed) ? parsed.id : null))}`,
-          ].join("\n"),
+      const parsed = parseWebCodexJson(rawData);
+      const sanitizeSseItem = (item: unknown): unknown => {
+        if (isRecord(item) && item.id === IDENTITY_PROBE_ID) return undefined;
+        const itemId = isRecord(item) ? jsonRpcIdKey(item.id) : undefined;
+        if (attentionOptions?.omitUnstructuredFrames === true && itemId === undefined) {
+          return undefined;
+        }
+        const itemToolName =
+          (itemId !== undefined ? attentionOptions?.toolNameById?.get(itemId) : undefined) ??
+          attentionOptions?.singleToolName;
+        const itemContext = attentionOptions?.contextForId?.(itemId) ?? context;
+        if (isIdentityRequiredTool(itemToolName) && itemContext.redactIdentity?.probed !== true) {
+          return identityPendingToolErrorPayload(isRecord(item) ? item.id : null);
+        }
+        const itemIsToolsList =
+          itemContext.mode === "schema" ||
+          (attentionOptions?.contextForId === undefined && isToolsList);
+        let preparedItem = item;
+        if (itemIsToolsList) {
+          preparedItem = extractToolMetaFromListPayload(
+            preparedItem,
+            origin,
+            toolMetaCache,
+            capabilities,
+            listOptions,
+          );
+        } else if (attentionOptions !== undefined) {
+          const itemStopJobId =
+            itemId !== undefined
+              ? attentionOptions.stopJobIdById?.get(itemId)
+              : attentionOptions.requestedStopJobId;
+          preparedItem =
+            attentionOptions.shapeResponse?.(preparedItem, itemToolName) ?? preparedItem;
+          preparedItem = pruneJobAttention(
+            preparedItem,
+            itemToolName,
+            attentionOptions.tracker,
+            itemStopJobId,
+          );
+        }
+        return ensureTextContentForStructuredResult(
+          redactMcpResponsePayload(preparedItem, itemContext, { isToolsList: itemIsToolsList }),
         );
-        continue;
+      };
+      if (Array.isArray(parsed)) {
+        const redactedItems = parsed.map(sanitizeSseItem).filter((item) => item !== undefined);
+        if (redactedItems.length === 0) continue;
+        outputBlocks.push([...prefixLines, `data: ${JSON.stringify(redactedItems)}`].join("\n"));
+      } else {
+        const redacted = sanitizeSseItem(parsed);
+        if (redacted === undefined) continue;
+        outputBlocks.push([...prefixLines, `data: ${JSON.stringify(redacted)}`].join("\n"));
       }
-      const itemIsToolsList =
-        itemContext.mode === "schema" ||
-        (attentionOptions?.contextForId === undefined && isToolsList);
-      if (itemIsToolsList) {
-        parsed = extractToolMetaFromListPayload(
-          parsed,
-          origin,
-          toolMetaCache,
-          capabilities,
-          listOptions,
-        );
-      } else if (attentionOptions !== undefined) {
-        const itemStopJobId =
-          itemId !== undefined
-            ? attentionOptions.stopJobIdById?.get(itemId)
-            : attentionOptions.requestedStopJobId;
-        parsed = attentionOptions.shapeResponse?.(parsed, itemToolName) ?? parsed;
-        parsed = pruneJobAttention(parsed, itemToolName, attentionOptions.tracker, itemStopJobId);
-      }
-      const redacted = ensureTextContentForStructuredResult(
-        redactMcpResponsePayload(parsed, itemContext, { isToolsList: itemIsToolsList }),
-      );
-      outputBlocks.push([...prefixLines, `data: ${JSON.stringify(redacted)}`].join("\n"));
     } catch {
       if (attentionOptions?.omitUnstructuredFrames !== true) {
         outputBlocks.push(
@@ -658,7 +676,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       readonly defaultMode?: "code" | "schema" | "strict";
     },
   ) => {
-    const items = Array.isArray(payload) ? payload : [payload];
+    const items = Array.isArray(payload) ? payload.flat(Infinity) : [payload];
     const projectRoots = new Set<string>();
     const hostnames = new Set<string>();
     const usernames = new Set<string>();
@@ -1815,11 +1833,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           resolvedAccess.token,
           protocolVersion,
         );
+        invalidateWebCodexIdentity(scopeMemory.identity);
+        scopeMemory.projectLookupGeneration += 1;
+        scopeMemory.projectLookupRetryAt = 0;
+        delete scopeMemory.projectLookup;
         if (needsIdentity) {
-          invalidateWebCodexIdentity(scopeMemory.identity);
-          scopeMemory.projectLookupGeneration += 1;
-          scopeMemory.projectLookupRetryAt = 0;
-          delete scopeMemory.projectLookup;
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
           if (retryGateResponse !== undefined) return retryGateResponse;

@@ -40,7 +40,7 @@ const RESOURCE_URI_ROUTING_KEYS = new Set([
 ]);
 
 const isWebCodexResourceUri = (value: string): boolean =>
-  value.includes("webcodex-resource://project/") || value.includes("webcodex-resource://file/");
+  WEBCODEX_RESOURCE_URI_PREFIX.test(value.trim());
 
 const PROJECT_SCOPE_KEYS = new Set([
   "project",

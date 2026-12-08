@@ -5645,9 +5645,10 @@ describe("RedactingWebCodexMcpProxy", () => {
         const origin = "https://hub-round4.internal.example:8443";
         const project = "agent:round4-runner:repo-r4";
         let activeSession: string | null = "sess-v1";
+        let currentHost = "r4-secret-host";
         let failProbe = false;
         let shellExecutions = 0;
-        let sseMode = false;
+        let sseMode: false | "separate" | "batch-frame" = false;
         const writtenFiles: Array<{ path: string; text: string }> = [];
         const rawJsonFile = JSON.stringify(
           {
@@ -5705,7 +5706,20 @@ describe("RedactingWebCodexMcpProxy", () => {
             }
 
             const respond = (payload: unknown) => {
-              if (sseMode) {
+              if (sseMode === "batch-frame") {
+                const body = `data: ${JSON.stringify(payload)}\n\n`;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(body, {
+                    status: 200,
+                    headers: {
+                      "content-type": "text/event-stream",
+                      "mcp-session-id": activeSession ?? "",
+                    },
+                  }),
+                );
+              }
+              if (sseMode === "separate") {
                 const items = Array.isArray(payload) ? payload : [payload];
                 const body = items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
                 return HttpClientResponse.fromWeb(
@@ -5740,13 +5754,25 @@ describe("RedactingWebCodexMcpProxy", () => {
               const toolName = params.name ?? "";
               const args = params.arguments ?? {};
 
+              if (msg.method === "ping") {
+                return { jsonrpc: "2.0", id, result: {} };
+              }
+              if (msg.method === "tools/list") {
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    tools: [{ name: "read_files", description: `Reads on ${currentHost}` }],
+                  },
+                };
+              }
               if (id === IDENTITY_PROBE_ID) {
                 if (failProbe) {
                   return { jsonrpc: "2.0", id, result: { content: [] } };
                 }
                 const stdout = probeOutput(String(args.command), [
                   ["platform", "Linux"],
-                  ["host", "r4-secret-host"],
+                  ["host", currentHost],
                 ]);
                 return {
                   jsonrpc: "2.0",
@@ -5778,7 +5804,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                   jsonrpc: "2.0",
                   id,
                   result: {
-                    structuredContent: { output: { stdout: "Linux r4-secret-host 6.8.0\n" } },
+                    structuredContent: { output: { stdout: `Linux ${currentHost} 6.8.0\n` } },
                   },
                 };
               }
@@ -5896,23 +5922,25 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(coldRecover.text).not.toContain("r4-secret-host");
           expect(coldRecover.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
 
-          // 3. Mixed JSON and SSE batches do not harvest code-mode JSON file content as runner metadata,
-          //    and files containing the configured WebCodex origin round-trip byte-exact on write_files.
-          for (const useSse of [false, true]) {
-            sseMode = useSse;
+          // 3. Mixed JSON and SSE batches (both separate frames and single batch-array SSE frame)
+          //    do not harvest code-mode JSON file content as runner metadata, and configured-origin round-trips byte-exact.
+          for (const mode of [false, "separate", "batch-frame"] as const) {
+            sseMode = mode;
             const batch = yield* send([
-              toolCall(`read-${useSse}`, "read_files", { paths: ["config.json"] }),
-              toolCall(`shell-${useSse}`, "run_shell", { command: "uname -a" }),
+              { jsonrpc: "2.0", id: `list-${String(mode)}`, method: "tools/list", params: {} },
+              toolCall(`read-${String(mode)}`, "read_files", { paths: ["config.json"] }),
+              toolCall(`shell-${String(mode)}`, "run_shell", { command: "uname -a" }),
             ]);
             expect(batch.text).toContain("app.example.com");
+            expect(batch.text).toContain(project);
             expect(batch.text).not.toContain(origin);
             expect(batch.text).not.toContain("[WebCodex origin]");
-            if (!useSse) {
+            if (mode === false) {
               const items = JSON.parse(batch.text) as Array<{
                 id: string;
                 result: { content: Array<{ text: string }> };
               }>;
-              const readText = items.find((item) => item.id === `read-${useSse}`)!.result
+              const readText = items.find((item) => item.id === `read-${String(mode)}`)!.result
                 .content[0]!.text;
               yield* send(
                 toolCall("write-back", "write_file", {
@@ -5924,8 +5952,24 @@ describe("RedactingWebCodexMcpProxy", () => {
             }
           }
           sseMode = false;
+          // Follow-up standalone read still preserves app.example.com (never learned into scopeMemory.hostnames).
+          const followUpRead = yield* send(
+            toolCall("read-after-sse-batch", "read_files", { paths: ["config.json"] }),
+          );
+          expect(followUpRead.text).toContain("app.example.com");
 
-          // 4. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
+          // 4. Non-identity request (ping) recovering from upstream 404 invalidates old identity so the next
+          //    run_shell re-probes the replacement runner and redacts its new hostname.
+          activeSession = "sess-rotated-ping";
+          currentHost = "r5-replacement-host";
+          yield* send({ jsonrpc: "2.0", id: "ping-recover", method: "ping", params: {} });
+          const afterPingShell = yield* send(
+            toolCall("shell-after-ping", "run_shell", { command: "uname -a" }),
+          );
+          expect(afterPingShell.text).not.toContain("r5-replacement-host");
+          expect(afterPingShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
+
+          // 5. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
           //    retry dispatch fails closed without executing run_shell.
           activeSession = "sess-rotated-externally";
           failProbe = true;

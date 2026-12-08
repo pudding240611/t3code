@@ -770,6 +770,18 @@ describe("WebCodex identity fallback", () => {
                   description: "Default branch on test runner",
                   default: "test",
                 },
+                properties: {
+                  type: "object",
+                  description: "Nested properties on test runner",
+                  default: { title: "test" },
+                },
+              },
+              patternProperties: {
+                enum: {
+                  type: "string",
+                  description: "Pattern enum on test runner",
+                  enum: ["test"],
+                },
               },
             },
           },
@@ -805,6 +817,16 @@ describe("WebCodex identity fallback", () => {
                 description: string;
                 default: string;
               };
+              properties: {
+                description: string;
+                default: { title: string };
+              };
+            };
+            patternProperties: {
+              enum: {
+                description: string;
+                enum: string[];
+              };
             };
           };
         }>;
@@ -835,6 +857,14 @@ describe("WebCodex identity fallback", () => {
       `Default branch on ${p("host", 1)} runner`,
     );
     expect(tool.inputSchema.properties.default.default).toBe("test");
+    expect(tool.inputSchema.properties.properties.description).toBe(
+      `Nested properties on ${p("host", 1)} runner`,
+    );
+    expect(tool.inputSchema.properties.properties.default).toEqual({ title: "test" });
+    expect(tool.inputSchema.patternProperties.enum.description).toBe(
+      `Pattern enum on ${p("host", 1)} runner`,
+    );
+    expect(tool.inputSchema.patternProperties.enum.enum).toEqual(["test"]);
 
     // A runner named "tools" must not rename protocol keys like result.tools in tools/list.
     const toolsHostIdentity = compileWebCodexIdentity([["host", "tools"]]);
@@ -893,5 +923,28 @@ describe("WebCodex identity fallback", () => {
     expect(redactedText).toContain(`"hub": "${p("private", 1)}"`);
     expect(redactedText).toContain(`"endpoint": "http://${p("ip", 1)}:8080"`);
     expect(placeholders.restore(redactedText)).toBe(rawJsonFile);
+
+    // webcodex:// bound resource URIs rewrite to workspace (and foreign ones to [remote-project]).
+    const listedResources = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        result: {
+          resources: [
+            { uri: `webcodex://projects/${boundProject}/files/src/a.ts` },
+            {
+              uri: `webcodex://projects/${Buffer.from(boundProject).toString("base64url")}/files/src/b.ts`,
+            },
+            { uri: "webcodex://projects/agent:other:repo/files/src/c.ts" },
+          ],
+        },
+      },
+      { mode: "strict", boundProject, redactIdentity },
+    ) as { result: { resources: Array<{ uri: string }> } };
+    expect(listedResources.result.resources.map((entry) => entry.uri)).toEqual([
+      "webcodex://projects/workspace/files/src/a.ts",
+      "webcodex://projects/workspace/files/src/b.ts",
+      "webcodex://projects/[remote-project]/files/src/c.ts",
+    ]);
   });
 });

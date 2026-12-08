@@ -283,7 +283,8 @@ const HOSTNAME_ASSIGNMENT =
   /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
 const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
 const TIMEZONE_ASSIGNMENT = /\b(TZ|timezone|time_zone)=(?!=)(?!\$)([A-Za-z0-9_+/:-]+)/g;
-const WEBCODEX_RESOURCE_URI_RE = /webcodex-resource:\/\/(project|file)\/([A-Za-z0-9+_-]+=*)/g;
+const WEBCODEX_RESOURCE_URI_RE =
+  /(webcodex-resource|webcodex):\/\/(projects?|files?)\/([^/\s"'<>?#]+)/g;
 const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
@@ -424,12 +425,7 @@ const CODE_MODE_CONTENT_KEYS = new Set([
 
 const SCHEMA_HUMAN_TEXT_KEYS = new Set(["description", "title"]);
 const SCHEMA_LITERAL_VALUE_KEYS = new Set(["default", "const", "enum", "examples"]);
-const SCHEMA_MAP_CONTAINER_KEYS = new Set([
-  "properties",
-  "patternproperties",
-  "$defs",
-  "definitions",
-]);
+const SCHEMA_MAP_KEYS = new Set(["properties", "patternProperties", "$defs", "definitions"]);
 
 export const redactSecretAndOrigin = (
   text: string,
@@ -459,18 +455,28 @@ export const redactSecretAndOrigin = (
       ? Buffer.from(boundProject, "utf8").toString("base64")
       : undefined;
   if (rewriteResourceUris) {
-    out = out.replace(WEBCODEX_RESOURCE_URI_RE, (_full, kind: string, segment: string) => {
-      if (segment === "workspace" || segment === "[remote-project]") {
-        return `webcodex-resource://${kind}/${segment}`;
-      }
-      const matchesBound =
-        boundProject !== undefined &&
-        (segment === b64Url ||
-          segment === b64Std ||
-          segment === boundProject ||
-          decodeBase64Segment(segment) === boundProject);
-      return `webcodex-resource://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
-    });
+    out = out.replace(
+      WEBCODEX_RESOURCE_URI_RE,
+      (_full, scheme: string, kind: string, segment: string) => {
+        if (segment === "workspace" || segment === "[remote-project]") {
+          return `${scheme}://${kind}/${segment}`;
+        }
+        let decodedSegment = segment;
+        try {
+          decodedSegment = decodeURIComponent(segment);
+        } catch {
+          // Keep raw segment when not valid percent-encoding.
+        }
+        const matchesBound =
+          boundProject !== undefined &&
+          (segment === b64Url ||
+            segment === b64Std ||
+            segment === boundProject ||
+            decodedSegment === boundProject ||
+            decodeBase64Segment(segment) === boundProject);
+        return `${scheme}://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
+      },
+    );
   }
   if (redactProjectIdentifiers) {
     out = out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/gi, "[remote project]");
@@ -1336,6 +1342,7 @@ const redactValueRecursive = (
   parentKey?: string,
   embeddedDepth = 0,
   insideSchemaLiteral = false,
+  insideSchemaMap = false,
 ): Schema.Json => {
   if (typeof value === "string") {
     const isMirrorText = parentKey === "mcpContentMirrorText";
@@ -1357,6 +1364,7 @@ const redactValueRecursive = (
             parentKey,
             embeddedDepth + 1,
             insideSchemaLiteral,
+            false,
           ),
         );
         if (isMirrorText || isStructuredContentText || redacted !== JSON.stringify(parsed)) {
@@ -1411,6 +1419,7 @@ const redactValueRecursive = (
         parentKey,
         embeddedDepth,
         insideSchemaLiteral,
+        false,
       ),
     );
   }
@@ -1507,12 +1516,12 @@ const redactValueRecursive = (
       key === "input_schema" ||
       key === "output_schema" ||
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
-    const inSchemaMap = parentKey !== undefined && SCHEMA_MAP_CONTAINER_KEYS.has(parentKey);
+    const inSchemaObject = nextInsideSchema || context.mode === "schema";
     const nextInsideSchemaLiteral =
       insideSchemaLiteral ||
-      (!inSchemaMap &&
-        (nextInsideSchema || context.mode === "schema") &&
-        SCHEMA_LITERAL_VALUE_KEYS.has(key));
+      (!insideSchemaMap && inSchemaObject && SCHEMA_LITERAL_VALUE_KEYS.has(key));
+    const nextInsideSchemaMap =
+      !insideSchemaMap && !nextInsideSchemaLiteral && inSchemaObject && SCHEMA_MAP_KEYS.has(key);
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
       const secretSafe = scrubSecrets(
@@ -1545,6 +1554,7 @@ const redactValueRecursive = (
         : normalized,
       embeddedDepth,
       nextInsideSchemaLiteral,
+      nextInsideSchemaMap,
     );
   }
   return next;
