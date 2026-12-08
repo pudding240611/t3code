@@ -13,11 +13,14 @@ import {
   IDENTITY_PROBE_ID,
   invalidateWebCodexIdentity,
   makeWebCodexIdentityPlaceholders,
+  REDACTION_PLACEHOLDER_NONCE,
   refreshWebCodexIdentity,
   webCodexIdentityFromProjectRoot,
   type WebCodexIdentityCache,
 } from "./WebCodexIdentityDictionary.ts";
 import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
+
+const p = (kind: string, n: number) => `[redacted-${kind}-${n}-${REDACTION_PLACEHOLDER_NONCE}]`;
 
 describe("WebCodex structured redaction", () => {
   it("allows runner and job status values and scrubs an unfamiliar status string", () => {
@@ -87,7 +90,7 @@ describe("WebCodex identity fallback", () => {
     expect(legacy).toContain("USER=[redacted-user]");
     expect(redactWebCodexText(text, { redactIdentity: unprobed })).toBe(legacy);
     expect(redactWebCodexText("see private-term-x", { redactIdentity: unprobed })).toBe(
-      "see [redacted-private-1]",
+      `see ${p("private", 1)}`,
     );
   });
 
@@ -97,7 +100,7 @@ describe("WebCodex identity fallback", () => {
       ["host", "serv"],
     ]);
     expect(probed("Stop one existing WebCodex Job on serv")).toBe(
-      "Stop one existing WebCodex Job on [redacted-host-1]",
+      `Stop one existing WebCodex Job on ${p("host", 1)}`,
     );
   });
 
@@ -110,10 +113,10 @@ describe("WebCodex identity fallback", () => {
     );
     expect(redactIdentity.probed).toBe(false);
     expect(redactWebCodexText("dev\n/home/dev/other", { redactIdentity })).toBe(
-      "[redacted-user-1]\n[redacted-host-path-1]",
+      `${p("user", 1)}\n${p("host-path", 1)}`,
     );
     expect(redactWebCodexText("dev\n/home/dev/other", { mode: "code", redactIdentity })).toBe(
-      "[redacted-user-1]\n[redacted-host-path-2]/other",
+      `${p("user", 1)}\n${p("host-path", 2)}/other`,
     );
   });
 
@@ -126,7 +129,7 @@ describe("WebCodex identity fallback", () => {
     const text = "A-HOST.example.test a-host.example.test 192.0.2.42";
     const first = compileWebCodexIdentity(entries, [], placeholders);
     const redacted = first(text);
-    expect(redacted).toBe("[redacted-host-1] [redacted-host-2] [redacted-ip-1]");
+    expect(redacted).toBe(`${p("host", 1)} ${p("host", 2)} ${p("ip", 1)}`);
     const refreshed = compileWebCodexIdentity(entries.toReversed(), [], placeholders);
     expect(refreshed(text)).toBe(redacted);
     expect(placeholders.restore(redacted)).toBe(text);
@@ -138,7 +141,7 @@ describe("WebCodex identity fallback", () => {
     expect(probed.probed).toBe(true);
     expect(
       redactWebCodexText("whoami: runner-person; ver=1.2.3.4", { redactIdentity: probed }),
-    ).toBe("whoami: [redacted-user-1]; ver=1.2.3.4");
+    ).toBe(`whoami: ${p("user", 1)}; ver=1.2.3.4`);
   });
 
   it.each(["code", "schema", "diagnostic", "strict"] as const)(
@@ -153,8 +156,8 @@ describe("WebCodex identity fallback", () => {
         }),
       ).toBe(
         mode === "code" || mode === "schema"
-          ? "/home/alice/project [redacted-host-path-1]/project"
-          : "/home/alice/project [redacted-host-path-1]",
+          ? `/home/alice/project ${p("host-path", 1)}/project`
+          : `/home/alice/project ${p("host-path", 1)}`,
       );
     },
   );
@@ -173,11 +176,11 @@ describe("WebCodex identity fallback", () => {
         "https://api.myfamily.com acme.io sub.acme.io mba-alice.corp.net notmyfamily.com acmecorp mba-alice2",
       ),
     ).toBe(
-      "https://api.[redacted-private-1] [redacted-private-2].io sub.[redacted-private-2].io [redacted-host-1].corp.net notmyfamily.com acmecorp mba-alice2",
+      `https://api.${p("private", 1)} ${p("private", 2)}.io sub.${p("private", 2)}.io ${p("host", 1)}.corp.net notmyfamily.com acmecorp mba-alice2`,
     );
     // Stricter dot boundaries remain for IPs and ordinary identifiers.
     expect(redactIdentity("1.10.253.19.45 10.253.19.45.9 obj.alice alice.ts 10.253.19.45")).toBe(
-      "1.10.253.19.45 10.253.19.45.9 obj.alice alice.ts [redacted-ip-1]",
+      `1.10.253.19.45 10.253.19.45.9 obj.alice alice.ts ${p("ip", 1)}`,
     );
   });
 
@@ -194,14 +197,14 @@ describe("WebCodex identity fallback", () => {
         projectRoots: ["/Users/alice/projects/repo-a"],
         redactIdentity,
       }),
-    ).toBe("/workspace/src/app.ts [redacted-host-path-1] [redacted-host-path-2]");
+    ).toBe(`/workspace/src/app.ts ${p("host-path", 1)} ${p("host-path", 2)}`);
     expect(
       redactWebCodexText("/Users/alice/personal/file.txt", {
         mode: "code",
         projectRoots: ["/Users/alice/projects/repo-a"],
         redactIdentity,
       }),
-    ).toBe("[redacted-host-path-3]/personal/file.txt");
+    ).toBe(`${p("host-path", 3)}/personal/file.txt`);
   });
 
   it("normalizes equivalent IPv6 and IPv4-mapped IPv6 spellings without masking unrelated IPv6", () => {
@@ -213,7 +216,7 @@ describe("WebCodex identity fallback", () => {
       "2001:0db8:0000:0000:0000:0000:0000:cafe 2001:db8:0:0:0:0:0:cafe 0:0:0:0:0:ffff:10.253.19.45 ::ffff:0afd:132d fe80::200 0000:0000:0000:0000:0000:0000:0000:0001",
     );
     expect(out).toBe(
-      "[redacted-ip-1] [redacted-ip-2] [redacted-ip-3] [redacted-ip-4] fe80::200 0000:0000:0000:0000:0000:0000:0000:0001",
+      `${p("ip", 1)} ${p("ip", 2)} ${p("ip", 3)} ${p("ip", 4)} fe80::200 0000:0000:0000:0000:0000:0000:0000:0001`,
     );
   });
 
@@ -273,7 +276,7 @@ describe("WebCodex identity fallback", () => {
       'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "serv";\n';
     const redacted = redactWebCodexText(source, { mode: "code", redactIdentity });
     expect(redacted).toBe(
-      'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "[redacted-host-1]";\n',
+      `const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "${p("host", 1)}";\n`,
     );
     expect(placeholders.restore(redacted)).toBe(source);
   });
@@ -420,7 +423,7 @@ describe("WebCodex identity fallback", () => {
       'const uri = "webcodex-resource://project/other-project/README.md";',
     );
     expect(file.text).not.toContain("my-nas.local");
-    expect(file.text).toMatch(/\[redacted-host-\d+\]/);
+    expect(file.text).toMatch(/\[redacted-host-\d+-[a-z0-9]+\]/);
     expect(placeholders.restore(file.text)).toBe(fileContent);
   });
 
@@ -545,8 +548,8 @@ describe("WebCodex identity fallback", () => {
     );
     expect(out).toBe(
       [
-        "https://preview.[redacted-ip-1].sslip.io/health",
-        "[redacted-ip-1].nip.io",
+        `https://preview.${p("ip", 1)}.sslip.io/health`,
+        `${p("ip", 1)}.nip.io`,
         "version 1.192.0.2.45",
         "oid 192.0.2.45.9",
         "bigger 192.0.2.456",
@@ -649,7 +652,7 @@ describe("WebCodex identity fallback", () => {
     expect(spacedOut).toContain("ls '[redacted-host-path-");
     expect(spacedOut).toContain("with token123");
     expect(spacedOut).toContain("on 100.73.34.20");
-    expect(spacedOut).toMatch(/\[redacted-host-path-\d+\] \[redacted-host-path\]/);
+    expect(spacedOut).toMatch(/\[redacted-host-path-\d+-[a-z0-9]+\] \[redacted-host-path\]/);
 
     // 6(e): Per-scope placeholder and emitted-unresolved collections cap at 4,096 entries, evicting oldest.
     const placeholders = makeWebCodexIdentityPlaceholders();
@@ -659,8 +662,8 @@ describe("WebCodex identity fallback", () => {
     for (let i = 3; i <= 4097; i += 1) {
       lastToken = placeholders.forValue("ip", `10.0.${Math.floor(i / 256)}.${i % 256}`);
     }
-    expect(firstToken).toBe("[redacted-ip-1]");
-    expect(lastToken).toBe("[redacted-ip-4097]");
+    expect(firstToken).toBe(p("ip", 1));
+    expect(lastToken).toBe(p("ip", 4097));
     expect(placeholders.restore(firstToken)).toBeUndefined();
     expect(placeholders.restore(secondToken)).toBe("10.0.0.2");
     expect(placeholders.restore(lastToken)).toBe("10.0.16.1");
@@ -673,5 +676,61 @@ describe("WebCodex identity fallback", () => {
     expect(placeholders.restore('const literal = "[redacted-secret]";')).toBe(
       'const literal = "[redacted-secret]";',
     );
+  });
+
+  it("keeps bound project IDs byte-exact in code mode and isolates process-nonced placeholders from literal text", () => {
+    const boundProject = "agent:runner-alpha:repo-beta";
+    const b64Url = Buffer.from(boundProject, "utf8").toString("base64url");
+    const b64Std = Buffer.from(boundProject, "utf8").toString("base64");
+    const pctEncoded = encodeURIComponent(boundProject);
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const redactIdentity = compileWebCodexIdentity([["ip", "10.253.19.45"]], [], placeholders);
+
+    // 2(a): Code-mode file content preserves bound project IDs, encoded forms, and resource URIs byte-exact,
+    // while routing uri fields still rewrite to workspace.
+    const sourceText = [
+      `const raw = "${boundProject}";`,
+      `const b64Url = "${b64Url}";`,
+      `const b64Std = "${b64Std}";`,
+      `const pct = "${pctEncoded}";`,
+      `const uri = "webcodex-resource://project/${b64Url}/src/a.ts";`,
+      `const ip = "10.253.19.45";`,
+      'const literalMarker = "[redacted-ip-1]";',
+      'const literalOther = "[redacted-ip-99]";',
+    ].join("\n");
+    const payload = redactMcpResponsePayload(
+      {
+        result: {
+          structuredContent: {
+            files: [
+              {
+                uri: `webcodex-resource://project/${b64Url}/src/a.ts`,
+                path: "src/a.ts",
+                text: sourceText,
+              },
+            ],
+          },
+        },
+      },
+      { mode: "code", boundProject, redactIdentity },
+    ) as { result: { structuredContent: { files: Array<{ uri: string; text: string }> } } };
+
+    const file = payload.result.structuredContent.files[0]!;
+    expect(file.uri).toBe("webcodex-resource://project/workspace/src/a.ts");
+    expect(file.text).toContain(`const raw = "${boundProject}";`);
+    expect(file.text).toContain(`const b64Url = "${b64Url}";`);
+    expect(file.text).toContain(`const b64Std = "${b64Std}";`);
+    expect(file.text).toContain(`const pct = "${pctEncoded}";`);
+    expect(file.text).toContain(`const uri = "webcodex-resource://project/${b64Url}/src/a.ts";`);
+    expect(file.text).toContain(`const ip = "${p("ip", 1)}";`);
+
+    // 2(b): Nonce format is 4-6 lowercase alnum chars; literal [redacted-ip-1] and [redacted-ip-99]
+    // without this process nonce are neither restored nor rejected, while nonced markers restore or reject.
+    expect(REDACTION_PLACEHOLDER_NONCE).toMatch(/^[a-z0-9]{4,6}$/);
+    expect(placeholders.restore(file.text)).toBe(sourceText);
+    expect(placeholders.restore('const x = "[redacted-ip-1]"; const y = "[redacted-ip-99]";')).toBe(
+      'const x = "[redacted-ip-1]"; const y = "[redacted-ip-99]";',
+    );
+    expect(placeholders.restore(`const unknown = "${p("ip", 99)}";`)).toBeUndefined();
   });
 });

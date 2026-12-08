@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { injectToolArguments, validateAndRewriteToolArguments } from "./WebCodexArgInjection.ts";
-import { makeWebCodexIdentityPlaceholders } from "./WebCodexIdentityDictionary.ts";
+import {
+  makeWebCodexIdentityPlaceholders,
+  REDACTION_PLACEHOLDER_NONCE,
+} from "./WebCodexIdentityDictionary.ts";
+
+const p = (kind: string, n: number) => `[redacted-${kind}-${n}-${REDACTION_PLACEHOLDER_NONCE}]`;
 
 const project = "agent:bound-runner:project-a";
 const injection = {
@@ -166,7 +171,7 @@ describe("WebCodex argument preparation", () => {
   it("scopes file-write restoration to content fields, normalizes placeholder case, tracks emitted placeholders, and leaves content resource URIs untouched", () => {
     const placeholders = makeWebCodexIdentityPlaceholders();
     const ipToken = placeholders.forValue("ip", "10.253.19.45");
-    expect(ipToken).toBe("[redacted-ip-1]");
+    expect(ipToken).toBe(p("ip", 1));
     placeholders.recordEmitted("[redacted-host]");
 
     // runner:"[redacted-host]" is routed through runner alias rewriting even when [redacted-host] was emitted,
@@ -386,7 +391,18 @@ describe("WebCodex argument preparation", () => {
       ),
     ).toMatchObject({ ok: false, error: expect.stringContaining("..") });
 
-    // Unknown or stale numbered placeholder in a path is rejected.
+    // Unknown or stale process-nonced placeholder in a path is rejected,
+    // while a literal non-nonced [redacted-host-99] filename is left untouched.
+    expect(
+      validateAndRewriteToolArguments(
+        { path: `src/${p("host", 99)}.js` },
+        "read_files",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
     expect(
       validateAndRewriteToolArguments(
         { path: "src/[redacted-host-99].js" },
@@ -396,6 +412,9 @@ describe("WebCodex argument preparation", () => {
         ["src"],
         { wrapped: false, restore: placeholders.restore, projectRoots },
       ),
-    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
+    ).toEqual({
+      ok: true,
+      args: { path: "src/[redacted-host-99].js" },
+    });
   });
 });

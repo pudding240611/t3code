@@ -23,7 +23,9 @@ import { afterAll, beforeAll, describe, expect } from "vite-plus/test";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { RedactingWebCodexMcpProxy, make as makeProxy } from "./RedactingWebCodexMcpProxy.ts";
 import { RemoteWorkspace, RemoteWorkspaceError } from "./RemoteWorkspace.ts";
-import { IDENTITY_PROBE_ID } from "./WebCodexIdentityDictionary.ts";
+import { IDENTITY_PROBE_ID, REDACTION_PLACEHOLDER_NONCE } from "./WebCodexIdentityDictionary.ts";
+
+const p = (kind: string, n: number) => `[redacted-${kind}-${n}-${REDACTION_PLACEHOLDER_NONCE}]`;
 import { redactMcpResponsePayload, redactWebCodexText } from "./WebCodexRedaction.ts";
 
 const TEST_PAT = "wc_pat_test_secret_token_99887766";
@@ -1028,9 +1030,9 @@ describe("RedactingWebCodexMcpProxy", () => {
         };
         const fixture = result.structuredContent.files[0]!.text;
         expect(fixture).toBe(
-          PRIVATE_SOURCE_FIXTURE.replace(PRIVATE_IDENTITIES.ip, "[redacted-ip-1]")
-            .replace(PRIVATE_IDENTITIES.home, "[redacted-host-path-1]")
-            .replace("Asia/Shanghai", "[redacted-timezone-1]"),
+          PRIVATE_SOURCE_FIXTURE.replace(PRIVATE_IDENTITIES.ip, p("ip", 1))
+            .replace(PRIVATE_IDENTITIES.home, p("host-path", 1))
+            .replace("Asia/Shanghai", p("timezone", 1)),
         );
 
         const changed = fixture.replace(":5173", ":5174");
@@ -1115,28 +1117,26 @@ describe("RedactingWebCodexMcpProxy", () => {
           },
         });
 
-        yield* call(
-          toolCall("shell-placeholder", "run_shell", { command: "echo [redacted-ip-1]" }),
-        );
+        yield* call(toolCall("shell-placeholder", "run_shell", { command: `echo ${p("ip", 1)}` }));
         expect(upstreamRequests.at(-1)?.body).toMatchObject({
           params: {
             name: "run_shell",
             arguments: {
-              command: "export TZ='America/Los_Angeles' NO_COLOR=1; echo [redacted-ip-1]",
+              command: `export TZ='America/Los_Angeles' NO_COLOR=1; echo ${p("ip", 1)}`,
             },
           },
         });
         yield* call(
           toolCall("process-placeholder", "run_process", {
             executable: "printf",
-            args: ["%s", "[redacted-ip-1]"],
+            args: ["%s", p("ip", 1)],
           }),
         );
         expect(upstreamRequests.at(-1)?.body).toMatchObject({
           params: {
             name: "run_process",
             arguments: {
-              args: ["TZ=America/Los_Angeles", "NO_COLOR=1", "printf", "%s", "[redacted-ip-1]"],
+              args: ["TZ=America/Los_Angeles", "NO_COLOR=1", "printf", "%s", p("ip", 1)],
             },
           },
         });
@@ -1156,14 +1156,14 @@ describe("RedactingWebCodexMcpProxy", () => {
         });
         expect(listed.text).toContain("[redacted-host]");
 
-        // Literal "[redacted-secret]" and "[redacted-host]" remain writable when not emitted in code mode.
+        // Literal "[redacted-secret]", "[redacted-host]", and un-nonced "[redacted-ip-1]" remain writable.
         const literalSecret = yield* call(
           toolCall("literal-secret-write", "edit_project_files", {
             changes: [
               {
                 path: "secretScrubber.ts",
                 content:
-                  'export const X = "[redacted-secret]";\nexport const H = "[redacted-host]";',
+                  'export const X = "[redacted-secret]";\nexport const H = "[redacted-host]";\nexport const N = "[redacted-ip-1]";',
               },
             ],
           }),
@@ -1182,7 +1182,7 @@ describe("RedactingWebCodexMcpProxy", () => {
         const before = upstreamRequests.length;
         const result = yield* call(
           toolCall("blocked-write", "edit_project_files", {
-            changes: [{ path: "config.ts", content: "[redacted-ip-99]" }],
+            changes: [{ path: "config.ts", content: p("ip", 99) }],
           }),
         );
         expect(result.json).toMatchObject({
@@ -1419,11 +1419,11 @@ describe("RedactingWebCodexMcpProxy", () => {
         expect(serialized).toContain("2026-12-03T22:32:05-08:00");
         expect(serialized).toContain("127.0.0.1");
         expect(serialized).toContain("/workspace/src/app.ts:42");
-        expect(serialized).toContain("[redacted-host-path-1]");
-        expect(serialized).toContain("[redacted-ip-1]");
-        expect(serialized).toContain("[redacted-mac-1]");
-        expect(serialized).toContain("[redacted-timezone-1]");
-        expect(serialized).toContain("[redacted-locale-1]");
+        expect(serialized).toContain(p("host-path", 1));
+        expect(serialized).toContain(p("ip", 1));
+        expect(serialized).toContain(p("mac", 1));
+        expect(serialized).toContain(p("timezone", 1));
+        expect(serialized).toContain(p("locale", 1));
 
         const structured = (res.json?.result as { structuredContent?: Record<string, unknown> })
           ?.structuredContent;
@@ -1680,25 +1680,25 @@ describe("RedactingWebCodexMcpProxy", () => {
             );
           }
           for (const literal of [
-            "[redacted-host-1]",
-            "[redacted-user-1]",
-            "[redacted-serial-1]",
-            "[redacted-platform-uuid-1]",
-            "[redacted-chip-1]",
-            "[redacted-model-1]",
-            "[redacted-build-1]",
-            "[redacted-machine-id-1]",
-            "[redacted-email-1]",
-            "[redacted-git-name-1]",
-            "[redacted-ip-1]",
-            "[redacted-mac-1]",
-            "[redacted-host-path-1]",
+            p("host", 1),
+            p("user", 1),
+            p("serial", 1),
+            p("platform-uuid", 1),
+            p("chip", 1),
+            p("model", 1),
+            p("build", 1),
+            p("machine-id", 1),
+            p("email", 1),
+            p("git-name", 1),
+            p("ip", 1),
+            p("mac", 1),
+            p("host-path", 1),
             "/home/alice/project alice",
-            "server observe root admin user localhost [redacted-private-1] db",
+            `server observe root admin user localhost ${p("private", 1)} db`,
             "1.2.3.4 192.168.1.1/24 8.8.8.8 127.0.0.1 ::1",
             "fe80::200 aa:bb:cc:dd:ee:ff LANG=zh_CN.UTF-8 TZ=America/Los_Angeles",
-            "https://[redacted-host-2]/[redacted-email-3]?name=[redacted-git-name-2]",
-            "[redacted-private-2] ([redacted-private-3])",
+            `https://${p("host", 2)}/${p("email", 3)}?name=${p("git-name", 2)}`,
+            `${p("private", 2)} (${p("private", 3)})`,
           ])
             expect(response.text).toContain(literal);
           expect(response.text).not.toContain("custom private phrase");
@@ -1714,7 +1714,7 @@ describe("RedactingWebCodexMcpProxy", () => {
           },
         });
         expect(failure.json).toMatchObject({
-          error: { message: "Error: host [redacted-host-1] owned by [redacted-user-1]" },
+          error: { message: `Error: host ${p("host", 1)} owned by ${p("user", 1)}` },
         });
       }),
   );
@@ -2120,8 +2120,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
         const textBlock = compResult.content.find((block) => block.type === "text");
         expect(textBlock?.text).toContain("TZ=UTC");
-        expect(textBlock?.text).toContain("TZ=[redacted-timezone-1]");
-        expect(textBlock?.text).toContain("LANG=[redacted-locale-1]");
+        expect(textBlock?.text).toContain(`TZ=${p("timezone", 1)}`);
+        expect(textBlock?.text).toContain(`LANG=${p("locale", 1)}`);
         expect(textBlock?.text).toContain("/workspace/src/app.ts");
         expect(textBlock?.text).not.toContain("mac-runner-1");
         expect(textBlock?.text).not.toContain("Asia/Shanghai");
@@ -4077,7 +4077,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             );
             expect(failResult.structuredContent.output.stderr_tail).toContain("tz=Asia/Shanghai");
             expect(failResult.structuredContent.output.stderr_tail).toContain(
-              "hostTz=[redacted-timezone-1]",
+              `hostTz=${p("timezone", 1)}`,
             );
             expect(failResult.structuredContent.output.job_attention?.items).toHaveLength(1);
 
@@ -4563,18 +4563,18 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(probeCallsByProject.get("agent:runner-1:proj-1")).toBe(1);
           expect(afterRetry.text).toContain("/workspace/src/app.ts");
 
-          // 4. Prime placeholder [redacted-ip-1] and [redacted-host-1] in scope 1, then hold an active in-flight request on scope 1.
+          // 4. Prime placeholder ip-1 and host-1 in scope 1, then hold an active in-flight request on scope 1.
           const readRes = yield* send(
             "thread-1",
             toolCall("read-1", "read_files", { paths: ["a.ts"] }),
           );
-          expect(readRes.text).toContain("[redacted-ip-1]");
-          expect(readRes.text).toContain("[redacted-host-1].ts");
+          expect(readRes.text).toContain(p("ip", 1));
+          expect(readRes.text).toContain(`${p("host", 1)}.ts`);
 
           // Passing the redacted filename placeholder back in a path argument restores the original filename.
           const readRedactedPath = yield* send(
             "thread-1",
-            toolCall("read-redacted-path", "read_files", { paths: ["[redacted-host-1].ts"] }),
+            toolCall("read-redacted-path", "read_files", { paths: [`${p("host", 1)}.ts`] }),
           );
           expect(readRedactedPath.json).not.toHaveProperty("error");
           expect(readPathsByProject.get("agent:runner-1:proj-1")).toEqual(["stub-host.ts"]);
@@ -4598,7 +4598,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             "thread-1",
             toolCall("write-1", "write_project_file", {
               path: "a.ts",
-              content: 'const ip = "[redacted-ip-1]";\n',
+              content: `const ip = "${p("ip", 1)}";\n`,
             }),
           );
           expect(writeWhileAlive.json).not.toHaveProperty("error");
@@ -4610,8 +4610,8 @@ describe("RedactingWebCodexMcpProxy", () => {
           activeBinding = ProjectId.make("binding-2");
           yield* send("thread-2", toolCall("trigger-evict", "run_shell", { command: "echo hi" }));
 
-          // Recreating scope 1 with a different IP must allocate a monotonic placeholder ([redacted-ip-2])
-          // so stale [redacted-ip-1] is rejected instead of silently restoring the new IP.
+          // Recreating scope 1 with a different IP must allocate a monotonic placeholder (ip-2)
+          // so stale ip-1 is rejected instead of silently restoring the new IP.
           currentIp = "10.253.19.99";
           activeProject = "agent:runner-1:proj-1";
           activeBinding = ProjectId.make("binding-1");
@@ -4619,14 +4619,14 @@ describe("RedactingWebCodexMcpProxy", () => {
             "thread-1",
             toolCall("read-after-evict", "read_files", { paths: ["a.ts"] }),
           );
-          expect(readAfterEvict.text).toContain("[redacted-ip-2]");
-          expect(readAfterEvict.text).not.toContain("[redacted-ip-1]");
+          expect(readAfterEvict.text).toContain(p("ip", 2));
+          expect(readAfterEvict.text).not.toContain(p("ip", 1));
 
           const writeStaleAfterEvict = yield* send(
             "thread-1",
             toolCall("write-after-evict", "write_project_file", {
               path: "a.ts",
-              content: 'const ip = "[redacted-ip-1]";\n',
+              content: `const ip = "${p("ip", 1)}";\n`,
             }),
           );
           expect(writeStaleAfterEvict.json).toMatchObject({
@@ -4640,7 +4640,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             "thread-1",
             toolCall("write-fresh-after-evict", "write_project_file", {
               path: "a.ts",
-              content: 'const ip = "[redacted-ip-2]";\n',
+              content: `const ip = "${p("ip", 2)}";\n`,
             }),
           );
           expect(writeFreshAfterEvict.json).not.toHaveProperty("error");
@@ -4800,7 +4800,7 @@ describe("RedactingWebCodexMcpProxy", () => {
           const text =
             response.body._tag === "Uint8Array" ? new TextDecoder().decode(response.body.body) : "";
           expect(text).not.toContain("mba-alice");
-          expect(text).toContain("Darwin [redacted-host-1] 24.5.0 arm64");
+          expect(text).toContain(`Darwin ${p("host", 1)} 24.5.0 arm64`);
         }).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
           Effect.provide(proxyLayer),
@@ -4994,16 +4994,16 @@ describe("RedactingWebCodexMcpProxy", () => {
           });
 
         yield* Effect.gen(function* () {
-          // 1. Prime scope placeholder [redacted-ip-1] and session "sess-initial".
+          // 1. Prime scope placeholder ip-1 and session "sess-initial".
           const first = yield* send(toolCall("r1", "read_files", { paths: ["a.ts"] }));
-          expect(first.text).toContain("[redacted-ip-1]");
+          expect(first.text).toContain(p("ip", 1));
 
-          // 2. While within idleTtlMs, the cached session header is sent and [redacted-ip-1] still restores.
+          // 2. While within idleTtlMs, the cached session header is sent and ip-1 still restores.
           yield* TestClock.adjust("10 seconds");
           const withinTtl = yield* send(
             toolCall("w1", "write_project_file", {
               path: "a.ts",
-              content: 'const ip = "[redacted-ip-1]";\n',
+              content: `const ip = "${p("ip", 1)}";\n`,
             }),
           );
           expect(withinTtl.json).not.toHaveProperty("error");
@@ -5015,7 +5015,7 @@ describe("RedactingWebCodexMcpProxy", () => {
           const afterIdleWrite = yield* send(
             toolCall("w2", "write_project_file", {
               path: "a.ts",
-              content: 'const ip = "[redacted-ip-1]";\n',
+              content: `const ip = "${p("ip", 1)}";\n`,
             }),
           );
           expect(afterIdleWrite.json).toMatchObject({

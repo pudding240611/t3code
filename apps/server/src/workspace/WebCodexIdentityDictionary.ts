@@ -160,10 +160,25 @@ export type RedactWebCodexIdentity = ((
   readonly recordEmitted: (placeholder: string) => void;
 };
 
+const NONCE_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+const generatePlaceholderNonce = (): string => {
+  const bytes = NodeCrypto.randomBytes(6);
+  let nonce = "";
+  for (const byte of bytes) {
+    nonce += NONCE_ALPHABET[byte % NONCE_ALPHABET.length]!;
+  }
+  return nonce;
+};
+export const REDACTION_PLACEHOLDER_NONCE = generatePlaceholderNonce();
+
 const REDACTION_PLACEHOLDER = /\[redacted-[a-z][a-z0-9-]*\]/gi;
 export const EMITTED_PLACEHOLDER_PATTERN = /\[redacted-[a-z][a-z0-9-]*\]|⟦redacted⟧/gi;
-const NUMBERED_IDENTITY_PLACEHOLDER = new RegExp(
-  `^\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+\\]$`,
+const PROCESS_NUMBERED_PLACEHOLDER = new RegExp(
+  `\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-${REDACTION_PLACEHOLDER_NONCE}\\]`,
+  "gi",
+);
+const PROCESS_NUMBERED_PLACEHOLDER_EXACT = new RegExp(
+  `^\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+-${REDACTION_PLACEHOLDER_NONCE}\\]$`,
   "i",
 );
 
@@ -186,7 +201,7 @@ export const makeWebCodexIdentityPlaceholders = (
       }
       const index = (counts.get(kind) ?? 0) + 1;
       counts.set(kind, index);
-      const placeholder = `[redacted-${kind}-${index}]`;
+      const placeholder = `[redacted-${kind}-${index}-${REDACTION_PLACEHOLDER_NONCE}]`;
       while (placeholders.size >= maxEntries) {
         const oldest = placeholders.entries().next().value;
         if (oldest === undefined) break;
@@ -199,6 +214,8 @@ export const makeWebCodexIdentityPlaceholders = (
     },
     recordEmitted: (placeholder: string): void => {
       const lower = placeholder.toLowerCase();
+      // Process-nonced numbered placeholders are validated via PROCESS_NUMBERED_PLACEHOLDER directly.
+      if (PROCESS_NUMBERED_PLACEHOLDER_EXACT.test(lower)) return;
       if (emittedUnresolved.has(lower)) {
         emittedUnresolved.delete(lower);
       } else {
@@ -211,14 +228,22 @@ export const makeWebCodexIdentityPlaceholders = (
       emittedUnresolved.add(lower);
     },
     restore: (text: string): string | undefined => {
-      const restored = text.replace(
-        REDACTION_PLACEHOLDER,
-        (match) => values.get(match.toLowerCase()) ?? match,
-      );
+      let hasUnknownProcessPlaceholder = false;
+      const restored = text.replace(PROCESS_NUMBERED_PLACEHOLDER, (match) => {
+        const original = values.get(match.toLowerCase());
+        if (original === undefined) {
+          hasUnknownProcessPlaceholder = true;
+          return match;
+        }
+        return original;
+      });
+      if (hasUnknownProcessPlaceholder) {
+        return undefined;
+      }
       EMITTED_PLACEHOLDER_PATTERN.lastIndex = 0;
       for (const match of restored.matchAll(EMITTED_PLACEHOLDER_PATTERN)) {
         const lower = match[0].toLowerCase();
-        if (emittedUnresolved.has(lower) || NUMBERED_IDENTITY_PLACEHOLDER.test(lower)) {
+        if (emittedUnresolved.has(lower)) {
           return undefined;
         }
       }

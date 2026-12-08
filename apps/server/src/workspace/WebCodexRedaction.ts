@@ -405,12 +405,30 @@ const RESPONSE_RESOURCE_URI_KEYS = new Set([
   "source_uri",
 ]);
 
+const CODE_MODE_CONTENT_KEYS = new Set([
+  "text",
+  "content",
+  "contents",
+  "diff",
+  "patch",
+  "unified_diff",
+  "lines",
+  "line",
+  "hunk",
+  "hunks",
+  "snippet",
+  "preview",
+  "body",
+  "mcpContentText",
+]);
+
 export const redactSecretAndOrigin = (
   text: string,
   token: string | undefined,
   origin: string | undefined,
   boundProject?: string,
   rewriteResourceUris = true,
+  redactProjectIdentifiers = true,
 ): string => {
   let out = redactTokenText(text, token);
   if (origin !== undefined && origin.length > 0) {
@@ -438,17 +456,19 @@ export const redactSecretAndOrigin = (
       return `webcodex-resource://${kind}/${matchesBound ? "workspace" : "[remote-project]"}`;
     });
   }
-  out = out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/gi, "[remote project]");
-  if (boundProject !== undefined && boundProject.length >= 6) {
-    if (b64Url !== undefined && b64Url.length >= 8) {
-      out = out.replaceAll(b64Url, "[remote project]");
-    }
-    if (b64Std !== undefined && b64Std !== b64Url && b64Std.length >= 8) {
-      out = out.replaceAll(b64Std, "[remote project]");
-    }
-    const pctEncoded = encodeURIComponent(boundProject);
-    if (pctEncoded !== boundProject && pctEncoded.length >= 8) {
-      out = out.replaceAll(pctEncoded, "[remote project]");
+  if (redactProjectIdentifiers) {
+    out = out.replace(/agent:[^:\s"'<>]+:[^\s"'<>),;]+/gi, "[remote project]");
+    if (boundProject !== undefined && boundProject.length >= 6) {
+      if (b64Url !== undefined && b64Url.length >= 8) {
+        out = out.replaceAll(b64Url, "[remote project]");
+      }
+      if (b64Std !== undefined && b64Std !== b64Url && b64Std.length >= 8) {
+        out = out.replaceAll(b64Std, "[remote project]");
+      }
+      const pctEncoded = encodeURIComponent(boundProject);
+      if (pctEncoded !== boundProject && pctEncoded.length >= 8) {
+        out = out.replaceAll(pctEncoded, "[remote project]");
+      }
     }
   }
   return out;
@@ -882,10 +902,12 @@ export const redactWebCodexText = (
   context: WebCodexRedactionContext,
   pathReference = false,
   rewriteResourceUris?: boolean,
+  redactProjectIdentifiers?: boolean,
 ): string => {
   const mode = context.mode ?? "strict";
   const isStrictOrDiagnostic = mode === "strict" || mode === "diagnostic";
   const shouldRewriteResourceUris = rewriteResourceUris ?? mode !== "code";
+  const shouldRedactProjectIdentifiers = redactProjectIdentifiers ?? mode !== "code";
   // Strip ANSI escape sequences BEFORE secret/origin redaction in diagnostic/strict modes so
   // color codes inserted mid-token can never split a secret past matching and reassemble it.
   const normalizedInput =
@@ -896,6 +918,7 @@ export const redactWebCodexText = (
     context.origin,
     context.boundProject,
     shouldRewriteResourceUris,
+    shouldRedactProjectIdentifiers,
   );
   if (mode !== "code") {
     out = scrubSecrets(out);
@@ -1271,11 +1294,14 @@ const redactValueRecursive = (
         if (contentText || redacted !== JSON.stringify(parsed)) return redacted;
       }
     }
+    const isCodeContentField =
+      context.mode === "code" && (parentKey === undefined || CODE_MODE_CONTENT_KEYS.has(parentKey));
     return redactWebCodexText(
       value,
       context,
       parentKey === "path",
       parentKey !== undefined && RESPONSE_RESOURCE_URI_KEYS.has(parentKey),
+      !isCodeContentField,
     );
   }
   if (typeof value === "number" && context.redactIdentity !== undefined) {
