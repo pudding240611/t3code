@@ -236,5 +236,37 @@ describe("dispatchConsole", () => {
     const capped = autonomousIterationInputOverrides(tenInstances);
     expect(capped?.planner).toHaveLength(8);
     expect(new Set(capped?.planner.map((entry) => entry.instanceId)).size).toBe(8);
+
+    // Non-Plan providers (e.g. Pi) are excluded from planner and auditor while remaining eligible for writer.
+    const withPi = autonomousIterationInputOverrides([
+      { instanceId: "claude", model: "claude-1", supportsPlanMode: true },
+      { instanceId: "claude", model: "claude-2", supportsPlanMode: true },
+      { instanceId: "cursor", model: "cursor-1", supportsPlanMode: true },
+      { instanceId: "codex", model: "codex-1", supportsPlanMode: true },
+      { instanceId: "pi", model: "pi-1", supportsPlanMode: false },
+    ]);
+    expect(withPi?.planner.map((e) => e.instanceId)).not.toContain("pi");
+    expect(withPi?.auditor.map((e) => e.instanceId)).not.toContain("pi");
+    expect(withPi?.auditor[0]?.instanceId).toBe("cursor");
+    expect(withPi?.writer.map((e) => e.instanceId)).toContain("pi");
+
+    // When only two Plan-capable providers exist alongside a non-Plan writer, writer prefers the non-Plan provider.
+    const twoPlanOneWriter = autonomousIterationInputOverrides([
+      { instanceId: "claude", model: "claude-1", supportsPlanMode: true },
+      { instanceId: "codex", model: "codex-1", supportsPlanMode: true },
+      { instanceId: "pi", model: "pi-1", supportsPlanMode: false },
+    ]);
+    expect(twoPlanOneWriter?.planner.map((e) => e.instanceId)).toEqual(["claude", "codex"]);
+    expect(twoPlanOneWriter?.writer[0]?.instanceId).toBe("pi");
+    expect(twoPlanOneWriter?.auditor.map((e) => e.instanceId)).toEqual(["codex", "claude"]);
+
+    // Fewer than two Plan-capable providers cannot staff both planner and auditor.
+    expect(
+      autonomousIterationInputOverrides([
+        { instanceId: "claude", model: "claude-1", supportsPlanMode: true },
+        { instanceId: "pi", model: "pi-1", supportsPlanMode: false },
+        { instanceId: "grok", model: "grok-1", supportsPlanMode: false },
+      ]),
+    ).toBeUndefined();
   });
 });

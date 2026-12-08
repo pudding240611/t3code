@@ -625,16 +625,24 @@ describe("ThreadWatchReactor", () => {
         } satisfies OrchestrationV2DomainEvent);
         expect(yield* Ref.get(dispatched)).toHaveLength(0);
 
-        // Blocker 4: Reconciling k missed runs while each wake emits `thread.watch-updated`
-        // performs O(n + k) work (1 run-history read, k excerpt reads), not O(k^2).
+        // Reconciling 8 missed runs alongside a quiet sibling watch reads each target's history once
+        // and scopes every excerpt query with `messageRunIds: [runId]`.
+        const QUIET_TARGET_THREAD_ID = ThreadId.make("thread:quiet-target");
+        const quietWatch: ThreadWatchEntry = {
+          ...implicitWatch,
+          targetThreadId: QUIET_TARGET_THREAD_ID,
+          targetTitle: "Quiet",
+        };
         const missedBatch = Array.from({ length: 8 }, (_, idx) => ({
           ...makeRun(`run-batch-${idx + 1}`, "completed", idx + 1),
           completedAt: DateTime.makeUnsafe(
             `2026-12-05T06:00:${String(10 + idx).padStart(2, "0")}.000Z`,
           ),
         }));
-        let runHistoryReads = 0;
+        let busyHistoryReads = 0;
+        let quietHistoryReads = 0;
         let excerptReads = 0;
+        const excerptRunFilters: Array<ReadonlyArray<RunId> | undefined> = [];
         const batchWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
         let batchReactorRef: ThreadWatchReactor.ThreadWatchReactor["Service"] | undefined;
         const batchReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
@@ -655,6 +663,7 @@ describe("ThreadWatchReactor", () => {
                             id: WATCHER_THREAD_ID,
                             threadWatches: [
                               { ...implicitWatch, lastNotifiedRunId: command.terminalRunId },
+                              quietWatch,
                             ],
                           } as unknown as OrchestrationV2AppThread,
                         } satisfies OrchestrationV2DomainEvent);
@@ -668,7 +677,87 @@ describe("ThreadWatchReactor", () => {
                 Layer.mock(ProjectionStore.ProjectionStoreV2)({
                   getThreadsWithThreadWatches: () =>
                     Effect.succeed([
-                      { id: WATCHER_THREAD_ID, threadWatches: [implicitWatch] } as never,
+                      {
+                        id: WATCHER_THREAD_ID,
+                        threadWatches: [implicitWatch, quietWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id === QUIET_TARGET_THREAD_ID ? "Quiet" : "Target",
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (threadId, fields, filter) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      if (threadId === QUIET_TARGET_THREAD_ID) {
+                        quietHistoryReads += 1;
+                        return Effect.succeed({ runs: [], runtimeRequests: [] } as never);
+                      }
+                      busyHistoryReads += 1;
+                      return Effect.succeed({ runs: missedBatch, runtimeRequests: [] } as never);
+                    }
+                    if (threadId === TARGET_THREAD_ID) {
+                      excerptReads += 1;
+                      excerptRunFilters.push(filter?.messageRunIds);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        batchReactorRef = batchReactor;
+        yield* batchReactor.reconcileAll();
+        expect(yield* Ref.get(batchWakes)).toHaveLength(8);
+        expect(busyHistoryReads).toBe(1);
+        expect(quietHistoryReads).toBe(1);
+        expect(excerptReads).toBe(8);
+        expect(excerptRunFilters.every((ids) => ids !== undefined && ids.length === 1)).toBe(true);
+
+        // Anchored watch on running A wakes on queued B cancelled at the exact same ms as registration,
+        // and recovers offline cancellation B even if later run A woke first via live stream.
+        const queuedCancelledSameMs: OrchestrationV2Run = {
+          ...makeRun("run-2", "cancelled", 2),
+          completedAt: NOW,
+        };
+        const offlineB: OrchestrationV2Run = {
+          ...makeRun("run-offline-b", "cancelled", 2),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+        };
+        const liveA: OrchestrationV2Run = {
+          ...makeRun("run-live-a", "completed", 1),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"),
+        };
+        const watchAfterLiveA: ThreadWatchEntry = {
+          ...implicitWatch,
+          lastNotifiedRunId: liveA.id,
+        };
+        const recoveryWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const recoveryRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([
+          activeRun1,
+          queuedCancelledSameMs,
+        ]);
+        const recoveryReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(recoveryWakes, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      { id: WATCHER_THREAD_ID, threadWatches: [watchAfterLiveA] } as never,
                     ]),
                   getThread: () =>
                     Effect.succeed({
@@ -680,10 +769,10 @@ describe("ThreadWatchReactor", () => {
                   getThreadRecords: (_threadId, fields) => {
                     const requested: ReadonlyArray<string> = fields;
                     if (requested.includes("runs")) {
-                      runHistoryReads += 1;
-                      return Effect.succeed({ runs: missedBatch, runtimeRequests: [] } as never);
+                      return Ref.get(recoveryRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
                     }
-                    excerptReads += 1;
                     return Effect.succeed({ messages: [], turnItems: [] } as never);
                   },
                 }),
@@ -691,11 +780,24 @@ describe("ThreadWatchReactor", () => {
             ),
           ),
         );
-        batchReactorRef = batchReactor;
-        yield* batchReactor.reconcileAll();
-        expect(yield* Ref.get(batchWakes)).toHaveLength(8);
-        expect(runHistoryReads).toBe(1);
-        expect(excerptReads).toBe(8);
+        yield* recoveryReactor.handle({
+          id: EventId.make("evt-anchored-same-ms"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [anchoredWatch],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(recoveryWakes)).toMatchObject([
+          { terminalRunId: RunId.make("run-2") },
+        ]);
+
+        yield* Ref.set(recoveryWakes, []);
+        yield* Ref.set(recoveryRunsRef, [liveA, offlineB]);
+        yield* recoveryReactor.reconcileAll();
+        expect(yield* Ref.get(recoveryWakes)).toMatchObject([{ terminalRunId: offlineB.id }]);
       }),
   );
 });

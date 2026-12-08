@@ -1176,15 +1176,19 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     const delegatedOwnTasks = yield* service.listScheduledTasks(delegated, {});
     expect(delegatedOwnTasks.tasks.map((task) => task.scheduledTaskId)).toEqual(["task-own"]);
     parentDeletedAt = now;
-    const deletedDelegatedTasks = yield* service.listScheduledTasks(delegated, {});
-    expect(deletedDelegatedTasks.tasks).toEqual([]);
+    const deletedDelegatedTasks = yield* service
+      .listScheduledTasks(delegated, {})
+      .pipe(Effect.flip);
+    expect(deletedDelegatedTasks.code).toBe("thread_not_found");
     parentDelegatedFrom = {
       environmentId: EnvironmentId.make("env-remote"),
       threadId: ThreadId.make("thread-remote-parent"),
       title: "Remote parent",
     };
-    const deletedLinkedDelegateTasks = yield* service.listScheduledTasks(topLevel, {});
-    expect(deletedLinkedDelegateTasks.tasks).toEqual([]);
+    const deletedLinkedDelegateTasks = yield* service
+      .listScheduledTasks(topLevel, {})
+      .pipe(Effect.flip);
+    expect(deletedLinkedDelegateTasks.code).toBe("thread_not_found");
     parentDelegatedFrom = undefined;
     parentDeletedAt = null;
     const topLevelForeignTasks = yield* service.listScheduledTasks(makeScope(), {

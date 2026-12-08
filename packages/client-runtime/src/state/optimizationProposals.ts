@@ -270,6 +270,7 @@ export function proposalHandoffModels(
           value: JSON.stringify([provider.instanceId, model.slug]),
           label: `${providerName} · ${model.name}`,
           model: { instanceId: provider.instanceId, model: model.slug },
+          supportsPlanMode: provider.showInteractionModeToggle !== false,
         },
       ];
     });

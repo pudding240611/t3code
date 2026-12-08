@@ -103,20 +103,22 @@ function isContinuousRunWithinBaseline(
       return true;
     }
     if (run.ordinal < criteria.anchorRun.ordinal) return false;
+    // Anchored watches track live/queued runs from registration onward; reject runs that
+    // completed strictly before registration while admitting same-ms cancellations after anchor.
+    return runCompletionMillis(run) >= criteria.watchMs;
   }
   return runCompletionMillis(run) > criteria.watchMs;
 }
 
-function isContinuousRunEligibleForReconcile(
-  criteria: ContinuousWatchCriteria,
-  run: OrchestrationV2Run,
-): boolean {
-  if (!isContinuousRunWithinBaseline(criteria, run)) return false;
-  if (criteria.lastNotifiedRun !== undefined && criteria.lastNotifiedMs !== undefined) {
-    if (run.id === criteria.lastNotifiedRun.id) return false;
-    return runCompletionMillis(run) >= criteria.lastNotifiedMs;
-  }
-  return true;
+function wakeRunMessageId(
+  watcherThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  runId: RunId,
+  watchCreatedAt: string,
+): MessageId {
+  return MessageId.make(
+    `message:thread-watch-run:${watcherThreadId}:${targetThreadId}:${runId}:${watchCreatedAt}`,
+  );
 }
 
 function resolveContinuationTail(
@@ -147,11 +149,16 @@ export class ThreadWatchReactor extends Context.Service<
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const reconciledWatchSignatures = new Map<string, string>();
+  const reconciledWatches = new Map<
+    string,
+    { readonly signature: string; readonly cursor: string; readonly woken: boolean }
+  >();
   const watchMapKey = (watcherThreadId: ThreadId, targetThreadId: ThreadId) =>
     `${watcherThreadId}\0${targetThreadId}`;
   const watchSignature = (watch: ThreadWatchEntry) =>
     `${watch.createdAt}\0${watch.mode}\0${watch.runId ?? ""}`;
+  const watchCursor = (watch: ThreadWatchEntry) =>
+    `${watch.lastNotifiedRunId ?? ""}\0${watch.lastNotifiedRequestId ?? ""}`;
   const scheduleContinuationRef = yield* Ref.make<
     | ((
         watcherThreadId: ThreadId,
@@ -168,6 +175,7 @@ const make = Effect.gen(function* () {
     const records = yield* projections
       .getThreadRecords(targetThreadId, ["messages", "turnItems"], {
         messageRoles: ["assistant"],
+        messageRunIds: [runId],
         turnItemRunId: runId,
         turnItemTypes: ["error"],
         turnItemStatuses: ["failed"],
@@ -250,7 +258,7 @@ const make = Effect.gen(function* () {
         expectedWatchCreatedAt: watch.createdAt,
         ...(watch.runId !== undefined ? { expectedRunId: watch.runId } : {}),
         terminalRunId: run.id,
-        messageId: MessageId.make(`message:thread-watch-run:${key}`),
+        messageId: wakeRunMessageId(watcherThreadId, run.threadId, run.id, watch.createdAt),
         text: lines.join("\n"),
         notification: {
           source: { kind: "thread_watch", targetThreadId: run.threadId },
@@ -315,7 +323,7 @@ const make = Effect.gen(function* () {
     watch: ThreadWatchEntry,
     reasonKey: string,
   ) {
-    reconciledWatchSignatures.delete(watchMapKey(watcherThreadId, watch.targetThreadId));
+    reconciledWatches.delete(watchMapKey(watcherThreadId, watch.targetThreadId));
     yield* engine
       .dispatch({
         type: "thread.watch",
@@ -363,10 +371,10 @@ const make = Effect.gen(function* () {
     if (recordsOption._tag === "None") return;
     // Mark this watch registration reconciled before dispatching wakes so `thread.watch-updated`
     // cursor advances emitted by our own wakes do not trigger O(k^2) nested reconciliations.
-    reconciledWatchSignatures.set(
-      watchMapKey(watcherThreadId, watch.targetThreadId),
-      watchSignature(watch),
-    );
+    const mapKey = watchMapKey(watcherThreadId, watch.targetThreadId);
+    const sig = watchSignature(watch);
+    const cur = watchCursor(watch);
+    reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: false });
 
     for (const request of recordsOption.value.runtimeRequests) {
       if (request.status === "pending" && request.responseCapability.type === "live") {
@@ -400,6 +408,7 @@ const make = Effect.gen(function* () {
         yield* scheduleContinuationRecheck(watcherThreadId, watch, effectiveRun);
         return;
       }
+      reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: true });
       yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, effectiveRun, {
         allRuns: runs,
         supersededRunIds,
@@ -407,15 +416,45 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    // Continuous watch: recover every missed terminal run in completion order.
+    // Continuous watch: recover every unnotified terminal run within baseline in completion order.
+    // Check watcher messages by deterministic wake messageId so out-of-order live wakes never
+    // mask earlier offline completions and already-notified runs skip excerpt reads.
     const criteria = makeContinuousWatchCriteria(watch, runs);
-    const missedRuns = runs
+    const candidateRuns = runs
       .filter((run) => {
         if (!TERMINAL_STATUSES.has(run.status)) return false;
         if (supersededRunIds.has(run.id)) return false;
-        return isContinuousRunEligibleForReconcile(criteria, run);
+        if (watch.lastNotifiedRunId === run.id) return false;
+        return isContinuousRunWithinBaseline(criteria, run);
       })
       .toSorted((a, b) => runCompletionMillis(a) - runCompletionMillis(b) || a.ordinal - b.ordinal);
+
+    const notifiedMessageIds =
+      candidateRuns.length === 0
+        ? new Set<MessageId>()
+        : yield* projections
+            .getThreadRecords(watcherThreadId, ["messages"], {
+              messageIds: candidateRuns.map((run) =>
+                wakeRunMessageId(watcherThreadId, run.threadId, run.id, watch.createdAt),
+              ),
+            })
+            .pipe(
+              Effect.option,
+              Effect.map((records) =>
+                records._tag === "Some"
+                  ? new Set(records.value.messages.map((message) => message.id))
+                  : new Set<MessageId>(),
+              ),
+            );
+    const missedRuns = candidateRuns.filter(
+      (run) =>
+        !notifiedMessageIds.has(
+          wakeRunMessageId(watcherThreadId, run.threadId, run.id, watch.createdAt),
+        ),
+    );
+    if (missedRuns.length > 0) {
+      reconciledWatches.set(mapKey, { signature: sig, cursor: cur, woken: true });
+    }
 
     for (const run of missedRuns) {
       const restartPending = yield* engine
@@ -462,18 +501,29 @@ const make = Effect.gen(function* () {
           watches.map((watch) => watchMapKey(event.threadId, watch.targetThreadId)),
         );
         const watcherPrefix = `${event.threadId}\0`;
-        for (const key of reconciledWatchSignatures.keys()) {
+        for (const key of reconciledWatches.keys()) {
           if (key.startsWith(watcherPrefix) && !activeTargetKeys.has(key)) {
-            reconciledWatchSignatures.delete(key);
+            reconciledWatches.delete(key);
           }
         }
+        let isWakeCursorUpdate = false;
         for (const watch of watches) {
           const key = watchMapKey(event.threadId, watch.targetThreadId);
-          if (
-            (watch.lastNotifiedRunId !== undefined || watch.lastNotifiedRequestId !== undefined) &&
-            reconciledWatchSignatures.get(key) === watchSignature(watch)
-          ) {
-            continue;
+          const prev = reconciledWatches.get(key);
+          const sig = watchSignature(watch);
+          const cur = watchCursor(watch);
+          if (prev !== undefined && prev.signature === sig && prev.cursor !== cur) {
+            isWakeCursorUpdate = true;
+            reconciledWatches.set(key, { signature: sig, cursor: cur, woken: true });
+          }
+        }
+        if (isWakeCursorUpdate) return;
+        for (const watch of watches) {
+          const key = watchMapKey(event.threadId, watch.targetThreadId);
+          const prev = reconciledWatches.get(key);
+          const sig = watchSignature(watch);
+          if (prev !== undefined && prev.signature === sig) {
+            if (watch.mode === "continuous" || prev.woken) continue;
           }
           yield* reconcileWatch(event.threadId, watch);
         }

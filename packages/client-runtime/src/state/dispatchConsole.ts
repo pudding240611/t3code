@@ -108,18 +108,56 @@ export interface DispatchSnapshot {
 export interface AutonomousIterationModelCandidate {
   readonly instanceId: string;
   readonly model: string;
+  readonly supportsPlanMode?: boolean;
+}
+
+export interface AutonomousIterationModelSelection {
+  readonly instanceId: string;
+  readonly model: string;
 }
 
 const AUTONOMOUS_ITERATION_MIN_INSTANCES = 3;
+const AUTONOMOUS_ITERATION_MIN_PLAN_INSTANCES = 2;
 const AUTONOMOUS_ITERATION_MAX_CANDIDATES = 8;
+
+const toSelection = (
+  entry: AutonomousIterationModelCandidate,
+): AutonomousIterationModelSelection => ({
+  instanceId: entry.instanceId,
+  model: entry.model,
+});
+
+const orderDistinctInstancesFirst = (
+  entries: ReadonlyArray<AutonomousIterationModelCandidate>,
+): {
+  readonly firstPerInstance: ReadonlyArray<AutonomousIterationModelSelection>;
+  readonly candidates: ReadonlyArray<AutonomousIterationModelSelection>;
+} => {
+  const firstPerInstance: AutonomousIterationModelSelection[] = [];
+  const remaining: AutonomousIterationModelSelection[] = [];
+  const seenInstances = new Set<string>();
+  for (const entry of entries) {
+    const selection = toSelection(entry);
+    if (!seenInstances.has(entry.instanceId)) {
+      seenInstances.add(entry.instanceId);
+      firstPerInstance.push(selection);
+    } else {
+      remaining.push(selection);
+    }
+  }
+  return {
+    firstPerInstance,
+    candidates: [...firstPerInstance, ...remaining].slice(0, AUTONOMOUS_ITERATION_MAX_CANDIDATES),
+  };
+};
 
 export function autonomousIterationInputOverrides(
   models: ReadonlyArray<AutonomousIterationModelCandidate>,
 ):
   | {
-      readonly planner: ReadonlyArray<AutonomousIterationModelCandidate>;
-      readonly writer: ReadonlyArray<AutonomousIterationModelCandidate>;
-      readonly auditor: ReadonlyArray<AutonomousIterationModelCandidate>;
+      readonly planner: ReadonlyArray<AutonomousIterationModelSelection>;
+      readonly writer: ReadonlyArray<AutonomousIterationModelSelection>;
+      readonly auditor: ReadonlyArray<AutonomousIterationModelSelection>;
     }
   | undefined {
   const unique: AutonomousIterationModelCandidate[] = [];
@@ -128,32 +166,33 @@ export function autonomousIterationInputOverrides(
     const key = `${entry.instanceId}\0${entry.model}`;
     if (seenPairs.has(key)) continue;
     seenPairs.add(key);
-    unique.push({ instanceId: entry.instanceId, model: entry.model });
+    unique.push(entry);
   }
-  const firstPerInstance: AutonomousIterationModelCandidate[] = [];
-  const remaining: AutonomousIterationModelCandidate[] = [];
-  const seenInstances = new Set<string>();
-  for (const entry of unique) {
-    if (!seenInstances.has(entry.instanceId)) {
-      seenInstances.add(entry.instanceId);
-      firstPerInstance.push(entry);
-    } else {
-      remaining.push(entry);
-    }
+  const allOrdered = orderDistinctInstancesFirst(unique);
+  if (allOrdered.firstPerInstance.length < AUTONOMOUS_ITERATION_MIN_INSTANCES) return undefined;
+
+  const planEntries = unique.filter((entry) => entry.supportsPlanMode !== false);
+  const planOrdered = orderDistinctInstancesFirst(planEntries);
+  if (planOrdered.firstPerInstance.length < AUTONOMOUS_ITERATION_MIN_PLAN_INSTANCES) {
+    return undefined;
   }
-  if (firstPerInstance.length < AUTONOMOUS_ITERATION_MIN_INSTANCES) return undefined;
-  const candidates = [...firstPerInstance, ...remaining].slice(
-    0,
-    AUTONOMOUS_ITERATION_MAX_CANDIDATES,
-  );
-  const firstInstanceId = candidates[0]?.instanceId;
+
+  const planner = planOrdered.candidates;
+  const firstPlannerInstanceId = planner[0]?.instanceId;
   const auditor = [
-    ...candidates.filter((candidate) => candidate.instanceId !== firstInstanceId),
-    ...candidates.filter((candidate) => candidate.instanceId === firstInstanceId),
+    ...planner.filter((candidate) => candidate.instanceId !== firstPlannerInstanceId),
+    ...planner.filter((candidate) => candidate.instanceId === firstPlannerInstanceId),
   ];
+  // When only two providers enforce Plan mode, prefer non-Plan providers for writer so
+  // planner and auditor retain two distinct Plan-capable providers.
+  const writerEntries =
+    planOrdered.firstPerInstance.length === AUTONOMOUS_ITERATION_MIN_PLAN_INSTANCES
+      ? [...unique.filter((entry) => entry.supportsPlanMode === false), ...planEntries]
+      : unique;
+  const writer = orderDistinctInstancesFirst(writerEntries).candidates;
   return {
-    planner: candidates,
-    writer: candidates,
+    planner,
+    writer,
     auditor,
   };
 }

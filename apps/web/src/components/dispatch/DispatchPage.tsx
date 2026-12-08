@@ -353,7 +353,10 @@ function ProjectDispatch({
       serverConfig?.settings,
       projectId,
       serverConfig?.managedPolicy,
-    ).map((entry) => entry.model),
+    ).map((entry) => ({
+      ...entry.model,
+      supportsPlanMode: entry.supportsPlanMode,
+    })),
   );
   const activeRunIds = new Set(orderedRuns.map((run) => run.runId));
   const runStatusById = new Map((runs.data?.runs ?? []).map((run) => [run.runId, run.status]));
