@@ -3420,5 +3420,80 @@ it.effect(
         implicitBaselineOrdinal,
       );
       assert.strictEqual(implicitRepeat.threadWatches?.[0]?.baselineRunRetryCounts, undefined);
+
+      // Legacy pre-baseline continuous watches keep their absent baseline on unchanged repeat
+      // so timestamp-based eligibility for pending completions is never retroactively masked.
+      const legacyTargetId = ThreadId.make("thread:target-legacy-watch");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${legacyTargetId}`),
+        threadId: legacyTargetId,
+        projectId,
+        title: "Legacy Target",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const currentWatcher = yield* projections.getThread(watcherId);
+      yield* projections.apply({
+        id: EventId.make("evt-seed-legacy-watch"),
+        threadId: watcherId,
+        occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:00.000Z"),
+        type: "thread.watch-updated",
+        payload: {
+          ...currentWatcher,
+          threadWatches: [
+            ...(currentWatcher.threadWatches ?? []),
+            {
+              targetThreadId: legacyTargetId,
+              mode: "continuous",
+              createdAt: "2026-12-05T06:00:00.000Z",
+            },
+          ],
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("evt-legacy-target-retry-done"),
+        threadId: legacyTargetId,
+        occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:02.000Z"),
+        type: "run.updated",
+        payload: {
+          id: RunId.make("run:legacy-retry"),
+          threadId: legacyTargetId,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:legacy-retry"),
+          rootNodeId: NodeId.make("node:legacy-retry"),
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: DateTime.makeUnsafe("2026-12-05T06:00:00.000Z"),
+          startedAt: DateTime.makeUnsafe("2026-12-05T06:00:00.000Z"),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:02.000Z"),
+          checkpointId: null,
+          contextHandoffId: null,
+          preparationRetryCount: 1,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.watch",
+        commandId: CommandId.make("watch:legacy-repeat"),
+        threadId: watcherId,
+        targetThreadId: legacyTargetId,
+        watching: true,
+        mode: "continuous",
+        targetTitle: "Legacy Target",
+      });
+      const afterLegacyRepeat = (yield* projections.getThread(watcherId)).threadWatches?.find(
+        (entry) => entry.targetThreadId === legacyTargetId,
+      );
+      assert.strictEqual(afterLegacyRepeat?.createdAt, "2026-12-05T06:00:00.000Z");
+      assert.strictEqual(afterLegacyRepeat?.baselineMaxRunOrdinal, undefined);
+      assert.strictEqual(afterLegacyRepeat?.baselineRunRetryCounts, undefined);
     }).pipe(Effect.provide(layerTest)),
 );

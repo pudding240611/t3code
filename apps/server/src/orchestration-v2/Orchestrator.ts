@@ -5743,24 +5743,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   ? DateTime.makeUnsafe(previousMs + 1)
                   : now,
               );
-          const hasExistingBaseline =
-            isUnchangedContinuous && previous.baselineMaxRunOrdinal !== undefined;
           const baselineMaxRunOrdinal =
             nextMode !== "continuous"
               ? undefined
-              : hasExistingBaseline
+              : isUnchangedContinuous
                 ? previous.baselineMaxRunOrdinal
                 : watchBaseline?.maxRunOrdinal;
           const baselineActiveRunIds =
             nextMode !== "continuous"
               ? undefined
-              : hasExistingBaseline
+              : isUnchangedContinuous
                 ? previous.baselineActiveRunIds
                 : watchBaseline?.activeRunIds;
           const baselineRunRetryCounts =
             nextMode !== "continuous"
               ? undefined
-              : hasExistingBaseline
+              : isUnchangedContinuous
                 ? previous.baselineRunRetryCounts
                 : watchBaseline?.runRetryCounts;
           const nextEntry = {
