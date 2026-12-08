@@ -1,6 +1,7 @@
 import {
   CommandId,
   NonNegativeInt,
+  OrchestratorMcpFailure,
   type ProviderApprovalPushHooks,
   type PullRequestActivity,
   PullRequestListCursors,
@@ -24,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as GitManager from "../../../git/GitManager.ts";
+import { PrivateThreadAudience } from "../../../memory/PrivateMemoryThreads.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
@@ -49,7 +51,7 @@ import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { threadNotFound } from "../../threadAccess.ts";
+import { canSubagentReadThread, threadNotFound } from "../../threadAccess.ts";
 import {
   type ListThreadPullRequestsResult,
   PullRequestBranchHasNoneError,
@@ -369,10 +371,33 @@ const make = Effect.gen(function* () {
     if (threadId === undefined) {
       return yield* new PullRequestThreadRequiredError();
     }
-    const thread = yield* engine.getThreadShell(threadId).pipe(
-      Effect.map(Option.fromNullishOr),
-      Effect.mapError((cause) => new Failure({ cause })),
-    );
+    const caller =
+      scope.thread === undefined
+        ? undefined
+        : yield* engine.getThreadShell(scope.thread.threadId).pipe(
+            Effect.provideService(PrivateThreadAudience, true),
+            Effect.map((shell) => (shell !== null && shell.deletedAt === null ? shell : undefined)),
+            Effect.mapError((cause) => new Failure({ cause })),
+          );
+    const thread =
+      caller !== undefined && threadId === caller.id
+        ? Option.some(caller)
+        : yield* engine.getThreadShell(threadId).pipe(
+            Effect.map(Option.fromNullishOr),
+            Effect.mapError((cause) => new Failure({ cause })),
+          );
+    const allowed = yield* canSubagentReadThread(
+      scope,
+      caller,
+      Option.getOrUndefined(thread) ?? null,
+      engine,
+    ).pipe(Effect.mapError((cause) => new Failure({ cause })));
+    if (!allowed) {
+      return yield* new OrchestratorMcpFailure({
+        code: "thread_not_found",
+        message: "The thread is not available to this delegated thread.",
+      });
+    }
     if (Option.isNone(thread) || thread.value.deletedAt !== null) {
       return yield* threadNotFound(engine, scope, threadId, `Thread ${threadId} was not found.`);
     }
@@ -960,10 +985,12 @@ const make = Effect.gen(function* () {
         };
       }),
     ),
-    list_thread_pull_requests: McpToolAccess.reads((input) =>
-      requireThread(PullRequestListFailedError, input.threadId).pipe(
-        Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
-      ),
+    list_thread_pull_requests: McpToolAccess.readsWithinProject(
+      (input) =>
+        requireThread(PullRequestListFailedError, input.threadId).pipe(
+          Effect.map((thread) => listThreadPullRequests(thread, input.cursor, input.states)),
+        ),
+      (input) => input.threadId,
     ),
     watch_pull_request: writesThread((input) => setWatching(input, true)),
     unwatch_pull_request: writesThread((input) => setWatching(input, false)),

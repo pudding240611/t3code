@@ -123,7 +123,7 @@ const handlers = {
         }),
     ),
   ),
-  list_scheduled_tasks: McpToolAccess.reads((input) =>
+  list_scheduled_tasks: McpToolAccess.readsWithinProject((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -194,12 +194,14 @@ const handlers = {
         return yield* remote.followUp(scope, environmentId, input, sent);
       }),
   ),
-  t3_thread_wait: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.waitForThread(scope, input);
-    }),
+  t3_thread_wait: McpToolAccess.readsWithinProject(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.waitForThread(scope, input);
+      }),
+    (input) => input.threadId,
   ),
   t3_thread_watch: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {

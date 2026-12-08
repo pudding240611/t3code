@@ -173,20 +173,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_thread_transfer: McpToolAccess.either(
     (input) => input.action === "status",
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const { projection } = yield* readThread(input.threadId, ["contextTransfers"]);
-        return {
-          transfers: projection.contextTransfers.map(
-            ({ id, sourceThreadId, targetThreadId, status }) => ({
-              id,
-              sourceThreadId,
-              targetThreadId,
-              status,
-            }),
-          ),
-        };
-      }),
+    McpToolAccess.readsWithinProject(
+      (input) =>
+        Effect.gen(function* () {
+          const { projection } = yield* readThread(input.threadId, ["contextTransfers"]);
+          return {
+            transfers: projection.contextTransfers.map(
+              ({ id, sourceThreadId, targetThreadId, status }) => ({
+                id,
+                sourceThreadId,
+                targetThreadId,
+                status,
+              }),
+            ),
+          };
+        }),
+      (input) => input.threadId,
     ),
     McpToolAccess.writesThreads(
       (input) => [input.threadId, input.targetThreadId],
@@ -230,18 +232,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_thread_configure: McpToolAccess.either(
     (input) => input.modelSelection === undefined,
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const {
-          projection: { thread },
-        } = yield* readThread(input.threadId);
-        return {
-          threadId: thread.id,
-          modelSelection: thread.modelSelection,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-        };
-      }),
+    McpToolAccess.readsWithinProject(
+      (input) =>
+        Effect.gen(function* () {
+          const {
+            projection: { thread },
+          } = yield* readThread(input.threadId);
+          return {
+            threadId: thread.id,
+            modelSelection: thread.modelSelection,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+          };
+        }),
+      (input) => input.threadId,
     ),
     writesThread((input) =>
       Effect.gen(function* () {
@@ -272,20 +276,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_pending_request: McpToolAccess.either(
     (input) => input.action !== "respond",
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        if (input.action === "list") {
-          const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
-          return {
-            requestIds: projection.runtimeRequests
-              .filter((request) => request.kind === "user_input" && request.status === "pending")
-              .map((request) => request.id),
-          };
-        }
-        const requestId = yield* required(input.requestId, "requestId");
-        const { item } = yield* readQuestion({ threadId: input.threadId, requestId });
-        return { requestId, questions: item.questions };
-      }),
+    McpToolAccess.readsWithinProject(
+      (input) =>
+        Effect.gen(function* () {
+          if (input.action === "list") {
+            const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
+            return {
+              requestIds: projection.runtimeRequests
+                .filter((request) => request.kind === "user_input" && request.status === "pending")
+                .map((request) => request.id),
+            };
+          }
+          const requestId = yield* required(input.requestId, "requestId");
+          const { item } = yield* readQuestion({ threadId: input.threadId, requestId });
+          return { requestId, questions: item.questions };
+        }),
+      (input) => input.threadId,
     ),
     writesThread((input) =>
       Effect.gen(function* () {
@@ -333,39 +339,41 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_queue: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const { threads, projection: queued } = yield* readThread(input.threadId, ["runs"], {
-          runStatuses: ["queued"],
-        });
-        const messages = yield* threads
-          .getMessagesById(
-            queued.thread.id,
-            queued.runs.map((run) => run.userMessageId),
-          )
-          .pipe(Effect.mapError(unavailable));
-        const projection = { runs: queued.runs, messages: [...messages.values()] };
-        if (input.action === "list") {
-          const runs = queuedRunsInDeliveryOrder(projection);
-          const cursor = input.cursor ?? 0;
-          const end = cursor + (input.limit ?? 20);
-          return {
-            items: runs.slice(cursor, end).flatMap((run) => {
-              const entry = queueEntry(projection, run.id, 1000);
-              return entry === undefined ? [] : [entry];
-            }),
-            nextCursor: end < runs.length ? end : null,
-          };
-        }
-        const queuedRunId = yield* required(input.queuedRunId, "queuedRunId");
-        return (
-          queueEntry(projection, queuedRunId, 16000) ??
-          (yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The queued message was not found.",
-          }))
-        );
-      }),
+    McpToolAccess.readsWithinProject(
+      (input) =>
+        Effect.gen(function* () {
+          const { threads, projection: queued } = yield* readThread(input.threadId, ["runs"], {
+            runStatuses: ["queued"],
+          });
+          const messages = yield* threads
+            .getMessagesById(
+              queued.thread.id,
+              queued.runs.map((run) => run.userMessageId),
+            )
+            .pipe(Effect.mapError(unavailable));
+          const projection = { runs: queued.runs, messages: [...messages.values()] };
+          if (input.action === "list") {
+            const runs = queuedRunsInDeliveryOrder(projection);
+            const cursor = input.cursor ?? 0;
+            const end = cursor + (input.limit ?? 20);
+            return {
+              items: runs.slice(cursor, end).flatMap((run) => {
+                const entry = queueEntry(projection, run.id, 1000);
+                return entry === undefined ? [] : [entry];
+              }),
+              nextCursor: end < runs.length ? end : null,
+            };
+          }
+          const queuedRunId = yield* required(input.queuedRunId, "queuedRunId");
+          return (
+            queueEntry(projection, queuedRunId, 16000) ??
+            (yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The queued message was not found.",
+            }))
+          );
+        }),
+      (input) => input.threadId,
     ),
     writesThread((input) =>
       Effect.gen(function* () {

@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   type OrchestrationV2ThreadShell,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -137,4 +138,86 @@ it.effect("identifies the target and effective caller ceiling when a thread writ
       expect(error.message).not.toMatch(/child|parent mode/i);
     }
   }),
+);
+
+it.effect(
+  "scopes readThread to a delegated subagent's project, parent, and descendants while keeping top-level access",
+  () =>
+    Effect.gen(function* () {
+      const ownProjectId = ProjectId.make("project:own");
+      const foreignProjectId = ProjectId.make("project:foreign");
+      const callerId = ThreadId.make("thread:subagent");
+      const sameProjectId = ThreadId.make("thread:same-project");
+      const parentId = ThreadId.make("thread:foreign-parent");
+      const descendantId = ThreadId.make("thread:foreign-descendant");
+      const unrelatedId = ThreadId.make("thread:foreign-unrelated");
+
+      const callerShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(callerId),
+        projectId: ownProjectId,
+        lineage: {
+          parentThreadId: parentId,
+          relationshipToParent: "subagent",
+          originThreadId: parentId,
+        },
+      };
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [callerId, callerShell],
+        [sameProjectId, { ...liveThreadShell(sameProjectId), projectId: ownProjectId }],
+        [parentId, { ...liveThreadShell(parentId), projectId: foreignProjectId }],
+        [descendantId, { ...liveThreadShell(descendantId), projectId: foreignProjectId }],
+        [unrelatedId, { ...liveThreadShell(unrelatedId), projectId: foreignProjectId }],
+      ]);
+
+      const recordReads: Array<ThreadId> = [];
+      const threadLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+        listThreadDescendantIds: (id) => Effect.succeed(id === callerId ? [descendantId] : []),
+        getProjectThreadRecords: ({ threadId }) => {
+          recordReads.push(threadId);
+          return Effect.succeed({ thread: shells.get(threadId)! } as never);
+        },
+      });
+
+      const delegatedScope: McpInvocationContext.McpInvocationScope = {
+        ...client,
+        client: undefined,
+        thread: {
+          threadId: callerId,
+          providerSessionId: "provider-session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          subagent: true,
+        },
+      };
+      const topLevelScope: McpInvocationContext.McpInvocationScope = {
+        ...delegatedScope,
+        thread: {
+          threadId: sameProjectId,
+          providerSessionId: "provider-session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      };
+
+      const denied = yield* readThread(unrelatedId).pipe(
+        Effect.flip,
+        Effect.provideService(McpInvocationContext.McpInvocationContext, delegatedScope),
+        Effect.provide(threadLayer),
+      );
+      expect(denied.code).toBe("thread_not_found");
+      expect(recordReads).toEqual([]);
+
+      for (const allowedId of [sameProjectId, parentId, descendantId]) {
+        const result = yield* readThread(allowedId).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, delegatedScope),
+          Effect.provide(threadLayer),
+        );
+        expect(result.projection.thread.id).toBe(allowedId);
+      }
+
+      const topLevel = yield* readThread(unrelatedId).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, topLevelScope),
+        Effect.provide(threadLayer),
+      );
+      expect(topLevel.projection.thread.id).toBe(unrelatedId);
+    }),
 );

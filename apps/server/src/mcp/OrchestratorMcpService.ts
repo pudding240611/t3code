@@ -150,6 +150,8 @@ import {
 } from "./delegatedTaskModes.ts";
 import {
   assertTargetWithinLimits,
+  canSubagentReadThread,
+  hasProjectScopedReads,
   isLiveCallerShell,
   subagentThreadReadScope,
   threadNotFound,
@@ -2697,7 +2699,17 @@ const make = Effect.gen(function* () {
     listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
       function* (scope, input) {
         const { parent } = yield* loadCaller(scope, []);
-        const projectId = input.projectId ?? parent?.thread.projectId;
+        const projectScoped = hasProjectScopedReads(scope, parent?.thread);
+        if (
+          projectScoped &&
+          input.projectId !== undefined &&
+          input.projectId !== parent.thread.projectId
+        ) {
+          return { tasks: [] };
+        }
+        const projectId = projectScoped
+          ? parent.thread.projectId
+          : (input.projectId ?? parent?.thread.projectId);
         const { tasks } = yield* scheduledTasks
           .list()
           .pipe(
@@ -4237,7 +4249,32 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadWatchResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+      const { parent } = yield* loadCaller(scope, []);
+      let target: Pick<OrchestrationV2ThreadProjection, "thread">;
+      if (parent !== undefined && input.threadId === parent.thread.id) {
+        target = parent;
+      } else {
+        const shell = yield* threadManagement
+          .getThreadShell(input.threadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (!(yield* canSubagentReadThread(scope, parent?.thread, shell, threadManagement))) {
+          return yield* failure(
+            "thread_not_found",
+            "The thread is not available to this delegated thread.",
+          );
+        }
+        if (shell === null || shell.deletedAt !== null) {
+          return yield* threadNotFound(
+            threadManagement,
+            scope,
+            input.threadId,
+            `Thread ${input.threadId} was not found.`,
+          );
+        }
+        target = yield* threadManagement
+          .getProjectThreadRecords({ projectId: shell.projectId, threadId: input.threadId }, [])
+          .pipe(Effect.mapError(threadManagementFailure));
+      }
       const result = yield* threadManagement
         .waitForThread({
           projectId: target.thread.projectId,

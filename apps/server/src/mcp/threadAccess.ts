@@ -209,6 +209,24 @@ export const subagentThreadReadScope = Effect.fn("mcp.subagentThreadReadScope")(
   };
 });
 
+export const canSubagentReadThread = Effect.fn("mcp.canSubagentReadThread")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  caller: ThreadReadCaller | undefined,
+  target: { readonly id: ThreadId; readonly projectId: ProjectId } | null,
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds">,
+) {
+  if (scope.thread?.subagent === true && caller === undefined) return false;
+  if (!hasProjectScopedReads(scope, caller)) return true;
+  if (target === null) return false;
+  if (target.projectId === caller.projectId || target.id === caller.lineage.parentThreadId) {
+    return true;
+  }
+  const descendants = yield* threads
+    .listThreadDescendantIds(caller.id)
+    .pipe(Effect.mapError(unavailable));
+  return descendants.includes(target.id);
+});
+
 export const assertTargetWithinLimits = (
   limits: CallerLimits,
   target: Pick<OrchestrationV2ThreadShell, "id" | "runtimeMode" | "interactionMode">,
@@ -306,6 +324,12 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
   const shell = yield* context.threads
     .getThreadShell(targetId)
     .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.mapError(unavailable));
+  if (!(yield* canSubagentReadThread(context.scope, context.caller, shell, context.threads))) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_found",
+      message: "The thread is not available to this delegated thread.",
+    });
+  }
   if (shell === null || shell.deletedAt !== null) {
     return yield* threadNotFound(
       context.threads,

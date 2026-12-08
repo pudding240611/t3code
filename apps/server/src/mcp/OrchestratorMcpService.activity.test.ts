@@ -1078,6 +1078,16 @@ it("readThread and sendToThread reach threads in other projects", async () => {
               run: { id: "run-foreign", status: "queued" },
               delivery: "started",
             } as unknown as ThreadManagementService.ThreadManagementSendResult),
+          waitForThread: (input) =>
+            Effect.succeed({
+              run: {
+                id: "run-foreign",
+                status: "completed",
+                output: { value: { secret: "foreign-output" } },
+              },
+              timedOut: false,
+              projectId: input.projectId,
+            } as unknown as ThreadManagementService.ThreadManagementWaitResult),
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -1091,8 +1101,28 @@ it("readThread and sendToThread reach threads in other projects", async () => {
             Effect.succeed({
               tasks: [
                 {
+                  id: "task-own",
+                  projectId: parentProjection.thread.projectId,
+                  title: "Own task",
+                  prompt: "own prompt",
+                  enabled: true,
+                  threadId: null,
+                  schedule: { type: "interval", everyMs: 3_600_000 },
+                  nextRunAt: null,
+                  lastRunStatus: null,
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                } as never,
+                {
                   id: "task-foreign",
                   projectId: foreignProjectId,
+                  title: "Foreign task",
+                  prompt: "foreign prompt",
+                  enabled: true,
+                  threadId: null,
+                  schedule: { type: "interval", everyMs: 3_600_000 },
+                  nextRunAt: null,
+                  lastRunStatus: null,
                   runtimeMode: "approval-required",
                   interactionMode: "default",
                 } as never,
@@ -1120,9 +1150,29 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       .readThread(delegated, { threadId: foreignThreadId })
       .pipe(Effect.flip);
     expect(denied.code).toBe("thread_not_found");
+    const deniedWait = yield* service
+      .waitForThread(delegated, { threadId: foreignThreadId })
+      .pipe(Effect.flip);
+    expect(deniedWait.code).toBe("thread_not_found");
+    const topLevelWait = yield* service.waitForThread(makeScope(), { threadId: foreignThreadId });
+    expect(topLevelWait.output).toEqual({ secret: "foreign-output" });
+    const delegatedForeignTasks = yield* service.listScheduledTasks(delegated, {
+      projectId: foreignProjectId,
+    });
+    expect(delegatedForeignTasks.tasks).toEqual([]);
+    const delegatedOwnTasks = yield* service.listScheduledTasks(delegated, {});
+    expect(delegatedOwnTasks.tasks.map((task) => task.scheduledTaskId)).toEqual(["task-own"]);
+    const topLevelForeignTasks = yield* service.listScheduledTasks(makeScope(), {
+      projectId: foreignProjectId,
+    });
+    expect(topLevelForeignTasks.tasks.map((task) => task.scheduledTaskId)).toEqual([
+      "task-foreign",
+    ]);
     descendants = [foreignThreadId];
     const related = yield* service.readThread(delegated, { threadId: foreignThreadId });
     expect(related.items.map((item) => item.text)).toEqual(["Foreign thread said hello"]);
+    const relatedWait = yield* service.waitForThread(delegated, { threadId: foreignThreadId });
+    expect(relatedWait.output).toEqual({ secret: "foreign-output" });
 
     const sent = yield* service.sendToThread(makeScope(), {
       threadId: foreignThreadId,

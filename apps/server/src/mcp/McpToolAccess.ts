@@ -163,7 +163,7 @@ export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>)
 
 export const readsWithinProject = <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
-  remoteThreadId?: (params: P) => ThreadId,
+  remoteThreadId?: (params: P) => ThreadId | undefined,
 ) =>
   declare(handle, (params, target) =>
     loadCaller().pipe(

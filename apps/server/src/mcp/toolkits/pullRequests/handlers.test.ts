@@ -278,6 +278,86 @@ describe("pull request toolkit handlers", () => {
     }),
   );
 
+  it.effect(
+    "scopes list_thread_pull_requests for delegated subagents while preserving top-level access",
+    () =>
+      Effect.gen(function* () {
+        const foreignProjectId = ProjectId.make("project-foreign");
+        const foreignThreadId = ThreadId.make("thread-foreign");
+        const descendantThreadId = ThreadId.make("thread-descendant");
+        const foreignLink = makeLink(42);
+        const shells = new Map([
+          [THREAD_ID, v2PullRequestThread(makeThread([]))],
+          [
+            foreignThreadId,
+            v2PullRequestThread({
+              ...makeThread([foreignLink]),
+              id: foreignThreadId,
+              projectId: foreignProjectId,
+            }),
+          ],
+          [
+            descendantThreadId,
+            v2PullRequestThread({
+              ...makeThread([foreignLink]),
+              id: descendantThreadId,
+              projectId: foreignProjectId,
+            }),
+          ],
+        ]);
+        const layerDependencies = Layer.mergeAll(
+          Layer.mock(PullRequestWatchService.PullRequestWatchService)({}),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            listThreadDescendantIds: (id) =>
+              Effect.succeed(id === THREAD_ID ? [descendantThreadId] : []),
+          }),
+          Layer.mock(PullRequestService.PullRequestService)({}),
+          Layer.mock(GitManager.GitManager)({}),
+          Layer.succeed(SecureRandom.SecureRandom, testCrypto),
+          ServerSettings.layerTest(),
+          McpToolAccessTestkit.liveThreadsLayer,
+        );
+        const toolkit = yield* PullRequestsToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(PullRequestsHandlers.layer).pipe(
+              Layer.provide(layerDependencies),
+            ),
+          ),
+        );
+        const callWith = (scope: McpInvocationContext.McpInvocationScope, threadId: ThreadId) =>
+          toolkit.handle("list_thread_pull_requests", { threadId }).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map(
+              (chunk) =>
+                chunk.at(-1)!.result as Tool.Success<
+                  (typeof PullRequestsToolkit.tools)["list_thread_pull_requests"]
+                >,
+            ),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provide(layerDependencies),
+          );
+
+        const topLevel = invocation(["pull-requests"]);
+        const delegated: McpInvocationContext.McpInvocationScope = {
+          ...topLevel,
+          thread: { ...topLevel.thread!, subagent: true },
+        };
+
+        const denied = yield* callWith(delegated, foreignThreadId).pipe(Effect.flip);
+        expect(denied).toMatchObject({ _tag: "OrchestratorMcpFailure", code: "thread_not_found" });
+
+        const allowedDescendant = yield* callWith(delegated, descendantThreadId);
+        expect(allowedDescendant.pullRequests.map((pr) => pr.number)).toEqual([42]);
+
+        const allowedTopLevel = yield* callWith(topLevel, foreignThreadId);
+        expect(allowedTopLevel.pullRequests.map((pr) => pr.number)).toEqual([42]);
+      }),
+  );
+
   it.effect("links by URL with source agent on the token's thread", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

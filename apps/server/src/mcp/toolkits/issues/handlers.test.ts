@@ -442,4 +442,88 @@ describe("issue toolkit handlers", () => {
       expect(unlinked.wasLinked).toBe(true);
     }),
   );
+
+  it.effect(
+    "scopes list_thread_issues for delegated subagents while preserving top-level access",
+    () =>
+      Effect.gen(function* () {
+        const foreignProjectId = ProjectId.make("project-foreign");
+        const foreignThreadId = ThreadId.make("thread-foreign");
+        const descendantThreadId = ThreadId.make("thread-descendant");
+        const foreignIssue: ThreadIssueLink = {
+          tracker: GITHUB,
+          host: "github.com",
+          scope: "t3tools/t3code",
+          key: "99",
+          projectId: foreignProjectId,
+          url: "https://github.com/T3Tools/T3Code/issues/99",
+          source: "manual",
+          linkedAt: "2026-08-10T00:00:00.000Z",
+          displayKey: "#99",
+          title: "Foreign",
+        };
+        const callerThread = makeThread([]);
+        const foreignThread = {
+          ...makeThread([foreignIssue]),
+          id: foreignThreadId,
+          projectId: foreignProjectId,
+        };
+        const descendantThread = {
+          ...makeThread([foreignIssue]),
+          id: descendantThreadId,
+          projectId: foreignProjectId,
+        };
+        const shells = new Map([
+          [THREAD_ID, callerThread],
+          [foreignThreadId, foreignThread],
+          [descendantThreadId, descendantThread],
+        ]);
+        const layerDependencies = Layer.mergeAll(
+          projectLayer,
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            listThreadDescendantIds: (id) =>
+              Effect.succeed(id === THREAD_ID ? [descendantThreadId] : []),
+          }),
+          Layer.mock(IssueService.IssueService)({}),
+          Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+          McpToolAccessTestkit.liveThreadsLayer,
+        );
+        const toolkit = yield* IssuesToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(IssuesHandlers.layer).pipe(
+              Layer.provide(layerDependencies),
+            ),
+          ),
+        );
+        const callWith = (scope: McpInvocationContext.McpInvocationScope, threadId: ThreadId) =>
+          toolkit.handle("list_thread_issues", { threadId }).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map(
+              (chunk) =>
+                chunk.at(-1)!.result as Tool.Success<
+                  (typeof IssuesToolkit.tools)["list_thread_issues"]
+                >,
+            ),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provide(layerDependencies),
+          );
+
+        const topLevel = invocation(["issues"]);
+        const delegated: McpInvocationContext.McpInvocationScope = {
+          ...topLevel,
+          thread: { ...topLevel.thread!, subagent: true },
+        };
+
+        const denied = yield* callWith(delegated, foreignThreadId).pipe(Effect.flip);
+        expect(denied).toMatchObject({ _tag: "IssueThreadNotFoundError" });
+
+        const allowedDescendant = yield* callWith(delegated, descendantThreadId);
+        expect(allowedDescendant.issues.map((issue) => issue.key)).toEqual(["99"]);
+
+        const allowedTopLevel = yield* callWith(topLevel, foreignThreadId);
+        expect(allowedTopLevel.issues.map((issue) => issue.key)).toEqual(["99"]);
+      }),
+  );
 });
