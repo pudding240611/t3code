@@ -8,6 +8,7 @@ import {
   CliReleaseIndex,
   cliArchiveFileName,
   cliArchivePlatformKey,
+  cliReleaseChannelOf,
   cliReleaseIndexPageUrl,
   cliReleaseTagUrl,
   newestCliReleaseVersion,
@@ -70,17 +71,26 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
   const useNpmRegistry = (yield* HostProcess.Environment).ZXCZ_CODE_NPM_RELEASES === "1";
-  const platformKey = cliArchivePlatformKey(
-    yield* HostProcess.Platform,
-    yield* HostProcess.Architecture,
-  );
+  const platform = yield* HostProcess.Platform;
+  const arch = yield* HostProcess.Architecture;
+  const platformKey = cliArchivePlatformKey(platform, arch);
+  // Intel macOS ships Electron desktop builds without a SEA CLI archive; track switching still
+  // validates that the release published its mac-x64 update manifest.
+  const isIntelMacDesktop = platform === "darwin" && arch === "x64";
   const hasHostAssets = (release: (typeof CliReleaseIndex.Type)[number], version: string) => {
-    if (platformKey === undefined) return false;
-    const archive = cliArchiveFileName(version, platformKey);
-    return (
-      Boolean(release.assets?.some(({ name }) => name === archive)) &&
-      Boolean(release.assets?.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE))
-    );
+    if (platformKey !== undefined) {
+      const archive = cliArchiveFileName(version, platformKey);
+      return (
+        Boolean(release.assets?.some(({ name }) => name === archive)) &&
+        Boolean(release.assets?.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE))
+      );
+    }
+    if (isIntelMacDesktop) {
+      const channel = cliReleaseChannelOf(version);
+      const manifest = `${channel === "stable" ? "latest" : channel}-mac-x64.yml`;
+      return Boolean(release.assets?.some(({ name }) => name === manifest));
+    }
+    return false;
   };
   const readGitHub = Effect.fn("NpmRelease.readGitHub")(function* (url: string) {
     const failure = new ServerNpmReleaseError({
@@ -92,7 +102,7 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
     return yield* response.json;
   });
   const lookupGitHub = Effect.fn("NpmRelease.lookupGitHub")(function* (spec: string) {
-    if (platformKey === undefined) return null;
+    if (platformKey === undefined && !isIntelMacDesktop) return null;
     if (spec !== "latest" && spec !== "nightly") {
       const json = yield* readGitHub(cliReleaseTagUrl(spec));
       if (json === null) return null;
@@ -105,8 +115,14 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
       const json = yield* readGitHub(cliReleaseIndexPageUrl(page));
       if (json === null) return null;
       const releases = yield* decodeReleaseIndex(json);
+      const eligible = isIntelMacDesktop
+        ? releases.filter((release) => {
+            const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
+            return version !== undefined && hasHostAssets(release, version);
+          })
+        : releases;
       const version = newestCliReleaseVersion(
-        releases,
+        eligible,
         spec === "latest" ? "stable" : "nightly",
         platformKey,
       );

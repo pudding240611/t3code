@@ -635,7 +635,10 @@ describe("OrchestratorMcpService", () => {
       let pendingRequest: "live" | "message" | null = null;
       const parentProjection = () =>
         ({
-          thread: { id: parentThreadId },
+          thread: {
+            id: parentThreadId,
+            lineage: { parentThreadId: null, relationshipToParent: "top_level" },
+          },
           runs: [],
           contextTransfers: [],
           subagents: [
@@ -858,7 +861,10 @@ describe("OrchestratorMcpService", () => {
         const status = yield* Ref.make("running");
         const parentProjection = (taskStatus: string) =>
           ({
-            thread: { id: parentThreadId },
+            thread: {
+              id: parentThreadId,
+              lineage: { parentThreadId: null, relationshipToParent: "top_level" },
+            },
             runs: [],
             contextTransfers: [],
             subagents: [
@@ -1166,7 +1172,10 @@ describe("OrchestratorMcpService", () => {
         const childThreadId = ThreadId.make("thread:mcp-cancel-dispose-cause-child");
         const taskId = NodeId.make("node:mcp-cancel-dispose-cause-task");
         const parentProjection = {
-          thread: { id: parentThreadId },
+          thread: {
+            id: parentThreadId,
+            lineage: { parentThreadId: null, relationshipToParent: "top_level" },
+          },
           runs: [],
           contextTransfers: [],
           subagents: [

@@ -4152,18 +4152,20 @@ const make = Effect.gen(function* () {
         );
       }
       const mode = input.mode ?? "once";
+      const isLiveWatchRun = (candidate: (typeof target.runs)[number]): boolean =>
+        candidate.status === "preparing" ||
+        candidate.status === "starting" ||
+        candidate.status === "running" ||
+        candidate.status === "queued" ||
+        candidate.status === "waiting";
       const targetRun =
         input.runId !== undefined
           ? target.runs.find((candidate) => candidate.id === input.runId)
-          : target.runs.at(-1);
+          : mode === "continuous"
+            ? (target.runs.find(isLiveWatchRun) ?? target.runs.at(-1))
+            : target.runs.at(-1);
       const status = targetRun === undefined ? "idle" : runOutcome(targetRun);
-      const targetIsLive =
-        targetRun !== undefined &&
-        (targetRun.status === "preparing" ||
-          targetRun.status === "starting" ||
-          targetRun.status === "running" ||
-          targetRun.status === "queued" ||
-          targetRun.status === "waiting");
+      const targetIsLive = targetRun !== undefined && isLiveWatchRun(targetRun);
       if (mode === "once" && !targetIsLive) {
         return {
           threadId: input.threadId,

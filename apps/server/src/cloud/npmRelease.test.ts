@@ -310,13 +310,47 @@ it.effect("requires the host archive and SHA256SUMS for GitHub track and exact-t
     expect(yield* service.get({ spec: "1.0.4" })).toBeNull();
     expect(yield* service.get({ spec: "1.0.3" })).toEqual({ version: "1.0.3" });
 
-    // Hosts without a published CLI archive platform key (e.g. Intel macOS) fail closed.
+    // Intel macOS ships Electron desktop builds (no CLI archive) and validates mac-x64 manifests.
+    const intelMacReleases = [
+      { tag_name: "v1.0.6", assets: [{ name: "latest-mac-arm64.yml" }] },
+      { tag_name: "v1.0.5", assets: [{ name: "latest-mac-x64.yml" }] },
+      { tag_name: "v1.0.5-nightly.20261208.3", assets: [{ name: "nightly-mac-x64.yml" }] },
+    ];
+    const intelMacService = yield* makeService(
+      () => Effect.die("unexpected npm lookup"),
+      HttpClient.make((request) => {
+        if (request.url.includes("/releases?")) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, Response.json(intelMacReleases)),
+          );
+        }
+        const tag = request.url.split("/tags/")[1];
+        const found = intelMacReleases.find((r) => r.tag_name === decodeURIComponent(tag ?? ""));
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            found ? Response.json(found) : new Response(null, { status: 404 }),
+          ),
+        );
+      }),
+      true,
+      false,
+      { platform: "darwin", arch: "x64" },
+    );
+    expect(yield* intelMacService.get({ spec: "latest" })).toEqual({ version: "1.0.5" });
+    expect(yield* intelMacService.get({ spec: "nightly" })).toEqual({
+      version: "1.0.5-nightly.20261208.3",
+    });
+    expect(yield* intelMacService.get({ spec: "1.0.6" })).toBeNull();
+    expect(yield* intelMacService.get({ spec: "1.0.5" })).toEqual({ version: "1.0.5" });
+
+    // Hosts with neither a published CLI archive nor an Intel macOS desktop feed fail closed.
     const unsupportedHostService = yield* makeService(
       () => Effect.die("unexpected npm lookup"),
       HttpClient.make(() => Effect.die("unsupported host must not query GitHub releases")),
       true,
       false,
-      { platform: "darwin", arch: "x64" },
+      { platform: "freebsd", arch: "x64" },
     );
     expect(yield* unsupportedHostService.get({ spec: "latest" })).toBeNull();
     expect(yield* unsupportedHostService.get({ spec: "nightly" })).toBeNull();

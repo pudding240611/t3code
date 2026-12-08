@@ -84,16 +84,21 @@ const make = Effect.gen(function* () {
         ? undefined
         : yield* engine.getThreadShell(scope.thread.threadId).pipe(
             Effect.provideService(PrivateThreadAudience, true),
-            Effect.map((shell) => (shell !== null && shell.deletedAt === null ? shell : undefined)),
             Effect.mapError((cause) => new IssueLinkFailedError({ cause })),
           );
+    if (caller !== undefined && caller !== null && caller.deletedAt !== null) {
+      return yield* new IssueThreadNotFoundError({ threadId });
+    }
     const thread = yield* engine.getThreadShell(threadId).pipe(
       Effect.map(Option.fromNullishOr),
       Effect.mapError((cause) => new IssueLinkFailedError({ cause })),
     );
+    if (scope.thread !== undefined && caller === null && Option.isSome(thread)) {
+      return yield* new IssueThreadNotFoundError({ threadId });
+    }
     const allowed = yield* canSubagentReadThread(
       scope,
-      caller,
+      caller ?? undefined,
       Option.getOrUndefined(thread) ?? null,
       engine,
     ).pipe(Effect.mapError((cause) => new IssueLinkFailedError({ cause })));

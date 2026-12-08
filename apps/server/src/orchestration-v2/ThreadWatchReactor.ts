@@ -90,18 +90,24 @@ function makeContinuousWatchCriteria(
   };
 }
 
-function isContinuousRunEligible(
+function isContinuousRunWithinBaseline(
   criteria: ContinuousWatchCriteria,
   run: OrchestrationV2Run,
 ): boolean {
-  const completedMs = runCompletionMillis(run);
   if (criteria.anchorRun !== undefined) {
-    if (run.ordinal < criteria.anchorRun.ordinal) return false;
-  } else if (completedMs <= criteria.watchMs) {
-    return false;
+    return run.ordinal >= criteria.anchorRun.ordinal;
   }
+  return runCompletionMillis(run) > criteria.watchMs;
+}
+
+function isContinuousRunEligibleForReconcile(
+  criteria: ContinuousWatchCriteria,
+  run: OrchestrationV2Run,
+): boolean {
+  if (!isContinuousRunWithinBaseline(criteria, run)) return false;
   if (criteria.lastNotifiedRun !== undefined && criteria.lastNotifiedMs !== undefined) {
     if (run.id === criteria.lastNotifiedRun.id) return false;
+    const completedMs = runCompletionMillis(run);
     return (
       completedMs > criteria.lastNotifiedMs ||
       (completedMs === criteria.lastNotifiedMs && run.ordinal > criteria.lastNotifiedRun.ordinal)
@@ -180,13 +186,24 @@ const make = Effect.gen(function* () {
     watch: ThreadWatchEntry,
     targetTitle: string,
     run: OrchestrationV2Run,
+    preloaded?: {
+      readonly allRuns: ReadonlyArray<OrchestrationV2Run>;
+      readonly supersededRunIds: ReadonlySet<RunId>;
+      readonly skipContinuousBaselineCheck?: boolean;
+    },
   ) {
     if (watch.lastNotifiedRunId === run.id) return;
-    const watchedRecords = yield* projections
-      .getThreadRecords(run.threadId, ["runs"])
-      .pipe(Effect.option);
-    const allRuns = watchedRecords._tag === "Some" ? watchedRecords.value.runs : [];
-    if (allRuns.some((candidate) => candidate.restartContinuationOfRunId === run.id)) {
+    const allRuns =
+      preloaded?.allRuns ??
+      (yield* projections.getThreadRecords(run.threadId, ["runs"]).pipe(
+        Effect.option,
+        Effect.map((records) => (records._tag === "Some" ? records.value.runs : [])),
+      ));
+    if (
+      preloaded !== undefined
+        ? preloaded.supersededRunIds.has(run.id)
+        : allRuns.some((candidate) => candidate.restartContinuationOfRunId === run.id)
+    ) {
       return;
     }
     if (watch.runId !== undefined && watch.mode === "once") {
@@ -197,7 +214,8 @@ const make = Effect.gen(function* () {
       }
     } else if (
       watch.mode === "continuous" &&
-      !isContinuousRunEligible(makeContinuousWatchCriteria(watch, allRuns), run)
+      preloaded?.skipContinuousBaselineCheck !== true &&
+      !isContinuousRunWithinBaseline(makeContinuousWatchCriteria(watch, allRuns), run)
     ) {
       return;
     }
@@ -367,7 +385,10 @@ const make = Effect.gen(function* () {
         yield* scheduleContinuationRecheck(watcherThreadId, watch, effectiveRun);
         return;
       }
-      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, effectiveRun);
+      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, effectiveRun, {
+        allRuns: runs,
+        supersededRunIds,
+      });
       return;
     }
 
@@ -377,7 +398,7 @@ const make = Effect.gen(function* () {
       .filter((run) => {
         if (!TERMINAL_STATUSES.has(run.status)) return false;
         if (supersededRunIds.has(run.id)) return false;
-        return isContinuousRunEligible(criteria, run);
+        return isContinuousRunEligibleForReconcile(criteria, run);
       })
       .toSorted((a, b) => runCompletionMillis(a) - runCompletionMillis(b) || a.ordinal - b.ordinal);
 
@@ -389,7 +410,11 @@ const make = Effect.gen(function* () {
         yield* scheduleContinuationRecheck(watcherThreadId, watch, run);
         break;
       }
-      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, run);
+      yield* wakeWatcherForRun(watcherThreadId, watch, targetTitle, run, {
+        allRuns: runs,
+        supersededRunIds,
+        skipContinuousBaselineCheck: true,
+      });
     }
   });
 
