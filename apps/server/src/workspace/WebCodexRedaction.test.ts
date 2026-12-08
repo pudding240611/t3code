@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - constructs synthetic PNG/JPEG chunks for metadata stripping tests.
+import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
 import {
   compileWebCodexIdentity,
@@ -257,11 +259,102 @@ describe("WebCodex identity fallback", () => {
   it("preserves unrelated ANSI escape sequences in code mode when an identity term matches", () => {
     const placeholders = makeWebCodexIdentityPlaceholders();
     const redactIdentity = compileWebCodexIdentity([["host", "serv"]], [], placeholders);
-    const source = 'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "serv";\n';
+    const source =
+      'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "serv";\n';
     const redacted = redactWebCodexText(source, { mode: "code", redactIdentity });
     expect(redacted).toBe(
       'const RED = "\\u001b[31m";\nconst raw = "\u001b[32mgreen\u001b[0m";\nconst host = "[redacted-host-1]";\n',
     );
     expect(placeholders.restore(redacted)).toBe(source);
+  });
+
+  it("strips image metadata from MCP image blocks and image resource blobs while preserving audio blobs", () => {
+    const pngChunk = (type: string, data: Buffer) => {
+      const chunk = Buffer.alloc(12 + data.length);
+      chunk.writeUInt32BE(data.length, 0);
+      chunk.write(type, 4, "latin1");
+      data.copy(chunk, 8);
+      chunk.writeUInt32BE(NodeZlib.crc32(chunk.subarray(4, -4)), chunk.length - 4);
+      return chunk;
+    };
+    const ihdr = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+    const idat = NodeZlib.deflateSync(Buffer.from([0, 255, 0, 0]));
+    const pngWithMetadata = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("tEXt", Buffer.from("GPSLocation\0SecretCoordinates")),
+      pngChunk("IDAT", idat),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const jpegSegment = (marker: number, payload: Buffer) => {
+      const header = Buffer.from([0xff, marker, 0, 0]);
+      header.writeUInt16BE(payload.length + 2, 2);
+      return Buffer.concat([header, payload]);
+    };
+    const exifPayload = Buffer.concat([
+      Buffer.from("Exif\0\0", "latin1"),
+      Buffer.from("GPS_PRIVATE_CAMERA_MODEL", "latin1"),
+    ]);
+    const jpegWithExif = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      jpegSegment(0xe1, exifPayload),
+      jpegSegment(0xfe, Buffer.from("Private GPS comment", "latin1")),
+      jpegSegment(0xda, Buffer.from([0x01, 0x01, 0x00, 0x00, 0x3f, 0x00])),
+      Buffer.from([0x00, 0xff, 0xd9]),
+    ]);
+
+    const audioBase64 = Buffer.from("FAKE_AUDIO_PAYLOAD").toString("base64");
+    const payload = {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        content: [
+          { type: "image", mimeType: "image/jpeg", data: jpegWithExif.toString("base64") },
+          { type: "audio", mimeType: "audio/wav", data: audioBase64 },
+        ],
+        contents: [
+          {
+            uri: "webcodex-resource://file/workspace/photo.png",
+            mimeType: "image/png",
+            blob: pngWithMetadata.toString("base64"),
+          },
+        ],
+      },
+    };
+
+    const redacted = redactMcpResponsePayload(payload, {}) as {
+      result: {
+        content: Array<{ data: string }>;
+        contents: Array<{ blob: string }>;
+      };
+    };
+
+    const outJpeg = Buffer.from(redacted.result.content[0]!.data, "base64");
+    expect(outJpeg.includes("GPS_PRIVATE_CAMERA_MODEL")).toBe(false);
+    expect(outJpeg.includes("Private GPS comment")).toBe(false);
+    expect(outJpeg[0]).toBe(0xff);
+    expect(outJpeg[1]).toBe(0xd8);
+    expect(redacted.result.content[1]!.data).toBe(audioBase64);
+
+    const outPng = Buffer.from(redacted.result.contents[0]!.blob, "base64");
+    expect(outPng.includes("SecretCoordinates")).toBe(false);
+    expect(outPng.includes("tEXt")).toBe(false);
+    expect(outPng.subarray(0, 8).equals(pngWithMetadata.subarray(0, 8))).toBe(true);
+  });
+
+  it("applies the shared secret scrubber to non-code output while keeping WebCodex tokens scrubbed and code mode exact", () => {
+    const openAiKey = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+    const wcToken = "wc_pat_secret_token_998877";
+    const line = `OPENAI_API_KEY=${openAiKey} WEBCODEX=${wcToken}`;
+    const strict = redactWebCodexText(line, { mode: "strict" });
+    expect(strict).not.toContain(openAiKey);
+    expect(strict).not.toContain(wcToken);
+    expect(strict).toContain("[redacted-secret]");
+    expect(strict).toContain("⟦redacted⟧");
+
+    // File content in code mode must not run the broad secret scrubber so edits round-trip byte-exact.
+    const source = `export const fixture = "${openAiKey}";\n`;
+    expect(redactWebCodexText(source, { mode: "code" })).toBe(source);
   });
 });

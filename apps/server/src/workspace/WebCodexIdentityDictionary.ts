@@ -243,7 +243,8 @@ const GENERIC_IDENTITIES = new Set([
 ]);
 const LOOPBACK_LITERAL = /^(?:127\.|::1$|0:0:0:0:0:0:0:1$)/i;
 const IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const IPV4_EXACT_RE =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 
 export const canonicalizeIpv6 = (raw: string): string | undefined => {
@@ -309,14 +310,7 @@ const expandTimezoneOffsetVariants = (value: string): ReadonlyArray<string> => {
   if (hh === "00" && mm === "00") return [];
   const compact = `${sign}${hh}${mm}`;
   const colon = `${sign}${hh}:${mm}`;
-  const variants = [
-    compact,
-    colon,
-    `UTC${colon}`,
-    `UTC${compact}`,
-    `GMT${colon}`,
-    `GMT${compact}`,
-  ];
+  const variants = [compact, colon, `UTC${colon}`, `UTC${compact}`, `GMT${colon}`, `GMT${compact}`];
   if (mm === "00") {
     variants.push(`UTC${sign}${hh}`, `GMT${sign}${hh}`);
     if (hh.startsWith("0")) {

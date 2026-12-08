@@ -1,5 +1,8 @@
+import * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
+import { scrubSecrets } from "@t3tools/shared/secretScrubber";
 
+import { stripImageMetadata } from "../assets/imageMetadata.ts";
 import {
   canonicalizeIpv6,
   isLoopbackOrUnspecifiedIpv6,
@@ -528,16 +531,7 @@ const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
     const minute = get(parts, "minute");
     const second = get(parts, "second");
     const tzName = get(parts, "timeZoneName") ?? "";
-    if (
-      !year ||
-      !monthNum ||
-      !dayNum ||
-      !weekday ||
-      !monthShort ||
-      !hour ||
-      !minute ||
-      !second
-    ) {
+    if (!year || !monthNum || !dayNum || !weekday || !monthShort || !hour || !minute || !second) {
       return undefined;
     }
     const offsetMatch = /GMT([+-]\d{2}:\d{2})/.exec(tzName);
@@ -641,14 +635,7 @@ const normalizeTimestampsWithExplicitOffsets = (
 
   out = out.replace(
     CLF_TIMESTAMP_WITH_OFFSET,
-    (
-      full,
-      day: string,
-      month: string,
-      year: string,
-      timePart: string,
-      offsetPart: string,
-    ) => {
+    (full, day: string, month: string, year: string, timePart: string, offsetPart: string) => {
       const millis = Date.parse(`${day} ${month} ${year} ${timePart} ${offsetPart}`);
       if (Number.isNaN(millis)) return full;
       const formatted = formatDatePartsInTimeZone(millis, timeZone);
@@ -689,6 +676,9 @@ export const redactWebCodexText = (
     context.origin,
     context.boundProject,
   );
+  if (mode !== "code") {
+    out = scrubSecrets(out);
+  }
 
   // Normalize recognized timestamps with explicit offsets before identity redaction so the
   // server-timezone output is never mangled if the runner's offset is also in the dictionary.
@@ -980,6 +970,18 @@ export const redactMcpResponsePayload = (
   return redactValueRecursive(payload, enrichedContext, isToolsList, false);
 };
 
+const sanitizeImageBase64 = (raw: string): string => {
+  const dataUrlMatch = /^(data:image\/[^;]+;base64,)([\s\S]+)$/i.exec(raw);
+  const prefix = dataUrlMatch?.[1] ?? "";
+  const payload = dataUrlMatch?.[2] ?? raw;
+  if (payload.trim().length === 0) return raw;
+  const bytes = Buffer.from(payload, "base64");
+  if (bytes.length === 0) return raw;
+  const stripped = Effect.runSync(stripImageMetadata(bytes));
+  if (stripped.equals(bytes)) return raw;
+  return `${prefix}${Buffer.from(stripped).toString("base64")}`;
+};
+
 const redactValueRecursive = (
   value: unknown,
   context: WebCodexRedactionContext,
@@ -1059,11 +1061,8 @@ const redactValueRecursive = (
       SAFE_OBSERVATION_CURSOR_LITERAL.test(child) &&
       !IPV4_CONTAINS_CHECK.test(child)
     ) {
-      const secretSafe = redactSecretAndOrigin(
-        child,
-        context.token,
-        context.origin,
-        context.boundProject,
+      const secretSafe = scrubSecrets(
+        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
       );
       next[key] = redactKnownIdentifiers(
         context.redactIdentity?.(secretSafe) ?? secretSafe,
@@ -1090,17 +1089,24 @@ const redactValueRecursive = (
       next[key] = "[redacted-host]";
       continue;
     }
-    // Preserve binary media blobs (e.g. resources/read contents[].blob or image/audio data blocks).
-    if (
-      typeof child === "string" &&
-      ((key === "blob" &&
-        parentKey !== "mcpContent" &&
-        typeof obj.mimeType === "string" &&
-        (obj.mimeType.startsWith("image/") || obj.mimeType.startsWith("audio/"))) ||
-        (key === "data" && (obj.type === "image" || obj.type === "audio")))
-    ) {
-      next[key] = child;
-      continue;
+    // Preserve binary media blobs (e.g. resources/read contents[].blob or image/audio data blocks),
+    // stripping EXIF/GPS/text metadata from image payloads before forwarding.
+    if (typeof child === "string") {
+      const mimeType = typeof obj.mimeType === "string" ? obj.mimeType.toLowerCase() : "";
+      const isImageBlob =
+        (key === "blob" && parentKey !== "mcpContent" && mimeType.startsWith("image/")) ||
+        (key === "data" && obj.type === "image");
+      if (isImageBlob) {
+        next[key] = sanitizeImageBase64(child);
+        continue;
+      }
+      const isAudioBlob =
+        (key === "blob" && parentKey !== "mcpContent" && mimeType.startsWith("audio/")) ||
+        (key === "data" && obj.type === "audio");
+      if (isAudioBlob) {
+        next[key] = child;
+        continue;
+      }
     }
     const nextInsideSchema =
       insidePropertiesMap ||
@@ -1109,11 +1115,8 @@ const redactValueRecursive = (
       (preserveSchemaPropertyKeys && (key === "inputSchema" || key === "outputSchema"));
     if (typeof child === "string" && policy?.safeStrings?.get(normalized)?.has(child)) {
       // Even a protocol status can coincide with a learned identifier or the configured token.
-      const secretSafe = redactSecretAndOrigin(
-        child,
-        context.token,
-        context.origin,
-        context.boundProject,
+      const secretSafe = scrubSecrets(
+        redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
       );
       next[key] = redactKnownIdentifiers(
         redactKnownIdentifiers(
