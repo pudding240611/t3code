@@ -1338,6 +1338,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
       );
       let nextSessionId = initResult.success.upstreamSessionId;
+      const preAckNow = yield* Clock.currentTimeMillis;
+      if (getSessionGeneration(key, preAckNow) !== initStartGen) {
+        // A concurrent DELETE or explicit initialize invalidated this recovery before ack.
+        resolvedSession = getTrackedSession(key, preAckNow);
+        return resolvedSession;
+      }
       const initAckResult = yield* forwardUpstream({
         origin,
         token,
@@ -2152,6 +2158,34 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       });
 
+      const blockUnprobedSnapshotEntries = (
+        compiledIdentity: ReturnType<typeof compileScopeIdentity>,
+        nowMs: number,
+      ): HttpServerResponse.HttpServerResponse | undefined => {
+        if (
+          compiledIdentity?.probed === true ||
+          !preparedEntries.some((entry) => isIdentityRequiredTool(entry.toolName))
+        ) {
+          return undefined;
+        }
+        const gated = partitionUnprobedIdentityRequiredMessages(preparedEntries, false);
+        immediateErrors.push(...gated.blocked);
+        preparedEntries.length = 0;
+        preparedEntries.push(...gated.remaining);
+        if (preparedEntries.length > 0) return undefined;
+        if (immediateErrors.length === 0) {
+          return HttpServerResponse.empty({
+            status: 202,
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        const errors = redactLocalErrors(immediateErrors, resolvedAccess, nowMs, pinScope);
+        return HttpServerResponse.jsonUnsafe(isBatch ? errors : errors[0], {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+        });
+      };
+
       const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch(true);
       if (preDispatchGateResponse !== undefined) return preDispatchGateResponse;
       const preDispatchReprepResponse = yield* refreshPlatformSensitiveEntries();
@@ -2173,6 +2207,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       );
       let dispatchedSessionId = upstreamSession;
       let dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
+      const preDispatchSnapshotGateResponse = blockUnprobedSnapshotEntries(
+        dispatchedIdentity,
+        dispatchNow,
+      );
+      if (preDispatchSnapshotGateResponse !== undefined) return preDispatchSnapshotGateResponse;
 
       let sendPayload = isBatch
         ? preparedEntries.map((entry) => entry.message)
@@ -2223,20 +2262,22 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               );
             }
           }
-          if (!wasDeletedSince(key, dispatchedSessionGen, yield* Clock.currentTimeMillis)) {
+          const recoveredNow = yield* Clock.currentTimeMillis;
+          const recoveredSessionGen = getSessionGeneration(key, recoveredNow);
+          if (!wasDeletedSince(key, dispatchedSessionGen, recoveredNow)) {
             if (needsIdentity) {
               yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
               const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
               if (retryGateResponse !== undefined) return retryGateResponse;
               const retryReprepResponse = yield* refreshPlatformSensitiveEntries();
               if (retryReprepResponse !== undefined) return retryReprepResponse;
-              sendPayload = isBatch
-                ? preparedEntries.map((entry) => entry.message)
-                : preparedEntries[0]?.message;
             }
-            // Re-check DELETE fence right before dispatching the retry after all pre-retry waits.
+            // Re-check DELETE and rotation fences right before dispatching the retry after all waits.
             dispatchNow = yield* Clock.currentTimeMillis;
-            if (!wasDeletedSince(key, dispatchedSessionGen, dispatchNow)) {
+            if (
+              !wasDeletedSince(key, dispatchedSessionGen, dispatchNow) &&
+              getSessionGeneration(key, dispatchNow) === recoveredSessionGen
+            ) {
               const liveRetrySession = getTrackedSession(key, dispatchNow);
               if (liveRetrySession !== undefined || upstreamSession === undefined) {
                 upstreamSession = liveRetrySession;
@@ -2251,6 +2292,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 );
                 dispatchedSessionId = upstreamSession;
                 dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
+                const retrySnapshotGateResponse = blockUnprobedSnapshotEntries(
+                  dispatchedIdentity,
+                  dispatchNow,
+                );
+                if (retrySnapshotGateResponse !== undefined) return retrySnapshotGateResponse;
+                sendPayload = isBatch
+                  ? preparedEntries.map((entry) => entry.message)
+                  : preparedEntries[0]?.message;
                 upstream = yield* forwardUpstream({
                   origin: resolvedAccess.origin,
                   token: resolvedAccess.token,

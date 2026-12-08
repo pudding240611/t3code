@@ -6362,6 +6362,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         let ackStarted = yield* Deferred.make<void>();
         let ackRelease = yield* Deferred.make<void>();
         let holdAck = false;
+        let holdNextInitStarted: Deferred.Deferred<void> | undefined;
+        let releaseNextInit: Deferred.Deferred<void> | undefined;
         let activeSession = "sess-initial";
         let ackSession = "sess-ack-2";
         const pingSessionsSeen: Array<string | undefined> = [];
@@ -6369,6 +6371,8 @@ describe("RedactingWebCodexMcpProxy", () => {
         let releaseNextPing: Deferred.Deferred<void> | undefined;
         let heldPingStatus = 200;
         let initCalls = 0;
+        let initAckCalls = 0;
+        let shellCallsSeen = 0;
         let holdNextGetStarted: Deferred.Deferred<void> | undefined;
         let releaseNextGet: Deferred.Deferred<void> | undefined;
         let failProbeForSessionA = true;
@@ -6408,6 +6412,14 @@ describe("RedactingWebCodexMcpProxy", () => {
 
             if (method === "initialize") {
               initCalls += 1;
+              if (holdNextInitStarted !== undefined && releaseNextInit !== undefined) {
+                const s = holdNextInitStarted;
+                const r = releaseNextInit;
+                holdNextInitStarted = undefined;
+                releaseNextInit = undefined;
+                yield* Deferred.succeed(s, undefined);
+                yield* Deferred.await(r);
+              }
               return HttpClientResponse.fromWeb(
                 req,
                 new Response(
@@ -6427,6 +6439,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               );
             }
             if (method === "notifications/initialized") {
+              initAckCalls += 1;
               if (holdAck) {
                 yield* Deferred.succeed(ackStarted, undefined);
                 yield* Deferred.await(ackRelease);
@@ -6468,6 +6481,8 @@ describe("RedactingWebCodexMcpProxy", () => {
                     ),
                   );
                 }
+                const probeCmd =
+                  typeof params.arguments?.command === "string" ? params.arguments.command : "";
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(
@@ -6477,15 +6492,30 @@ describe("RedactingWebCodexMcpProxy", () => {
                       result: {
                         structuredContent: {
                           output: {
-                            stdout_tail: [
-                              "__T3_ID_START__",
-                              `HOST=${currentHost}`,
-                              "USER=bob",
-                              "HOME=/home/bob",
-                              "__T3_ID_END__",
-                            ].join("\n"),
+                            stdout_tail: probeOutput(probeCmd, [
+                              ["host", currentHost],
+                              ["user", "bob"],
+                              ["host-path", "/home/bob"],
+                              ["platform", "unix"],
+                            ]),
                           },
                         },
+                      },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+              if (params.name === "run_shell") {
+                shellCallsSeen += 1;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        content: [{ type: "text", text: `host=${currentHost}` }],
                       },
                     }),
                     { status: 200, headers: { "content-type": "application/json" } },
@@ -6652,10 +6682,27 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(res2.headers["mcp-session-id"]).toBe("sess-ack-2");
           expect(pingSessionsSeen).not.toContain("sess-init-unacked");
 
-          // Probe runner-b-host on sess-ack-2, then release the earlier unprobed GET from sess-1.
+          // Probe runner-b-host on sess-ack-2, verify pre-DELETE shell succeeds with redaction,
+          // then release the earlier unprobed GET from sess-1.
           failProbeForSessionA = false;
           currentHost = "runner-b-host";
           yield* post({ jsonrpc: "2.0", id: "tools-probe", method: "tools/list", params: {} });
+          const preDelShell = yield* post(
+            toolCall("shell-before-del", "run_shell", { command: "hostname" }),
+          );
+          const preDelShellText =
+            preDelShell.body._tag === "Uint8Array"
+              ? new TextDecoder().decode(preDelShell.body.body)
+              : "";
+          const preDelShellJson = JSON.parse(preDelShellText) as {
+            result?: { isError?: boolean; content?: Array<{ text?: string }> };
+          };
+          expect(preDelShellJson.result?.isError).not.toBe(true);
+          expect(preDelShellJson.result?.content?.[0]?.text).not.toContain("runner-b-host");
+          expect(preDelShellJson.result?.content?.[0]?.text).toMatch(
+            /\[redacted-host-\d+-[a-z0-9]+\]/,
+          );
+          expect(shellCallsSeen).toBe(1);
           yield* Deferred.succeed(getRelease, undefined);
           const getRes = yield* Fiber.join(getFiber);
           const getText =
@@ -6716,7 +6763,8 @@ describe("RedactingWebCodexMcpProxy", () => {
           heldPingStatus = 200;
 
           // 5. Explicit initialize after DELETE rotates cached identity so a new runner cannot
-          //    pass the identity gate using the deleted runner's dictionary.
+          //    pass the identity gate using the deleted runner's dictionary, and the shell call
+          //    never reaches upstream.
           activeSession = "sess-post-delete-init";
           currentHost = "runner-post-delete";
           failProbeForSessionA = true;
@@ -6727,6 +6775,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             params: { protocolVersion: "2025-06-18", capabilities: {} },
           });
           expect(postDelInit.headers["mcp-session-id"]).toBe("sess-post-delete-init");
+          const shellCallsBeforeBlocked = shellCallsSeen;
           const blockedShell = yield* post(
             toolCall("shell-after-del-init", "run_shell", { command: "uname -a" }),
           );
@@ -6738,6 +6787,327 @@ describe("RedactingWebCodexMcpProxy", () => {
             id: "shell-after-del-init",
             result: { isError: true },
           });
+          expect(shellCallsSeen).toBe(shellCallsBeforeBlocked);
+
+          // 6. DELETE arriving while recovery initialize is pending must fence notifications/initialized.
+          const initStarted = yield* Deferred.make<void>();
+          const initRelease = yield* Deferred.make<void>();
+          holdNextInitStarted = initStarted;
+          releaseNextInit = initRelease;
+          activeSession = "sess-expired-trigger";
+          const acksBeforeFencedRecovery = initAckCalls;
+          const fencedRecoveryFiber = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "ping-fenced-rec", method: "ping" }),
+          );
+          yield* Deferred.await(initStarted);
+          yield* proxy
+            .handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", { method: "DELETE" }),
+              ),
+            )
+            .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
+          yield* Deferred.succeed(initRelease, undefined);
+          yield* Fiber.join(fencedRecoveryFiber);
+          expect(initAckCalls).toBe(acksBeforeFencedRecovery);
+        }).pipe(Effect.provide(proxyLayer));
+      }),
+  );
+
+  it.effect(
+    "gates run_shell when a concurrent initialize rotates identity during pre-dispatch re-preparation on initial POST and 404 retry",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://127.0.0.1:18498";
+        let activeSession = "sess-a";
+        let probePlatform = "unix";
+        let failProbe = false;
+        let forceFirstShell404 = false;
+        let shellExecutions = 0;
+        let resolveAccessCount = 0;
+        let holdResolveOnCall: number | undefined;
+        let resolveHeldStarted: Deferred.Deferred<void> | undefined;
+        let resolveHeldRelease: Deferred.Deferred<void> | undefined;
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.sync(() => {
+            const bodyText =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+            const payload = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+            const method = payload.method;
+            const id = payload.id ?? null;
+
+            if (method === "initialize") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": activeSession,
+                    },
+                  },
+                ),
+              );
+            }
+            if (method === "notifications/initialized") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(null, {
+                  status: 202,
+                  headers: { "mcp-session-id": activeSession },
+                }),
+              );
+            }
+            if (method === "tools/call") {
+              const params = payload.params as {
+                name?: string;
+                arguments?: Record<string, unknown>;
+              };
+              if (params.name === "list_projects") {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+              }
+              if (id === IDENTITY_PROBE_ID) {
+                if (failProbe) {
+                  return HttpClientResponse.fromWeb(
+                    req,
+                    new Response(
+                      JSON.stringify({
+                        jsonrpc: "2.0",
+                        id,
+                        result: { isError: true, content: [] },
+                      }),
+                      { status: 200, headers: { "content-type": "application/json" } },
+                    ),
+                  );
+                }
+                const probeCmd =
+                  typeof params.arguments?.command === "string" ? params.arguments.command : "";
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        structuredContent: {
+                          output: {
+                            stdout_tail: probeOutput(probeCmd, [
+                              ["host", "runner-reprep-host"],
+                              ["user", "alice"],
+                              ["host-path", "/home/alice"],
+                              ["platform", probePlatform],
+                            ]),
+                          },
+                        },
+                      },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+              if (params.name === "run_shell") {
+                if (forceFirstShell404) {
+                  forceFirstShell404 = false;
+                  return HttpClientResponse.fromWeb(
+                    req,
+                    new Response("stale session", { status: 404 }),
+                  );
+                }
+                shellExecutions += 1;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      result: { content: [{ type: "text", text: "ran" }] },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+            }
+            return HttpClientResponse.fromWeb(req, new Response("unexpected", { status: 500 }));
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-r14" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.gen(function* () {
+                resolveAccessCount += 1;
+                if (
+                  holdResolveOnCall !== undefined &&
+                  resolveAccessCount === holdResolveOnCall &&
+                  resolveHeldStarted !== undefined &&
+                  resolveHeldRelease !== undefined
+                ) {
+                  const s = resolveHeldStarted;
+                  const r = resolveHeldRelease;
+                  holdResolveOnCall = undefined;
+                  resolveHeldStarted = undefined;
+                  resolveHeldRelease = undefined;
+                  yield* Deferred.succeed(s, undefined);
+                  yield* Deferred.await(r);
+                }
+                return {
+                  origin,
+                  token: TEST_PAT,
+                  project: "agent:r14-runner:repo",
+                  bindingId: ProjectId.make("binding-r14"),
+                };
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC", idleTtlMs: 60 * 60_000 }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-r14"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-r14",
+          thread: {
+            threadId: ThreadId.make("thread-r14"),
+            providerSessionId: "psess-r14",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const post = (body: unknown) =>
+            proxy
+              .handleHttpRequest(
+                HttpServerRequest.fromWeb(
+                  new Request("http://127.0.0.1/mcp/webcodex", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify(body),
+                  }),
+                ),
+              )
+              .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, invocation));
+
+          // Establish session A and probe unix, then expire the identity TTL so the initial
+          // prepareJsonRpcMessage uses cached platform=unix while pre-dispatch loadIdentity
+          // refreshes platform=windows and triggers refreshPlatformSensitiveEntries (3rd resolve call).
+          activeSession = "sess-a";
+          probePlatform = "unix";
+          yield* post({
+            jsonrpc: "2.0",
+            id: "init-a",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          yield* post({ jsonrpc: "2.0", id: "tools-probe-a", method: "tools/list", params: {} });
+          yield* TestClock.adjust("11 minutes");
+
+          probePlatform = "windows";
+          resolveAccessCount = 0;
+          holdResolveOnCall = 3;
+          const heldStart1 = yield* Deferred.make<void>();
+          const heldRel1 = yield* Deferred.make<void>();
+          resolveHeldStarted = heldStart1;
+          resolveHeldRelease = heldRel1;
+          const shellFiber1 = yield* Effect.forkChild(
+            post(toolCall("shell-init-race", "run_shell", { command: "echo hi" })),
+          );
+          yield* Deferred.await(heldStart1);
+          activeSession = "sess-b-unprobed";
+          failProbe = true;
+          yield* post({
+            jsonrpc: "2.0",
+            id: "init-b",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          yield* Deferred.succeed(heldRel1, undefined);
+          const res1 = yield* Fiber.join(shellFiber1);
+          const text1 =
+            res1.body._tag === "Uint8Array" ? new TextDecoder().decode(res1.body.body) : "";
+          expect(JSON.parse(text1)).toMatchObject({
+            id: "shell-init-race",
+            result: { isError: true },
+          });
+          expect(shellExecutions).toBe(0);
+
+          // 404 retry: probe session B as unix, dispatch run_shell which gets 404,
+          // recover onto a windows runner so refreshPlatformSensitiveEntries yields on
+          // resolveFullProxyAccess (3rd call for this request), then rotate via initialize.
+          failProbe = false;
+          probePlatform = "unix";
+          yield* post({ jsonrpc: "2.0", id: "tools-probe-b", method: "tools/list", params: {} });
+          forceFirstShell404 = true;
+          activeSession = "sess-c-recovered";
+          probePlatform = "windows";
+          resolveAccessCount = 0;
+          holdResolveOnCall = 3;
+          const heldStart2 = yield* Deferred.make<void>();
+          const heldRel2 = yield* Deferred.make<void>();
+          resolveHeldStarted = heldStart2;
+          resolveHeldRelease = heldRel2;
+          const shellFiber2 = yield* Effect.forkChild(
+            post(toolCall("shell-retry-init-race", "run_shell", { command: "echo hi2" })),
+          );
+          yield* Deferred.await(heldStart2);
+          activeSession = "sess-d-unprobed";
+          failProbe = true;
+          yield* post({
+            jsonrpc: "2.0",
+            id: "init-d",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          yield* Deferred.succeed(heldRel2, undefined);
+          const res2 = yield* Fiber.join(shellFiber2);
+          const text2 =
+            res2.body._tag === "Uint8Array" ? new TextDecoder().decode(res2.body.body) : "";
+          expect(JSON.parse(text2)).toMatchObject({
+            id: "shell-retry-init-race",
+            result: { isError: true },
+          });
+          expect(shellExecutions).toBe(0);
         }).pipe(Effect.provide(proxyLayer));
       }),
   );
