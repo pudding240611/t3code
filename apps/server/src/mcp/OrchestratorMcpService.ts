@@ -1483,10 +1483,17 @@ const make = Effect.gen(function* () {
       );
 
   // Runs on every MCP call, and long threads hold thousands of records; callers need only active runs.
-  const loadCallerRecords = <K extends "runs">(threadId: ThreadId, fields: ReadonlyArray<K>) =>
-    loadThreadRecords(threadId, fields, {
+  const loadCallerRecords = Effect.fn("OrchestratorMcpService.loadCallerRecords")(function* <
+    K extends "runs",
+  >(threadId: ThreadId, fields: ReadonlyArray<K>) {
+    const records = yield* loadThreadRecords(threadId, fields, {
       runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
     });
+    if (records.thread.deletedAt !== null && records.thread.deletedAt !== undefined) {
+      return yield* failure("thread_not_found", "The calling thread was not found.");
+    }
+    return records;
+  });
 
   // A dispatcher thread holds thousands of tasks, each with its full prompt; read only the ones named.
   const loadTasks = (threadId: ThreadId, taskIds: ReadonlyArray<NodeId>) =>

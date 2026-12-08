@@ -86,8 +86,10 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
       );
     }
     if (isIntelMacDesktop) {
+      // merge-release-update-manifests merges arm64 + x64 into `<channel>-mac.yml` and deletes
+      // the `-mac-x64.yml` input before publishing the release assets.
       const channel = cliReleaseChannelOf(version);
-      const manifest = `${channel === "stable" ? "latest" : channel}-mac-x64.yml`;
+      const manifest = `${channel === "stable" ? "latest" : channel}-mac.yml`;
       return Boolean(release.assets?.some(({ name }) => name === manifest));
     }
     return false;

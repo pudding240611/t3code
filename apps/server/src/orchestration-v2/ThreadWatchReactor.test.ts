@@ -326,7 +326,10 @@ describe("ThreadWatchReactor", () => {
         yield* Ref.set(runsRef, [
           makeRun("run-1", "interrupted", 1),
           makeRun("run-2", "completed", 2, RunId.make("run-1")),
-          makeRun("run-3", "completed", 3),
+          {
+            ...makeRun("run-3", "completed", 3),
+            completedAt: DateTime.makeUnsafe("2026-12-05T06:00:02.000Z"),
+          },
         ]);
         yield* reactor.handle({
           id: EventId.make("evt-watch-reg-2"),
@@ -537,6 +540,162 @@ describe("ThreadWatchReactor", () => {
           } as unknown as OrchestrationV2AppThread,
         } satisfies OrchestrationV2DomainEvent);
         expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+        // Blocker 2: Same-ms startup reconciliation must NOT miss active run-1 (ordinal 1)
+        // when lastNotifiedRunId is queued cancelled run-2 (ordinal 2) at the exact same ms.
+        const sameMsTime = DateTime.makeUnsafe("2026-12-05T06:00:05.000Z");
+        const activeRunSameMs: OrchestrationV2Run = {
+          ...makeRun("run-1", "completed", 1),
+          completedAt: sameMsTime,
+        };
+        const cancelledRunSameMs: OrchestrationV2Run = {
+          ...makeRun("run-2", "cancelled", 2),
+          completedAt: sameMsTime,
+        };
+        const watchSameMs: ThreadWatchEntry = {
+          ...implicitWatch,
+          lastNotifiedRunId: RunId.make("run-2"),
+        };
+        const sameMsDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const sameMsReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(sameMsDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      { id: WATCHER_THREAD_ID, threadWatches: [watchSameMs] } as never,
+                    ]),
+                  getThread: () =>
+                    Effect.succeed({
+                      id: TARGET_THREAD_ID,
+                      title: "Target",
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Effect.succeed({
+                        runs: [activeRunSameMs, cancelledRunSameMs],
+                        runtimeRequests: [],
+                      } as never);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* sameMsReactor.reconcileAll();
+        const sameMsWakes = yield* Ref.get(sameMsDispatched);
+        expect(sameMsWakes).toHaveLength(1);
+        expect(sameMsWakes[0]).toMatchObject({ terminalRunId: RunId.make("run-1") });
+
+        // Blocker 3: Anchored continuous watch on active run-1 must NOT replay queued run-2
+        // that was cancelled before watch.createdAt.
+        const activeRun1: OrchestrationV2Run = makeRun("run-1", "running", 1);
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(runsRef, [activeRun1, queuedCancelledBeforeWatch]);
+        yield* reactor.handle({
+          id: EventId.make("evt-anchored-prewatch-cancel"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:06.000Z"),
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [
+              {
+                ...anchoredWatch,
+                createdAt: "2026-12-05T06:00:00.000Z",
+                runId: RunId.make("run-1"),
+              },
+            ],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(dispatched)).toHaveLength(0);
+
+        // Blocker 4: Reconciling k missed runs while each wake emits `thread.watch-updated`
+        // performs O(n + k) work (1 run-history read, k excerpt reads), not O(k^2).
+        const missedBatch = Array.from({ length: 8 }, (_, idx) => ({
+          ...makeRun(`run-batch-${idx + 1}`, "completed", idx + 1),
+          completedAt: DateTime.makeUnsafe(
+            `2026-12-05T06:00:${String(10 + idx).padStart(2, "0")}.000Z`,
+          ),
+        }));
+        let runHistoryReads = 0;
+        let excerptReads = 0;
+        const batchWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        let batchReactorRef: ThreadWatchReactor.ThreadWatchReactor["Service"] | undefined;
+        const batchReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Effect.gen(function* () {
+                      yield* Ref.update(batchWakes, (list) => [...list, command]);
+                      if (command.type === "thread.watch.wake" && batchReactorRef !== undefined) {
+                        yield* batchReactorRef.handle({
+                          id: EventId.make(`evt-wake-${command.terminalRunId ?? "req"}`),
+                          threadId: WATCHER_THREAD_ID,
+                          occurredAt: NOW,
+                          type: "thread.watch-updated",
+                          payload: {
+                            id: WATCHER_THREAD_ID,
+                            threadWatches: [
+                              { ...implicitWatch, lastNotifiedRunId: command.terminalRunId },
+                            ],
+                          } as unknown as OrchestrationV2AppThread,
+                        } satisfies OrchestrationV2DomainEvent);
+                      }
+                      return {} as never;
+                    }),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      { id: WATCHER_THREAD_ID, threadWatches: [implicitWatch] } as never,
+                    ]),
+                  getThread: () =>
+                    Effect.succeed({
+                      id: TARGET_THREAD_ID,
+                      title: "Target",
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      runHistoryReads += 1;
+                      return Effect.succeed({ runs: missedBatch, runtimeRequests: [] } as never);
+                    }
+                    excerptReads += 1;
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        batchReactorRef = batchReactor;
+        yield* batchReactor.reconcileAll();
+        expect(yield* Ref.get(batchWakes)).toHaveLength(8);
+        expect(runHistoryReads).toBe(1);
+        expect(excerptReads).toBe(8);
       }),
   );
 });

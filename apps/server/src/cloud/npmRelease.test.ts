@@ -310,11 +310,11 @@ it.effect("requires the host archive and SHA256SUMS for GitHub track and exact-t
     expect(yield* service.get({ spec: "1.0.4" })).toBeNull();
     expect(yield* service.get({ spec: "1.0.3" })).toEqual({ version: "1.0.3" });
 
-    // Intel macOS ships Electron desktop builds (no CLI archive) and validates mac-x64 manifests.
+    // Intel macOS ships Electron desktop builds (no CLI archive) and validates merged `<channel>-mac.yml` manifests.
     const intelMacReleases = [
-      { tag_name: "v1.0.6", assets: [{ name: "latest-mac-arm64.yml" }] },
-      { tag_name: "v1.0.5", assets: [{ name: "latest-mac-x64.yml" }] },
-      { tag_name: "v1.0.5-nightly.20261208.3", assets: [{ name: "nightly-mac-x64.yml" }] },
+      { tag_name: "v1.0.6", assets: [{ name: "latest-mac-x64.yml" }] },
+      { tag_name: "v1.0.5", assets: [{ name: "latest-mac.yml" }] },
+      { tag_name: "v1.0.5-nightly.20261208.3", assets: [{ name: "nightly-mac.yml" }] },
     ];
     const intelMacService = yield* makeService(
       () => Effect.die("unexpected npm lookup"),

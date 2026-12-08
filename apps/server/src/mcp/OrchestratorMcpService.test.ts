@@ -6522,4 +6522,78 @@ describe("OrchestratorMcpService thread stop", () => {
       }).pipe(Effect.provide(layerTest));
     }),
   );
+
+  it.effect("rejects waitForThread from a soft-deleted delegated caller", () =>
+    Effect.gen(function* () {
+      const callerThreadId = ThreadId.make("thread:deleted-wait-caller");
+      const targetThreadId = ThreadId.make("thread:live-wait-target");
+      const projectId = ProjectId.make("project:wait-caller");
+      const deletedCallerProjection = {
+        thread: {
+          id: callerThreadId,
+          projectId,
+          deletedAt: DateTime.makeUnsafe("2026-12-08T00:00:00.000Z"),
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          lineage: { parentThreadId: null, relationshipToParent: "top_level" },
+          delegatedFrom: null,
+          createdBy: "agent",
+        },
+        runs: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const targetProjection = {
+        thread: {
+          id: targetThreadId,
+          projectId,
+          deletedAt: null,
+        },
+        runs: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (threadId) =>
+            Effect.succeed(
+              threadId === callerThreadId ? deletedCallerProjection : targetProjection,
+            ),
+          getThreadShell: (threadId) => Effect.succeed({ ...liveThreadShell(threadId), projectId }),
+          getProjectThreadRecords: () => Effect.succeed(targetProjection),
+          waitForThread: () => Effect.die("deleted caller must not wait on target thread"),
+          dispatch: () => Effect.succeed({} as never),
+        }),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))),
+      );
+      const result = yield* service
+        .waitForThread(
+          {
+            environmentId: EnvironmentId.make("env:wait-deleted"),
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+            requestNamespace: "req:wait-deleted",
+            thread: {
+              threadId: callerThreadId,
+              providerSessionId: "session:wait-deleted",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              subagent: true,
+            },
+            client: undefined,
+          },
+          { threadId: targetThreadId },
+        )
+        .pipe(Effect.flip);
+      assert.equal(result.code, "thread_not_found");
+    }),
+  );
 });
