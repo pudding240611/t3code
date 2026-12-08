@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { injectToolArguments, validateAndRewriteToolArguments } from "./WebCodexArgInjection.ts";
+import { makeWebCodexIdentityPlaceholders } from "./WebCodexIdentityDictionary.ts";
 
 const project = "agent:bound-runner:project-a";
 const injection = {
@@ -87,6 +88,7 @@ describe("WebCodex argument preparation", () => {
           effectiveToolName: "run_shell",
           effectiveMeta: { ...injection.effectiveMeta, hasEnvParam: false },
           serverTimeZone: "zone'with quote",
+          runnerPlatform: "unix",
         },
       ),
     ).toMatchObject({
@@ -95,18 +97,176 @@ describe("WebCodex argument preparation", () => {
     });
   });
 
+  it("picks shell env syntax from explicit shell basename and reliable platform, preferring native env and skipping unknown syntax", () => {
+    const noEnvMeta = { ...injection.effectiveMeta, hasEnvParam: false };
+    const runShell = (
+      args: Record<string, unknown>,
+      runnerPlatform?: "unix" | "windows",
+      hasEnvParam = false,
+    ) =>
+      injectToolArguments(args, {
+        ...injection,
+        toolName: "run_shell",
+        effectiveToolName: "run_shell",
+        effectiveMeta: { ...noEnvMeta, hasEnvParam },
+        serverTimeZone: "America/Los_Angeles",
+        runnerPlatform,
+      });
+
+    // Prefer native env when the tool schema supports it, even for cmd.
+    expect(runShell({ command: "echo hi", shell: "cmd" }, "windows", true)).toMatchObject({
+      ok: true,
+      effectiveArgs: {
+        command: "echo hi",
+        shell: "cmd",
+        env: { TZ: "America/Los_Angeles", NO_COLOR: "1" },
+      },
+    });
+    // Windows shell:"cmd" gets cmd syntax, not PowerShell.
+    expect(runShell({ command: "echo hi", shell: "cmd" }, "windows")).toMatchObject({
+      ok: true,
+      effectiveArgs: {
+        command: 'set "TZ=America/Los_Angeles" & set "NO_COLOR=1" & echo hi',
+      },
+    });
+    expect(
+      runShell({ command: "echo hi", shell: "C:\\Windows\\System32\\cmd.exe" }, "windows"),
+    ).toMatchObject({
+      ok: true,
+      effectiveArgs: {
+        command: 'set "TZ=America/Los_Angeles" & set "NO_COLOR=1" & echo hi',
+      },
+    });
+    // Unknown platform with explicit PowerShell gets PowerShell syntax, not POSIX export.
+    expect(runShell({ command: "Get-Date", shell: "pwsh.exe" }, undefined)).toMatchObject({
+      ok: true,
+      effectiveArgs: {
+        command: "$env:TZ = 'America/Los_Angeles'; $env:NO_COLOR = '1'; Get-Date",
+      },
+    });
+    // csh gets csh setenv syntax, not POSIX export.
+    expect(runShell({ command: "date", shell: "/bin/tcsh" }, "unix")).toMatchObject({
+      ok: true,
+      effectiveArgs: {
+        command: "setenv TZ 'America/Los_Angeles'; setenv NO_COLOR 1; date",
+      },
+    });
+    // Unknown platform with omitted shell or unknown shell skips injection.
+    expect(runShell({ command: "date" }, undefined)).toMatchObject({
+      ok: true,
+      effectiveArgs: { command: "date" },
+    });
+    expect(runShell({ command: "date", shell: "nu" }, "unix")).toMatchObject({
+      ok: true,
+      effectiveArgs: { command: "date" },
+    });
+  });
+
+  it("scopes file-write restoration to content fields, normalizes placeholder case, tracks emitted placeholders, and leaves content resource URIs untouched", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const ipToken = placeholders.forValue("ip", "10.253.19.45");
+    expect(ipToken).toBe("[redacted-ip-1]");
+    placeholders.recordEmitted("[redacted-host]");
+
+    // runner:"[redacted-host]" is routed through runner alias rewriting even when [redacted-host] was emitted,
+    // uppercase [REDACTED-IP-1] restores case-insensitively, literal [redacted-secret] is allowed when not emitted,
+    // and content containing webcodex-resource:// keeps its trailing newline and cross-project text verbatim.
+    const uriContent = "webcodex-resource://file/workspace/doc.md\n";
+    const otherProjectUri = "webcodex-resource://project/other-project/doc.md\n";
+    const result = validateAndRewriteToolArguments(
+      {
+        runner: "[redacted-host]",
+        changes: [
+          {
+            path: "/workspace/src/config.ts",
+            content: `const ip = "${ipToken.toUpperCase()}";\nconst mask = "[redacted-secret]";\n`,
+          },
+          { path: "src/uri.txt", content: uriContent },
+          { path: "src/other.txt", content: otherProjectUri },
+        ],
+      },
+      "edit_project_files",
+      "edit",
+      project,
+      ["src"],
+      { wrapped: false, restore: placeholders.restore },
+    );
+    expect(result).toEqual({
+      ok: true,
+      args: {
+        runner: "bound-runner",
+        changes: [
+          {
+            path: "src/config.ts",
+            content: 'const ip = "10.253.19.45";\nconst mask = "[redacted-secret]";\n',
+          },
+          { path: "src/uri.txt", content: uriContent },
+          { path: "src/other.txt", content: otherProjectUri },
+        ],
+      },
+    });
+
+    // Once [redacted-secret] is actually emitted in this scope, writing it to disk is rejected.
+    placeholders.recordEmitted("[redacted-secret]");
+    expect(
+      validateAndRewriteToolArguments(
+        { path: "src/secret.ts", content: 'const k = "[redacted-secret]";\n' },
+        "write_project_file",
+        "edit",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("redaction placeholders") });
+
+    // Routing URI fields still rewrite bound URIs and reject cross-project URIs.
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: "webcodex-resource://project/workspace/src/a.ts" },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+      ),
+    ).toMatchObject({
+      ok: true,
+      args: {
+        uri: `webcodex-resource://project/${Buffer.from(project).toString("base64url")}/src/a.ts`,
+      },
+    });
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: "webcodex-resource://project/other-project/src/a.ts" },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("Cross-project") });
+  });
+
   it.each([
     {
       platform: "unix",
+      executable: "node",
       expected: { executable: "env", args: ["TZ=Etc/UTC", "NO_COLOR=1", "node", "a b", "--flag"] },
     },
-    { platform: "windows", expected: { executable: "node", args: ["a b", "--flag"] } },
+    {
+      platform: "unix",
+      executable: "foo=bar",
+      expected: { executable: "foo=bar", args: ["a b", "--flag"] },
+    },
+    {
+      platform: "windows",
+      executable: "node",
+      expected: { executable: "node", args: ["a b", "--flag"] },
+    },
   ] as const)(
-    "prepares literal process arguments on $platform without an env field",
-    ({ platform, expected }) => {
+    "prepares literal process arguments for $executable on $platform without an env field",
+    ({ platform, executable, expected }) => {
       expect(
         injectToolArguments(
-          { tool: "run_process", arguments: { executable: "node", args: ["a b", "--flag"] } },
+          { tool: "run_process", arguments: { executable, args: ["a b", "--flag"] } },
           {
             ...injection,
             effectiveMeta: { ...injection.effectiveMeta, hasEnvParam: false },

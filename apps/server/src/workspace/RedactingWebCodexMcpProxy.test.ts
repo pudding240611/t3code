@@ -1142,25 +1142,55 @@ describe("RedactingWebCodexMcpProxy", () => {
   );
 
   it.live("rejects file writes with unresolved redaction placeholders before forwarding", () =>
-    Effect.gen(function* () {
-      const before = upstreamRequests.length;
-      for (const content of ["[redacted-ip]", "[redacted-ip-99]"]) {
-        const result = yield* runProxyRequest({
-          body: toolCall("blocked-write", "edit_project_files", {
-            changes: [{ path: "config.ts", content }],
+    withProxy({ project: FIRST_CALL_PROJECT, body: undefined }, (call) =>
+      Effect.gen(function* () {
+        // Literal "[redacted-secret]" is allowed when the proxy has not emitted it in this scope.
+        const literalSecret = yield* call(
+          toolCall("literal-secret-write", "edit_project_files", {
+            changes: [
+              { path: "secretScrubber.ts", content: 'export const X = "[redacted-secret]";' },
+            ],
           }),
+        );
+        expect(literalSecret.json).not.toHaveProperty("error");
+
+        // Trigger a response on an unprobed scope that actually emits "[redacted-host]" via FQDN redaction.
+        const listed = yield* call({
+          jsonrpc: "2.0",
+          id: "list-for-emit",
+          method: "tools/list",
+          params: {},
         });
-        expect(result.json).toMatchObject({
-          error: {
-            code: -32602,
-            message: expect.stringMatching(
-              /content contains redaction placeholders.*targeted edit/i,
-            ),
-          },
-        });
-      }
-      expect(upstreamRequests).toHaveLength(before);
-    }),
+        expect(listed.text).toContain("[redacted-host]");
+
+        // runner:"[redacted-host]" is still accepted via runner alias rewriting.
+        const runnerAliasWrite = yield* call(
+          toolCall("runner-alias-write", "edit_project_files", {
+            runner: "[redacted-host]",
+            changes: [{ path: "config.ts", content: "export const ok = true;\n" }],
+          }),
+        );
+        expect(runnerAliasWrite.json).not.toHaveProperty("error");
+
+        const before = upstreamRequests.length;
+        for (const content of ["[redacted-host]", "[redacted-ip-99]"]) {
+          const result = yield* call(
+            toolCall("blocked-write", "edit_project_files", {
+              changes: [{ path: "config.ts", content }],
+            }),
+          );
+          expect(result.json).toMatchObject({
+            error: {
+              code: -32602,
+              message: expect.stringMatching(
+                /content contains redaction placeholders.*targeted edit/i,
+              ),
+            },
+          });
+        }
+        expect(upstreamRequests).toHaveLength(before);
+      }),
+    ),
   );
 
   it.live(

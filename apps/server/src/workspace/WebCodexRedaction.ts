@@ -5,6 +5,7 @@ import { scrubSecrets } from "@t3tools/shared/secretScrubber";
 import { stripImageMetadata } from "../assets/imageMetadata.ts";
 import {
   canonicalizeIpv6,
+  EMITTED_PLACEHOLDER_PATTERN,
   isLoopbackOrUnspecifiedIpv6,
   type RedactWebCodexIdentity,
 } from "./WebCodexIdentityDictionary.ts";
@@ -659,6 +660,34 @@ const redactNonZeroLogTzOffset = (text: string): string =>
     ZERO_TZ_OFFSET.test(offset) ? offset : "[redacted-timezone]",
   );
 
+const recordNewlyEmittedPlaceholders = (
+  before: string,
+  after: string,
+  recordEmitted: ((placeholder: string) => void) | undefined,
+): string => {
+  if (recordEmitted === undefined || before === after) return after;
+  const lowerAfter = after.toLowerCase();
+  if (!lowerAfter.includes("[redacted-") && !after.includes("⟦redacted⟧")) return after;
+  const beforeCounts = new Map<string, number>();
+  EMITTED_PLACEHOLDER_PATTERN.lastIndex = 0;
+  for (const match of before.matchAll(EMITTED_PLACEHOLDER_PATTERN)) {
+    const key = match[0].toLowerCase();
+    beforeCounts.set(key, (beforeCounts.get(key) ?? 0) + 1);
+  }
+  const afterCounts = new Map<string, number>();
+  EMITTED_PLACEHOLDER_PATTERN.lastIndex = 0;
+  for (const match of after.matchAll(EMITTED_PLACEHOLDER_PATTERN)) {
+    const key = match[0].toLowerCase();
+    afterCounts.set(key, (afterCounts.get(key) ?? 0) + 1);
+  }
+  for (const [key, count] of afterCounts) {
+    if (count > (beforeCounts.get(key) ?? 0)) {
+      recordEmitted(key);
+    }
+  }
+  return after;
+};
+
 export const redactWebCodexText = (
   text: string,
   context: WebCodexRedactionContext,
@@ -733,7 +762,11 @@ export const redactWebCodexText = (
     if (!probed && context.redactIdentity !== undefined) {
       out = redactLegacyTimeZoneLiterals(redactLegacyNetworkLiterals(out), context.serverTimeZone);
     }
-    return out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
+    return recordNewlyEmittedPlaceholders(
+      text,
+      out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]"),
+      context.redactIdentity?.recordEmitted,
+    );
   }
 
   if (mode === "schema") {
@@ -747,7 +780,11 @@ export const redactWebCodexText = (
     if (context.knownUsernames !== undefined && context.knownUsernames.length > 0) {
       out = redactKnownIdentifiers(out, context.knownUsernames, "[redacted-user]");
     }
-    return out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]");
+    return recordNewlyEmittedPlaceholders(
+      text,
+      out.replace(PRIVATE_FQDN_LITERAL, "[redacted-host]"),
+      context.redactIdentity?.recordEmitted,
+    );
   }
 
   // Diagnostic / strict mode (shell output, logs, errors, job status):
@@ -789,7 +826,7 @@ export const redactWebCodexText = (
     out = out.replace(token, normalized);
   }
 
-  return out;
+  return recordNewlyEmittedPlaceholders(text, out, context.redactIdentity?.recordEmitted);
 };
 
 const redactLegacyNetworkLiterals = (text: string): string =>
@@ -1064,10 +1101,14 @@ const redactValueRecursive = (
       const secretSafe = scrubSecrets(
         redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
       );
-      next[key] = redactKnownIdentifiers(
-        context.redactIdentity?.(secretSafe) ?? secretSafe,
-        context.knownRunnerClientIds ?? [],
-        "[redacted-host]",
+      next[key] = recordNewlyEmittedPlaceholders(
+        child,
+        redactKnownIdentifiers(
+          context.redactIdentity?.(secretSafe) ?? secretSafe,
+          context.knownRunnerClientIds ?? [],
+          "[redacted-host]",
+        ),
+        context.redactIdentity?.recordEmitted,
       );
       continue;
     }
@@ -1086,6 +1127,9 @@ const redactValueRecursive = (
       (RUNNER_PLACEHOLDER_KEYS.has(normalized) || policy?.hostAliases?.has(normalized)) &&
       typeof child === "string"
     ) {
+      if (child !== "[redacted-host]") {
+        context.redactIdentity?.recordEmitted("[redacted-host]");
+      }
       next[key] = "[redacted-host]";
       continue;
     }
@@ -1118,18 +1162,22 @@ const redactValueRecursive = (
       const secretSafe = scrubSecrets(
         redactSecretAndOrigin(child, context.token, context.origin, context.boundProject),
       );
-      next[key] = redactKnownIdentifiers(
+      next[key] = recordNewlyEmittedPlaceholders(
+        child,
         redactKnownIdentifiers(
-          context.redactIdentity?.(secretSafe) ?? secretSafe,
-          [
-            ...(context.knownHostnames ?? []),
-            ...(context.knownRunnerClientIds ?? []),
-            extractNonLoopbackHost(context.origin) ?? "",
-          ],
-          "[redacted-host]",
+          redactKnownIdentifiers(
+            context.redactIdentity?.(secretSafe) ?? secretSafe,
+            [
+              ...(context.knownHostnames ?? []),
+              ...(context.knownRunnerClientIds ?? []),
+              extractNonLoopbackHost(context.origin) ?? "",
+            ],
+            "[redacted-host]",
+          ),
+          context.knownUsernames ?? [],
+          "[redacted-user]",
         ),
-        context.knownUsernames ?? [],
-        "[redacted-user]",
+        context.redactIdentity?.recordEmitted,
       );
       continue;
     }

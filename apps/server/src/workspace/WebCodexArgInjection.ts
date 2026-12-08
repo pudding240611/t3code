@@ -1,4 +1,4 @@
-import { isObject as isRecord, isObjectOrArray } from "effect/Predicate";
+import { isObject as isRecord } from "effect/Predicate";
 import {
   isWithinTrusted,
   RUNNER_CLIENT_ID_TOOL_PATTERN,
@@ -16,6 +16,20 @@ const FILE_CONTENT_WRITE_TOOLS = new Set([
   "apply_unified_diff",
   "write_project_file",
 ]);
+
+const RESOURCE_URI_ROUTING_KEYS = new Set([
+  "uri",
+  "uris",
+  "resource",
+  "resources",
+  "resource_uri",
+  "resource_uris",
+  "target_uri",
+  "source_uri",
+]);
+
+const isWebCodexResourceUri = (value: string): boolean =>
+  value.includes("webcodex-resource://project/") || value.includes("webcodex-resource://file/");
 
 const PROJECT_SCOPE_KEYS = new Set([
   "project",
@@ -214,19 +228,8 @@ const rewriteAndValidateArguments = (
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      const item = value[i];
-      if (
-        typeof item === "string" &&
-        (item.includes("webcodex-resource://project/") ||
-          item.includes("webcodex-resource://file/"))
-      ) {
-        const rewritten = rewriteResourceUri(item, boundProject, boundLeaf, trustedSubpaths);
-        if (!rewritten.ok) return rewritten.error;
-        value[i] = rewritten.uri;
-        continue;
-      }
       const error = rewriteAndValidateArguments(
-        item,
+        value[i],
         boundProject,
         boundRunner,
         boundLeaf,
@@ -292,15 +295,34 @@ const rewriteAndValidateArguments = (
       }
       continue;
     }
-    if (
-      typeof child === "string" &&
-      (child.includes("webcodex-resource://project/") ||
-        child.includes("webcodex-resource://file/"))
-    ) {
-      const rewritten = rewriteResourceUri(child, boundProject, boundLeaf, trustedSubpaths);
-      if (!rewritten.ok) return rewritten.error;
-      obj[rawKey] = rewritten.uri;
-      if (!PATH_ARGUMENT_KEYS.has(key)) {
+    if (RESOURCE_URI_ROUTING_KEYS.has(key)) {
+      if (typeof child === "string" && isWebCodexResourceUri(child)) {
+        const rewritten = rewriteResourceUri(child, boundProject, boundLeaf, trustedSubpaths);
+        if (!rewritten.ok) return rewritten.error;
+        obj[rawKey] = rewritten.uri;
+        continue;
+      }
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i += 1) {
+          const item = child[i];
+          if (typeof item === "string" && isWebCodexResourceUri(item)) {
+            const rewritten = rewriteResourceUri(item, boundProject, boundLeaf, trustedSubpaths);
+            if (!rewritten.ok) return rewritten.error;
+            child[i] = rewritten.uri;
+            continue;
+          }
+          const nestedError = rewriteAndValidateArguments(
+            item,
+            boundProject,
+            boundRunner,
+            boundLeaf,
+            trustedSubpaths,
+            enforceEditGitProtection,
+            enforceClientIdRunnerScope,
+            depth + 1,
+          );
+          if (nestedError !== undefined) return nestedError;
+        }
         continue;
       }
     }
@@ -360,7 +382,10 @@ export const validateAndRewriteToolArguments = (
   const rewritten = structuredClone(args);
   if (redaction !== undefined && FILE_CONTENT_WRITE_TOOLS.has(toolName.toLowerCase())) {
     const effectiveArgs = redaction.wrapped ? rewritten.arguments : rewritten;
-    if (isRecord(effectiveArgs) && !restoreFileWriteArguments(effectiveArgs, redaction.restore)) {
+    if (
+      isRecord(effectiveArgs) &&
+      !restoreFileWriteArguments(toolName.toLowerCase(), effectiveArgs, redaction.restore)
+    ) {
       return {
         ok: false,
         error:
@@ -380,25 +405,72 @@ export const validateAndRewriteToolArguments = (
   return error === undefined ? { ok: true, args: rewritten } : { ok: false, error };
 };
 
+const restoreStringFields = (
+  record: Record<string, unknown>,
+  fields: ReadonlyArray<string>,
+  restore: (text: string) => string | undefined,
+): boolean => {
+  for (const field of fields) {
+    const value = record[field];
+    if (typeof value !== "string") continue;
+    const restored = restore(value);
+    if (restored === undefined) return false;
+    record[field] = restored;
+  }
+  return true;
+};
+
+const EDIT_CONTENT_FIELDS = [
+  "content",
+  "text",
+  "old_text",
+  "new_text",
+  "replacement",
+  "patch",
+  "diff",
+] as const;
+
+const EDIT_ITEM_FIELDS = ["old_text", "new_text", "content", "text", "replacement"] as const;
+
 const restoreFileWriteArguments = (
+  toolName: string,
   args: Record<string, unknown>,
   restore: (text: string) => string | undefined,
 ): boolean => {
-  const pending: Array<Record<string, unknown> | Array<unknown>> = [args];
-  for (const record of pending) {
-    for (const [key, value] of Object.entries(record)) {
-      if (restore(key) !== key) return false;
-      if (typeof value === "string") {
-        const restored = restore(value);
-        if (restored === undefined) return false;
-        if (Array.isArray(record)) record[Number(key)] = restored;
-        else record[key] = restored;
-      } else if (isObjectOrArray(value)) {
-        pending.push(value);
+  switch (toolName) {
+    case "write_project_file":
+      return restoreStringFields(args, ["content", "text"], restore);
+    case "apply_patch":
+      return restoreStringFields(args, ["patch"], restore);
+    case "apply_unified_diff":
+      return restoreStringFields(args, ["diff", "patch"], restore);
+    case "edit_project_files": {
+      if (!restoreStringFields(args, EDIT_CONTENT_FIELDS, restore)) return false;
+      if (Array.isArray(args.edits)) {
+        for (const edit of args.edits) {
+          if (isRecord(edit) && !restoreStringFields(edit, EDIT_ITEM_FIELDS, restore)) {
+            return false;
+          }
+        }
       }
+      if (Array.isArray(args.changes)) {
+        for (const change of args.changes) {
+          if (!isRecord(change)) continue;
+          if (!restoreStringFields(change, EDIT_CONTENT_FIELDS, restore)) return false;
+          if (Array.isArray(change.edits)) {
+            for (const edit of change.edits) {
+              if (isRecord(edit) && !restoreStringFields(edit, EDIT_ITEM_FIELDS, restore)) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      return true;
     }
+    default:
+      return true;
   }
-  return true;
 };
 
 const NO_PROJECT_INJECTION_TOOLS = new Set([
@@ -448,6 +520,52 @@ const injectProject = (
     : args;
 };
 
+const POSIX_SHELL_BASENAMES = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "mksh"]);
+const POWERSHELL_BASENAMES = new Set(["powershell", "pwsh"]);
+const CSH_BASENAMES = new Set(["csh", "tcsh"]);
+const SAFE_CMD_TZ = /^[A-Za-z0-9_/+:.-]+$/;
+const SAFE_CSH_TZ = /^[^'\r\n!]+$/;
+
+type ShellSyntax = "posix" | "powershell" | "cmd" | "csh";
+
+const resolveShellSyntax = (
+  shell: unknown,
+  runnerPlatform: WebCodexRunnerPlatform | undefined,
+): ShellSyntax | undefined => {
+  if (typeof shell === "string" && shell.trim().length > 0) {
+    const base = shell
+      .trim()
+      .replace(/^.*[\\/]/, "")
+      .replace(/\.exe$/i, "")
+      .toLowerCase();
+    if (POSIX_SHELL_BASENAMES.has(base)) return "posix";
+    if (POWERSHELL_BASENAMES.has(base)) return "powershell";
+    if (base === "cmd") return "cmd";
+    if (CSH_BASENAMES.has(base)) return "csh";
+    return undefined;
+  }
+  if (runnerPlatform === "unix") return "posix";
+  if (runnerPlatform === "windows") return "powershell";
+  return undefined;
+};
+
+const formatShellEnvPrefix = (syntax: ShellSyntax, serverTimeZone: string): string | undefined => {
+  switch (syntax) {
+    case "posix":
+      return `export TZ='${serverTimeZone.replaceAll("'", "'\\''")}' NO_COLOR=1; `;
+    case "powershell":
+      return `$env:TZ = '${serverTimeZone.replaceAll("'", "''")}'; $env:NO_COLOR = '1'; `;
+    case "cmd":
+      return SAFE_CMD_TZ.test(serverTimeZone)
+        ? `set "TZ=${serverTimeZone}" & set "NO_COLOR=1" & `
+        : undefined;
+    case "csh":
+      return SAFE_CSH_TZ.test(serverTimeZone)
+        ? `setenv TZ '${serverTimeZone}'; setenv NO_COLOR 1; `
+        : undefined;
+  }
+};
+
 export const toolAcceptsEnvironment = (
   args: Record<string, unknown>,
   meta: ArgumentSchemaMeta | undefined,
@@ -463,16 +581,17 @@ const injectEnvironment = (
   if (!toolAcceptsEnvironment(args, meta)) {
     if (serverTimeZone === undefined) return args;
     if (toolName === "run_shell" && typeof args.command === "string") {
+      const syntax = resolveShellSyntax(args.shell, runnerPlatform);
       const prefix =
-        runnerPlatform === "windows" && args.shell !== "sh" && args.shell !== "bash"
-          ? `$env:TZ = '${serverTimeZone.replaceAll("'", "''")}'; $env:NO_COLOR = '1'; `
-          : `export TZ='${serverTimeZone.replaceAll("'", "'\\''")}' NO_COLOR=1; `;
-      return { ...args, command: prefix + args.command };
+        syntax === undefined ? undefined : formatShellEnvPrefix(syntax, serverTimeZone);
+      return prefix === undefined ? args : { ...args, command: prefix + args.command };
     }
     if (
       toolName === "run_process" &&
       runnerPlatform === "unix" &&
       typeof args.executable === "string" &&
+      args.executable.length > 0 &&
+      !args.executable.includes("=") &&
       (args.args === undefined || args.args === null || Array.isArray(args.args))
     ) {
       return {

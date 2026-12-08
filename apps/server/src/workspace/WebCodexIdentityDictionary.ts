@@ -156,15 +156,21 @@ export type RedactWebCodexIdentity = ((
   // False until the runner probe has produced identifiers; legacy pattern redaction stays on until then.
   readonly probed: boolean;
   readonly pathPlaceholder: (path: string) => string;
+  readonly recordEmitted: (placeholder: string) => void;
 };
 
 const REDACTION_PLACEHOLDER = /\[redacted-[a-z][a-z0-9-]*\]/gi;
-const UNRESOLVED_PLACEHOLDER = new RegExp(`${REDACTION_PLACEHOLDER.source}|⟦redacted⟧`, "i");
+export const EMITTED_PLACEHOLDER_PATTERN = /\[redacted-[a-z][a-z0-9-]*\]|⟦redacted⟧/gi;
+const NUMBERED_IDENTITY_PLACEHOLDER = new RegExp(
+  `^\\[redacted-(?:${Object.keys(IDENTITY_KINDS).join("|")})-\\d+\\]$`,
+  "i",
+);
 
 export const makeWebCodexIdentityPlaceholders = () => {
   const values = new Map<string, string>();
   const placeholders = new Map<string, string>();
   const counts = new Map<IdentityKind, number>();
+  const emittedUnresolved = new Set<string>();
   return {
     forValue: (kind: IdentityKind, value: string): string => {
       const existing = placeholders.get(value);
@@ -173,12 +179,25 @@ export const makeWebCodexIdentityPlaceholders = () => {
       counts.set(kind, index);
       const placeholder = `[redacted-${kind}-${index}]`;
       placeholders.set(value, placeholder);
-      values.set(placeholder, value);
+      values.set(placeholder.toLowerCase(), value);
       return placeholder;
     },
+    recordEmitted: (placeholder: string): void => {
+      emittedUnresolved.add(placeholder.toLowerCase());
+    },
     restore: (text: string): string | undefined => {
-      const restored = text.replace(REDACTION_PLACEHOLDER, (match) => values.get(match) ?? match);
-      return UNRESOLVED_PLACEHOLDER.test(restored) ? undefined : restored;
+      const restored = text.replace(
+        REDACTION_PLACEHOLDER,
+        (match) => values.get(match.toLowerCase()) ?? match,
+      );
+      EMITTED_PLACEHOLDER_PATTERN.lastIndex = 0;
+      for (const match of restored.matchAll(EMITTED_PLACEHOLDER_PATTERN)) {
+        const lower = match[0].toLowerCase();
+        if (emittedUnresolved.has(lower) || NUMBERED_IDENTITY_PLACEHOLDER.test(lower)) {
+          return undefined;
+        }
+      }
+      return restored;
     },
   };
 };
@@ -320,18 +339,8 @@ const expandTimezoneOffsetVariants = (value: string): ReadonlyArray<string> => {
   return variants;
 };
 
-const IPV4_CORE_PATTERN =
-  "(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-const IPV6_SEP = "(?::|%3[aA])";
-const IPV6_CANDIDATE_PATTERN =
-  `(?<![\\p{L}\\p{N}:])(?:` +
-  `(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){7}[0-9a-fA-F]{1,4}` +
-  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){6}${IPV4_CORE_PATTERN}` +
-  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){1,5}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){0,4}${IPV4_CORE_PATTERN}` +
-  `|${IPV6_SEP}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){0,5}${IPV4_CORE_PATTERN}` +
-  `|(?:[0-9a-fA-F]{1,4}${IPV6_SEP}){1,7}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}(?:${IPV6_SEP}[0-9a-fA-F]{1,4}){0,5})?` +
-  `|${IPV6_SEP}${IPV6_SEP}(?:[0-9a-fA-F]{1,4}(?:${IPV6_SEP}[0-9a-fA-F]{1,4}){0,6})` +
-  `)(?![\\p{L}\\p{N}:]|\\.\\d)`;
+const IPV6_CANDIDATE_RE =
+  /(?<![\p{L}\p{N}:])(?:[0-9a-f]{0,4}(?::|%3a)){2,7}(?:[0-9a-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3})(?![\p{L}\p{N}:]|\.\d)/giu;
 
 const stripAnsiWithMap = (
   raw: string,
@@ -481,8 +490,13 @@ export const compileWebCodexIdentity = (
   }
   const probed = entries.length > 0;
   const pathPlaceholder = (path: string) => placeholders.forValue("host-path", path);
+  const recordEmitted = placeholders.recordEmitted;
   if (replacements.size === 0 && ipv6Targets.size === 0)
-    return Object.assign((text: string) => stripProbeOutput(text), { probed, pathPlaceholder });
+    return Object.assign((text: string) => stripProbeOutput(text), {
+      probed,
+      pathPlaceholder,
+      recordEmitted,
+    });
   const token = "[\\p{L}\\p{N}_-]";
   const sortedKeys = [...replacements.keys()].toSorted((a, b) => b.length - a.length);
   const buildAlternative = (value: string, maskHostPathSubpaths: boolean): string => {
@@ -508,9 +522,9 @@ export const compileWebCodexIdentity = (
     const boundary = kind === "ip" && value.includes(":") ? "[\\p{L}\\p{N}_:-]" : token;
     return `(?<!${boundary})(?<!${token}\\.)${RegExp.escape(value)}(?!${boundary}|\\.${token})`;
   };
-  const compilePattern = (maskHostPathSubpaths: boolean): RegExp => {
+  const compilePattern = (maskHostPathSubpaths: boolean): RegExp | undefined => {
+    if (sortedKeys.length === 0) return undefined;
     const alternatives = sortedKeys.map((value) => buildAlternative(value, maskHostPathSubpaths));
-    if (ipv6Targets.size > 0) alternatives.push(IPV6_CANDIDATE_PATTERN);
     return new RegExp(`${REDACTION_PLACEHOLDER.source}|${alternatives.join("|")}`, "giu");
   };
   const basePattern = compilePattern(false);
@@ -538,41 +552,58 @@ export const compileWebCodexIdentity = (
         }
       }
     }
-    if (ipv6Targets.size > 0) {
-      const normalized = plainMatch.replace(/%3a/gi, ":");
-      const canonical = canonicalizeIpv6(normalized);
-      const ipv6Kind = canonical === undefined ? undefined : ipv6Targets.get(canonical);
-      if (ipv6Kind !== undefined) return placeholders.forValue(ipv6Kind, rawMatch);
-    }
     return rawMatch;
+  };
+
+  const resolveIpv6Match = (plainMatch: string, rawMatch: string): string => {
+    const normalized = plainMatch.replace(/%3a/gi, ":");
+    const canonical = canonicalizeIpv6(normalized);
+    const ipv6Kind = canonical === undefined ? undefined : ipv6Targets.get(canonical);
+    return ipv6Kind === undefined ? rawMatch : placeholders.forValue(ipv6Kind, rawMatch);
+  };
+
+  const replacePreservingAnsi = (
+    input: string,
+    pattern: RegExp,
+    resolve: (plainMatch: string, rawMatch: string) => string,
+  ): string => {
+    if (!input.includes("\u001b")) {
+      return input.replace(pattern, (match) => resolve(match, match));
+    }
+    const { plain, map } = stripAnsiWithMap(input);
+    pattern.lastIndex = 0;
+    let out = "";
+    let rawCursor = 0;
+    for (const match of plain.matchAll(pattern)) {
+      const plainMatch = match[0];
+      if (plainMatch.length === 0) continue;
+      const rawStart = map[match.index]!;
+      const rawEnd = map[match.index + plainMatch.length - 1]! + 1;
+      const rawMatch = input.slice(rawStart, rawEnd);
+      const replacement = resolve(plainMatch, rawMatch);
+      if (replacement === rawMatch) continue;
+      out += input.slice(rawCursor, rawStart) + replacement;
+      rawCursor = rawEnd;
+    }
+    return rawCursor === 0 ? input : out + input.slice(rawCursor);
   };
 
   return Object.assign(
     (text: string, options?: { readonly maskHostPathSubpaths?: boolean }) => {
-      const cleaned = stripProbeOutput(text);
+      let out = stripProbeOutput(text);
+      if (ipv6Targets.size > 0 && (out.includes(":") || /%3a/i.test(out))) {
+        out = replacePreservingAnsi(out, IPV6_CANDIDATE_RE, resolveIpv6Match);
+      }
       const maskSubpaths = options?.maskHostPathSubpaths === true && hostPathKeys.length > 0;
       const pattern = maskSubpaths ? (subpathPattern ??= compilePattern(true)) : basePattern;
-      if (!cleaned.includes("\u001b")) {
-        return cleaned.replace(pattern, (match) => resolveMatch(match, match, maskSubpaths));
+      if (pattern !== undefined) {
+        out = replacePreservingAnsi(out, pattern, (plainMatch, rawMatch) =>
+          resolveMatch(plainMatch, rawMatch, maskSubpaths),
+        );
       }
-      const { plain, map } = stripAnsiWithMap(cleaned);
-      pattern.lastIndex = 0;
-      let out = "";
-      let rawCursor = 0;
-      for (const match of plain.matchAll(pattern)) {
-        const plainMatch = match[0];
-        if (plainMatch.length === 0) continue;
-        const rawStart = map[match.index]!;
-        const rawEnd = map[match.index + plainMatch.length - 1]! + 1;
-        const rawMatch = cleaned.slice(rawStart, rawEnd);
-        const replacement = resolveMatch(plainMatch, rawMatch, maskSubpaths);
-        if (replacement === rawMatch) continue;
-        out += cleaned.slice(rawCursor, rawStart) + replacement;
-        rawCursor = rawEnd;
-      }
-      return rawCursor === 0 ? cleaned : out + cleaned.slice(rawCursor);
+      return out;
     },
-    { probed, pathPlaceholder },
+    { probed, pathPlaceholder, recordEmitted },
   );
 };
 
