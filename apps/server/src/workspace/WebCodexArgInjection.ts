@@ -250,7 +250,7 @@ const restoreUriSuffixPlaceholders = (
   restore: (text: string) => string | undefined,
 ): { readonly ok: true; readonly value: string } | { readonly ok: false } => {
   let failed = false;
-  const value = suffix.replace(/\[redacted-[^\]]+\]|%5b(?:redacted-[^%#&\s/]+?)%5d/gi, (match) => {
+  const value = suffix.replace(/\[redacted-[^\]]+\]|%5b(?:redacted-[^#&\s/]+?)%5d/gi, (match) => {
     const encoded = match.toLowerCase().startsWith("%5b");
     let token = match;
     if (encoded) {
@@ -266,7 +266,7 @@ const restoreUriSuffixPlaceholders = (
       failed = true;
       return match;
     }
-    return encoded ? encodeURIComponent(restored) : restored;
+    return encoded ? encodeURIComponent(decodeRestoredUriToken(restored)) : restored;
   });
   if (failed) return { ok: false };
   return { ok: true, value };

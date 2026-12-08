@@ -995,5 +995,34 @@ describe("WebCodex identity fallback", () => {
     expect(serialized).not.toContain(bearerB64);
     expect(redactedAudioJson.result.content[4]?.resource?.blob).toBe(validAudioB64);
     expect(redactedAudioJson.result.contents[0]?.blob).toBe(validAudioB64);
+
+    // Root-level spoofed `mcpContent`, signature-only PNG, noncanonical base64 padding, and large WAV base64.
+    const signatureOnlyPngB64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]).toString("base64");
+    const nonCanonicalB64 = "AB=="; // non-zero trailing padding bits (canonical is "AA==")
+    const largeAudioB64 = Buffer.alloc(256 * 1024, 0x41).toString("base64");
+    const edgeMedia = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        mcpContent: { type: "audio", data: secretToken },
+        result: {
+          content: [
+            { type: "image", mimeType: "image/png", data: signatureOnlyPngB64 },
+            { type: "audio", mimeType: "audio/wav", data: nonCanonicalB64 },
+            { type: "audio", mimeType: "audio/wav", data: largeAudioB64 },
+          ],
+        },
+      },
+      { mode: "strict", token: secretToken, boundProject, redactIdentity },
+    ) as {
+      mcpContent: { data: string };
+      result: { content: Array<{ data: string }> };
+    };
+    expect(edgeMedia.mcpContent.data).not.toContain(secretToken);
+    expect(edgeMedia.result.content[0]?.data).toBe("");
+    expect(edgeMedia.result.content[1]?.data).toBe("");
+    expect(edgeMedia.result.content[2]?.data).toBe(largeAudioB64);
   });
 });

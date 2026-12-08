@@ -103,6 +103,8 @@ const expectsJsonRpcResponse = (msg: unknown): boolean =>
 interface PreparedRpcMessageEntry {
   readonly message: unknown;
   readonly toolName?: string;
+  readonly originalMessage?: unknown;
+  readonly preparedPlatform?: "unix" | "windows" | undefined;
 }
 
 const partitionUnprobedIdentityRequiredMessages = (
@@ -945,9 +947,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     const looksLikeWindowsShellFailure = (payloads: ReadonlyArray<unknown>): boolean => {
       if (isWindowsScope()) return true;
       for (const payload of payloads) {
+        if (!isRecord(payload)) continue;
+        if ("error" in payload) return true;
+        const result = isRecord(payload.result) ? payload.result : undefined;
+        if (result?.isError === true) return true;
+        const sc = isRecord(result?.structuredContent) ? result.structuredContent : undefined;
+        const out = isRecord(sc?.output) ? sc.output : sc;
+        if (typeof out?.exit_code === "number" && out.exit_code !== 0) return true;
         const serialized = JSON.stringify(payload);
         if (
-          /'sh' is not recognized|not recognized as an internal or external command|CommandNotFoundException|powershell|cmd\.exe|"exit_code":(?:9009|127)\b/i.test(
+          /'sh' is not recognized|not recognized as an internal or external command|CommandNotFoundException|powershell|cmd\.exe/i.test(
             serialized,
           )
         ) {
@@ -1489,6 +1498,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         access,
         method,
         toolName: effectiveToolName,
+        preparedPlatform: runnerPlatform,
         requestedStopJobId,
         eligibleForRunProcessAutoWait,
         preparedMessage: {
@@ -1745,7 +1755,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           }
           preparedEntries.push({
             message: prepared.preparedMessage,
-            ...("toolName" in prepared ? { toolName: prepared.toolName } : {}),
+            ...("toolName" in prepared
+              ? {
+                  toolName: prepared.toolName,
+                  ...(prepared.toolName === "run_process" || prepared.toolName === "run_shell"
+                    ? { originalMessage: msg, preparedPlatform: prepared.preparedPlatform }
+                    : {}),
+                }
+              : {}),
           });
         }
       }
@@ -1838,8 +1855,40 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
       });
 
+      const refreshPlatformSensitiveEntries = Effect.fnUntraced(function* () {
+        const currentPlatform =
+          scopeMemory.identity.platform ??
+          (scopeMemory.projectRoot?.startsWith("/")
+            ? "unix"
+            : /^[A-Za-z]:[\\/]/.test(scopeMemory.projectRoot ?? "")
+              ? "windows"
+              : undefined);
+        for (let index = 0; index < preparedEntries.length; index += 1) {
+          const entry = preparedEntries[index]!;
+          if (entry.originalMessage !== undefined && entry.preparedPlatform !== currentPlatform) {
+            const rep = yield* prepareJsonRpcMessage({
+              message: entry.originalMessage,
+              threadId,
+              authority,
+              protocolVersion,
+              onTouchScope: pinScope,
+              onTouchSession: pinSession,
+            });
+            if (rep.ok) {
+              preparedEntries[index] = {
+                ...entry,
+                message: rep.preparedMessage,
+                preparedPlatform: currentPlatform,
+              };
+            }
+          }
+        }
+      });
+
       const preDispatchGateResponse = yield* gateUnprobedIdentityRequiredDispatch(true);
       if (preDispatchGateResponse !== undefined) return preDispatchGateResponse;
+      yield* refreshPlatformSensitiveEntries();
+      let dispatchedIdentity = compileScopeIdentity(scopeMemory, resolvedAccess);
 
       let sendPayload = isBatch
         ? preparedEntries.map((entry) => entry.message)
@@ -1879,10 +1928,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
           if (retryGateResponse !== undefined) return retryGateResponse;
+          yield* refreshPlatformSensitiveEntries();
           sendPayload = isBatch
             ? preparedEntries.map((entry) => entry.message)
             : preparedEntries[0]?.message;
         }
+        dispatchedIdentity = compileScopeIdentity(scopeMemory, resolvedAccess);
         upstream = yield* forwardUpstream({
           origin: resolvedAccess.origin,
           token: resolvedAccess.token,
@@ -1930,15 +1981,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const responseNow = yield* Clock.currentTimeMillis;
-      let sessionRotatedOnResponse = false;
       if (upstream.success.upstreamSessionId !== undefined) {
         const previousSession = sessionIds.get(key, responseNow);
         if (
           previousSession !== undefined &&
           previousSession !== upstream.success.upstreamSessionId
         ) {
+          // Invalidate cached identity/projectRoot BEFORE publishing the rotated session ID
+          // on every response path (including empty/notification replies). This response keeps
+          // its dispatch-time identity snapshot so completed commands never turn into retries.
           clearSessionJobTrackers(key);
-          sessionRotatedOnResponse = true;
+          invalidateWebCodexIdentity(scopeMemory.identity);
+          delete scopeMemory.projectRoot;
+          scopeMemory.projectLookupGeneration += 1;
+          scopeMemory.projectLookupRetryAt = 0;
+          delete scopeMemory.projectLookup;
         }
         sessionIds.set(key, upstream.success.upstreamSessionId, responseNow);
       }
@@ -1986,16 +2043,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const jobTracker = getSessionJobTracker(key, activeUpstreamSession, responseNow);
       const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
       let redactIdentity: ReturnType<typeof compileScopeIdentity> | undefined;
-      if (sessionRotatedOnResponse) {
-        // Snapshot the already-probed identity for this completed response, then invalidate
-        // cached identity/projectRoot so subsequent calls on the rotated session re-probe first.
-        redactIdentity = compileScopeIdentity(scopeMemory, resolvedAccess);
-        invalidateWebCodexIdentity(scopeMemory.identity);
-        delete scopeMemory.projectRoot;
-        scopeMemory.projectLookupGeneration += 1;
-        scopeMemory.projectLookupRetryAt = 0;
-        delete scopeMemory.projectLookup;
-      }
+      const resolveResponseIdentity = () => {
+        if (redactIdentity !== undefined) return redactIdentity;
+        const current = compileScopeIdentity(scopeMemory, resolvedAccess);
+        // Prefer live probed identity when available; fall back to dispatch-time snapshot
+        // if a concurrent rotation/404 cleared the shared cache after dispatch.
+        redactIdentity =
+          current?.probed === true || dispatchedIdentity?.probed !== true
+            ? current
+            : dispatchedIdentity;
+        return redactIdentity;
+      };
       const buildRedactionContext = (
         mode: "code" | "schema" | "strict" = isToolsList
           ? "schema"
@@ -2013,7 +2071,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         knownUsernames: [...scopeMemory.usernames],
         mode,
         stripScopeMetadata: false,
-        redactIdentity: (redactIdentity ??= compileScopeIdentity(scopeMemory, resolvedAccess)),
+        redactIdentity: resolveResponseIdentity(),
       });
 
       const tryAutoWaitPendingRunProcess = Effect.fn(
@@ -2105,8 +2163,18 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         // The JSON frames can introduce identifiers echoed in SSE comments or earlier frames.
         const frameHints = recordHintsIntoMemory(scopeMemory, ssePayloads, hintModeOptions);
         if (singleRunProcessAutoWait && ssePayloads.length === 1) {
-          const waitedPayload = yield* tryAutoWaitPendingRunProcess(ssePayloads[0]);
-          if (waitedPayload !== ssePayloads[0]) {
+          const candidate = ssePayloads[0];
+          const candidateId = isRecord(candidate) ? jsonRpcIdKey(candidate.id) : undefined;
+          const isMatchedRunProcessResponse =
+            isRecord(candidate) &&
+            typeof candidate.method !== "string" &&
+            ("result" in candidate || "error" in candidate) &&
+            candidateId !== undefined &&
+            requestToolNameById.get(candidateId) === "run_process";
+          const waitedPayload = isMatchedRunProcessResponse
+            ? yield* tryAutoWaitPendingRunProcess(candidate)
+            : candidate;
+          if (isMatchedRunProcessResponse && waitedPayload !== candidate) {
             const waitedHints = recordHintsIntoMemory(scopeMemory, waitedPayload);
             const pruned = pruneJobAttention(
               waitedPayload,

@@ -531,10 +531,40 @@ describe("WebCodex argument preparation", () => {
         ],
       },
     });
-    // Unknown process-nonced placeholder inside query/fragment is still rejected.
+    // Unknown process-nonced placeholder inside query/fragment (raw or with percent-encoded body) is still rejected,
+    // and percent-encoded spaced values in query/fragment do not double-encode.
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `webcodex://projects/workspace?host=${encodeURIComponent(spacedHostToken)}#${encodeURIComponent(spacedHostToken)}`,
+        },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toEqual({
+      ok: true,
+      args: {
+        uri: `webcodex://projects/${encodedProject}?host=Work%20Station#Work%20Station`,
+      },
+    });
     expect(
       validateAndRewriteToolArguments(
         { uri: `webcodex://projects/workspace?host=${p("host", 99)}` },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
+    expect(
+      validateAndRewriteToolArguments(
+        {
+          uri: `webcodex://projects/workspace?host=%5Bredacted-host-99%2D${REDACTION_PLACEHOLDER_NONCE}%5D`,
+        },
         "read_resource",
         "read",
         project,
