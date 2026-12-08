@@ -205,6 +205,7 @@ describe("remote workspace state", () => {
             ready: Effect.void,
             probe: Effect.void,
             inboundFrames: Effect.succeed(0),
+            awaitingReply: Effect.succeed(false),
             closed: Effect.never,
           }),
         ),
@@ -271,7 +272,7 @@ describe("remote workspace state", () => {
         (yield* AtomRegistry.getResult(registry, statusAtom, settled)).bindings[projectId],
       ).toBe(target);
       const firstWebTarget = registry.get(projectTarget);
-      expect(firstWebTarget).toEqual({ kind: "webcodex", target });
+      expect(firstWebTarget).toEqual({ kind: "webcodex", target, mode: "restricted" });
       status = { ...status };
       registry.refresh(statusAtom);
       yield* AtomRegistry.getResult(registry, statusAtom, settled);
@@ -300,6 +301,7 @@ describe("remote workspace state", () => {
       expect(registry.get(projectTarget)).toEqual({
         kind: "webcodex",
         target: nextTarget,
+        mode: "restricted",
         trustedSubpaths: ["packages/app"],
       });
       expect(
