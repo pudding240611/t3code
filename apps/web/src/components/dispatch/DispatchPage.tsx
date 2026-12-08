@@ -264,6 +264,10 @@ function ProjectDispatch({
   const project = { environmentId, projectId };
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const readDenied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationReadScope);
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canHandoff = useAtomValue(
+    optimizationProposals.handoff.permissionAtom(environmentId, proposalWorkflowPermissionInput),
+  );
   const groups = useSettingsProjectGroups();
   const serverConfig = useServerConfigs().get(environmentId);
   const providers = useEnvironmentProviders().get(environmentId);
@@ -463,6 +467,15 @@ function ProjectDispatch({
         {proposalsLoaded && queue.length === 0 ? (
           <DispatchNote>{m(dispatchCopy.emptyProposals)}</DispatchNote>
         ) : null}
+        {canOperate &&
+        canHandoff &&
+        hasAutonomousIteration &&
+        snapshot.acceptedReadyProposals.length > 0 &&
+        autonomousOverrides === undefined ? (
+          <DispatchNote>
+            {gt("Autonomous iteration needs at least 3 eligible provider instances.")}
+          </DispatchNote>
+        ) : null}
         {queue.length ? (
           <ul className="divide-y">
             {queue.map((proposal) => (
@@ -528,6 +541,10 @@ function ProposalRow({
     setFailure(null);
     setBusy(true);
     if (action === "handoff") {
+      if (autonomousOverrides === undefined) {
+        setBusy(false);
+        return;
+      }
       const result = await handoff({
         environmentId,
         input: {
@@ -537,7 +554,7 @@ function ProposalRow({
           destination: {
             kind: "workflow",
             workflow: autonomousIteration,
-            ...(autonomousOverrides === undefined ? {} : { inputOverrides: autonomousOverrides }),
+            inputOverrides: autonomousOverrides,
           },
         },
       });
@@ -613,7 +630,7 @@ function ProposalRow({
             <Button
               size="sm"
               variant="outline"
-              disabled={disabled}
+              disabled={disabled || autonomousOverrides === undefined}
               onClick={() => void act("handoff")}
             >
               {m(dispatchCopy.handoffWorkflowAction)}

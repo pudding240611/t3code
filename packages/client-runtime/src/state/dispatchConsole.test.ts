@@ -184,16 +184,57 @@ describe("dispatchConsole", () => {
         { instanceId: "agy", model: "gemini-4-neon" },
         { instanceId: "codex", model: "gpt-6.2-sol" },
       ]),
+    ).toBeUndefined();
+    expect(
+      autonomousIterationInputOverrides([
+        { instanceId: "codex", model: "gpt-1" },
+        { instanceId: "codex", model: "gpt-2" },
+        { instanceId: "codex", model: "gpt-3" },
+        { instanceId: "codex", model: "gpt-4" },
+        { instanceId: "claude", model: "claude-1" },
+        { instanceId: "claude", model: "claude-2" },
+        { instanceId: "agy", model: "gemini-1" },
+        { instanceId: "agy", model: "gemini-2" },
+        { instanceId: "agy", model: "gemini-3" },
+      ]),
     ).toEqual({
       planner: [
-        { instanceId: "agy", model: "gemini-4-neon" },
-        { instanceId: "codex", model: "gpt-6.2-sol" },
+        { instanceId: "codex", model: "gpt-1" },
+        { instanceId: "claude", model: "claude-1" },
+        { instanceId: "agy", model: "gemini-1" },
+        { instanceId: "codex", model: "gpt-2" },
+        { instanceId: "codex", model: "gpt-3" },
+        { instanceId: "codex", model: "gpt-4" },
+        { instanceId: "claude", model: "claude-2" },
+        { instanceId: "agy", model: "gemini-2" },
       ],
       writer: [
-        { instanceId: "agy", model: "gemini-4-neon" },
-        { instanceId: "codex", model: "gpt-6.2-sol" },
+        { instanceId: "codex", model: "gpt-1" },
+        { instanceId: "claude", model: "claude-1" },
+        { instanceId: "agy", model: "gemini-1" },
+        { instanceId: "codex", model: "gpt-2" },
+        { instanceId: "codex", model: "gpt-3" },
+        { instanceId: "codex", model: "gpt-4" },
+        { instanceId: "claude", model: "claude-2" },
+        { instanceId: "agy", model: "gemini-2" },
       ],
-      auditor: [{ instanceId: "codex", model: "gpt-6.2-sol" }],
+      auditor: [
+        { instanceId: "claude", model: "claude-1" },
+        { instanceId: "agy", model: "gemini-1" },
+        { instanceId: "claude", model: "claude-2" },
+        { instanceId: "agy", model: "gemini-2" },
+        { instanceId: "codex", model: "gpt-1" },
+        { instanceId: "codex", model: "gpt-2" },
+        { instanceId: "codex", model: "gpt-3" },
+        { instanceId: "codex", model: "gpt-4" },
+      ],
     });
+    const tenInstances = Array.from({ length: 10 }, (_, index) => ({
+      instanceId: `inst-${index}`,
+      model: `model-${index}`,
+    }));
+    const capped = autonomousIterationInputOverrides(tenInstances);
+    expect(capped?.planner).toHaveLength(8);
+    expect(new Set(capped?.planner.map((entry) => entry.instanceId)).size).toBe(8);
   });
 });

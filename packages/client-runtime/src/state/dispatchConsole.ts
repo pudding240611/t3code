@@ -110,6 +110,9 @@ export interface AutonomousIterationModelCandidate {
   readonly model: string;
 }
 
+const AUTONOMOUS_ITERATION_MIN_INSTANCES = 3;
+const AUTONOMOUS_ITERATION_MAX_CANDIDATES = 8;
+
 export function autonomousIterationInputOverrides(
   models: ReadonlyArray<AutonomousIterationModelCandidate>,
 ):
@@ -119,23 +122,39 @@ export function autonomousIterationInputOverrides(
       readonly auditor: ReadonlyArray<AutonomousIterationModelCandidate>;
     }
   | undefined {
-  const candidates: AutonomousIterationModelCandidate[] = [];
-  const seen = new Set<string>();
+  const unique: AutonomousIterationModelCandidate[] = [];
+  const seenPairs = new Set<string>();
   for (const entry of models) {
     const key = `${entry.instanceId}\0${entry.model}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    candidates.push({ instanceId: entry.instanceId, model: entry.model });
-    if (candidates.length >= 4) break;
+    if (seenPairs.has(key)) continue;
+    seenPairs.add(key);
+    unique.push({ instanceId: entry.instanceId, model: entry.model });
   }
-  if (candidates.length === 0) return undefined;
-  const distinctAuditor = candidates.filter(
-    (candidate) => candidate.instanceId !== candidates[0]?.instanceId,
+  const firstPerInstance: AutonomousIterationModelCandidate[] = [];
+  const remaining: AutonomousIterationModelCandidate[] = [];
+  const seenInstances = new Set<string>();
+  for (const entry of unique) {
+    if (!seenInstances.has(entry.instanceId)) {
+      seenInstances.add(entry.instanceId);
+      firstPerInstance.push(entry);
+    } else {
+      remaining.push(entry);
+    }
+  }
+  if (firstPerInstance.length < AUTONOMOUS_ITERATION_MIN_INSTANCES) return undefined;
+  const candidates = [...firstPerInstance, ...remaining].slice(
+    0,
+    AUTONOMOUS_ITERATION_MAX_CANDIDATES,
   );
+  const firstInstanceId = candidates[0]?.instanceId;
+  const auditor = [
+    ...candidates.filter((candidate) => candidate.instanceId !== firstInstanceId),
+    ...candidates.filter((candidate) => candidate.instanceId === firstInstanceId),
+  ];
   return {
     planner: candidates,
     writer: candidates,
-    auditor: distinctAuditor.length > 0 ? distinctAuditor : candidates,
+    auditor,
   };
 }
 

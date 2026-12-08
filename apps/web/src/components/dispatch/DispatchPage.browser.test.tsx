@@ -6,8 +6,11 @@ import {
   EnvironmentId,
   OptimizationProposalId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type AuthEnvironmentScope,
   type OptimizationProposalSummary,
+  type ServerProvider,
   type UpstreamRadarScanInput,
   type UpstreamRadarScanResult,
   type UpstreamRadarSource,
@@ -25,7 +28,39 @@ const calls = vi.hoisted(() => ({
   triage: vi.fn(),
   handoff: vi.fn(),
   scan: vi.fn(),
+  providers: [] as ServerProvider[],
 }));
+
+function makeProvider(
+  driver: string,
+  modelSlugs: ReadonlyArray<string> = ["default"],
+): ServerProvider {
+  return {
+    driver: ProviderDriverKind.make(driver),
+    instanceId: ProviderInstanceId.make(driver),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    checkedAt: "2026-12-01T00:00:00.000Z",
+    auth: { status: "authenticated" },
+    models: modelSlugs.map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+  };
+}
+
+function setup(providers: ReadonlyArray<ServerProvider> = []) {
+  calls.triage.mockReset();
+  calls.handoff.mockReset();
+  calls.scan.mockReset();
+  calls.providers = [...providers];
+}
 
 const environmentId = EnvironmentId.make("local");
 const projectId = ProjectId.make("first-project");
@@ -125,6 +160,7 @@ vi.mock("../../state/environments", async (importOriginal) => ({
     ],
   }),
   useConnectedEnvironmentIds: () => [remoteEnvironmentId, environmentId],
+  useEnvironmentProviders: () => new Map([[environmentId, calls.providers]]),
   usePrimaryEnvironmentId: () => environmentId,
 }));
 vi.mock("../settings/useSettingsProjectGroups", () => ({ useSettingsProjectGroups: () => [] }));
@@ -177,6 +213,11 @@ vi.mock("../../state/memory", () => {
 });
 
 it("triages the selected project and hands off a ready proposal", async () => {
+  setup([
+    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"]),
+    makeProvider("claude", ["claude-1"]),
+    makeProvider("antigravity", ["gemini-1"]),
+  ]);
   calls.triage.mockResolvedValue(AsyncResult.success(pending));
   calls.handoff.mockResolvedValue(AsyncResult.success({ targetReference: "started-run" }));
   const registry = AtomRegistry.make();
@@ -227,7 +268,36 @@ it("triages the selected project and hands off a ready proposal", async () => {
       projectId,
       proposalId: ready.id,
       expectedRevision: 2,
-      destination: { kind: "workflow", workflow: "autonomous-iteration" },
+      destination: {
+        kind: "workflow",
+        workflow: "autonomous-iteration",
+        inputOverrides: {
+          planner: [
+            { instanceId: "codex", model: "gpt-1" },
+            { instanceId: "claude", model: "claude-1" },
+            { instanceId: "antigravity", model: "gemini-1" },
+            { instanceId: "codex", model: "gpt-2" },
+            { instanceId: "codex", model: "gpt-3" },
+            { instanceId: "codex", model: "gpt-4" },
+          ],
+          writer: [
+            { instanceId: "codex", model: "gpt-1" },
+            { instanceId: "claude", model: "claude-1" },
+            { instanceId: "antigravity", model: "gemini-1" },
+            { instanceId: "codex", model: "gpt-2" },
+            { instanceId: "codex", model: "gpt-3" },
+            { instanceId: "codex", model: "gpt-4" },
+          ],
+          auditor: [
+            { instanceId: "claude", model: "claude-1" },
+            { instanceId: "antigravity", model: "gemini-1" },
+            { instanceId: "codex", model: "gpt-1" },
+            { instanceId: "codex", model: "gpt-2" },
+            { instanceId: "codex", model: "gpt-3" },
+            { instanceId: "codex", model: "gpt-4" },
+          ],
+        },
+      },
     },
   });
   await expect
@@ -235,7 +305,30 @@ it("triages the selected project and hands off a ready proposal", async () => {
     .toHaveAttribute("href", "/workflows?env=local&run=started-run");
 });
 
+it("explains and blocks autonomous iteration before submitting when fewer than three instances are eligible", async () => {
+  setup([
+    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"]),
+    makeProvider("claude", ["claude-1"]),
+  ]);
+  const registry = AtomRegistry.make();
+  using _cleanup = { [Symbol.dispose]: () => registry.dispose() };
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <DispatchPage />
+    </RegistryContext.Provider>,
+  );
+
+  await expect
+    .element(screen.getByText("Autonomous iteration needs at least 3 eligible provider instances."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Start autonomous iteration" }))
+    .toBeDisabled();
+  expect(calls.handoff).not.toHaveBeenCalled();
+});
+
 it("previews cached upstream changes and explicitly fetches when applying a scan", async () => {
+  setup();
   calls.scan.mockImplementation(async ({ input }: { input: UpstreamRadarScanInput }) =>
     AsyncResult.success({
       dryRun: input.dryRun === true,
@@ -284,6 +377,7 @@ it("previews cached upstream changes and explicitly fetches when applying a scan
 });
 
 it("switches environments and hides writes on a read-only connection", async () => {
+  setup();
   using sources = vi.spyOn(upstreamRadar, "sources");
   const registry = AtomRegistry.make();
   using _cleanup = { [Symbol.dispose]: () => registry.dispose() };
