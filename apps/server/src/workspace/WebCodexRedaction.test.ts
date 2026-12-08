@@ -585,4 +585,93 @@ describe("WebCodex identity fallback", () => {
     expect(out).not.toContain("+08:00");
     expect(elapsedMs).toBeLessThan(2_000);
   });
+
+  it("probes LC_TIME/LC_NUMERIC/LC_MESSAGES, rejects impossible calendar dates, preserves time ranges, masks spaced strict-mode paths, and caps per-scope placeholders", () => {
+    // 6(a): Probe script includes LC_TIME, LC_NUMERIC, and LC_MESSAGES.
+    const probeCommand = getIdentityProbeCommand();
+    expect(probeCommand).toContain('"$LC_TIME"');
+    expect(probeCommand).toContain('"$LC_NUMERIC"');
+    expect(probeCommand).toContain('"$LC_MESSAGES"');
+
+    // 6(b): Impossible dates do not roll over and time ranges like 10:00-1200 are preserved.
+    const tsOut = redactWebCodexText(
+      [
+        "invalid iso 2026-02-30T10:00:00+00:00",
+        "invalid non-leap 2025-02-29T10:00:00+00:00",
+        "invalid rfc 31 Apr 2026 10:00:00 +0000",
+        "invalid clf 30/Feb/2026:10:00:00 +0000",
+        "invalid git Mon Feb 30 10:00:00 2026 +0000",
+        "valid leap 2024-02-29T10:00:00+08:00",
+        "window 10:00-1200 and 10:00-12:00",
+        "real offsets 14:32:05-0700 and 14:32 +0800",
+      ].join("\n"),
+      { mode: "strict", serverTimeZone: "Etc/UTC" },
+    );
+    expect(tsOut).toContain("invalid iso 2026-02-30T10:00:00+00:00");
+    expect(tsOut).toContain("invalid non-leap 2025-02-29T10:00:00+00:00");
+    expect(tsOut).toContain("invalid rfc 31 Apr 2026 10:00:00 +0000");
+    expect(tsOut).toContain("invalid clf 30/Feb/2026:10:00:00 +0000");
+    expect(tsOut).toContain("invalid git Mon Feb 30 10:00:00 2026 +0000");
+    expect(tsOut).toContain("valid leap 2024-02-29T02:00:00+00:00");
+    expect(tsOut).toContain("window 10:00-1200 and 10:00-12:00");
+    expect(tsOut).toContain(
+      "real offsets 14:32:05[redacted-timezone] and 14:32 [redacted-timezone]",
+    );
+
+    // 6(c): Strict-mode paths containing spaces are masked whole without over-consuming prose or sibling paths.
+    const spacedIdentity = compileWebCodexIdentity([
+      ["host-path", "/Users/alice"],
+      ["host-path", "C:\\Users\\alice"],
+    ]);
+    const spacedOut = redactWebCodexText(
+      [
+        "/Users/alice/Library/Application Support/My App/secret.plist",
+        "/Users/alice/My Documents/tax return.pdf",
+        "/Users/alice/My\\ Documents/secret\\ note.txt",
+        'cat "/Users/alice/My Documents/My Notes"',
+        "ls '/Users/alice/My App/Work In Progress'",
+        "/Users/alice/Desktop/My Notes",
+        "C:\\Users\\alice\\My Documents\\Q4 Plan\\tax return.pdf",
+        "reading /Users/alice/secret/id_rsa with token123",
+        "ignored /Users/alice/secret/env.local on 100.73.34.20",
+        "/Users/alice/personal/file.txt /var/folders/ab/cdef123/T/tmp.log",
+      ].join("\n"),
+      { mode: "strict", redactIdentity: spacedIdentity },
+    );
+    expect(spacedOut).not.toContain("Application Support");
+    expect(spacedOut).not.toContain("secret.plist");
+    expect(spacedOut).not.toContain("tax return.pdf");
+    expect(spacedOut).not.toContain("secret\\ note.txt");
+    expect(spacedOut).not.toContain("My Notes");
+    expect(spacedOut).not.toContain("Work In Progress");
+    expect(spacedOut).not.toContain("Q4 Plan");
+    expect(spacedOut).toContain('cat "[redacted-host-path-');
+    expect(spacedOut).toContain("ls '[redacted-host-path-");
+    expect(spacedOut).toContain("with token123");
+    expect(spacedOut).toContain("on 100.73.34.20");
+    expect(spacedOut).toMatch(/\[redacted-host-path-\d+\] \[redacted-host-path\]/);
+
+    // 6(e): Per-scope placeholder and emitted-unresolved collections cap at 4,096 entries, evicting oldest.
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const firstToken = placeholders.forValue("ip", "10.0.0.1");
+    const secondToken = placeholders.forValue("ip", "10.0.0.2");
+    let lastToken = secondToken;
+    for (let i = 3; i <= 4097; i += 1) {
+      lastToken = placeholders.forValue("ip", `10.0.${Math.floor(i / 256)}.${i % 256}`);
+    }
+    expect(firstToken).toBe("[redacted-ip-1]");
+    expect(lastToken).toBe("[redacted-ip-4097]");
+    expect(placeholders.restore(firstToken)).toBeUndefined();
+    expect(placeholders.restore(secondToken)).toBe("10.0.0.2");
+    expect(placeholders.restore(lastToken)).toBe("10.0.16.1");
+
+    placeholders.recordEmitted("[redacted-secret]");
+    for (let i = 1; i <= 4096; i += 1) {
+      placeholders.recordEmitted(`[redacted-custom-${i}]`);
+    }
+    // Oldest unresolved marker ([redacted-secret]) was evicted after 4,096 newer entries.
+    expect(placeholders.restore('const literal = "[redacted-secret]";')).toBe(
+      'const literal = "[redacted-secret]";',
+    );
+  });
 });

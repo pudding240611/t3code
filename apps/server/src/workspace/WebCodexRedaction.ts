@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
 import { scrubSecrets } from "@t3tools/shared/secretScrubber";
@@ -296,7 +297,7 @@ const GIT_CTIME_TIMESTAMP_WITH_OFFSET =
 const CLF_TIMESTAMP_WITH_OFFSET =
   /\b(\d{2})\/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\/(\d{4}):(\d{2}:\d{2}:\d{2})\s+([+-](?:0\d|1[0-4])[0-5]\d)\b/g;
 const ISO_OR_LOG_TZ_OFFSET =
-  /(?<=\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?)(?:[+-](?:0\d|1[0-4]):?[0-5]\d)\b/g;
+  /(?:(?<=\d{2}:\d{2}:\d{2}(?:\.\d+)?\s?)|(?<=\d{2}:\d{2}\s))[+-](?:0\d|1[0-4]):?[0-5]\d\b|(?<=\d{2}:\d{2})\+(?:0\d|1[0-4]):?[0-5]\d\b/g;
 const MACOS_VAR_FOLDERS_PATH = /(?:\/private)?\/var\/folders\/[^\s:"'<>),;\]]+/g;
 const TIME_CONTEXT_TZ_ABBR =
   /(?<=\d{2}:\d{2}(?::\d{2})?\s)(?:CST|CDT|EST|EDT|PST|PDT|MST|MDT|JST|HKT|SGT|KST|IST|CET|CEST|EET|EEST|BST|AEST|AEDT|ACST|AWST|NZST|NZDT|BRT|ART|MSK|ICT|WIB|PHT)\b/g;
@@ -621,20 +622,16 @@ const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
   try {
     const offsetMinutes = resolveOffsetMinutes(millis, timeZone);
     if (offsetMinutes === undefined) return undefined;
-    const shifted = new Date(millis + offsetMinutes * 60_000);
-    const rawYear = shifted.getUTCFullYear();
-    if (Number.isNaN(rawYear)) return undefined;
-    const year = String(rawYear).padStart(4, "0");
-    const monthIndex = shifted.getUTCMonth();
-    const monthNum = pad2(monthIndex + 1);
-    const monthShort = MONTH_SHORT[monthIndex];
-    const day = shifted.getUTCDate();
-    const dayNum = pad2(day);
-    const weekday = WEEKDAY_SHORT[shifted.getUTCDay()];
+    const shifted = DateTime.toPartsUtc(DateTime.makeUnsafe(millis + offsetMinutes * 60_000));
+    const year = String(shifted.year).padStart(4, "0");
+    const monthNum = pad2(shifted.month);
+    const monthShort = MONTH_SHORT[shifted.month - 1];
+    const dayNum = pad2(shifted.day);
+    const weekday = WEEKDAY_SHORT[shifted.weekDay];
     if (monthShort === undefined || weekday === undefined) return undefined;
-    const hour = pad2(shifted.getUTCHours());
-    const minute = pad2(shifted.getUTCMinutes());
-    const second = pad2(shifted.getUTCSeconds());
+    const hour = pad2(shifted.hour);
+    const minute = pad2(shifted.minute);
+    const second = pad2(shifted.second);
     const sign = offsetMinutes < 0 ? "-" : "+";
     const absOffset = Math.abs(offsetMinutes);
     const offH = pad2(Math.floor(absOffset / 60));
@@ -647,7 +644,7 @@ const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
       monthNum,
       monthShort,
       dayNum,
-      dayUnpadded: String(day),
+      dayUnpadded: String(shifted.day),
       hour,
       minute,
       second,
@@ -659,14 +656,65 @@ const formatDatePartsInTimeZone = (millis: number, timeZone: string) => {
   }
 };
 
+const MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  Jan: 1,
+  Feb: 2,
+  Mar: 3,
+  Apr: 4,
+  May: 5,
+  Jun: 6,
+  Jul: 7,
+  Aug: 8,
+  Sep: 9,
+  Oct: 10,
+  Nov: 11,
+  Dec: 12,
+};
+
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+const isLeapYear = (year: number): boolean =>
+  (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+const parseStrictUtcMillis = (
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  offsetPart: string,
+): number | undefined => {
+  if (month < 1 || month > 12) return undefined;
+  const maxDay = month === 2 && isLeapYear(year) ? 29 : (DAYS_IN_MONTH[month - 1] ?? 0);
+  if (
+    day < 1 ||
+    day > maxDay ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return undefined;
+  }
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (Number.isNaN(utc)) return undefined;
+  const offsetMatch = /^([+-])(\d{2}):?(\d{2})$/.exec(offsetPart);
+  if (offsetMatch === null) return undefined;
+  const offHours = Number(offsetMatch[2]);
+  const offMinutes = Number(offsetMatch[3]);
+  if (offHours > 14 || offMinutes > 59 || (offHours === 14 && offMinutes > 0)) return undefined;
+  const offsetMs = (offsetMatch[1] === "-" ? -1 : 1) * (offHours * 60 + offMinutes) * 60_000;
+  return utc - offsetMs;
+};
+
 const normalizeTimestampsWithExplicitOffsets = (
   text: string,
   timeZone: string,
   shield: (normalized: string) => string,
 ): string => {
-  const formatColonOffset = (rawOffset: string) =>
-    rawOffset.includes(":") ? rawOffset : `${rawOffset.slice(0, 3)}:${rawOffset.slice(3)}`;
-
   let out = text.replace(
     ISO_TIMESTAMP_WITH_OFFSET,
     (
@@ -679,8 +727,16 @@ const normalizeTimestampsWithExplicitOffsets = (
     ) => {
       const dotIdx = timePart.indexOf(".");
       const frac = dotIdx >= 0 ? timePart.slice(dotIdx) : "";
-      const millis = Date.parse(`${datePart}T${timePart}${formatColonOffset(offsetPart)}`);
-      if (Number.isNaN(millis)) return full;
+      const millis = parseStrictUtcMillis(
+        Number(datePart.slice(0, 4)),
+        Number(datePart.slice(5, 7)),
+        Number(datePart.slice(8, 10)),
+        Number(timePart.slice(0, 2)),
+        Number(timePart.slice(3, 5)),
+        Number(timePart.slice(6, 8)),
+        offsetPart,
+      );
+      if (millis === undefined) return full;
       const formatted = formatDatePartsInTimeZone(millis, timeZone);
       if (formatted === undefined) return full;
       const outOffset = offsetPart.includes(":") ? formatted.offsetColon : formatted.offsetCompact;
@@ -701,11 +757,21 @@ const normalizeTimestampsWithExplicitOffsets = (
       timePart: string,
       offsetPart: string,
     ) => {
-      const millis = Date.parse(`${day} ${month} ${year} ${timePart} ${offsetPart}`);
-      if (Number.isNaN(millis)) return full;
+      const monthNum = MONTH_NAME_TO_NUMBER[month];
+      if (monthNum === undefined) return full;
+      const hasSeconds = timePart.length === 8;
+      const millis = parseStrictUtcMillis(
+        Number(year),
+        monthNum,
+        Number(day),
+        Number(timePart.slice(0, 2)),
+        Number(timePart.slice(3, 5)),
+        hasSeconds ? Number(timePart.slice(6, 8)) : 0,
+        offsetPart,
+      );
+      if (millis === undefined) return full;
       const formatted = formatDatePartsInTimeZone(millis, timeZone);
       if (formatted === undefined) return full;
-      const hasSeconds = timePart.length === 8;
       const timeOut = hasSeconds
         ? `${formatted.hour}:${formatted.minute}:${formatted.second}`
         : `${formatted.hour}:${formatted.minute}`;
@@ -727,8 +793,18 @@ const normalizeTimestampsWithExplicitOffsets = (
       year: string,
       offsetPart: string,
     ) => {
-      const millis = Date.parse(`${month} ${day}, ${year} ${timePart} ${offsetPart}`);
-      if (Number.isNaN(millis)) return full;
+      const monthNum = MONTH_NAME_TO_NUMBER[month];
+      if (monthNum === undefined) return full;
+      const millis = parseStrictUtcMillis(
+        Number(year),
+        monthNum,
+        Number(day),
+        Number(timePart.slice(0, 2)),
+        Number(timePart.slice(3, 5)),
+        Number(timePart.slice(6, 8)),
+        offsetPart,
+      );
+      if (millis === undefined) return full;
       const formatted = formatDatePartsInTimeZone(millis, timeZone);
       if (formatted === undefined) return full;
       return shield(
@@ -740,8 +816,18 @@ const normalizeTimestampsWithExplicitOffsets = (
   out = out.replace(
     CLF_TIMESTAMP_WITH_OFFSET,
     (full, day: string, month: string, year: string, timePart: string, offsetPart: string) => {
-      const millis = Date.parse(`${day} ${month} ${year} ${timePart} ${offsetPart}`);
-      if (Number.isNaN(millis)) return full;
+      const monthNum = MONTH_NAME_TO_NUMBER[month];
+      if (monthNum === undefined) return full;
+      const millis = parseStrictUtcMillis(
+        Number(year),
+        monthNum,
+        Number(day),
+        Number(timePart.slice(0, 2)),
+        Number(timePart.slice(3, 5)),
+        Number(timePart.slice(6, 8)),
+        offsetPart,
+      );
+      if (millis === undefined) return full;
       const formatted = formatDatePartsInTimeZone(millis, timeZone);
       if (formatted === undefined) return full;
       return shield(

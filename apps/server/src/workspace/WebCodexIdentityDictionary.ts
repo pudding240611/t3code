@@ -31,7 +31,7 @@ emit_dir() {
   emit user "$(id -un)"
   emit host-path "$HOME"
   emit_dir "$TMPDIR"
-  for loc in "$LANG" "$LC_ALL" "$LC_CTYPE"; do
+  for loc in "$LANG" "$LC_ALL" "$LC_CTYPE" "$LC_TIME" "$LC_NUMERIC" "$LC_MESSAGES"; do
     emit locale "$loc"
     emit locale "$(printf '%s' "$loc" | cut -d. -f1)"
   done
@@ -167,8 +167,11 @@ const NUMBERED_IDENTITY_PLACEHOLDER = new RegExp(
   "i",
 );
 
+const DEFAULT_MAX_PLACEHOLDERS_PER_SCOPE = 4096;
+
 export const makeWebCodexIdentityPlaceholders = (
   counts: Map<IdentityKind, number> = new Map<IdentityKind, number>(),
+  maxEntries = DEFAULT_MAX_PLACEHOLDERS_PER_SCOPE,
 ) => {
   const values = new Map<string, string>();
   const placeholders = new Map<string, string>();
@@ -176,16 +179,36 @@ export const makeWebCodexIdentityPlaceholders = (
   return {
     forValue: (kind: IdentityKind, value: string): string => {
       const existing = placeholders.get(value);
-      if (existing !== undefined) return existing;
+      if (existing !== undefined) {
+        placeholders.delete(value);
+        placeholders.set(value, existing);
+        return existing;
+      }
       const index = (counts.get(kind) ?? 0) + 1;
       counts.set(kind, index);
       const placeholder = `[redacted-${kind}-${index}]`;
+      while (placeholders.size >= maxEntries) {
+        const oldest = placeholders.entries().next().value;
+        if (oldest === undefined) break;
+        placeholders.delete(oldest[0]);
+        values.delete(oldest[1].toLowerCase());
+      }
       placeholders.set(value, placeholder);
       values.set(placeholder.toLowerCase(), value);
       return placeholder;
     },
     recordEmitted: (placeholder: string): void => {
-      emittedUnresolved.add(placeholder.toLowerCase());
+      const lower = placeholder.toLowerCase();
+      if (emittedUnresolved.has(lower)) {
+        emittedUnresolved.delete(lower);
+      } else {
+        while (emittedUnresolved.size >= maxEntries) {
+          const oldest = emittedUnresolved.values().next().value;
+          if (oldest === undefined) break;
+          emittedUnresolved.delete(oldest);
+        }
+      }
+      emittedUnresolved.add(lower);
     },
     restore: (text: string): string | undefined => {
       const restored = text.replace(
@@ -506,14 +529,27 @@ export const compileWebCodexIdentity = (
   const buildAlternative = (value: string, maskHostPathSubpaths: boolean): string => {
     const kind = replacements.get(value);
     if (maskHostPathSubpaths && kind === "host-path") {
+      const escaped = RegExp.escape(value);
       if (value.startsWith("/")) {
-        return `(?<!${token})${RegExp.escape(value)}(?:\\/[^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
+        const seg = "(?:\\\\ |[^\\s/\\\\:\"'<>),;\\]`])+";
+        const noDotSeg = "(?:\\\\ |[^\\s/\\\\.:\"'<>),;\\]`])+";
+        const spacedWord = "[^\\s/\\\\:\"'<>),;\\]`-]+";
+        const unquotedSubpath = `(?:\\/${seg}(?: ${spacedWord})*(?=\\/))*\\/(?:${noDotSeg}(?: ${spacedWord}){1,4}\\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[\\s:"'<>),;\\]\`])|${seg})?`;
+        const quoted = `(?<=")${escaped}\\/[^"\\r\\n]+(?=")|(?<=')${escaped}\\/[^'\\r\\n]+(?=')|(?<=\`)${escaped}\\/[^\`\\r\\n]+(?=\`)`;
+        const standaloneLine = `(?<=^|\\n)${escaped}\\/(?:[^\\r\\n:"'<>),;\\]\`=](?! [/\\-]))+(?=$|\\r|\\n)`;
+        return `${quoted}|${standaloneLine}|(?<!${token})${escaped}(?:${unquotedSubpath}|(?!${token}|\\.${token}))`;
       }
       if (/^[a-z]:(?:\\|\/)/i.test(value)) {
-        return `(?<!${token})${RegExp.escape(value)}(?:[\\\\/][^\\s:"'<>),;\\]\`]*|(?!${token}|\\.${token}))`;
+        const seg = "[^\\s/\\\\:\"'<>),;\\]`]+";
+        const noDotSeg = "[^\\s/\\\\.:\"'<>),;\\]`]+";
+        const spacedWord = "[^\\s/\\\\:\"'<>),;\\]`-]+";
+        const unquotedSubpath = `(?:[\\\\/]${seg}(?: ${spacedWord})*(?=[\\\\/]))*[\\\\/](?:${noDotSeg}(?: ${spacedWord}){1,4}\\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[\\s:"'<>),;\\]\`])|${seg})?`;
+        const quoted = `(?<=")${escaped}[\\\\/][^"\\r\\n]+(?=")|(?<=')${escaped}[\\\\/][^'\\r\\n]+(?=')|(?<=\`)${escaped}[\\\\/][^\`\\r\\n]+(?=\`)`;
+        const standaloneLine = `(?<=^|\\n)${escaped}[\\\\/](?:[^\\r\\n:"'<>),;\\]\`=](?! [/\\\\\\-]))+(?=$|\\r|\\n)`;
+        return `${quoted}|${standaloneLine}|(?<!${token})${escaped}(?:${unquotedSubpath}|(?!${token}|\\.${token}))`;
       }
       if (value.startsWith("%2f")) {
-        return `(?<!${token})${RegExp.escape(value)}(?:%2[fF][^\\s:"'<>),;\\]\`&?#]*|(?!${token}|\\.${token}))`;
+        return `(?<!${token})${escaped}(?:%2[fF][^\\s:"'<>),;\\]\`&?#]*|(?!${token}|\\.${token}))`;
       }
     }
     const isIpv4Like = (kind === "ip" || kind === "private") && /^\d+(?:\.\d+)+$/.test(value);

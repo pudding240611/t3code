@@ -94,6 +94,22 @@ const PROJECT_ROOT_RETRY_MS = 30_000;
 const DEFAULT_STATE_IDLE_TTL_MS = 60 * 60_000;
 const DEFAULT_MAX_TRACKED_SESSIONS = 512;
 const DEFAULT_MAX_TRACKED_SCOPES = 256;
+const DEFAULT_MAX_HINTS_PER_SCOPE = 4096;
+const DEFAULT_MAX_PLACEHOLDERS_PER_SCOPE = 4096;
+
+const addBoundedSetEntry = (set: Set<string>, value: string, maxEntries: number): void => {
+  if (set.has(value)) {
+    set.delete(value);
+    set.add(value);
+    return;
+  }
+  while (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  set.add(value);
+};
 const MANIFEST_FETCH_TIMEOUT = "4 seconds";
 const TRANSIENT_MANIFEST_NEGATIVE_TTL_MS = 30_000;
 const RUN_PROCESS_AUTO_WAIT_SECS = 20;
@@ -440,6 +456,8 @@ export interface RedactingWebCodexMcpProxyOptions {
   readonly idleTtlMs?: number;
   readonly maxTrackedSessions?: number;
   readonly maxTrackedScopes?: number;
+  readonly maxHintsPerScope?: number;
+  readonly maxPlaceholdersPerScope?: number;
 }
 
 const resolveServerTimeZone = (
@@ -464,6 +482,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
   const idleTtlMs = options.idleTtlMs ?? DEFAULT_STATE_IDLE_TTL_MS;
   const maxTrackedSessions = options.maxTrackedSessions ?? DEFAULT_MAX_TRACKED_SESSIONS;
   const maxTrackedScopes = options.maxTrackedScopes ?? DEFAULT_MAX_TRACKED_SCOPES;
+  const maxHintsPerScope = options.maxHintsPerScope ?? DEFAULT_MAX_HINTS_PER_SCOPE;
+  const maxPlaceholdersPerScope =
+    options.maxPlaceholdersPerScope ?? DEFAULT_MAX_PLACEHOLDERS_PER_SCOPE;
 
   const activeSessionCounts = new Map<string, number>();
   const activeScopeCounts = new Map<string, number>();
@@ -550,7 +571,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     onTouchScope?: (scopeKey: string) => void,
   ): ScopeRedactionMemory => {
     const scopeKey = scopeKeyForAccess(access);
-    onTouchScope?.(scopeKey);
+    // Look up before pinning so an expired idle entry is evicted instead of revived.
     let memory = scopeRedactionMemory.get(scopeKey, now);
     if (memory?.token !== access.token) {
       memory = {
@@ -559,24 +580,31 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         hostnames: new Set<string>(),
         usernames: new Set<string>(),
         identity: { entries: [], expiresAt: 0, generation: 0 },
-        placeholders: makeWebCodexIdentityPlaceholders(placeholderCounts),
+        placeholders: makeWebCodexIdentityPlaceholders(placeholderCounts, maxPlaceholdersPerScope),
         projectLookupRetryAt: 0,
         projectLookupGeneration: 0,
       };
       const runnerId = extractRunnerIdFromTarget(access.project);
       if (runnerId !== undefined && runnerId.length >= 4) {
-        memory.hostnames.add(runnerId);
+        addBoundedSetEntry(memory.hostnames, runnerId, maxHintsPerScope);
       }
       scopeRedactionMemory.set(scopeKey, memory, now);
     }
+    onTouchScope?.(scopeKey);
     return memory;
   };
 
   const recordHintsIntoMemory = (memory: ScopeRedactionMemory, payload: unknown) => {
     const harvested = collectPayloadRedactionHints(payload, false);
-    for (const root of harvested.projectRoots) memory.projectRoots.add(root);
-    for (const host of harvested.hostnames) memory.hostnames.add(host);
-    for (const user of harvested.usernames) memory.usernames.add(user);
+    for (const root of harvested.projectRoots) {
+      addBoundedSetEntry(memory.projectRoots, root, maxHintsPerScope);
+    }
+    for (const host of harvested.hostnames) {
+      addBoundedSetEntry(memory.hostnames, host, maxHintsPerScope);
+    }
+    for (const user of harvested.usernames) {
+      addBoundedSetEntry(memory.usernames, user, maxHintsPerScope);
+    }
     return harvested;
   };
 
@@ -722,7 +750,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             );
             if (!isRecord(project) || typeof project.path !== "string") continue;
             memory.projectRoot = project.path;
-            memory.projectRoots.add(project.path);
+            addBoundedSetEntry(memory.projectRoots, project.path, maxHintsPerScope);
             return;
           }
         });
@@ -1242,14 +1270,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         )
       ) {
         const sKey = sessionKey(input.threadId, access.origin);
+        const currentSession = sessionIds.get(sKey, now);
         input.onTouchSession?.(sKey);
-        yield* loadIdentity(
-          access,
-          sessionIds.get(sKey, now),
-          input.protocolVersion,
-          input.onTouchScope,
-          { waitForProjectRoot: true },
-        );
+        yield* loadIdentity(access, currentSession, input.protocolVersion, input.onTouchScope, {
+          waitForProjectRoot: true,
+        });
       }
       const root = scopeMemory.projectRoot;
       const runnerPlatform =
@@ -1377,11 +1402,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
         const now = yield* Clock.currentTimeMillis;
         const key = sessionKey(threadId, access.success.origin);
-        pinSession(key);
         const upstreamSession = sessionIds.get(key, now);
         if (request.method === "DELETE") {
           sessionIds.delete(key);
           clearSessionJobTrackers(key);
+        } else {
+          pinSession(key);
         }
         if (request.method === "GET")
           yield* loadIdentity(access.success, upstreamSession, protocolVersion, pinScope);
@@ -1609,8 +1635,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       const now = yield* Clock.currentTimeMillis;
       const key = sessionKey(threadId, resolvedAccess.origin);
-      pinSession(key);
       let upstreamSession = isInitialize ? undefined : sessionIds.get(key, now);
+      pinSession(key);
 
       const scopeMemory = getScopeMemory(resolvedAccess, now, pinScope);
       if (needsIdentity && !isInitialize)

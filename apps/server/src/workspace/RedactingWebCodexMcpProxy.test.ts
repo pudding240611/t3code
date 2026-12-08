@@ -4792,4 +4792,244 @@ describe("RedactingWebCodexMcpProxy", () => {
         );
       }),
   );
+
+  it.effect(
+    "evicts expired idle scope and session entries on self-lookup without pinning-revival and caps per-scope hint sets",
+    () =>
+      Effect.gen(function* () {
+        const origin = "http://idle-expiry.invalid";
+        const receivedSessionHeaders: Array<string | null> = [];
+        let callIndex = 0;
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.sync(() => {
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: unknown;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            const id = parsed.id ?? null;
+            const toolName = parsed.params?.name ?? "";
+            const args = parsed.params?.arguments ?? {};
+
+            if (id === IDENTITY_PROBE_ID) {
+              const stdout = probeOutput(String(args.command), [
+                ["platform", "Darwin"],
+                ["ip", "10.253.19.45"],
+              ]);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { output: { stdout_tail: stdout } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (toolName === "list_projects") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+
+            receivedSessionHeaders.push(req.headers["mcp-session-id"] ?? null);
+            callIndex += 1;
+
+            if (toolName === "read_files") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        files: [{ path: "a.ts", text: 'const ip = "10.253.19.45";\n' }],
+                      },
+                    },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": "sess-initial",
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (toolName === "emit_hints") {
+              const host = String(args.host ?? "");
+              const echo = String(args.echo ?? "");
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        output: { hostname: host, stdout: echo },
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { structuredContent: { output: { ok: true, callIndex } } },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-1" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: "agent:idle-runner:repo-idle",
+                bindingId: ProjectId.make("binding-idle"),
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({
+            serverTimeZone: "Etc/UTC",
+            idleTtlMs: 60_000,
+            maxHintsPerScope: 2,
+          }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-1"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-idle",
+          thread: {
+            threadId: ThreadId.make("thread-idle"),
+            providerSessionId: "psess-idle",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        const send = (body: unknown) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            const response = yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+            const text =
+              response.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(response.body.body)
+                : "";
+            return { text, json: JSON.parse(text) as Record<string, unknown> };
+          });
+
+        yield* Effect.gen(function* () {
+          // 1. Prime scope placeholder [redacted-ip-1] and session "sess-initial".
+          const first = yield* send(toolCall("r1", "read_files", { paths: ["a.ts"] }));
+          expect(first.text).toContain("[redacted-ip-1]");
+
+          // 2. While within idleTtlMs, the cached session header is sent and [redacted-ip-1] still restores.
+          yield* TestClock.adjust("10 seconds");
+          const withinTtl = yield* send(
+            toolCall("w1", "write_project_file", {
+              path: "a.ts",
+              content: 'const ip = "[redacted-ip-1]";\n',
+            }),
+          );
+          expect(withinTtl.json).not.toHaveProperty("error");
+          expect(receivedSessionHeaders.at(-1)).toBe("sess-initial");
+
+          // 3. Advance past idleTtlMs WITHOUT any other scope running: self-lookup must evict
+          //    both the expired scope memory and expired session instead of reviving them.
+          yield* TestClock.adjust("65 seconds");
+          const afterIdleWrite = yield* send(
+            toolCall("w2", "write_project_file", {
+              path: "a.ts",
+              content: 'const ip = "[redacted-ip-1]";\n',
+            }),
+          );
+          expect(afterIdleWrite.json).toMatchObject({
+            error: {
+              code: -32602,
+              message: expect.stringContaining("redaction placeholders"),
+            },
+          });
+
+          // Subsequent forwarded call must NOT send the expired "sess-initial" header.
+          yield* send(toolCall("h1", "emit_hints", { host: "hint-one.example.com", echo: "ok" }));
+          expect(receivedSessionHeaders.at(-1)).toBeNull();
+
+          // 4. Per-scope hint sets are capped (maxHintsPerScope: 2), evicting oldest hints.
+          yield* send(toolCall("h2", "emit_hints", { host: "hint-two.example.com", echo: "ok" }));
+          yield* send(toolCall("h3", "emit_hints", { host: "hint-three.example.com", echo: "ok" }));
+          const check = yield* send(
+            toolCall("h4", "emit_hints", {
+              host: "hint-three.example.com",
+              echo: "see hint-one.example.com and hint-two.example.com and hint-three.example.com",
+            }),
+          );
+          expect(check.text).toContain("hint-one.example.com");
+          expect(check.text).not.toContain("hint-two.example.com");
+          expect(check.text).not.toContain("hint-three.example.com");
+        }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provide(proxyLayer),
+        );
+      }),
+  );
 });
