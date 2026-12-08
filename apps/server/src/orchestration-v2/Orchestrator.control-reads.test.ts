@@ -3375,5 +3375,48 @@ it.effect(
       assert.strictEqual(implicit.threadWatches?.[0]?.mode, "continuous");
       assert.strictEqual(implicit.threadWatches?.[0]?.runId, undefined);
       assert.strictEqual(implicit.threadWatches?.[0]?.lastNotifiedRunId, undefined);
+      const implicitCreatedAt = implicit.threadWatches?.[0]?.createdAt;
+      const implicitBaselineOrdinal = implicit.threadWatches?.[0]?.baselineMaxRunOrdinal;
+
+      // Repeating an unanchored continuous watch preserves createdAt and baseline even after
+      // a run finishes on the target thread, so delayed wakes are not dropped.
+      yield* projections.apply({
+        id: EventId.make("evt-run-under-unanchored-watch"),
+        threadId: targetId,
+        occurredAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+        type: "run.updated",
+        payload: {
+          id: RunId.make("run:after-implicit"),
+          threadId: targetId,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:after-implicit"),
+          rootNodeId: NodeId.make("node:after-implicit"),
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: DateTime.makeUnsafe("2026-12-05T06:00:00.000Z"),
+          startedAt: DateTime.makeUnsafe("2026-12-05T06:00:00.000Z"),
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:01.000Z"),
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.watch",
+        commandId: CommandId.make("watch:implicit-idle-repeat"),
+        threadId: watcherId,
+        targetThreadId: targetId,
+        watching: true,
+        mode: "continuous",
+        targetTitle: "Target",
+      });
+      const implicitRepeat = yield* projections.getThread(watcherId);
+      assert.strictEqual(implicitRepeat.threadWatches?.[0]?.createdAt, implicitCreatedAt);
+      assert.strictEqual(
+        implicitRepeat.threadWatches?.[0]?.baselineMaxRunOrdinal,
+        implicitBaselineOrdinal,
+      );
     }).pipe(Effect.provide(layerTest)),
 );

@@ -101,7 +101,7 @@ function makeContinuousWatchCriteria(
 function isContinuousRunWithinBaseline(
   criteria: ContinuousWatchCriteria,
   run: OrchestrationV2Run,
-  reopenedRunIds?: ReadonlySet<RunId>,
+  reopenedRunIds?: ReadonlyMap<RunId, number>,
 ): boolean {
   if (
     criteria.anchorRun !== undefined &&
@@ -112,7 +112,14 @@ function isContinuousRunWithinBaseline(
   if (criteria.baselineMaxRunOrdinal !== undefined) {
     if (run.ordinal > criteria.baselineMaxRunOrdinal) return true;
     if (criteria.baselineActiveRunIds.has(run.id)) return true;
-    if (reopenedRunIds?.has(run.id) === true) return true;
+    const reopenedAtMs = reopenedRunIds?.get(run.id);
+    if (
+      reopenedAtMs !== undefined &&
+      reopenedAtMs >= criteria.watchMs &&
+      runCompletionMillis(run) >= criteria.watchMs
+    ) {
+      return true;
+    }
     // A workspace-preparation retry reopens an older failed run with the same ordinal;
     // its subsequent completion occurs strictly after watch.createdAt.
     return runCompletionMillis(run) > criteria.watchMs;
@@ -164,7 +171,7 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   let reconcileSeq = 0;
-  const reopenedRunIds = new Set<RunId>();
+  const reopenedRunIds = new Map<RunId, number>();
   const reconciledWatches = new Map<
     string,
     {
@@ -576,10 +583,10 @@ const make = Effect.gen(function* () {
         if (!TERMINAL_STATUSES.has(event.payload.status)) {
           if (event.payload.status === "preparing") {
             if (reopenedRunIds.size >= 512) {
-              const oldest = reopenedRunIds.values().next().value;
+              const oldest = reopenedRunIds.keys().next().value;
               if (oldest !== undefined) reopenedRunIds.delete(oldest);
             }
-            reopenedRunIds.add(event.payload.id);
+            reopenedRunIds.set(event.payload.id, DateTime.toEpochMillis(event.occurredAt));
           }
           return;
         }

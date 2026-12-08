@@ -5723,7 +5723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const clearAnchor = nextMode === "continuous" && command.runId === undefined;
           const nextRunId =
             command.runId !== undefined ? command.runId : clearAnchor ? undefined : previous?.runId;
-          const runChanged = clearAnchor || nextRunId !== previous?.runId;
+          const runChanged = nextRunId !== previous?.runId;
           const isUnchangedContinuous =
             nextMode === "continuous" &&
             previous !== undefined &&
