@@ -167,10 +167,11 @@ const NUMBERED_IDENTITY_PLACEHOLDER = new RegExp(
   "i",
 );
 
-export const makeWebCodexIdentityPlaceholders = () => {
+export const makeWebCodexIdentityPlaceholders = (
+  counts: Map<IdentityKind, number> = new Map<IdentityKind, number>(),
+) => {
   const values = new Map<string, string>();
   const placeholders = new Map<string, string>();
-  const counts = new Map<IdentityKind, number>();
   const emittedUnresolved = new Set<string>();
   return {
     forValue: (kind: IdentityKind, value: string): string => {
@@ -515,10 +516,11 @@ export const compileWebCodexIdentity = (
         return `(?<!${token})${RegExp.escape(value)}(?:%2[fF][^\\s:"'<>),;\\]\`&?#]*|(?!${token}|\\.${token}))`;
       }
     }
-    const isDnsComponent =
-      (kind === "host" || kind === "private") &&
-      !/^\d+(?:\.\d+)+$/.test(value) &&
-      !value.includes(":");
+    const isIpv4Like = (kind === "ip" || kind === "private") && /^\d+(?:\.\d+)+$/.test(value);
+    if (isIpv4Like) {
+      return `(?<!${token})(?<![0-9]\\.)${RegExp.escape(value)}(?!${token}|\\.[0-9])`;
+    }
+    const isDnsComponent = (kind === "host" || kind === "private") && !value.includes(":");
     if (isDnsComponent) {
       return `(?<!${token})${RegExp.escape(value)}(?!${token})`;
     }

@@ -336,4 +336,66 @@ describe("WebCodex argument preparation", () => {
       ).toMatchObject({ ok: true, effectiveArgs: expected });
     },
   );
+
+  it("restores numbered placeholders in path fields inside the project while rejecting out-of-project or unknown paths", () => {
+    const placeholders = makeWebCodexIdentityPlaceholders();
+    const hostToken = placeholders.forValue("host", "test");
+    const boundRootToken = placeholders.forValue("host-path", "/Users/alice/code/my-app");
+    const outsideRootToken = placeholders.forValue("host-path", "/Users/alice/personal");
+    const projectRoots = ["/Users/alice/code/my-app"];
+
+    // Relative path whose filename matched runner hostname restores cleanly.
+    expect(
+      validateAndRewriteToolArguments(
+        { paths: [`src/${hostToken}.js`, `${boundRootToken}/src/index.ts`] },
+        "read_files",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toEqual({
+      ok: true,
+      args: { paths: ["src/test.js", "src/index.ts"] },
+    });
+
+    // Restored path outside the bound project root is still rejected.
+    expect(
+      validateAndRewriteToolArguments(
+        { path: `${outsideRootToken}/secret.txt` },
+        "read_files",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("escapes the bound project root"),
+    });
+
+    // Traversal after restoring bound root is still rejected.
+    expect(
+      validateAndRewriteToolArguments(
+        { path: `${boundRootToken}/../secret.txt` },
+        "read_files",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("..") });
+
+    // Unknown or stale numbered placeholder in a path is rejected.
+    expect(
+      validateAndRewriteToolArguments(
+        { path: "src/[redacted-host-99].js" },
+        "read_files",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
+  });
 });

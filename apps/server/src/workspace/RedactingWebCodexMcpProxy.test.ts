@@ -4279,10 +4279,12 @@ describe("RedactingWebCodexMcpProxy", () => {
         const origin = "http://stub-webcodex.invalid";
         let listProjectsCalls = 0;
         let failListProjects = true;
+        let currentIp = "10.253.19.45";
         let probeCallsByProject = new Map<string, number>();
         const slowStarted = yield* Deferred.make<void>();
         const slowRelease = yield* Deferred.make<void>();
         const writesByProject = new Map<string, unknown>();
+        const readPathsByProject = new Map<string, unknown>();
 
         const stubHttpClient = HttpClient.make((req) =>
           Effect.gen(function* () {
@@ -4303,7 +4305,7 @@ describe("RedactingWebCodexMcpProxy", () => {
               const stdout = probeOutput(String(args.command), [
                 ["platform", "Darwin"],
                 ["host", "stub-host"],
-                ["ip", "10.253.19.45"],
+                ["ip", currentIp],
               ]);
               return HttpClientResponse.fromWeb(
                 req,
@@ -4372,6 +4374,7 @@ describe("RedactingWebCodexMcpProxy", () => {
             }
 
             if (toolName === "read_files") {
+              readPathsByProject.set(project, args.paths);
               return HttpClientResponse.fromWeb(
                 req,
                 new Response(
@@ -4380,7 +4383,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                     id,
                     result: {
                       structuredContent: {
-                        files: [{ path: "a.ts", text: 'const ip = "10.253.19.45";\n' }],
+                        files: [{ path: "stub-host.ts", text: `const ip = "${currentIp}";\n` }],
                       },
                     },
                   }),
@@ -4545,12 +4548,21 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(probeCallsByProject.get("agent:runner-1:proj-1")).toBe(1);
           expect(afterRetry.text).toContain("/workspace/src/app.ts");
 
-          // 4. Prime placeholder [redacted-ip-1] in scope 1, then hold an active in-flight request on scope 1.
+          // 4. Prime placeholder [redacted-ip-1] and [redacted-host-1] in scope 1, then hold an active in-flight request on scope 1.
           const readRes = yield* send(
             "thread-1",
             toolCall("read-1", "read_files", { paths: ["a.ts"] }),
           );
           expect(readRes.text).toContain("[redacted-ip-1]");
+          expect(readRes.text).toContain("[redacted-host-1].ts");
+
+          // Passing the redacted filename placeholder back in a path argument restores the original filename.
+          const readRedactedPath = yield* send(
+            "thread-1",
+            toolCall("read-redacted-path", "read_files", { paths: ["[redacted-host-1].ts"] }),
+          );
+          expect(readRedactedPath.json).not.toHaveProperty("error");
+          expect(readPathsByProject.get("agent:runner-1:proj-1")).toEqual(["stub-host.ts"]);
           const slowFiber = yield* Effect.forkChild(
             send("thread-1", toolCall("slow-1", "slow_read", {})),
           );
@@ -4583,21 +4595,41 @@ describe("RedactingWebCodexMcpProxy", () => {
           activeBinding = ProjectId.make("binding-2");
           yield* send("thread-2", toolCall("trigger-evict", "run_shell", { command: "echo hi" }));
 
+          // Recreating scope 1 with a different IP must allocate a monotonic placeholder ([redacted-ip-2])
+          // so stale [redacted-ip-1] is rejected instead of silently restoring the new IP.
+          currentIp = "10.253.19.99";
           activeProject = "agent:runner-1:proj-1";
           activeBinding = ProjectId.make("binding-1");
-          const writeAfterEvict = yield* send(
+          const readAfterEvict = yield* send(
+            "thread-1",
+            toolCall("read-after-evict", "read_files", { paths: ["a.ts"] }),
+          );
+          expect(readAfterEvict.text).toContain("[redacted-ip-2]");
+          expect(readAfterEvict.text).not.toContain("[redacted-ip-1]");
+
+          const writeStaleAfterEvict = yield* send(
             "thread-1",
             toolCall("write-after-evict", "write_project_file", {
               path: "a.ts",
               content: 'const ip = "[redacted-ip-1]";\n',
             }),
           );
-          expect(writeAfterEvict.json).toMatchObject({
+          expect(writeStaleAfterEvict.json).toMatchObject({
             error: {
               code: -32602,
               message: expect.stringContaining("redaction placeholders"),
             },
           });
+
+          const writeFreshAfterEvict = yield* send(
+            "thread-1",
+            toolCall("write-fresh-after-evict", "write_project_file", {
+              path: "a.ts",
+              content: 'const ip = "[redacted-ip-2]";\n',
+            }),
+          );
+          expect(writeFreshAfterEvict.json).not.toHaveProperty("error");
+          expect(writesByProject.get("agent:runner-1:proj-1")).toBe('const ip = "10.253.19.99";\n');
         }).pipe(Effect.provide(proxyLayer));
       }),
   );

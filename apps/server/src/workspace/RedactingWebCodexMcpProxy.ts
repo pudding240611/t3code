@@ -33,6 +33,7 @@ import {
   makeWebCodexIdentityPlaceholders,
   refreshWebCodexIdentity,
   webCodexIdentityFromProjectRoot,
+  type IdentityKind,
   type WebCodexIdentityCache,
 } from "./WebCodexIdentityDictionary.ts";
 import { parseWebCodexJson } from "./WebCodexReadRevision.ts";
@@ -466,6 +467,8 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
   const activeSessionCounts = new Map<string, number>();
   const activeScopeCounts = new Map<string, number>();
+  // Monotonic across scope evictions/recreations so stale placeholders never collide with new values.
+  const placeholderCounts = new Map<IdentityKind, number>();
 
   const isSessionActive = (baseKey: string): boolean => (activeSessionCounts.get(baseKey) ?? 0) > 0;
   const isScopeActive = (scopeKey: string, memory: ScopeRedactionMemory): boolean =>
@@ -556,7 +559,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         hostnames: new Set<string>(),
         usernames: new Set<string>(),
         identity: { entries: [], expiresAt: 0, generation: 0 },
-        placeholders: makeWebCodexIdentityPlaceholders(),
+        placeholders: makeWebCodexIdentityPlaceholders(placeholderCounts),
         projectLookupRetryAt: 0,
         projectLookupGeneration: 0,
       };
@@ -1216,7 +1219,11 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         accessKind,
         access.project,
         access.trustedSubpaths,
-        { wrapped, restore: scopeMemory.placeholders.restore },
+        {
+          wrapped,
+          restore: scopeMemory.placeholders.restore,
+          projectRoots: [...scopeMemory.projectRoots],
+        },
       );
       if (!scoped.ok) {
         return {

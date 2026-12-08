@@ -143,16 +143,81 @@ const normalizeWorkspaceVirtualPathEntry = (entry: string): string => {
   return entry;
 };
 
-const normalizeWorkspaceVirtualPathValue = (value: unknown): unknown => {
+const normalizeBoundProjectRootPath = (
+  entry: string,
+  projectRoots: ReadonlyArray<string> | undefined,
+): string => {
+  if (projectRoots === undefined || projectRoots.length === 0) return entry;
+  const trimmed = entry.trim();
+  const sorted = [...new Set(projectRoots)]
+    .map((root) => root.trim().replace(/[\\/]+$/, ""))
+    .filter((root) => root.length >= 4)
+    .toSorted((a, b) => b.length - a.length);
+  for (const root of sorted) {
+    if (trimmed === root || trimmed === `${root}/` || trimmed === `${root}\\`) return ".";
+    if (trimmed.startsWith(`${root}/`)) return trimmed.slice(root.length + 1);
+    if (/^[A-Za-z]:[\\/]/.test(root)) {
+      const normRoot = root.replaceAll("\\", "/").toLowerCase();
+      const normEntry = trimmed.replaceAll("\\", "/");
+      if (normEntry.toLowerCase() === normRoot || normEntry.toLowerCase() === `${normRoot}/`) {
+        return ".";
+      }
+      if (normEntry.toLowerCase().startsWith(`${normRoot}/`)) {
+        return normEntry.slice(normRoot.length + 1);
+      }
+    }
+  }
+  return entry;
+};
+
+const restoreAndNormalizePathEntry = (
+  entry: string,
+  restore: ((text: string) => string | undefined) | undefined,
+  projectRoots: ReadonlyArray<string> | undefined,
+):
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly error: string } => {
+  let next = entry;
+  let restoredFromPlaceholder = false;
+  if (restore !== undefined && /\[redacted-/i.test(next)) {
+    const restored = restore(next);
+    if (restored === undefined) {
+      return { ok: false, error: `Path "${entry}" contains unresolved redaction placeholders.` };
+    }
+    restoredFromPlaceholder = restored !== next;
+    next = restored;
+  }
+  next = normalizeWorkspaceVirtualPathEntry(next);
+  if (restoredFromPlaceholder) {
+    next = normalizeBoundProjectRootPath(next, projectRoots);
+  }
+  return { ok: true, value: next };
+};
+
+const restoreAndNormalizePathValue = (
+  value: unknown,
+  restore: ((text: string) => string | undefined) | undefined,
+  projectRoots: ReadonlyArray<string> | undefined,
+):
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: string } => {
   if (typeof value === "string") {
-    return normalizeWorkspaceVirtualPathEntry(value);
+    return restoreAndNormalizePathEntry(value, restore, projectRoots);
   }
   if (Array.isArray(value)) {
-    return value.map((item) =>
-      typeof item === "string" ? normalizeWorkspaceVirtualPathEntry(item) : item,
-    );
+    const next: unknown[] = [];
+    for (const item of value) {
+      if (typeof item === "string") {
+        const res = restoreAndNormalizePathEntry(item, restore, projectRoots);
+        if (!res.ok) return res;
+        next.push(res.value);
+      } else {
+        next.push(item);
+      }
+    }
+    return { ok: true, value: next };
   }
-  return value;
+  return { ok: true, value };
 };
 
 const extractApplyPatchPaths = (patchText: string): Array<string> => {
@@ -232,6 +297,10 @@ const rewriteAndValidateArguments = (
   trustedSubpaths: ReadonlyArray<string> | undefined,
   enforceEditGitProtection: boolean,
   enforceClientIdRunnerScope: boolean,
+  pathRestore?: {
+    readonly restore: (text: string) => string | undefined;
+    readonly projectRoots?: ReadonlyArray<string> | undefined;
+  },
   depth = 0,
 ): string | undefined => {
   if (depth > 8 || value === null || typeof value !== "object") {
@@ -247,6 +316,7 @@ const rewriteAndValidateArguments = (
         trustedSubpaths,
         enforceEditGitProtection,
         enforceClientIdRunnerScope,
+        pathRestore,
         depth + 1,
       );
       if (error !== undefined) return error;
@@ -330,6 +400,7 @@ const rewriteAndValidateArguments = (
             trustedSubpaths,
             enforceEditGitProtection,
             enforceClientIdRunnerScope,
+            pathRestore,
             depth + 1,
           );
           if (nestedError !== undefined) return nestedError;
@@ -338,11 +409,16 @@ const rewriteAndValidateArguments = (
       }
     }
     if (PATH_ARGUMENT_KEYS.has(key)) {
-      const normalizedChild = normalizeWorkspaceVirtualPathValue(obj[rawKey]);
-      obj[rawKey] = normalizedChild;
+      const normalized = restoreAndNormalizePathValue(
+        obj[rawKey],
+        pathRestore?.restore,
+        pathRestore?.projectRoots,
+      );
+      if (!normalized.ok) return normalized.error;
+      obj[rawKey] = normalized.value;
       const pathError = validatePathValue(
         key,
-        normalizedChild,
+        normalized.value,
         trustedSubpaths,
         enforceEditGitProtection,
       );
@@ -350,7 +426,10 @@ const rewriteAndValidateArguments = (
     }
     if (enforceEditGitProtection && key === "patch" && typeof child === "string") {
       for (const patchPath of extractApplyPatchPaths(child)) {
-        const normalizedPatchPath = normalizeWorkspaceVirtualPathEntry(patchPath);
+        const normalizedPatchPath = normalizeBoundProjectRootPath(
+          normalizeWorkspaceVirtualPathEntry(patchPath),
+          pathRestore?.projectRoots,
+        );
         const patchPathError = validatePathValue(
           "path",
           normalizedPatchPath,
@@ -369,6 +448,7 @@ const rewriteAndValidateArguments = (
         trustedSubpaths,
         enforceEditGitProtection,
         enforceClientIdRunnerScope,
+        pathRestore,
         depth + 1,
       );
       if (nestedError !== undefined) return nestedError;
@@ -386,6 +466,7 @@ export const validateAndRewriteToolArguments = (
   redaction?: {
     readonly wrapped: boolean;
     readonly restore: (text: string) => string | undefined;
+    readonly projectRoots?: ReadonlyArray<string> | undefined;
   },
 ):
   | { readonly ok: true; readonly args: Record<string, unknown> }
@@ -412,6 +493,9 @@ export const validateAndRewriteToolArguments = (
     trustedSubpaths,
     accessKind === "edit",
     RUNNER_CLIENT_ID_TOOL_PATTERN.test(toolName),
+    redaction === undefined
+      ? undefined
+      : { restore: redaction.restore, projectRoots: redaction.projectRoots },
   );
   return error === undefined ? { ok: true, args: rewritten } : { ok: false, error };
 };

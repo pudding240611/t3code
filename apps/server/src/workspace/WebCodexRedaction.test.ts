@@ -529,4 +529,29 @@ describe("WebCodex identity fallback", () => {
         expect(staleCache.expiresAt).toBe(freshExpiry);
       }),
   );
+
+  it("redacts known IPv4 addresses embedded in DNS labels without corrupting longer dotted numbers", () => {
+    const redactIdentity = compileWebCodexIdentity([["ip", "192.0.2.45"]], undefined);
+    const out = redactWebCodexText(
+      [
+        "https://preview.192.0.2.45.sslip.io/health",
+        "192.0.2.45.nip.io",
+        "version 1.192.0.2.45",
+        "oid 192.0.2.45.9",
+        "bigger 192.0.2.456",
+        "prefixed 0192.0.2.45",
+      ].join("\n"),
+      { redactIdentity, mode: "strict" },
+    );
+    expect(out).toBe(
+      [
+        "https://preview.[redacted-ip-1].sslip.io/health",
+        "[redacted-ip-1].nip.io",
+        "version 1.192.0.2.45",
+        "oid 192.0.2.45.9",
+        "bigger 192.0.2.456",
+        "prefixed 0192.0.2.45",
+      ].join("\n"),
+    );
+  });
 });
