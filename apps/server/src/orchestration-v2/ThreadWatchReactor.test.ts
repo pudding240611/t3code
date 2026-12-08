@@ -798,6 +798,182 @@ describe("ThreadWatchReactor", () => {
         yield* Ref.set(recoveryRunsRef, [liveA, offlineB]);
         yield* recoveryReactor.reconcileAll();
         expect(yield* Ref.get(recoveryWakes)).toMatchObject([{ terminalRunId: offlineB.id }]);
+
+        // Persisted baseline ordering separates same-millisecond pre-registration cancellations
+        // from post-registration completions even when watch.createdAt === run.completedAt.
+        const baselineSameMsWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const baselineSameMsRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([
+          activeRun1,
+          queuedCancelledSameMs,
+        ]);
+        const baselineSameMsReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(baselineSameMsWakes, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        threadWatches: [
+                          {
+                            ...implicitWatch,
+                            baselineMaxRunOrdinal: 1,
+                            baselineActiveRunIds: [],
+                          },
+                        ],
+                      } as never,
+                    ]),
+                  getThread: () =>
+                    Effect.succeed({
+                      id: TARGET_THREAD_ID,
+                      title: "Target",
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(baselineSameMsRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        // Anchored to running A (ordinal 1) after B (ordinal 2) was already cancelled in the same ms:
+        // baselineMaxRunOrdinal=2, baselineActiveRunIds=[A] -> B must NOT wake.
+        const anchoredAfterSameMsCancel: ThreadWatchEntry = {
+          ...anchoredWatch,
+          baselineMaxRunOrdinal: 2,
+          baselineActiveRunIds: [activeRun1.id],
+        };
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-baseline-cancel"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [anchoredAfterSameMsCancel],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(baselineSameMsWakes)).toEqual([]);
+
+        // Idle watch with baselineMaxRunOrdinal=1 followed by run-2 completing in the exact same ms:
+        // both live run.updated and reconciliation wake for run-2.
+        const sameMsNewRun: OrchestrationV2Run = {
+          ...makeRun("run-same-ms-new", "completed", 2),
+          completedAt: NOW,
+        };
+        yield* Ref.set(baselineSameMsRunsRef, [makeRun("run-1", "completed", 1), sameMsNewRun]);
+        yield* baselineSameMsReactor.handle({
+          id: EventId.make("evt-same-ms-live"),
+          threadId: TARGET_THREAD_ID,
+          occurredAt: NOW,
+          type: "run.updated",
+          payload: sameMsNewRun,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(baselineSameMsWakes)).toMatchObject([
+          { terminalRunId: sameMsNewRun.id },
+        ]);
+
+        yield* Ref.set(baselineSameMsWakes, []);
+        yield* baselineSameMsReactor.reconcileAll();
+        expect(yield* Ref.get(baselineSameMsWakes)).toMatchObject([
+          { terminalRunId: sameMsNewRun.id },
+        ]);
+
+        // Stale cursor advance on watch A must not suppress newly registered watch B.
+        const targetA = ThreadId.make("thread-cursor-a");
+        const targetB = ThreadId.make("thread-cursor-b");
+        const runA = { ...makeRun("run-a", "completed", 1), threadId: targetA };
+        const runB = { ...makeRun("run-b", "completed", 1), threadId: targetB };
+        const watchAInitial: ThreadWatchEntry = {
+          targetThreadId: targetA,
+          mode: "continuous",
+          runId: runA.id,
+          createdAt: "2026-12-05T06:00:00.000Z",
+        };
+        const watchAAdvanced: ThreadWatchEntry = {
+          ...watchAInitial,
+          lastNotifiedRunId: runA.id,
+        };
+        const watchBNew: ThreadWatchEntry = {
+          targetThreadId: targetB,
+          mode: "once",
+          runId: runB.id,
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const cursorWakes = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const cursorReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(cursorWakes, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      { id: WATCHER_THREAD_ID, threadWatches: [watchAInitial] } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      const runs =
+                        threadId === targetA ? [runA] : threadId === targetB ? [runB] : [];
+                      return Effect.succeed({ runs, runtimeRequests: [] } as never);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        // Reconcile A with stale cursor, then register B alongside A's advanced cursor.
+        yield* cursorReactor.reconcileAll();
+        yield* Ref.set(cursorWakes, []);
+        yield* cursorReactor.handle({
+          id: EventId.make("evt-register-b-with-a-cursor"),
+          threadId: WATCHER_THREAD_ID,
+          occurredAt: NOW,
+          type: "thread.watch-updated",
+          payload: {
+            id: WATCHER_THREAD_ID,
+            threadWatches: [watchAAdvanced, watchBNew],
+          } as unknown as OrchestrationV2AppThread,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(cursorWakes)).toMatchObject([
+          { targetThreadId: targetB, terminalRunId: runB.id },
+        ]);
       }),
   );
 });

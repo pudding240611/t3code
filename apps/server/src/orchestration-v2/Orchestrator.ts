@@ -4696,6 +4696,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : `Thread ${command.threadId} is a subagent; its parent thread watches pull requests.`,
       });
     }
+    let watchBaseline:
+      | {
+          readonly maxRunOrdinal: number;
+          readonly activeRunIds: ReadonlyArray<RunId>;
+        }
+      | undefined;
     if (command.type === "thread.watch" && command.watching) {
       if (command.threadId === command.targetThreadId) {
         return yield* new OrchestratorDispatchError({
@@ -4744,6 +4750,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (!visited.has(next)) queue.push(next);
         }
       }
+      const targetRuns = yield* projectionStore
+        .getThreadRecords(command.targetThreadId, ["runs"])
+        .pipe(
+          Effect.map((records) => records.runs),
+          Effect.orElseSucceed(() => []),
+        );
+      let maxRunOrdinal = 0;
+      const activeRunIds: Array<RunId> = [];
+      for (const run of targetRuns) {
+        if (run.ordinal > maxRunOrdinal) maxRunOrdinal = run.ordinal;
+        if (
+          run.status !== "completed" &&
+          run.status !== "failed" &&
+          run.status !== "interrupted" &&
+          run.status !== "cancelled" &&
+          run.status !== "rolled_back"
+        ) {
+          activeRunIds.push(run.id);
+        }
+      }
+      watchBaseline = { maxRunOrdinal, activeRunIds };
     }
     if (
       command.type === "thread.watch" &&
@@ -5700,6 +5727,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const nextRunId =
             command.runId !== undefined ? command.runId : clearAnchor ? undefined : previous?.runId;
           const runChanged = clearAnchor || nextRunId !== previous?.runId;
+          const resetBaseline =
+            nextMode === "continuous" &&
+            (previous === undefined || previous.mode !== "continuous" || runChanged);
+          const baselineMaxRunOrdinal =
+            nextMode !== "continuous"
+              ? undefined
+              : resetBaseline
+                ? watchBaseline?.maxRunOrdinal
+                : (previous?.baselineMaxRunOrdinal ?? watchBaseline?.maxRunOrdinal);
+          const baselineActiveRunIds =
+            nextMode !== "continuous"
+              ? undefined
+              : resetBaseline
+                ? watchBaseline?.activeRunIds
+                : (previous?.baselineActiveRunIds ?? watchBaseline?.activeRunIds);
           const nextEntry = {
             targetThreadId: command.targetThreadId,
             ...(command.targetTitle !== undefined
@@ -5710,6 +5752,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             mode: nextMode,
             ...(nextRunId !== undefined ? { runId: nextRunId } : {}),
             createdAt,
+            ...(baselineMaxRunOrdinal !== undefined ? { baselineMaxRunOrdinal } : {}),
+            ...(baselineActiveRunIds !== undefined && baselineActiveRunIds.length > 0
+              ? { baselineActiveRunIds: [...baselineActiveRunIds] }
+              : {}),
             ...(!runChanged && previous?.lastNotifiedRunId !== undefined
               ? { lastNotifiedRunId: previous.lastNotifiedRunId }
               : {}),

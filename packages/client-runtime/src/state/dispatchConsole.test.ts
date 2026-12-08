@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { proposalHandoffModels } from "./optimizationProposals.ts";
 import {
   autonomousIterationInputOverrides,
   deriveDispatchSnapshot,
@@ -268,5 +269,65 @@ describe("dispatchConsole", () => {
         { instanceId: "grok", model: "grok-1", supportsPlanMode: false },
       ]),
     ).toBeUndefined();
+
+    // OpenCode V1 hides the composer toggle but advertises supportsPlanInteractionMode: true,
+    // so Claude + OpenCode V1 + Pi can staff planner/auditor (Claude, OpenCode V1) and writer (Pi).
+    const baseProvider = {
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-12-08T00:00:00.000Z",
+      slashCommands: [],
+      skills: [],
+    };
+    const handoffModels = proposalHandoffModels(
+      [
+        {
+          ...baseProvider,
+          instanceId: "claude" as never,
+          driver: "claudeAgent" as never,
+          showInteractionModeToggle: true,
+          models: [
+            { slug: "claude-sonnet", name: "Claude Sonnet", isCustom: false, capabilities: null },
+          ],
+        },
+        {
+          ...baseProvider,
+          instanceId: "opencode-v1" as never,
+          driver: "opencode" as never,
+          showInteractionModeToggle: false,
+          supportsPlanInteractionMode: true,
+          models: [
+            { slug: "opencode-model", name: "OpenCode Model", isCustom: false, capabilities: null },
+          ],
+        },
+        {
+          ...baseProvider,
+          instanceId: "pi" as never,
+          driver: "pi" as never,
+          showInteractionModeToggle: false,
+          models: [{ slug: "pi-model", name: "Pi Model", isCustom: false, capabilities: null }],
+        },
+      ],
+      undefined,
+      ProjectId.make("project-1"),
+    );
+    const openCodeV1Overrides = autonomousIterationInputOverrides(
+      handoffModels.map((entry) => ({
+        ...entry.model,
+        supportsPlanMode: entry.supportsPlanMode,
+      })),
+    );
+    expect(openCodeV1Overrides?.planner.map((e) => e.instanceId)).toEqual([
+      "claude",
+      "opencode-v1",
+    ]);
+    expect(openCodeV1Overrides?.auditor.map((e) => e.instanceId)).toEqual([
+      "opencode-v1",
+      "claude",
+    ]);
+    expect(openCodeV1Overrides?.writer[0]?.instanceId).toBe("pi");
   });
 });

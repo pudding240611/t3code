@@ -525,6 +525,10 @@ export const ThreadWatchEntry = Schema.Struct({
   mode: ThreadWatchMode,
   runId: Schema.optional(RunId),
   createdAt: IsoDateTime,
+  /** Highest target-thread run ordinal present when this continuous watch was registered. */
+  baselineMaxRunOrdinal: Schema.optional(Schema.Int),
+  /** Non-terminal target-thread run IDs at registration so same-ms completions stay ordered. */
+  baselineActiveRunIds: Schema.optional(Schema.Array(RunId)),
   lastNotifiedRunId: Schema.optional(RunId),
   lastNotifiedRequestId: Schema.optional(TrimmedNonEmptyString),
 });

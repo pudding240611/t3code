@@ -272,6 +272,30 @@ it.effect.each(storageCases)(
       yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
       if (storage === "sqlite") {
         const sql = yield* SqlClient.SqlClient;
+        const runMessages = yield* store.getThreadRecords(threadId, ["messages"], {
+          messageRoles: ["user"],
+          messageRunIds: [runId],
+        });
+        assert.equal(runMessages.messages.length, 1);
+        assert.equal(runMessages.messages[0]?.id, messageId);
+        // Run-filtered message reads must seek via messages_run_idx instead of scanning the thread's
+        // message history under default server SQLite settings (no sqlite_stat1).
+        const runMessagePlan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
+          SELECT payload_json FROM orchestration_v2_projection_messages
+          INDEXED BY orchestration_v2_projection_messages_run_idx
+          WHERE +thread_id = ${threadId}
+            AND role IN (SELECT value FROM json_each(${JSON.stringify(["assistant"])}))
+            AND run_id IN (SELECT value FROM json_each(${JSON.stringify([runId])}))
+          ORDER BY created_at ASC, message_id ASC`;
+        assert.isTrue(
+          runMessagePlan.some((row) =>
+            row.detail.includes("orchestration_v2_projection_messages_run_idx"),
+          ),
+        );
+        assert.isFalse(
+          runMessagePlan.some((row) => row.detail.includes("messages_thread_created_idx")),
+        );
+
         yield* sql`INSERT INTO orchestration_v2_projection_messages
         (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
         VALUES ('message:unrelated-obsolete', ${threadId}, ${runId}, ${nodeId}, 'assistant', 0,
