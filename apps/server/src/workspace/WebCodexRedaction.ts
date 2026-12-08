@@ -1279,7 +1279,11 @@ export const redactMcpResponsePayload = (
   );
   const root = asJsonObject(payload);
   const result = asJsonObject(root?.result);
-  if (root !== undefined && result !== undefined && Array.isArray(result.content)) {
+  if (
+    root !== undefined &&
+    result !== undefined &&
+    (Array.isArray(result.content) || Array.isArray(result.contents))
+  ) {
     const structuredJson =
       result.structuredContent !== undefined ? JSON.stringify(result.structuredContent) : undefined;
     const redactedResult: Record<string, Schema.Json> = {};
@@ -1306,7 +1310,11 @@ export const redactMcpResponsePayload = (
                 isCodeStructuredMirror ? "mcpContentMirror" : "mcpContent",
               );
             })
-          : redactValueRecursive(child, enrichedContext, isToolsList, false, normalizedKey(key));
+          : key === "contents" && Array.isArray(child)
+            ? child.map((item) =>
+                redactValueRecursive(item, enrichedContext, false, false, "mcpResultContents"),
+              )
+            : redactValueRecursive(child, enrichedContext, isToolsList, false, normalizedKey(key));
     }
     return Object.fromEntries(
       Object.entries(root).map(([key, child]) => [
@@ -1322,22 +1330,70 @@ export const redactMcpResponsePayload = (
   return redactValueRecursive(payload, enrichedContext, isToolsList, false);
 };
 
-const BASE64_MEDIA_PAYLOAD_RE = /^(?:data:audio\/[a-z0-9.+-]+;base64,)?[A-Za-z0-9+/=\s]+$/i;
+const STRICT_BASE64_BODY_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const DATA_URL_IMAGE_RE = /^(data:image\/[a-z0-9.+-]+;base64,)([A-Za-z0-9+/=\r\n]+)$/i;
+const DATA_URL_AUDIO_RE = /^(data:audio\/[a-z0-9.+-]+;base64,)([A-Za-z0-9+/=\r\n]+)$/i;
+const PLAINTEXT_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i;
 
-const isLikelyBase64AudioPayload = (raw: string): boolean => {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || !BASE64_MEDIA_PAYLOAD_RE.test(trimmed)) return false;
-  const payload = trimmed.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
-  return payload.length >= 4 && payload.length % 4 === 0;
+const isRecognizedImageBytes = (bytes: Buffer): boolean => {
+  if (bytes.length < 4) return false;
+  // JPEG
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true;
+  // PNG
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return true;
+  }
+  // GIF87a / GIF89a
+  if (
+    bytes.length >= 6 &&
+    (bytes.subarray(0, 6).toString("ascii") === "GIF87a" ||
+      bytes.subarray(0, 6).toString("ascii") === "GIF89a")
+  ) {
+    return true;
+  }
+  // WebP
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return true;
+  }
+  // ISOBMFF (HEIF/AVIF)
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString("ascii") === "ftyp") return true;
+  return false;
 };
 
-const sanitizeImageBase64 = (raw: string): string => {
-  const dataUrlMatch = /^(data:image\/[^;]+;base64,)([\s\S]+)$/i.exec(raw);
+const isLikelyBase64AudioPayload = (raw: string, token: string | undefined): boolean => {
+  if (/[ \t]/.test(raw) || PLAINTEXT_BEARER_RE.test(raw)) return false;
+  if (scrubSecrets(raw) !== raw) return false;
+  const dataUrlMatch = DATA_URL_AUDIO_RE.exec(raw);
+  const body = (dataUrlMatch ? dataUrlMatch[2]! : raw).replace(/[\r\n]+/g, "");
+  if (body.length < 4 || !STRICT_BASE64_BODY_RE.test(body)) return false;
+  const decoded = Buffer.from(body, "base64").toString("utf8");
+  if (token !== undefined && token.length > 0 && decoded.includes(token)) return false;
+  if (PLAINTEXT_BEARER_RE.test(decoded) || scrubSecrets(decoded) !== decoded) return false;
+  return true;
+};
+
+const sanitizeImageBase64 = (raw: string): string | undefined => {
+  if (/[ \t]/.test(raw)) return undefined;
+  const dataUrlMatch = DATA_URL_IMAGE_RE.exec(raw);
   const prefix = dataUrlMatch?.[1] ?? "";
-  const payload = dataUrlMatch?.[2] ?? raw;
-  if (payload.trim().length === 0) return raw;
+  const payload = (dataUrlMatch?.[2] ?? raw).replace(/[\r\n]+/g, "");
+  if (payload.length < 4 || !STRICT_BASE64_BODY_RE.test(payload)) return undefined;
   const bytes = Buffer.from(payload, "base64");
-  if (bytes.length === 0) return raw;
+  if (!isRecognizedImageBytes(bytes)) return undefined;
   const stripped = Effect.runSync(stripImageMetadata(bytes));
   if (stripped.equals(bytes)) return raw;
   return `${prefix}${Buffer.from(stripped).toString("base64")}`;
@@ -1501,7 +1557,7 @@ const redactValueRecursive = (
       next[key] = "[redacted-host]";
       continue;
     }
-    // Preserve binary media blobs only on actual MCP resource contents or content blocks,
+    // Preserve binary media blobs only on actual top-level MCP resource contents or content blocks,
     // stripping EXIF/GPS/text metadata from image payloads before forwarding.
     if (typeof child === "string") {
       const mimeType = typeof obj.mimeType === "string" ? obj.mimeType.toLowerCase() : "";
@@ -1509,20 +1565,23 @@ const redactValueRecursive = (
         context.token !== undefined && context.token.length > 0 && child.includes(context.token);
       const isImageBlob =
         (key === "blob" &&
-          (parentKey === "contents" || parentKey === "resource") &&
+          (parentKey === "mcpResultContents" || parentKey === "mcpEmbeddedResource") &&
           mimeType.startsWith("image/")) ||
         (key === "data" && parentKey === "mcpContent" && obj.type === "image");
       if (isImageBlob && !hasToken) {
-        next[key] = sanitizeImageBase64(child);
-        continue;
+        const sanitizedImage = sanitizeImageBase64(child);
+        if (sanitizedImage !== undefined) {
+          next[key] = sanitizedImage;
+          continue;
+        }
       }
       const isAudioBlob =
         (key === "blob" &&
-          (parentKey === "contents" || parentKey === "resource") &&
+          (parentKey === "mcpResultContents" || parentKey === "mcpEmbeddedResource") &&
           mimeType.startsWith("audio/")) ||
         (key === "data" && parentKey === "mcpContent" && obj.type === "audio");
-      if (isAudioBlob && !hasToken && isLikelyBase64AudioPayload(child)) {
-        next[key] = child;
+      if (isAudioBlob) {
+        next[key] = !hasToken && isLikelyBase64AudioPayload(child, context.token) ? child : "";
         continue;
       }
     }
@@ -1566,7 +1625,9 @@ const redactValueRecursive = (
         ? parentKey === "mcpContentMirror"
           ? "mcpContentMirrorText"
           : "mcpContentText"
-        : normalized,
+        : parentKey === "mcpContent" && obj.type === "resource" && key === "resource"
+          ? "mcpEmbeddedResource"
+          : normalized,
       embeddedDepth,
       nextInsideSchemaLiteral,
       nextInsideSchemaMap,

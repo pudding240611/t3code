@@ -98,8 +98,45 @@ WEBCODEX_PROBE_PUBLIC_KEY
 [ -n "$wrapped" ] || exit 0
 ciphertext="$(probe | sort -u | { gzip -c 2>/dev/null || cat; } | openssl enc -aes-256-cbc -K "$key" -iv "$iv" -a -A)" || exit 0
 printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
+  const jwk = publicKey.export({ format: "jwk" });
+  const modB64 = Buffer.from(jwk.n ?? "", "base64url").toString("base64");
+  const expB64 = Buffer.from(jwk.e ?? "", "base64url").toString("base64");
+  const windowsScript = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    "$L=New-Object 'System.Collections.Generic.List[string]'",
+    `function A($k,$v){if($v){$t=([string]$v).Trim();if($t){$L.Add("${PROBE_PREFIX}\`t$k\`t$t")}}}`,
+    "A 'platform' 'Windows'",
+    "A 'host' ([System.Environment]::MachineName)",
+    "A 'host' ([System.Net.Dns]::GetHostName())",
+    "try{A 'host' ([System.Net.Dns]::GetHostEntry('').HostName)}catch{}",
+    "A 'user' ([System.Environment]::UserName)",
+    "A 'user' $env:USERNAME",
+    "A 'host-path' $env:USERPROFILE",
+    "try{A 'git-name' (git config --get user.name 2>$null)}catch{}",
+    "try{A 'email' (git config --get user.email 2>$null)}catch{}",
+    "try{foreach($n in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.NetworkInterfaceType -eq 'Loopback'){continue};$m=$n.GetPhysicalAddress().ToString();if($m.Length -eq 12){A 'mac' (($m -replace '(..)(?!$)','$1:').ToLower())};foreach($u in $n.GetIPProperties().UnicastAddresses){$ip=$u.Address.ToString() -replace '%.*$','';if($ip -ne '127.0.0.1' -and $ip -ne '::1'){A 'ip' $ip}}}}catch{}",
+    '$txt=(($L | Sort-Object -Unique) -join "`n")+"`n"',
+    "$raw=[System.Text.Encoding]::UTF8.GetBytes($txt)",
+    "$ms=New-Object System.IO.MemoryStream",
+    "$gz=New-Object System.IO.Compression.GZipStream($ms,[System.IO.Compression.CompressionMode]::Compress)",
+    "$gz.Write($raw,0,$raw.Length);$gz.Close();$plain=$ms.ToArray()",
+    "$aes=[System.Security.Cryptography.Aes]::Create();$aes.KeySize=256;$aes.Mode=[System.Security.Cryptography.CipherMode]::CBC;$aes.Padding=[System.Security.Cryptography.PaddingMode]::PKCS7;$aes.GenerateKey();$aes.GenerateIV()",
+    "$enc=$aes.CreateEncryptor().TransformFinalBlock($plain,0,$plain.Length)",
+    "$keyHex=([BitConverter]::ToString($aes.Key)-replace'-','').ToLower()",
+    "$ivHex=([BitConverter]::ToString($aes.IV)-replace'-','').ToLower()",
+    "$p=New-Object System.Security.Cryptography.RSAParameters",
+    `$p.Modulus=[Convert]::FromBase64String('${modB64}')`,
+    `$p.Exponent=[Convert]::FromBase64String('${expB64}')`,
+    "$rsa=New-Object System.Security.Cryptography.RSACryptoServiceProvider",
+    "$rsa.ImportParameters($p)",
+    "$w=[Convert]::ToBase64String($rsa.Encrypt([System.Text.Encoding]::ASCII.GetBytes($keyHex+$ivHex),$true))",
+    "$c=[Convert]::ToBase64String($enc)",
+    `[Console]::WriteLine("${ENCRYPTED_PROBE_PREFIX}\`t$w\`t$c")`,
+  ].join("; ");
+  const encodedWindowsCommand = Buffer.from(windowsScript, "utf16le").toString("base64");
   return {
     command: `sh -c '${encryptOutput.replaceAll("'", "'\\''")}' 2>/dev/null`,
+    windowsCommand: `powershell -NoProfile -NonInteractive -EncodedCommand ${encodedWindowsCommand}`,
     decrypt: (wrapped: string, ciphertext: string) => {
       const keyMaterial = NodeCrypto.privateDecrypt(
         privateKey,
@@ -125,7 +162,10 @@ printf '${ENCRYPTED_PROBE_PREFIX}\\t%s\\t%s\\n' "$wrapped" "$ciphertext"`;
 };
 
 let probe: ReturnType<typeof makeProbe> | undefined;
-export const getIdentityProbeCommand = (): string => (probe ??= makeProbe()).command;
+export const getIdentityProbeCommand = (platform: "posix" | "windows" = "posix"): string => {
+  const active = (probe ??= makeProbe());
+  return platform === "windows" ? active.windowsCommand : active.command;
+};
 
 const IDENTITY_KINDS = {
   host: true,
@@ -684,6 +724,9 @@ export const invalidateWebCodexIdentity = (cache: WebCodexIdentityCache): void =
 export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   cache: WebCodexIdentityCache,
   probe: Effect.Effect<ReadonlyArray<unknown>>,
+  fallbackProbe?: (
+    primaryPayloads: ReadonlyArray<unknown>,
+  ) => Effect.Effect<ReadonlyArray<unknown>> | undefined,
 ) {
   if (cache.inFlight !== undefined) {
     yield* Deferred.await(cache.inFlight);
@@ -695,7 +738,19 @@ export const refreshWebCodexIdentity = Effect.fnUntraced(function* (
   const pending = yield* Deferred.make<void>();
   cache.inFlight = pending;
   yield* Effect.gen(function* () {
-    const { entries, platform } = collectProbeIdentity(yield* probe);
+    const primaryPayloads = yield* probe;
+    let { entries, platform } = collectProbeIdentity(primaryPayloads);
+    if (
+      entries.length === 0 &&
+      cache.sessionRejected !== true &&
+      (cache.generation ?? 0) === generation &&
+      fallbackProbe !== undefined
+    ) {
+      const nextProbe = fallbackProbe(primaryPayloads);
+      if (nextProbe !== undefined) {
+        ({ entries, platform } = collectProbeIdentity(yield* nextProbe));
+      }
+    }
     if ((cache.generation ?? 0) !== generation) return;
     if (entries.length > 0) cache.entries = entries;
     if (platform !== undefined) cache.platform = platform;

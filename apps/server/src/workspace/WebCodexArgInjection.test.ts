@@ -497,16 +497,18 @@ describe("WebCodex argument preparation", () => {
         ],
       },
     });
-    // Plain webcodex:// and project-level URIs with query or fragment also round-trip cleanly.
+    // Plain webcodex:// and project-level URIs with query or fragment (including redacted placeholders) round-trip cleanly.
     expect(
       validateAndRewriteToolArguments(
         {
-          uri: "webcodex://projects/workspace/files/src/app.ts",
+          uri: `webcodex://projects/workspace/files/src/app.ts?host=${hostToken}#ref-${hostToken}`,
           uris: [
             "webcodex://projects/workspace?filter=ts",
             "webcodex://projects/workspace#readme",
             "webcodex-resource://projects/workspace?v=1",
             "webcodex-resource://project/workspace#section",
+            `webcodex-resource://project/workspace?host=${encodeURIComponent(hostToken)}`,
+            `file:///workspace/src/app.ts?host=${hostToken}#${hostToken}`,
           ],
         },
         "read_resource",
@@ -518,14 +520,27 @@ describe("WebCodex argument preparation", () => {
     ).toEqual({
       ok: true,
       args: {
-        uri: `webcodex://projects/${encodedProject}/files/src/app.ts`,
+        uri: `webcodex://projects/${encodedProject}/files/src/app.ts?host=test#ref-test`,
         uris: [
           `webcodex://projects/${encodedProject}?filter=ts`,
           `webcodex://projects/${encodedProject}#readme`,
           `webcodex-resource://projects/${encodedProject}?v=1`,
           `webcodex-resource://project/${encodedProject}#section`,
+          `webcodex-resource://project/${encodedProject}?host=test`,
+          "file:///workspace/src/app.ts?host=test#test",
         ],
       },
     });
+    // Unknown process-nonced placeholder inside query/fragment is still rejected.
+    expect(
+      validateAndRewriteToolArguments(
+        { uri: `webcodex://projects/workspace?host=${p("host", 99)}` },
+        "read_resource",
+        "read",
+        project,
+        ["src"],
+        { wrapped: false, restore: placeholders.restore, projectRoots },
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("unresolved redaction") });
   });
 });

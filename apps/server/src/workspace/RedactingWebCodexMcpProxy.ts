@@ -451,11 +451,18 @@ const sanitizeSseBody = (
         if (attentionOptions?.omitUnstructuredFrames === true && itemId === undefined) {
           return undefined;
         }
-        const itemToolName =
-          itemId !== undefined
-            ? (attentionOptions?.toolNameById?.get(itemId) ?? attentionOptions?.singleToolName)
-            : undefined;
-        const itemContext = attentionOptions?.contextForId?.(itemId) ?? context;
+        const isMatchedResponse =
+          itemId !== undefined &&
+          isRecord(item) &&
+          typeof item.method !== "string" &&
+          ("result" in item || "error" in item);
+        const itemToolName = isMatchedResponse
+          ? attentionOptions?.toolNameById !== undefined
+            ? attentionOptions.toolNameById.get(itemId)
+            : attentionOptions?.singleToolName
+          : undefined;
+        const itemContext =
+          attentionOptions?.contextForId?.(isMatchedResponse ? itemId : undefined) ?? context;
         if (isIdentityRequiredTool(itemToolName) && itemContext.redactIdentity?.probed !== true) {
           return identityPendingToolErrorPayload(isRecord(item) ? item.id : null);
         }
@@ -883,57 +890,83 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     const projectFiber = yield* Effect.forkDetach(
       loadProjectRoot(memory, access, sessionId, protocolVersion),
     );
+    const runIdentityProbe = (probePlatform: "posix" | "windows") =>
+      Effect.try({
+        try: () => getIdentityProbeCommand(probePlatform),
+        catch: () => "identity_probe_unavailable" as const,
+      }).pipe(
+        Effect.flatMap((command) =>
+          forwardUpstream({
+            origin: access.origin,
+            token: access.token,
+            method: "POST",
+            sessionId,
+            protocolVersion,
+            timeout: "25 seconds",
+            body: {
+              jsonrpc: "2.0",
+              id: IDENTITY_PROBE_ID,
+              method: "tools/call",
+              params: {
+                name: "run_shell",
+                arguments: {
+                  command,
+                  project: access.project,
+                  ...(access.trustedSubpaths?.[0] === undefined
+                    ? {}
+                    : { cwd: access.trustedSubpaths[0] }),
+                  // An equal execution and wait budget keeps the probe out of the runner's durable job list.
+                  timeout_secs: 15,
+                  sync_wait_secs: 15,
+                },
+              },
+            },
+          }).pipe(
+            Effect.map((response) => {
+              if (
+                response.status === 404 ||
+                (response.status === 400 && /session/i.test(response.text))
+              ) {
+                memory.identity.sessionRejected = true;
+                return [];
+              }
+              delete memory.identity.sessionRejected;
+              return response.status < 400
+                ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
+                : [];
+            }),
+          ),
+        ),
+        Effect.orElseSucceed(() => []),
+      );
+    const isWindowsScope = (): boolean =>
+      memory.identity.platform === "windows" ||
+      (memory.projectRoot !== undefined && /^[A-Za-z]:[\\/]/.test(memory.projectRoot));
+    const looksLikeWindowsShellFailure = (payloads: ReadonlyArray<unknown>): boolean => {
+      if (isWindowsScope()) return true;
+      for (const payload of payloads) {
+        const serialized = JSON.stringify(payload);
+        if (
+          /'sh' is not recognized|not recognized as an internal or external command|CommandNotFoundException|powershell|cmd\.exe|"exit_code":(?:9009|127)\b/i.test(
+            serialized,
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const initialPlatform = isWindowsScope() ? "windows" : "posix";
     yield* Effect.forkDetach(
       refreshWebCodexIdentity(
         memory.identity,
-        Effect.try({
-          try: getIdentityProbeCommand,
-          catch: () => "identity_probe_unavailable" as const,
-        }).pipe(
-          Effect.flatMap((command) =>
-            forwardUpstream({
-              origin: access.origin,
-              token: access.token,
-              method: "POST",
-              sessionId,
-              protocolVersion,
-              timeout: "25 seconds",
-              body: {
-                jsonrpc: "2.0",
-                id: IDENTITY_PROBE_ID,
-                method: "tools/call",
-                params: {
-                  name: "run_shell",
-                  arguments: {
-                    command,
-                    project: access.project,
-                    ...(access.trustedSubpaths?.[0] === undefined
-                      ? {}
-                      : { cwd: access.trustedSubpaths[0] }),
-                    // An equal execution and wait budget keeps the probe out of the runner's durable job list.
-                    timeout_secs: 15,
-                    sync_wait_secs: 15,
-                  },
-                },
-              },
-            }).pipe(
-              Effect.map((response) => {
-                if (
-                  response.status === 404 ||
-                  (response.status === 400 && /session/i.test(response.text))
-                ) {
-                  memory.identity.sessionRejected = true;
-                  return [];
-                }
-                delete memory.identity.sessionRejected;
-                return response.status < 400
-                  ? parseJsonRpcPayloadsFromText(response.text, response.contentType)
-                  : [];
-              }),
-            ),
-          ),
-          Effect.orElseSucceed(() => []),
-        ),
+        runIdentityProbe(initialPlatform),
+        initialPlatform === "posix"
+          ? (primaryPayloads) =>
+              looksLikeWindowsShellFailure(primaryPayloads)
+                ? runIdentityProbe("windows")
+                : undefined
+          : undefined,
       ),
     );
     if (options?.waitForProjectRoot === true) {
@@ -1766,16 +1799,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
           sessionIds.delete(key);
           clearSessionJobTrackers(key);
+          invalidateWebCodexIdentity(scopeMemory.identity);
+          delete scopeMemory.projectRoot;
+          scopeMemory.projectLookupGeneration += 1;
+          scopeMemory.projectLookupRetryAt = 0;
+          delete scopeMemory.projectLookup;
           upstreamSession = yield* initializeUpstreamSession(
             threadId,
             resolvedAccess.origin,
             resolvedAccess.token,
             protocolVersion,
           );
-          invalidateWebCodexIdentity(scopeMemory.identity);
-          scopeMemory.projectLookupGeneration += 1;
-          scopeMemory.projectLookupRetryAt = 0;
-          delete scopeMemory.projectLookup;
           yield* loadIdentity(resolvedAccess, upstreamSession, protocolVersion, pinScope);
           yield* awaitPendingIdentityForResponse(scopeMemory);
           probed = compileScopeIdentity(scopeMemory, resolvedAccess)?.probed === true;
@@ -1896,6 +1930,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       }
 
       const responseNow = yield* Clock.currentTimeMillis;
+      let sessionRotatedOnResponse = false;
       if (upstream.success.upstreamSessionId !== undefined) {
         const previousSession = sessionIds.get(key, responseNow);
         if (
@@ -1903,11 +1938,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           previousSession !== upstream.success.upstreamSessionId
         ) {
           clearSessionJobTrackers(key);
-          invalidateWebCodexIdentity(scopeMemory.identity);
-          delete scopeMemory.projectRoot;
-          scopeMemory.projectLookupGeneration += 1;
-          scopeMemory.projectLookupRetryAt = 0;
-          delete scopeMemory.projectLookup;
+          sessionRotatedOnResponse = true;
         }
         sessionIds.set(key, upstream.success.upstreamSessionId, responseNow);
       }
@@ -1955,6 +1986,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const jobTracker = getSessionJobTracker(key, activeUpstreamSession, responseNow);
       const projectLeaf = extractProjectLeafFromTarget(resolvedAccess.project);
       let redactIdentity: ReturnType<typeof compileScopeIdentity> | undefined;
+      if (sessionRotatedOnResponse) {
+        // Snapshot the already-probed identity for this completed response, then invalidate
+        // cached identity/projectRoot so subsequent calls on the rotated session re-probe first.
+        redactIdentity = compileScopeIdentity(scopeMemory, resolvedAccess);
+        invalidateWebCodexIdentity(scopeMemory.identity);
+        delete scopeMemory.projectRoot;
+        scopeMemory.projectLookupGeneration += 1;
+        scopeMemory.projectLookupRetryAt = 0;
+        delete scopeMemory.projectLookup;
+      }
       const buildRedactionContext = (
         mode: "code" | "schema" | "strict" = isToolsList
           ? "schema"
@@ -2122,11 +2163,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               shapeToolResponse(payload, toolName, resolvedAccess),
             contextForId: (id) => ({
               ...buildRedactionContext(
-                id === undefined
-                  ? "strict"
-                  : isBatch
-                    ? (requestModeById.get(id) ?? "strict")
-                    : undefined,
+                id === undefined ? "strict" : (requestModeById.get(id) ?? "strict"),
               ),
               knownRunnerClientIds: frameHints.runnerClientIds,
             }),

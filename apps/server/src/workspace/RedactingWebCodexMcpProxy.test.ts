@@ -5652,6 +5652,10 @@ describe("RedactingWebCodexMcpProxy", () => {
         let shellExecutions = 0;
         let sseMode: false | "separate" | "batch-frame" = false;
         let includeSseNotification = false;
+        let includeSseServerRequest = false;
+        let rotateSessionOnNextShell = false;
+        let rejectPosixShellOnProbe = false;
+        let sawWindowsProbe = false;
         let initAckStarted: Deferred.Deferred<void> | undefined;
         let releaseInitAck: Deferred.Deferred<void> | undefined;
         const writtenFiles: Array<{ path: string; text: string }> = [];
@@ -5729,8 +5733,16 @@ describe("RedactingWebCodexMcpProxy", () => {
                     params: { level: "info", data: `notice about ${privateTerm}` },
                   })}\n\n`
                 : "";
+              const serverRequestFrame = includeSseServerRequest
+                ? `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: "srv-req-r7",
+                    method: "sampling/createMessage",
+                    params: { note: `server ask ${privateTerm}` },
+                  })}\n\n`
+                : "";
               if (sseMode === "batch-frame") {
-                const body = `${notificationFrame}data: ${JSON.stringify(payload)}\n\n`;
+                const body = `${notificationFrame}${serverRequestFrame}data: ${JSON.stringify(payload)}\n\n`;
                 return HttpClientResponse.fromWeb(
                   req,
                   new Response(body, {
@@ -5746,6 +5758,7 @@ describe("RedactingWebCodexMcpProxy", () => {
                 const items = Array.isArray(payload) ? payload : [payload];
                 const body =
                   notificationFrame +
+                  serverRequestFrame +
                   items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("");
                 return HttpClientResponse.fromWeb(
                   req,
@@ -5795,7 +5808,69 @@ describe("RedactingWebCodexMcpProxy", () => {
                 if (failProbe) {
                   return { jsonrpc: "2.0", id, result: { content: [] } };
                 }
-                const stdout = probeOutput(String(args.command), [
+                const cmd = String(args.command);
+                if (rejectPosixShellOnProbe && cmd.startsWith("sh -c ")) {
+                  return {
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      isError: true,
+                      structuredContent: {
+                        output: {
+                          exit_code: 9009,
+                          stderr_tail: "'sh' is not recognized as an internal or external command.",
+                        },
+                      },
+                    },
+                  };
+                }
+                if (cmd.startsWith("powershell -NoProfile -NonInteractive -EncodedCommand ")) {
+                  sawWindowsProbe = true;
+                  const encoded = cmd.slice(
+                    "powershell -NoProfile -NonInteractive -EncodedCommand ".length,
+                  );
+                  const decodedPs = Buffer.from(encoded, "base64").toString("utf16le");
+                  const mod = /Modulus=\[Convert\]::FromBase64String\('([^']+)'\)/.exec(
+                    decodedPs,
+                  )?.[1];
+                  const exp = /Exponent=\[Convert\]::FromBase64String\('([^']+)'\)/.exec(
+                    decodedPs,
+                  )?.[1];
+                  if (!mod || !exp) return { jsonrpc: "2.0", id, result: { content: [] } };
+                  const pubKey = NodeCrypto.createPublicKey({
+                    key: {
+                      kty: "RSA",
+                      n: Buffer.from(mod, "base64").toString("base64url"),
+                      e: Buffer.from(exp, "base64").toString("base64url"),
+                    },
+                    format: "jwk",
+                  });
+                  const plain = Buffer.from(
+                    `t3-webcodex-identity\tplatform\tWindows\nt3-webcodex-identity\thost\t${currentHost}\n`,
+                    "utf8",
+                  );
+                  const gz = NodeZlib.gzipSync(plain);
+                  const key = NodeCrypto.randomBytes(32);
+                  const iv = NodeCrypto.randomBytes(16);
+                  const cipher = NodeCrypto.createCipheriv("aes-256-cbc", key, iv);
+                  const enc = Buffer.concat([cipher.update(gz), cipher.final()]);
+                  const wrapped = NodeCrypto.publicEncrypt(
+                    pubKey,
+                    Buffer.from(key.toString("hex") + iv.toString("hex"), "ascii"),
+                  ).toString("base64");
+                  return {
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        output: {
+                          stdout_tail: `t3-webcodex-identity-encrypted\t${wrapped}\t${enc.toString("base64")}\n`,
+                        },
+                      },
+                    },
+                  };
+                }
+                const stdout = probeOutput(cmd, [
                   ["platform", "Linux"],
                   ["host", currentHost],
                 ]);
@@ -5833,6 +5908,10 @@ describe("RedactingWebCodexMcpProxy", () => {
                 toolName === "call_runtime_tool"
               ) {
                 shellExecutions += 1;
+                if (rotateSessionOnNextShell) {
+                  rotateSessionOnNextShell = false;
+                  activeSession = "sess-header-rotated";
+                }
                 return {
                   jsonrpc: "2.0",
                   id,
@@ -6036,7 +6115,40 @@ describe("RedactingWebCodexMcpProxy", () => {
           expect(afterPingShell.text).toContain("/workspace/src/app.ts");
           expect(afterPingShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
 
-          // 5. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
+          // 5. Single-request tools/list SSE stream redacts server-initiated SSE requests in strict mode.
+          sseMode = "separate";
+          includeSseServerRequest = true;
+          const singleListSse = yield* send({
+            jsonrpc: "2.0",
+            id: "single-list-sse",
+            method: "tools/list",
+            params: {},
+          });
+          expect(singleListSse.text).not.toContain(privateTerm);
+          sseMode = false;
+          includeSseServerRequest = false;
+
+          // 6. Session header rotation on a completed run_shell returns its result without turning into a retry,
+          //    while invalidating identity so the next shell call re-probes (including Windows PowerShell fallback).
+          rotateSessionOnNextShell = true;
+          const rotatedShell = yield* send(
+            toolCall("shell-rotates-header", "run_shell", { command: "uname -a" }),
+          );
+          expect(rotatedShell.text).not.toContain("r5-replacement-host");
+          expect(rotatedShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
+          expect(JSON.parse(rotatedShell.text)).not.toMatchObject({ result: { isError: true } });
+
+          rejectPosixShellOnProbe = true;
+          currentHost = "win-native-host";
+          const winShell = yield* send(
+            toolCall("shell-windows-fallback", "run_shell", { command: "hostname" }),
+          );
+          expect(sawWindowsProbe).toBe(true);
+          expect(winShell.text).not.toContain("win-native-host");
+          expect(winShell.text).toMatch(/Linux \[redacted-host-\d+-[a-z0-9]+\] 6\.8\.0/);
+          rejectPosixShellOnProbe = false;
+
+          // 7. Warm cache + upstream session reset (404) clears old identity entries; if the fresh probe fails,
           //    retry dispatch fails closed without executing run_shell.
           activeSession = "sess-rotated-externally";
           failProbe = true;

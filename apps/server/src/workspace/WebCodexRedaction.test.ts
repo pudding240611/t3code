@@ -947,10 +947,19 @@ describe("WebCodex identity fallback", () => {
       "webcodex://projects/[remote-project]/files/src/c.ts",
     ]);
 
-    // Ordinary JSON `{ type: "audio", data: <token> }` in structuredContent and mirrored text
+    // Ordinary JSON `{ type: "audio", data: <token> }` and nested `contents`/`resource` keys
+    // in structuredContent/mirrors, plus malformed image/audio blocks or bearer-bearing audio,
     // must never bypass token/secret redaction.
     const secretToken = "wc_pat_synthetic_audio_leak_9876543210";
-    const structuredAudio = { event: { type: "audio", data: secretToken } };
+    const bearerB64 = Buffer.from("Bearer sk-ant-api03-secret-credential-999999").toString(
+      "base64",
+    );
+    const validAudioB64 = Buffer.from("RIFF_FAKE_WAV_DATA").toString("base64");
+    const structuredAudio = {
+      event: { type: "audio", data: secretToken },
+      contents: [{ mimeType: "audio/wav", blob: secretToken }],
+      resource: { mimeType: "image/png", blob: secretToken },
+    };
     const redactedAudioJson = redactMcpResponsePayload(
       {
         jsonrpc: "2.0",
@@ -960,11 +969,31 @@ describe("WebCodex identity fallback", () => {
           content: [
             { type: "text", text: JSON.stringify(structuredAudio) },
             { type: "audio", mimeType: "audio/wav", data: secretToken },
+            { type: "audio", mimeType: "audio/wav", data: bearerB64 },
+            { type: "image", mimeType: "image/png", data: `not-an-image ${secretToken}` },
+            {
+              type: "resource",
+              resource: {
+                uri: "webcodex://projects/workspace/a.wav",
+                mimeType: "audio/wav",
+                blob: validAudioB64,
+              },
+            },
           ],
+          contents: [{ mimeType: "audio/wav", blob: validAudioB64 }],
         },
       },
       { mode: "strict", token: secretToken, boundProject, redactIdentity },
-    );
-    expect(JSON.stringify(redactedAudioJson)).not.toContain(secretToken);
+    ) as {
+      result: {
+        content: Array<{ data?: string; resource?: { blob: string } }>;
+        contents: Array<{ blob: string }>;
+      };
+    };
+    const serialized = JSON.stringify(redactedAudioJson);
+    expect(serialized).not.toContain(secretToken);
+    expect(serialized).not.toContain(bearerB64);
+    expect(redactedAudioJson.result.content[4]?.resource?.blob).toBe(validAudioB64);
+    expect(redactedAudioJson.result.contents[0]?.blob).toBe(validAudioB64);
   });
 });

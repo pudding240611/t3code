@@ -245,6 +245,33 @@ const decodeRestoredUriToken = (text: string): string => {
   }
 };
 
+const restoreUriSuffixPlaceholders = (
+  suffix: string,
+  restore: (text: string) => string | undefined,
+): { readonly ok: true; readonly value: string } | { readonly ok: false } => {
+  let failed = false;
+  const value = suffix.replace(/\[redacted-[^\]]+\]|%5b(?:redacted-[^%#&\s/]+?)%5d/gi, (match) => {
+    const encoded = match.toLowerCase().startsWith("%5b");
+    let token = match;
+    if (encoded) {
+      try {
+        token = decodeURIComponent(match);
+      } catch {
+        failed = true;
+        return match;
+      }
+    }
+    const restored = restore(token);
+    if (restored === undefined) {
+      failed = true;
+      return match;
+    }
+    return encoded ? encodeURIComponent(restored) : restored;
+  });
+  if (failed) return { ok: false };
+  return { ok: true, value };
+};
+
 const restoreUriSegmentPlaceholders = (
   segment: string,
   restore: (text: string) => string | undefined,
@@ -381,7 +408,17 @@ export const rewriteResourceUri = (
       if (/^file:\/\//i.test(trimmed)) {
         const suffixIndex = trimmed.search(/[?#]/);
         const base = suffixIndex >= 0 ? trimmed.slice(0, suffixIndex) : trimmed;
-        const suffix = suffixIndex >= 0 ? trimmed.slice(suffixIndex) : "";
+        let suffix = suffixIndex >= 0 ? trimmed.slice(suffixIndex) : "";
+        if (suffix.length > 0 && /\[redacted-|%5bredacted-/i.test(suffix)) {
+          const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
+          if (!restoredSuffix.ok) {
+            return {
+              ok: false,
+              error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+            };
+          }
+          suffix = restoredSuffix.value;
+        }
         let decodedPath: string;
         try {
           decodedPath = decodeURIComponent(base.slice("file://".length));
@@ -445,7 +482,21 @@ export const rewriteResourceUri = (
   if (rest.length > 0) {
     const suffixIndex = rest.search(/[?#]/);
     const rawPathPart = suffixIndex >= 0 ? rest.slice(0, suffixIndex) : rest;
-    const suffix = suffixIndex >= 0 ? rest.slice(suffixIndex) : "";
+    let suffix = suffixIndex >= 0 ? rest.slice(suffixIndex) : "";
+    if (
+      suffix.length > 0 &&
+      pathRestore !== undefined &&
+      /\[redacted-|%5bredacted-/i.test(suffix)
+    ) {
+      const restoredSuffix = restoreUriSuffixPlaceholders(suffix, pathRestore.restore);
+      if (!restoredSuffix.ok) {
+        return {
+          ok: false,
+          error: `Resource URI "${rawUri}" contains unresolved redaction placeholders.`,
+        };
+      }
+      suffix = restoredSuffix.value;
+    }
     const restoredPath = restoreResourceUriPathSegments(
       rawUri,
       rawPathPart,
