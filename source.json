@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.4.2",
+          "buildVersion": "7",
+          "date": "2026-12-08T03:21:59Z",
+          "localizedDescription": "Privacy: remove crash/trace diagnostics, hide-notification-content setting, HEIC conversion for files and shares.",
+          "downloadURL": "https://github.com/pudding240611/t3code/releases/download/ios-v2.4.2-b7/zxcz-code-2.4.2-b7-ios-sidestore.ipa",
+          "size": 46650464,
+          "sha256": "60b863e8883502ae91712b76f5966c06dd0c35580d1f2be3b93ace36bd55e61c",
+          "minOSVersion": "26.0"
+        },
+        {
           "version": "2.4.1",
           "buildVersion": "3",
           "date": "2026-12-05T13:12:12Z",
