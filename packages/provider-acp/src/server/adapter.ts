@@ -1993,6 +1993,7 @@ interface ActiveAcpTurn {
 }
 
 const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
+const ACP_INACTIVITY_RECOVERY_SETUP_TIMEOUT = Duration.seconds(120);
 
 type PromptOutcomeCheck = Effect.Success<
   ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>
@@ -10196,7 +10197,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return { candidateRuntime, started, configured, nextCheckPromptOutcome };
             });
 
-            const startedExit = yield* Effect.exit(flavor.withRuntimeStartup?.(startup) ?? startup);
+            const setupTimeoutMillis = Math.min(
+              inputRecovery.timeoutMillis,
+              Duration.toMillis(ACP_INACTIVITY_RECOVERY_SETUP_TIMEOUT),
+            );
+            const startedExit = yield* Effect.exit(
+              (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
+                Effect.timeout(Duration.millis(setupTimeoutMillis)),
+              ),
+            );
             if (Exit.isFailure(startedExit)) {
               yield* cleanupUncommittedCandidate;
               if (
@@ -10399,44 +10408,39 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           timeoutMillis: number,
           checkPromptOutcome: PromptOutcomeCheck | undefined,
         ) {
+          const checkEligibility = Effect.gen(function* () {
+            if (context.finalized || context.interrupted) return "done" as const;
+            if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
+            if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
+            const now = yield* Clock.currentTimeMillis;
+            if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
+            if (yield* promptInactivityPaused(context)) {
+              context.lastProgressAt = now;
+              return "rearm" as const;
+            }
+            return "retire" as const;
+          });
+          const preCheck = yield* runRuntimeCallbackAtGeneration(generation, checkEligibility);
+          if (Option.isNone(preCheck)) return "done" as const;
+          if (preCheck.value !== "retire") return preCheck.value;
+          // Run outside runtimeCallbackPermit so incoming updates and completions on the ACP reader are never blocked.
+          const recorded =
+            checkPromptOutcome === undefined
+              ? undefined
+              : yield* checkPromptOutcome({ stopReason: "end_turn" }, { retired: true }).pipe(
+                  Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                  Effect.catchCause((cause) =>
+                    Effect.logError("failed to check a silent ACP prompt's outcome", {
+                      driver,
+                      cause,
+                    }).pipe(Effect.as(undefined)),
+                  ),
+                );
           const decision = yield* runRuntimeCallbackAtGeneration(
             generation,
             Effect.gen(function* () {
-              if (context.finalized || context.interrupted) return { kind: "done" as const };
-              if ((yield* Ref.get(activeTurn)) !== context) return { kind: "done" as const };
-              if (yield* Deferred.isDone(context.promptWireSettled))
-                return { kind: "done" as const };
-              const now = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > now) return { kind: "rearm" as const };
-              if (yield* promptInactivityPaused(context)) {
-                context.lastProgressAt = now;
-                return { kind: "rearm" as const };
-              }
-              // Bounded: runs before generation invalidation so a prompt settling mid-check completes.
-              const recorded =
-                checkPromptOutcome === undefined
-                  ? undefined
-                  : yield* checkPromptOutcome({ stopReason: "end_turn" }, { retired: true }).pipe(
-                      Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
-                      Effect.catchCause((cause) =>
-                        Effect.logError("failed to check a silent ACP prompt's outcome", {
-                          driver,
-                          cause,
-                        }).pipe(Effect.as(undefined)),
-                      ),
-                    );
-              if (context.finalized || context.interrupted) return { kind: "done" as const };
-              if ((yield* Ref.get(activeTurn)) !== context) return { kind: "done" as const };
-              if (yield* Deferred.isDone(context.promptWireSettled))
-                return { kind: "done" as const };
-              const afterCheckNow = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > afterCheckNow) {
-                return { kind: "rearm" as const };
-              }
-              if (yield* promptInactivityPaused(context)) {
-                context.lastProgressAt = afterCheckNow;
-                return { kind: "rearm" as const };
-              }
+              const postCheck = yield* checkEligibility;
+              if (postCheck !== "retire") return { kind: postCheck };
               context.inactivityWatchdog = undefined;
               openAgentRequests.clear();
               yield* quarantineNativeTransportAtGeneration(generation);

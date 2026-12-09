@@ -6734,7 +6734,7 @@ describe("AcpAdapterV2", () => {
   );
 
   it.effect(
-    "does not restart or retry a prompt that settles while the retired outcome check is in flight",
+    "does not restart or retry a prompt that resumes over the ACP stream while the retired outcome check is in flight",
     () =>
       Effect.gen(function* () {
         const outcomeCheckStarted = yield* Deferred.make<void>();
@@ -6767,15 +6767,79 @@ describe("AcpAdapterV2", () => {
         yield* harness.startTurn(1);
         const adjustFiber = yield* TestClock.adjust("15 minutes").pipe(Effect.forkScoped);
         yield* Deferred.await(outcomeCheckStarted);
-        yield* Deferred.succeed(releasePrompt, undefined);
-        yield* Effect.yieldNow;
+        // Emit a real ACP session update while the outcome check is pending; it must not block on runtimeCallbackPermit.
+        yield* harness.emitUpdate({
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Resumed right at the deadline." },
+          },
+        });
+        yield* harness.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "message.updated" &&
+              event.message.text.includes("Resumed right at the deadline."),
+          ),
+          Stream.runHead,
+        );
         yield* Deferred.succeed(releaseOutcomeCheck, undefined);
         yield* Fiber.join(adjustFiber);
+        // The watchdog must have rearmed instead of retiring the turn.
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* Deferred.succeed(releasePrompt, undefined);
 
         const [completed] = yield* harness.terminals(1);
         assert.equal(completed?.status, "completed");
         assert.lengthOf(harness.natives, 1);
         assert.lengthOf(harness.promptTexts, 1);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "times out a stalled replacement configuration so recovery fails cleanly and unblocks waiters",
+    () =>
+      Effect.gen(function* () {
+        const setModeStalled = yield* Deferred.make<void>();
+        const setModeInterrupted = yield* Deferred.make<void>();
+        const harness = yield* makePromptInactivityHarness({
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+          sessionModeForPolicy: () => "code",
+          promptInactivityRecovery: {
+            maxAttempts: 2,
+            resumePrompt: "continue",
+          },
+          wrapRuntime: (runtime, ordinal) =>
+            ordinal !== 2
+              ? runtime
+              : {
+                  ...runtime,
+                  setMode: () =>
+                    Deferred.succeed(setModeStalled, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() => Deferred.succeed(setModeInterrupted, undefined)),
+                    ),
+                },
+        });
+        yield* harness.startTurn(1);
+        yield* TestClock.adjust("15 minutes");
+        yield* Deferred.await(setModeStalled);
+
+        const resumeFiber = yield* harness.runtime
+          .resumeThread({ providerThread: harness.providerThread })
+          .pipe(Effect.forkScoped);
+
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.await(setModeInterrupted);
+        const [failed] = yield* harness.terminals(1);
+        assert.equal(failed?.status, "failed");
+        assert.include(failed?.failure?.message, "automatic restart failed");
+        yield* Fiber.join(resumeFiber);
+
+        yield* harness.startTurn(2);
+        const [next] = yield* harness.terminals(1);
+        assert.equal(next?.status, "completed");
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
