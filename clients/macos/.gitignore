@@ -1,0 +1,6 @@
+target/
+tools/*.openrpc.json
+tools/fixtures/*.local.jsonl
+apple/build/
+*.xcarchive
+*.dmg
