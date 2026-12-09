@@ -29,6 +29,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as Clock from "effect/Clock";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -39,6 +40,7 @@ import { cancel, runs, signalAll, start, withdraw } from "./stepServices.ts";
 import {
   type InRun,
   type WorkflowDefinition,
+  engineWorkflow,
   invoke,
   skip,
   sleep,
@@ -2633,6 +2635,183 @@ it.effect("a cancelled run ends, and two steps with one name pause their run", (
         const again = yield* workflows.start("versioned", {}, { idempotencyKey: "v3" });
         assert.equal((yield* workflows.waitFor(again.runId, status("completed"))).result, 1);
       }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a restart dispatches a recorded start once, under its original workflow version", () =>
+  Effect.gen(function* () {
+    const written = yield* Deferred.make<string>();
+    const store = Layer.effect(
+      WorkflowStore.WorkflowStore,
+      Effect.map(WorkflowStore.make, (real) =>
+        WorkflowStore.WorkflowStore.of({
+          ...real,
+          runStarted: (run) =>
+            Effect.gen(function* () {
+              yield* real.runStarted(run);
+              if (yield* Deferred.succeed(written, run.runId)) return yield* Effect.die("cut off");
+            }),
+        }),
+      ),
+    );
+    const { boot, database } = yield* harness(store);
+    const calls: Array<string> = [];
+    const version = (v: number) =>
+      workflow(
+        "restart-start",
+        { version: v, payload: Schema.String, returns: Schema.String },
+        (input) =>
+          step(
+            "perform",
+            { returns: Schema.String },
+            Effect.sync(() => {
+              const result = `${v}:${input}`;
+              calls.push(result);
+              return result;
+            }),
+          ),
+      );
+    const v1 = version(1);
+    const v2 = version(2);
+    const receipts = (id: string) =>
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`SELECT 1 FROM cluster_messages WHERE entity_id = ${id} AND tag = 'run'`,
+      ).pipe(Effect.provide(database));
+
+    const runId = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const exit = yield* Effect.exit(
+          workflows.start("restart-start", "saved", { idempotencyKey: "one" }),
+        );
+        assert.isTrue(Exit.isFailure(exit));
+        const id = yield* Deferred.await(written);
+        assert.equal((yield* workflows.get(id)).run.status, "running");
+        assert.lengthOf(yield* receipts(id), 0);
+        return id;
+      }),
+      [v1],
+    );
+
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        assert.isTrue((yield* workflows.get(runId)).run.retired);
+        assert.lengthOf(yield* receipts(runId), 0);
+      }),
+      [v2],
+    );
+
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        assert.lengthOf(yield* receipts(runId), 1);
+        const done = yield* workflows.waitFor(runId, status("completed"));
+        assert.equal(done.result, "1:saved");
+        yield* workflows.sweep;
+      }),
+      [v1, v2],
+    );
+    assert.deepStrictEqual(calls, ["1:saved"]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a restart leaves an executing request with no reply to the cluster runner", () =>
+  Effect.gen(function* () {
+    const { boot, database } = yield* harness();
+    const entered = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const definition = workflow("journaled", { version: 1, payload: Schema.Null }, () =>
+      Effect.andThen(Deferred.succeed(entered, undefined), Deferred.await(finish)),
+    );
+    const id = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start("journaled", null, { idempotencyKey: "existing" });
+        yield* Deferred.await(entered);
+        const pending = yield* Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`SELECT 1 FROM cluster_messages WHERE entity_id = ${runId} AND tag = 'run' AND last_reply_id IS NULL`,
+        ).pipe(Effect.provide(database));
+        assert.lengthOf(pending, 1);
+        return runId;
+      }),
+      [definition],
+    );
+
+    const spans: Array<string> = [];
+    const tracer = Tracer.make({
+      span(options) {
+        spans.push(options.name);
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        yield* Deferred.succeed(finish, undefined);
+        yield* workflows.waitFor(id, status("completed"));
+      }),
+      [definition],
+    ).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+    assert.include(spans, "Workflows.sweep");
+    assert.notInclude(spans, "journaled@1.execute");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a restart cancels a recorded child of a cancelled run without dispatching it", () =>
+  Effect.gen(function* () {
+    const exposed = exposedStore();
+    const { boot, database } = yield* harness(exposed.layer);
+    const definition = workflow(
+      "orphan-start",
+      { version: 1, payload: Schema.Null },
+      () => Effect.void,
+    );
+    const engine = engineWorkflow(definition);
+    const id = (idempotencyKey: string) => engine.executionId({ idempotencyKey, input: null });
+    const parentId = yield* id("parent").pipe(Effect.provide(NodeCrypto.layer));
+    const childId = yield* id("child").pipe(Effect.provide(NodeCrypto.layer));
+    yield* boot(
+      Effect.gen(function* () {
+        const store = yield* exposed.store;
+        const fields = {
+          workflow: definition.name,
+          version: definition.version,
+          engineTag: engine._tag,
+          input: null,
+        };
+        yield* store.runStarted({ ...fields, runId: parentId, idempotencyKey: "parent" });
+        yield* store.runStarted({
+          ...fields,
+          runId: childId,
+          idempotencyKey: "child",
+          parent: { runId: parentId, wait: "child" },
+        });
+        // The old server ended the parent, then stopped before its cancel reached the child.
+        yield* store.runEnded(parentId, "cancelled", null, null);
+      }),
+      [],
+    );
+
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        assert.equal((yield* workflows.get(childId)).run.status, "cancelled");
+        const sent = yield* Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`SELECT 1 FROM cluster_messages WHERE entity_id = ${childId} AND tag = 'run'`,
+        ).pipe(Effect.provide(database));
+        assert.lengthOf(sent, 0);
+      }),
+      [definition],
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
