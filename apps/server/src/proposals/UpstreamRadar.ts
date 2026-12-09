@@ -59,6 +59,7 @@ interface CursorRow {
   readonly branchRef: string;
   readonly lastScannedSha: string;
   readonly scannedAt: string;
+  readonly scanWindowJson: string | null;
 }
 
 interface DiscoveredRemote {
@@ -101,6 +102,15 @@ const TEST_FILE_PATH = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 
 const decodeListSources = Schema.decodeUnknownEffect(UpstreamRadarListSourcesInput);
 const decodeScan = Schema.decodeUnknownEffect(UpstreamRadarScanInput);
+const commitSha = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu));
+const scanWindowJson = Schema.fromJsonString(
+  Schema.Struct({
+    tip: commitSha,
+    exclusions: Schema.Array(commitSha).check(Schema.isMaxLength(2)),
+  }),
+);
+const decodeScanWindow = Schema.decodeUnknownEffect(scanWindowJson);
+const encodeScanWindow = Schema.encodeEffect(scanWindowJson);
 
 const clampText = (value: string, maxLength: number) => {
   const trimmed = value.trim();
@@ -321,7 +331,8 @@ const make = Effect.gen(function* () {
         remote_url AS remoteUrl,
         branch_ref AS branchRef,
         last_scanned_sha AS lastScannedSha,
-        scanned_at AS scannedAt
+        scanned_at AS scannedAt,
+        scan_window_json AS scanWindowJson
       FROM upstream_radar_cursors
       WHERE project_id = ${projectId}
     `.pipe(Effect.mapError(mapStorageError));
@@ -404,7 +415,7 @@ const make = Effect.gen(function* () {
   const toSourceDto = (
     remote: DiscoveredRemote,
     branchRef: string,
-    cursor: CursorRow | undefined,
+    cursor: Pick<CursorRow, "lastScannedSha" | "scannedAt"> | undefined,
   ): UpstreamRadarSource => ({
     sourceKey: remote.sourceKey,
     label: clampText(`${remote.remoteName} (${shortBranchLabel(branchRef)})`, 200),
@@ -481,7 +492,6 @@ const make = Effect.gen(function* () {
         let truncated = false;
 
         for (const remote of remotes) {
-          const cursor = cursors.get(remote.sourceKey);
           if (checked.fetch === true) {
             const fetched = yield* runGit(
               project.workspaceRoot,
@@ -511,31 +521,52 @@ const make = Effect.gen(function* () {
             continue;
           }
 
-          if (cursor?.lastScannedSha === tipSha) {
+          const saved = cursors.get(remote.sourceKey);
+          const cursor =
+            saved?.remoteUrl === remote.remoteUrl && saved.branchRef === branchRef
+              ? saved
+              : undefined;
+          if (cursor?.lastScannedSha === tipSha && cursor.scanWindowJson === null) {
             scannedSources.push(toSourceDto(remote, branchRef, cursor));
             continue;
           }
 
-          const exclusions: string[] = [];
-          if (pinnedHeadSha !== undefined) exclusions.push(pinnedHeadSha);
-          if (cursor?.lastScannedSha) {
-            const ancestor = yield* runGit(project.workspaceRoot, "UpstreamRadar.isAncestor", [
+          const isAncestor = (sha: string) =>
+            runGit(project.workspaceRoot, "UpstreamRadar.isAncestor", [
               "merge-base",
               "--is-ancestor",
-              cursor.lastScannedSha,
+              sha,
               tipSha,
-            ]);
-            if (ancestor.exitCode === 0) exclusions.push(cursor.lastScannedSha);
-          }
+            ]).pipe(Effect.map((result) => result.exitCode === 0));
+          const previousWindow =
+            cursor?.scanWindowJson == null
+              ? undefined
+              : yield* decodeScanWindow(cursor.scanWindowJson).pipe(
+                  Effect.mapError(mapStorageError),
+                );
+          // Pin both ends: excluding just the last visited commit would reintroduce sibling branches.
+          const resumeWindow =
+            previousWindow !== undefined &&
+            (previousWindow.tip === tipSha || (yield* isAncestor(previousWindow.tip)))
+              ? previousWindow
+              : undefined;
+          const window = resumeWindow ?? {
+            tip: tipSha,
+            exclusions: [
+              ...(pinnedHeadSha === undefined ? [] : [pinnedHeadSha]),
+              ...(cursor !== undefined && (yield* isAncestor(cursor.lastScannedSha))
+                ? [cursor.lastScannedSha]
+                : []),
+            ],
+          };
 
-          // Topological oldest-first rev-list ensures any bounded prefix is downward-closed so no commit is skipped.
           const revListResult = yield* runGit(project.workspaceRoot, "UpstreamRadar.revList", [
             "rev-list",
             "--no-merges",
             "--topo-order",
             "--reverse",
-            tipSha,
-            ...(exclusions.length === 0 ? [] : ["--not", ...exclusions]),
+            window.tip,
+            ...(window.exclusions.length === 0 ? [] : ["--not", ...window.exclusions]),
           ]);
           if (
             revListResult.exitCode !== 0 ||
@@ -551,13 +582,17 @@ const make = Effect.gen(function* () {
             .map((line) => line.trim())
             .filter((line) => /^[0-9a-f]{7,64}$/iu.test(line));
           const remainingBudget = Math.min(maxCommits, MAX_CANDIDATES - candidates.length);
-          if (allShas.length > 0 && remainingBudget <= 0) {
+          const start =
+            resumeWindow !== undefined && cursor !== undefined
+              ? allShas.indexOf(cursor.lastScannedSha) + 1
+              : 0;
+          if (start < allShas.length && remainingBudget <= 0) {
             truncated = true;
             scannedSources.push(toSourceDto(remote, branchRef, cursor));
             continue;
           }
 
-          const batchShas = allShas.slice(0, remainingBudget);
+          const batchShas = allShas.slice(start, start + remainingBudget);
           let commits: ReadonlyArray<ParsedCommit> = [];
           if (batchShas.length > 0) {
             const logResult = yield* runGit(project.workspaceRoot, "UpstreamRadar.logCommits", [
@@ -683,17 +718,20 @@ const make = Effect.gen(function* () {
             });
           }
 
-          const reachedTip = batchShas.length === allShas.length;
-          if (!reachedTip) truncated = true;
-          const nextCursorSha = reachedTip ? tipSha : batchShas[batchShas.length - 1];
+          const reachedTip = start + batchShas.length === allShas.length;
+          if (!reachedTip || window.tip !== tipSha) truncated = true;
+          const nextCursorSha = reachedTip ? window.tip : batchShas[batchShas.length - 1];
 
           if (dryRun || nextCursorSha === undefined) {
             scannedSources.push(toSourceDto(remote, branchRef, cursor));
           } else {
             const scannedAt = DateTime.formatIso(yield* DateTime.now);
+            const savedWindow = reachedTip
+              ? null
+              : yield* encodeScanWindow(window).pipe(Effect.mapError(mapStorageError));
             yield* sql`
               INSERT INTO upstream_radar_cursors (
-                project_id, source_key, remote_url, branch_ref, last_scanned_sha, scanned_at
+                project_id, source_key, remote_url, branch_ref, last_scanned_sha, scanned_at, scan_window_json
               )
               VALUES (
                 ${checked.projectId},
@@ -701,19 +739,18 @@ const make = Effect.gen(function* () {
                 ${remote.remoteUrl},
                 ${branchRef},
                 ${nextCursorSha},
-                ${scannedAt}
+                ${scannedAt},
+                ${savedWindow}
               )
               ON CONFLICT (project_id, source_key) DO UPDATE SET
                 remote_url = excluded.remote_url,
                 branch_ref = excluded.branch_ref,
                 last_scanned_sha = excluded.last_scanned_sha,
-                scanned_at = excluded.scanned_at
+                scanned_at = excluded.scanned_at,
+                scan_window_json = excluded.scan_window_json
             `.pipe(Effect.mapError(mapStorageError));
             scannedSources.push(
               toSourceDto(remote, branchRef, {
-                sourceKey: remote.sourceKey,
-                remoteUrl: remote.remoteUrl,
-                branchRef,
                 lastScannedSha: nextCursorSha,
                 scannedAt,
               }),

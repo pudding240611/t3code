@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import UpstreamRadarCursorMigration from "../persistence/Migrations/129_UpstreamRadarCursors.ts";
+import UpstreamRadarWindowMigration from "../persistence/Migrations/130_UpstreamRadarScanWindow.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as OptimizationProposals from "./OptimizationProposals.ts";
@@ -17,7 +18,9 @@ import * as UpstreamRadar from "./UpstreamRadar.ts";
 const makeTestLayer = (bound = false) =>
   UpstreamRadar.layer.pipe(
     Layer.provideMerge(
-      Layer.effectDiscard(UpstreamRadarCursorMigration).pipe(Layer.provideMerge(layerCollector)),
+      Layer.effectDiscard(
+        UpstreamRadarCursorMigration.pipe(Effect.andThen(UpstreamRadarWindowMigration)),
+      ).pipe(Layer.provideMerge(layerCollector)),
     ),
     Layer.provideMerge(
       Layer.mock(RemoteWorkspace.RemoteWorkspace)({
@@ -252,6 +255,53 @@ it.effect(
       });
       assert.isAtMost(batchProposal.priority ?? 0, 1);
     }).pipe(Effect.provide(makeTestLayer(false))),
+);
+
+it.effect("pages merged histories once and catches up when the upstream advances mid-scan", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const radar = yield* UpstreamRadar.UpstreamRadar;
+    const { upstreamWork, localRepo, fs, path } = yield* setupRepos();
+    yield* sql`UPDATE projection_projects SET workspace_root = ${localRepo} WHERE project_id = ${projectId}`;
+
+    const commit = Effect.fnUntraced(function* (file: string, value: number) {
+      yield* fs.writeFileString(path.join(upstreamWork, file), `${value}\n`);
+      yield* git(upstreamWork, ["add", file]);
+      yield* git(upstreamWork, ["commit", "-q", "-m", `fix: update ${file} to ${value}`]);
+      return (yield* git(upstreamWork, ["rev-parse", "HEAD"])).stdout.trim();
+    });
+    yield* git(upstreamWork, ["branch", "topic"]);
+    const expected: string[] = [];
+    for (const branch of ["main", "topic"]) {
+      yield* git(upstreamWork, ["checkout", "-q", branch]);
+      for (let i = 1; i <= 3; i++) expected.push(yield* commit(`${branch}.txt`, i));
+    }
+    yield* git(upstreamWork, ["checkout", "-q", "main"]);
+    yield* git(upstreamWork, ["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"]);
+    yield* git(upstreamWork, ["push", "-q", "origin", "main"]);
+
+    const page = { projectId, maxCommits: 2 };
+    const first = yield* radar.scan({ ...page, fetch: true });
+    assert.isTrue(first.truncated);
+    expected.push(yield* commit("next.txt", 1));
+    yield* git(upstreamWork, ["push", "-q", "origin", "main"]);
+
+    const preview = yield* radar.scan({ ...page, fetch: true, dryRun: true });
+    const second = yield* radar.scan(page);
+    assert.deepEqual(
+      second.candidates.map((c) => c.sha),
+      preview.candidates.map((c) => c.sha),
+    );
+    const third = yield* radar.scan(page);
+    const fourth = yield* radar.scan(page);
+    const seen = [first, second, third, fourth].flatMap((result) =>
+      result.candidates.map((c) => c.sha),
+    );
+    assert.deepEqual(seen.toSorted(), expected.toSorted());
+    assert.equal(fourth.scannedSources[0]?.lastScannedSha, expected.at(-1));
+    assert.isUndefined(fourth.truncated);
+    assert.isEmpty((yield* radar.scan(page)).candidates);
+  }).pipe(Effect.provide(makeTestLayer())),
 );
 
 it.effect("rejects bound remote-workspace projects", () =>

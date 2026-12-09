@@ -140,6 +140,7 @@ import Migration0126 from "./Migrations/126_ModelQuotaEffortObservations.ts";
 import Migration0127 from "./Migrations/127_ModelQuotaEffortDriverIndex.ts";
 import Migration0128 from "./Migrations/128_MemoryConsolidationProvenance.ts";
 import Migration0129 from "./Migrations/129_UpstreamRadarCursors.ts";
+import Migration0130 from "./Migrations/130_UpstreamRadarScanWindow.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -272,6 +273,7 @@ const migrationEntries = [
   [127, "ModelQuotaEffortDriverIndex", Migration0127],
   [128, "MemoryConsolidationProvenance", Migration0128],
   [129, "UpstreamRadarCursors", Migration0129],
+  [130, "UpstreamRadarScanWindow", Migration0130],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
