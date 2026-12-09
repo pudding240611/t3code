@@ -190,6 +190,7 @@ export const make = Effect.gen(function* () {
   const electronMenu = yield* ElectronMenu.ElectronMenu;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronApp = yield* ElectronApp.ElectronApp;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const clientSettings = yield* Effect.serviceOption(DesktopClientSettings.DesktopClientSettings);
   const context = yield* Effect.context<DesktopApplicationMenuRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
@@ -415,6 +416,10 @@ export const make = Effect.gen(function* () {
           ...(environment.platform === "darwin"
             ? [
                 { type: "separator" as const },
+                {
+                  label: m(msg("Show Main Window")),
+                  click: () => runMenuEffect("show-main-window", desktopWindow.activate),
+                },
                 { role: "front" as const, label: m(msg("Bring All to Front")) },
               ]
             : []),

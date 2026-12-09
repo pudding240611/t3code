@@ -98,7 +98,7 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
     createMain: Effect.die("unexpected createMain"),
     ensureMain: Effect.die("unexpected ensureMain"),
     revealOrCreateMain: Effect.die("unexpected revealOrCreateMain"),
-    activate: Effect.void,
+    activate: Deferred.succeed(selectedAction, "activate").pipe(Effect.asVoid),
     createMainIfBackendReady: Effect.void,
     showConnectingSplash: Effect.void,
     handleBackendReady: () => Effect.void,
@@ -370,6 +370,24 @@ describe("DesktopApplicationMenu", () => {
         closeTools?.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
         assert.equal(appContents.closeDevTools.mock.calls.length, 0);
       }
+    }),
+  );
+
+  it.effect("can show the main window from the macOS Window menu with no focused window", () =>
+    Effect.gen(function* () {
+      const selectedAction = yield* Deferred.make<string>();
+      const applicationMenuTemplate =
+        yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+      yield* configureMenu(selectedAction, applicationMenuTemplate, { platform: "darwin" });
+
+      const template = yield* Deferred.await(applicationMenuTemplate);
+      const windowMenu = template.find((item) => item.role === "windowMenu");
+      if (!Array.isArray(windowMenu?.submenu)) throw new Error("Expected Window menu.");
+      const showMain = windowMenu.submenu.find((item) => item.label === "Show Main Window");
+      if (!showMain?.click) throw new Error("Expected Show Main Window menu action.");
+
+      showMain.click({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
+      assert.equal(yield* Deferred.await(selectedAction), "activate");
     }),
   );
 
