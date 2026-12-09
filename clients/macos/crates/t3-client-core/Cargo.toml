@@ -13,8 +13,11 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 t3-auth = { path = "../t3-auth" }
 t3-cache = { path = "../t3-cache" }
 t3-proto = { path = "../t3-proto" }
@@ -25,3 +28,4 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uniffi = { workspace = true, features = ["cli"] }
+url.workspace = true

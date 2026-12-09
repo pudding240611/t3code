@@ -44,7 +44,14 @@ final class ClientStore {
     var showCommandPalette: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
+    var showUpdateSheet: Bool = false
     var controlCenterTab: ControlCenterTab = .quota
+
+    var availableUpdate: FfiAppUpdateInfo?
+    var isCheckingUpdate: Bool = false
+    var isInstallingUpdate: Bool = false
+    var updateStatusMessage: String?
+    var updateError: String?
 
     var activeDiff: FfiParsedDiff?
     var isLoadingDiff: Bool = false
@@ -74,6 +81,68 @@ final class ClientStore {
             connectProfile(first)
         } else {
             showPairingSheet = true
+        }
+        // Silent background update check 3 seconds after launch.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            self?.checkForUpdates(interactive: false)
+        }
+    }
+
+    func checkForUpdates(interactive: Bool) {
+        if interactive {
+            showUpdateSheet = true
+        }
+        guard !isCheckingUpdate, !isInstallingUpdate else { return }
+        isCheckingUpdate = true
+        updateError = nil
+        updateStatusMessage = nil
+        let coreRef = self.core
+        let currentVer = AppUpdater.currentVersion
+        Task.detached(priority: .utility) {
+            do {
+                let info = try coreRef.checkForUpdate(currentVersion: currentVer)
+                await MainActor.run {
+                    self.isCheckingUpdate = false
+                    self.availableUpdate = info
+                    if info == nil {
+                        self.updateStatusMessage = "zxcz Code v\(currentVer) is the latest version."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isCheckingUpdate = false
+                    if interactive {
+                        self.updateError = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard let info = availableUpdate, !isInstallingUpdate else { return }
+        isInstallingUpdate = true
+        updateError = nil
+        let coreRef = self.core
+        let destPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zxczCode-\(info.version)-arm64.zip").path
+        Task.detached(priority: .userInitiated) {
+            do {
+                let verifiedZip = try coreRef.downloadUpdate(
+                    downloadUrl: info.downloadUrl,
+                    expectedSha256: info.sha256Hex,
+                    destZipPath: destPath
+                )
+                try await AppUpdater.installVerifiedZipAndRelaunch(zipPath: verifiedZip) {
+                    self.disconnect()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isInstallingUpdate = false
+                    self.updateError = error.localizedDescription
+                }
+            }
         }
     }
 

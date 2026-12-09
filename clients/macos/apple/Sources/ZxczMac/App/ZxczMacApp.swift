@@ -18,6 +18,12 @@ struct ZxczMacApp: App {
                 .keyboardShortcut("n", modifiers: .command)
             }
             CommandGroup(after: .appSettings) {
+                Button("Check for Updates...") {
+                    store.checkForUpdates(interactive: true)
+                }
+
+                Divider()
+
                 Button("Command Palette...") {
                     store.showCommandPalette = true
                 }
@@ -141,6 +147,9 @@ private struct MainContentView: View {
         .sheet(isPresented: $bindable.showControlCenter) {
             ControlCenterSheet().environment(store)
         }
+        .sheet(isPresented: $bindable.showUpdateSheet) {
+            UpdateSheet().environment(store)
+        }
     }
 }
 
@@ -150,6 +159,24 @@ private struct ThreadDetailView: View {
     var body: some View {
         @Bindable var bindable = store
         VStack(spacing: 0) {
+            if let update = store.availableUpdate {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.app.fill")
+                        .foregroundStyle(.blue)
+                    Text("Update available: v\(update.version)")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Button("Update & Relaunch") {
+                        store.showUpdateSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.blue.opacity(0.12))
+            }
+
             if let banner = store.errorBanner {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -321,6 +348,15 @@ private struct MenuBarHudView: View {
         }
 
         Divider()
+        if let update = store.availableUpdate {
+            Button("Update Available: v\(update.version)...") {
+                store.showUpdateSheet = true
+            }
+        } else {
+            Button("Check for Updates...") {
+                store.checkForUpdates(interactive: true)
+            }
+        }
         Button("Command Center (Quota / Dispatch / WebCodex)") {
             store.openControlCenter(.quota)
         }

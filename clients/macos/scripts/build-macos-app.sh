@@ -9,6 +9,8 @@ MACOS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPLE_DIR="$MACOS_ROOT/apple"
 DIST_DIR="$MACOS_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/zxczCode.app"
+APP_VERSION="${APP_VERSION:-0.1.0-alpha.2}"
+APP_BUILD="${APP_BUILD:-2}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "ERROR: build-macos-app.sh must be run on macOS (Darwin)." >&2
@@ -46,7 +48,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
 
-cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -64,9 +66,9 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_BUILD}</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>

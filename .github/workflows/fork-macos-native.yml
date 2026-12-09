@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. 0.1.0-alpha.1)"
-        default: "0.1.0-alpha.1"
+        description: "Release version label (e.g. 0.1.0-alpha.2)"
+        default: "0.1.0-alpha.2"
         required: false
       publish_release:
-        description: "Publish GitHub Release with DMG and ZIP"
+        description: "Publish GitHub Release with DMG, ZIP, and SHA256SUMS.txt"
         type: boolean
-        default: false
+        default: true
   push:
     branches:
       - "feat/macos-native-client"
@@ -60,6 +60,9 @@ jobs:
 
       - name: Build standalone zxczCode.app (Apple Silicon arm64)
         working-directory: clients/macos
+        env:
+          APP_VERSION: ${{ inputs.version || '0.1.0-alpha.2' }}
+          APP_BUILD: ${{ github.run_number }}
         run: ./scripts/build-macos-app.sh
 
       - name: Verify Mach-O architecture, static linking, and signature
@@ -76,10 +79,10 @@ jobs:
           codesign --verify --deep --strict --verbose=2 dist/zxczCode.app
           du -sh dist/zxczCode.app
 
-      - name: Package DMG and ZIP
+      - name: Package DMG, ZIP, and SHA256SUMS.txt
         working-directory: clients/macos
         env:
-          APP_VERSION: ${{ inputs.version || '0.1.0-alpha.1' }}
+          APP_VERSION: ${{ inputs.version || '0.1.0-alpha.2' }}
         run: |
           STAGE="$(mktemp -d)"
           cp -R dist/zxczCode.app "$STAGE/zxczCode.app"
@@ -89,28 +92,32 @@ jobs:
           hdiutil create -volname "zxcz Code" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           ditto -c -k --keepParent dist/zxczCode.app "$ZIP"
           rm -rf "$STAGE"
+          (cd dist && shasum -a 256 "zxczCode-${APP_VERSION}-arm64.dmg" "zxczCode-${APP_VERSION}-arm64.zip" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
           ls -lh dist/*.dmg dist/*.zip
 
       - name: Upload macOS native app artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zxczCode-macos-arm64-${{ inputs.version || '0.1.0-alpha.1' }}
+          name: zxczCode-macos-arm64-${{ inputs.version || '0.1.0-alpha.2' }}
           path: |
             clients/macos/dist/*.dmg
             clients/macos/dist/*.zip
+            clients/macos/dist/SHA256SUMS.txt
           retention-days: 14
 
       - name: Publish GitHub Release (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_VERSION: ${{ inputs.version || '0.1.0-alpha.1' }}
+          APP_VERSION: ${{ inputs.version || '0.1.0-alpha.2' }}
         run: |
           TAG="macos-native-v${APP_VERSION}"
           gh release create "$TAG" \
             clients/macos/dist/*.dmg \
             clients/macos/dist/*.zip \
+            clients/macos/dist/SHA256SUMS.txt \
             --title "zxcz Code Native macOS ${APP_VERSION} (arm64)" \
-            --notes "Standalone Rust + SwiftUI/AppKit native macOS client (Apple Silicon, macOS 15+, ad-hoc signed, Login Keychain compatible). Run \`xattr -cr /Applications/zxczCode.app\` if macOS Gatekeeper flags the unsigned download." \
+            --notes "Standalone Rust + SwiftUI/AppKit native macOS client (Apple Silicon, macOS 15+, ad-hoc signed, Login Keychain + built-in SHA-256 self-updater). First install only: \`xattr -cr /Applications/zxczCode.app\`." \
             --prerelease \
             --clobber

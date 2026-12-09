@@ -44,6 +44,10 @@ struct CommandPaletteView: View {
                 dismiss()
                 store.reconnectNow()
             },
+            ActionItem(id: "updates", title: "Check for Updates...", subtitle: "v\(AppUpdater.currentVersion)", icon: "arrow.down.app") {
+                dismiss()
+                store.checkForUpdates(interactive: true)
+            },
         ]
 
         if let thread = store.activeThread {

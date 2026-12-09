@@ -1,4 +1,5 @@
 pub mod phase2;
+pub mod updater;
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +9,7 @@ pub use phase2::{
     FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
     FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan, FfiWebCodexOverview, FfiWebCodexRunner,
 };
+pub use updater::FfiAppUpdateInfo;
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
 use t3_cache::{CacheError, CacheStore, ServerProfile};
@@ -1095,6 +1097,29 @@ impl T3ClientCore {
                 .map(ToString::to_string),
             runners,
         })
+    }
+
+    pub fn check_for_update(
+        &self,
+        current_version: String,
+    ) -> Result<Option<FfiAppUpdateInfo>, CoreError> {
+        self.runtime.block_on(updater::check_for_update(
+            updater::DEFAULT_UPDATE_REPO,
+            &current_version,
+        ))
+    }
+
+    pub fn download_update(
+        &self,
+        download_url: String,
+        expected_sha256: String,
+        dest_zip_path: String,
+    ) -> Result<String, CoreError> {
+        self.runtime.block_on(updater::download_and_verify_update(
+            &download_url,
+            &expected_sha256,
+            &dest_zip_path,
+        ))
     }
 }
 
