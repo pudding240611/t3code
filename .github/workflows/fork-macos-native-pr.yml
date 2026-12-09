@@ -36,6 +36,24 @@ jobs:
           git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
           git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
 
+      - name: Run standalone Swift regression checks
+        working-directory: clients/macos/apple
+        run: |
+          set -eu
+          check_fixture() {
+            local source="$1" fixture="$2"
+            if [[ ! -f "$fixture" ]]; then
+              echo "Skipping $fixture: not present in this revision."
+              return 0
+            fi
+            echo "Testing $fixture"
+            swiftc -swift-version 5 "$source" "$fixture" -o "$RUNNER_TEMP/zxcz-swift-check"
+            "$RUNNER_TEMP/zxcz-swift-check"
+          }
+          check_fixture Sources/ZxczMac/Composer/ComposerTextView.swift Tests/ComposerReturn/main.swift
+          check_fixture Sources/ZxczMac/Diff/FilteredDiffFiles.swift Tests/DiffFileFilter/main.swift
+          check_fixture Sources/ZxczMac/App/ThreadSelection.swift Tests/ThreadSelection/main.swift
+
       - name: Test the Rust workspace
         run: cargo test --workspace --locked
 
