@@ -50,7 +50,7 @@ struct CommandPaletteView: View {
             },
         ]
 
-        if let thread = store.activeThread {
+        if let thread = store.activeThread, let visit = store.displayedThreadVisit {
             let nextMode = thread.interactionMode == "plan" ? "default" : "plan"
             list.insert(
                 ActionItem(
@@ -60,7 +60,7 @@ struct CommandPaletteView: View {
                     icon: "list.bullet.clipboard"
                 ) {
                     dismiss()
-                    store.setActiveThreadInteractionMode(nextMode)
+                    store.setActiveThreadInteractionMode(nextMode, for: visit)
                 },
                 at: 1
             )

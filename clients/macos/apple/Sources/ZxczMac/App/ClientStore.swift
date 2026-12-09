@@ -14,6 +14,8 @@ enum ControlCenterTab: String, CaseIterable, Identifiable {
 final class ClientStore {
     private let core: T3ClientCore
     private var observerBridge: ObserverBridge?
+    // An already-scheduled open must acquire the old Rust session before a server switch.
+    private let threadOpenQueue = DispatchQueue(label: "zxczCode.thread-open", qos: .userInitiated)
 
     var profiles: [FfiServerProfile] = []
     var activeProfile: FfiServerProfile?
@@ -35,8 +37,16 @@ final class ClientStore {
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
 
-    var selectedThreadId: String?
-    var activeThread: FfiThreadDetailViewModel?
+    private var threadSelection = ThreadSelection()
+    private var receivedThread: FfiThreadDetailViewModel?
+    var selectedThreadId: String? { threadSelection.current?.threadId }
+    var displayedThreadVisit: ThreadSelection.Visit? {
+        guard let view = receivedThread else { return nil }
+        return threadSelection.displayedVisit(threadId: view.threadId, hasSnapshot: view.sequence != nil)
+    }
+    var activeThread: FfiThreadDetailViewModel? {
+        displayedThreadVisit == nil ? nil : receivedThread
+    }
     var composerText: String = ""
 
     var showPairingSheet: Bool = false
@@ -212,20 +222,26 @@ final class ClientStore {
             return
         }
         errorBanner = nil
+        if selectedThreadId != nil { selectThread(nil) }
+        threadSelection.resetSession()
+        receivedThread = nil
         activeProfile = profile
         let bridge = ObserverBridge(store: self)
         observerBridge = bridge
+        let coreRef = core
         do {
-            try core.connect(
-                environmentId: profile.environmentId,
-                url: profile.url,
-                accessToken: creds.accessToken,
-                expiresAtEpochSecs: creds.expiresAtEpochSecs,
-                dpopPrivateKeyPem: creds.dpopPrivateKeyPem,
-                cfClientId: creds.cfClientId,
-                cfClientSecret: creds.cfClientSecret,
-                observer: bridge
-            )
+            try threadOpenQueue.sync {
+                try coreRef.connect(
+                    environmentId: profile.environmentId,
+                    url: profile.url,
+                    accessToken: creds.accessToken,
+                    expiresAtEpochSecs: creds.expiresAtEpochSecs,
+                    dpopPrivateKeyPem: creds.dpopPrivateKeyPem,
+                    cfClientId: creds.cfClientId,
+                    cfClientSecret: creds.cfClientSecret,
+                    observer: bridge
+                )
+            }
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -246,29 +262,49 @@ final class ClientStore {
     }
 
     func selectThread(_ threadId: String?) {
+        guard selectedThreadId != threadId else {
+            openSelectedThreadIfNeeded()
+            return
+        }
         if let prevId = selectedThreadId, let envId = activeProfile?.environmentId {
             try? core.saveDraft(environmentId: envId, threadId: prevId, text: composerText)
         }
-        selectedThreadId = threadId
+        threadSelection.select(threadId)
         activeDiff = nil
         guard let threadId else {
-            activeThread = nil
             composerText = ""
             return
         }
-        if let envId = activeProfile?.environmentId {
-            composerText = (try? core.loadDraft(environmentId: envId, threadId: threadId)) ?? ""
-        }
+        composerText = activeProfile.flatMap {
+            try? core.loadDraft(environmentId: $0.environmentId, threadId: threadId)
+        } ?? ""
+        if displayedThreadVisit != nil { markVisited(threadId) }
+        openSelectedThreadIfNeeded()
+    }
+
+    private func openSelectedThreadIfNeeded() {
+        guard let visit = threadSelection.nextOpen() else { return }
         let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
+        threadOpenQueue.async { [weak self] in
             do {
-                try coreRef.openThread(threadId: threadId)
-                try? coreRef.markThreadVisited(threadId: threadId)
+                try coreRef.openThread(threadId: visit.threadId)
             } catch {
-                await MainActor.run {
-                    self.errorBanner = error.localizedDescription
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.threadSelection.failOpen(visit) else { return }
+                    if self.threadSelection.current == visit {
+                        self.errorBanner = error.localizedDescription
+                    } else {
+                        self.openSelectedThreadIfNeeded()
+                    }
                 }
             }
+        }
+    }
+
+    private func markVisited(_ threadId: String) {
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            try? coreRef.markThreadVisited(threadId: threadId)
         }
     }
 
@@ -298,8 +334,9 @@ final class ClientStore {
         selectThread(newThreadId)
     }
 
-    func setActiveThreadModel(providerInstanceId: String, driver: String, model: String) {
-        guard let threadId = selectedThreadId else { return }
+    func setActiveThreadModel(providerInstanceId: String, driver: String, model: String, for visit: ThreadSelection.Visit) {
+        guard displayedThreadVisit == visit else { return }
+        let threadId = visit.threadId
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -315,8 +352,9 @@ final class ClientStore {
         }
     }
 
-    func setActiveThreadInteractionMode(_ mode: String) {
-        guard let threadId = selectedThreadId else { return }
+    func setActiveThreadInteractionMode(_ mode: String, for visit: ThreadSelection.Visit) {
+        guard displayedThreadVisit == visit else { return }
+        let threadId = visit.threadId
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -328,7 +366,7 @@ final class ClientStore {
     }
 
     func setActiveThreadRuntimeMode(_ mode: String) {
-        guard let threadId = selectedThreadId else { return }
+        guard let threadId = displayedThreadVisit?.threadId else { return }
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -433,14 +471,15 @@ final class ClientStore {
         }
     }
 
-    func persistCurrentDraft() {
-        guard let envId = activeProfile?.environmentId, let threadId = selectedThreadId else { return }
-        try? core.saveDraft(environmentId: envId, threadId: threadId, text: composerText)
+    func persistCurrentDraft(for visit: ThreadSelection.Visit) {
+        guard displayedThreadVisit == visit, let envId = activeProfile?.environmentId else { return }
+        try? core.saveDraft(environmentId: envId, threadId: visit.threadId, text: composerText)
     }
 
-    func sendCurrentMessage() {
+    func sendCurrentMessage(for visit: ThreadSelection.Visit) {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let threadId = selectedThreadId, !isSending else { return }
+        guard displayedThreadVisit == visit, !trimmed.isEmpty, !isSending else { return }
+        let threadId = visit.threadId
         let steerRunId = activeThread?.activeRunId
         let textToSend = composerText
         composerText = ""
@@ -460,8 +499,9 @@ final class ClientStore {
         }
     }
 
-    func interruptActiveRun() {
-        guard let threadId = selectedThreadId, let runId = activeThread?.activeRunId else { return }
+    func interruptActiveRun(for visit: ThreadSelection.Visit) {
+        guard displayedThreadVisit == visit, let runId = activeThread?.activeRunId else { return }
+        let threadId = visit.threadId
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -473,6 +513,8 @@ final class ClientStore {
     }
 
     func respondApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil) {
+        guard displayedThreadVisit?.threadId == threadId,
+              activeThread?.pendingRequests.contains(where: { $0.requestId == requestId }) == true else { return }
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -536,6 +578,7 @@ final class ClientStore {
             errorBanner = "Authentication expired: \(reason). Please re-pair."
         case .live:
             errorBanner = nil
+            openSelectedThreadIfNeeded()
         default:
             break
         }
@@ -552,9 +595,18 @@ final class ClientStore {
         sidebar = view
     }
 
-    fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel) {
-        if view.threadId == selectedThreadId {
-            activeThread = view
+    fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, from observer: ObserverBridge) {
+        guard observerBridge === observer else { return }
+        let wasOpening = threadSelection.opening != nil
+        if wasOpening {
+            guard threadSelection.receive(view.threadId) else { return }
+        } else if threadSelection.observedThreadId != view.threadId {
+            return
+        }
+        receivedThread = view
+        if wasOpening {
+            if selectedThreadId == view.threadId { markVisited(view.threadId) }
+            else { openSelectedThreadIfNeeded() }
         }
     }
 
@@ -598,8 +650,10 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     }
 
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
-        Task { @MainActor [weak store] in
-            store?.handleThreadUpdated(view)
+        // Rust calls this observer serially. Preserve that order across the main-actor hop.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            store?.handleThreadUpdated(view, from: self)
         }
     }
 
