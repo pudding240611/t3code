@@ -266,7 +266,7 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                 TagEnd::Link => {
                     link_stack.pop();
                 }
-                TagEnd::TableRow => {
+                TagEnd::TableHead | TagEnd::TableRow => {
                     flush_spans(
                         &mut blocks,
                         &mut spans,
@@ -623,6 +623,34 @@ mod tests {
         ));
         assert!(matches!(blocks[3], RenderedBlock::ListItem { .. }));
         assert!(matches!(blocks[4], RenderedBlock::ListItem { .. }));
+    }
+
+    const TABLE_HEADER: &str = "| Plan | Cost |\n| --- | --- |";
+
+    #[test]
+    fn streamed_table_header_stays_separate_from_data_rows() {
+        let mut cache = RenderCache::default();
+        let header = cache.get_or_parse("reply", TABLE_HEADER);
+        assert_eq!(header.len(), 1);
+
+        let markdown = format!("{TABLE_HEADER}\n| Basic | 10 |\n| Pro | 20 |");
+        let rows = cache.get_or_parse("reply", &markdown);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.first(), header.first());
+        assert_eq!(rows, parse_markdown(&markdown));
+    }
+
+    #[test]
+    fn table_header_without_data_stays_separate_from_the_next_paragraph() {
+        let expected = [
+            parse_markdown(TABLE_HEADER),
+            parse_markdown("After the table."),
+        ]
+        .concat();
+        assert_eq!(
+            parse_markdown(&format!("{TABLE_HEADER}\n\nAfter the table.")),
+            expected
+        );
     }
 
     #[test]
