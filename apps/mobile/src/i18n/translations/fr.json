@@ -5871,6 +5871,8 @@
   "bcb0e4d1467fcfd6": "Générer un code d’appairage",
   "487ea1da79e3e3aa": "Démarrer le Hub",
   "9be100f6f1b28ffe": "Code d’appairage · {code}",
+  "161cd10b5ccdc3fb": "Enrôlement runner macOS",
+  "679e55e8ba245b05": "Enrôlement runner Linux VPS",
   "7261ae9b4a36667c": "Cible WebCodex",
   "91b0eb6e8e74bc4e": "Sous-répertoires de confiance (facultatif)",
   "e43e24463c826e04": "Répertoire local · {path}",

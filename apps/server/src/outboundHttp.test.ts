@@ -14,8 +14,10 @@ import { afterAll, afterEach, beforeAll, describe, expect } from "vite-plus/test
 
 import {
   builtinFetchUsesHttp2,
+  directRequestInitForOrigin,
   ignoreMacosTypeOfServiceEinval,
   installHttp1FetchDispatcher,
+  isDirectInternalOrigin,
 } from "./outboundHttp.ts";
 
 // Non-secret, self-signed 127.0.0.1 certificate, valid until 2126; ALPN h2 requires TLS.
@@ -162,5 +164,76 @@ if (calls === 0) throw new Error("fetch did not call setTypeOfService");
       expect(child.exitCode, child.stderr).toBe(0);
       expect(child.stdout.trim()).toBe("1.1");
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("directRequestInitForOrigin", () => {
+  it("classifies loopback and internal IP origins as direct while keeping public origins proxied", () => {
+    const expectsDispatcher = builtinFetchUsesHttp2(process.versions.undici);
+    for (const internal of [
+      "http://127.0.0.1:18420",
+      "http://localhost:18420",
+      "http://[::1]:18420",
+      "http://10.0.0.5:18420",
+      "http://172.16.0.10:18420",
+      "http://192.168.1.20:18420",
+      "http://100.64.1.2:18420",
+      "http://169.254.1.2:18420",
+      "http://[fd00::1]:18420",
+      "http://[fe80::1]:18420",
+    ]) {
+      expect(isDirectInternalOrigin(internal), internal).toBe(true);
+      const init = directRequestInitForOrigin(internal, { redirect: "error" }) as RequestInit & {
+        dispatcher?: unknown;
+      };
+      expect(init.redirect).toBe("error");
+      if (expectsDispatcher) {
+        expect(init.dispatcher).toBeDefined();
+      }
+    }
+    for (const plaintextIp of ["http://203.0.113.10:18420", "http://[2001:db8::1]:18420"]) {
+      expect(isDirectInternalOrigin(plaintextIp), plaintextIp).toBe(false);
+      const init = directRequestInitForOrigin(plaintextIp, { redirect: "error" }) as RequestInit & {
+        dispatcher?: unknown;
+      };
+      expect(init.redirect).toBe("error");
+      if (expectsDispatcher) {
+        expect(init.dispatcher).toBeDefined();
+      }
+    }
+    for (const external of [
+      "https://api.github.com",
+      "https://hub.example.ts.net",
+      "https://8.8.8.8:8443",
+      "https://[2001:4860:4860::8888]:8443",
+    ]) {
+      expect(isDirectInternalOrigin(external), external).toBe(false);
+      const init = directRequestInitForOrigin(external, { redirect: "error" }) as RequestInit & {
+        dispatcher?: unknown;
+      };
+      expect(init.redirect).toBe("error");
+      expect(init.dispatcher).toBeUndefined();
+    }
+  });
+
+  it.effect("bypasses an active EnvHttpProxyAgent when targeting a loopback origin", () =>
+    Effect.gen(function* () {
+      Undici.setGlobalDispatcher(
+        new Undici.EnvHttpProxyAgent({
+          httpProxy: "http://127.0.0.1:1",
+          httpsProxy: "http://127.0.0.1:1",
+          noProxy: "",
+        }),
+      );
+      const version = yield* HttpClient.get(origin).pipe(
+        Effect.flatMap((response) => response.text),
+        Effect.provideService(
+          FetchHttpClient.RequestInit,
+          directRequestInitForOrigin(origin, { redirect: "error" }),
+        ),
+        Effect.provide(FetchHttpClient.layer),
+      );
+      expect(version).toBe("1.1");
+    }),
   );
 });

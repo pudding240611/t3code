@@ -1419,3 +1419,118 @@ it.effect(
       },
     ),
 );
+
+it.effect(
+  "allows one exact plain-HTTP IP origin for managed Hub internal binding without loosening user endpoints",
+  () =>
+    withWorkspace(
+      Effect.gen(function* () {
+        const workspace = yield* RemoteWorkspace.RemoteWorkspace;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const tailscaleOrigin = "http://100.73.34.20:18420";
+
+        // User-entered plain HTTP non-loopback IP stays rejected.
+        assert.equal(
+          (yield* Effect.flip(
+            workspace.configure({
+              action: "update",
+              endpoint: tailscaleOrigin,
+              pat: Redacted.make("wc_pat_tailscale_123456"),
+            }),
+          )).reason,
+          "invalid_endpoint",
+        );
+
+        // Non-IP hostname and mismatched internal origins stay rejected even with allowInternalOrigin.
+        assert.equal(
+          (yield* Effect.flip(
+            workspace.configure(
+              {
+                action: "update",
+                endpoint: "http://hub.internal:18420",
+                pat: Redacted.make("wc_pat_tailscale_123456"),
+              },
+              { allowInternalOrigin: "http://hub.internal:18420" },
+            ),
+          )).reason,
+          "invalid_endpoint",
+        );
+        assert.equal(
+          (yield* Effect.flip(
+            workspace.configure(
+              {
+                action: "update",
+                endpoint: "http://100.73.34.99:18420",
+                pat: Redacted.make("wc_pat_tailscale_123456"),
+              },
+              { allowInternalOrigin: tailscaleOrigin },
+            ),
+          )).reason,
+          "invalid_endpoint",
+        );
+
+        // Managed Hub internal binding for the exact IP origin succeeds.
+        const bound = yield* workspace.configure(
+          {
+            action: "update",
+            endpoint: tailscaleOrigin,
+            pat: Redacted.make("wc_pat_tailscale_123456"),
+          },
+          { allowInternalOrigin: tailscaleOrigin },
+        );
+        assert.isTrue(bound.configured);
+        assert.equal(bound.endpoint, tailscaleOrigin);
+        assert.isTrue(bound.patConfigured);
+        assert.isNull(bound.configIssue);
+
+        // A subsequent user-entered update to the same IP without allowInternalOrigin is still rejected.
+        assert.equal(
+          (yield* Effect.flip(
+            workspace.configure({
+              action: "update",
+              endpoint: tailscaleOrigin,
+            }),
+          )).reason,
+          "invalid_endpoint",
+        );
+
+        // Switching to an external HTTPS origin revokes the internal HTTP exception.
+        yield* workspace.configure({
+          action: "update",
+          endpoint: "https://external.invalid",
+          pat: Redacted.make("wc_pat_external_123456"),
+        });
+        yield* fs.writeFileString(
+          path.join(stateDir, "remote-workspace.json"),
+          JSON.stringify({ url: tailscaleOrigin, projects: {} }),
+          { mode: 0o600 },
+        );
+        assert.isFalse((yield* workspace.getStatus()).configured);
+
+        // Cold reload succeeds only when private hub-config.json matches the exact managed Hub IP+port.
+        yield* fs.makeDirectory(path.join(stateDir, "webcodex"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(stateDir, "webcodex", "hub-config.json"),
+          JSON.stringify({
+            enabled: true,
+            useManagedHub: true,
+            listenHost: "100.73.34.20",
+            port: 18420,
+            runnerAdvertiseUrl: null,
+            username: "t3code",
+          }),
+          { mode: 0o600 },
+        );
+        yield* fs.writeFileString(
+          path.join(stateDir, "remote-workspace.json"),
+          JSON.stringify({ url: tailscaleOrigin, projects: {} }),
+          { mode: 0o600 },
+        );
+        const reloaded = yield* workspace.getStatus();
+        assert.equal(reloaded.endpoint, tailscaleOrigin);
+      }),
+      async () => assert.fail("unexpected WebCodex request"),
+    ),
+);

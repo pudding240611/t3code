@@ -5855,6 +5855,8 @@
   "bcb0e4d1467fcfd6": "페어링 코드 생성",
   "487ea1da79e3e3aa": "Hub 시작",
   "9be100f6f1b28ffe": "페어링 코드 · {code}",
+  "161cd10b5ccdc3fb": "macOS Runner 등록",
+  "679e55e8ba245b05": "Linux VPS Runner 등록",
   "7261ae9b4a36667c": "WebCodex 대상",
   "91b0eb6e8e74bc4e": "신뢰할 수 있는 하위 디렉터리(선택 사항)",
   "e43e24463c826e04": "로컬 디렉터리 · {path}",

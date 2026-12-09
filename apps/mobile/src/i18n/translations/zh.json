@@ -5857,6 +5857,8 @@
   "bcb0e4d1467fcfd6": "生成配对码",
   "487ea1da79e3e3aa": "启动 Hub",
   "9be100f6f1b28ffe": "配对码 · {code}",
+  "161cd10b5ccdc3fb": "macOS Runner 接入命令",
+  "679e55e8ba245b05": "Linux VPS Runner 接入命令",
   "7261ae9b4a36667c": "WebCodex 目标",
   "91b0eb6e8e74bc4e": "受信任的子目录（可选）",
   "e43e24463c826e04": "本地目录 · {path}",

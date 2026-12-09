@@ -67,11 +67,32 @@ export async function loadMcpBridge(
     readonly mcpAvailable?: boolean;
     readonly inputSchema?: Record<string, unknown>;
     readonly extraCatalogPage?: () => unknown[] | undefined;
+    readonly webcodexEndpoint?: string;
+    readonly webcodexCatalog?: ReadonlyArray<{
+      readonly name: string;
+      readonly description?: string;
+      readonly annotations?: { readonly readOnlyHint?: boolean };
+    }>;
+    readonly webcodexResult?: unknown;
+    readonly webcodexFail?: boolean;
+    readonly webcodexFailListAfterInit?: boolean;
+    readonly webcodexExpireSessionOnce?: boolean;
+    readonly webcodexFetch?: (
+      request: { readonly id: number; readonly method: string; readonly params?: unknown },
+      transport: {
+        readonly method?: string;
+        readonly headers: Record<string, string>;
+        readonly signal?: AbortSignal;
+      },
+    ) => Promise<Response | undefined>;
   } = {},
 ) {
+  let webcodexInitCount = 0;
+  let webcodexExpiredOnce = false;
   const handlers = new Map<string, AgentStartHook>();
   const tools: RegisteredTool[] = [];
   const requests: Array<{ readonly method: string; readonly params?: unknown }> = [];
+  const deletes: Array<{ readonly url: string; readonly sessionId: string | undefined }> = [];
   let activeTools = ["read"];
   let bridgeSourcePath = "/fixture/pi-t3-extension.ts";
   const transports: Array<{
@@ -108,6 +129,7 @@ export async function loadMcpBridge(
     process: {
       env: {
         T3_MCP_URL: options.mcpAvailable === false ? undefined : "http://fixture.invalid/mcp",
+        T3_WEBCODEX_MCP_URL: options.webcodexEndpoint,
         T3_MCP_BEARER_TOKEN: options.mcpAvailable === false ? undefined : "fixture-token",
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
@@ -121,20 +143,87 @@ export async function loadMcpBridge(
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,
-      transport: { body: string; headers: Record<string, string>; signal?: AbortSignal },
+      transport: {
+        method?: string;
+        body?: string;
+        headers: Record<string, string>;
+        signal?: AbortSignal;
+      },
     ) => {
       transport.signal?.throwIfAborted();
+      const auth = transport.headers.authorization ?? transport.headers.Authorization ?? "";
       transports.push({
         url,
-        authorization: transport.headers.authorization!,
+        authorization: auth,
         signal: transport.signal,
       });
-      const request = JSON.parse(transport.body) as {
+      if (transport.method === "DELETE") {
+        deletes.push({
+          url,
+          sessionId: transport.headers["MCP-Session-Id"] ?? transport.headers["mcp-session-id"],
+        });
+        return new Response(null, { status: 204 });
+      }
+      const request = JSON.parse(transport.body ?? "{}") as {
         id: number;
         method: string;
         params?: unknown;
       };
       requests.push(request);
+      if (options.webcodexEndpoint !== undefined && url === options.webcodexEndpoint) {
+        if (options.webcodexFetch !== undefined) {
+          const custom = await options.webcodexFetch(request, transport);
+          if (custom !== undefined) return custom;
+        }
+        if (options.webcodexFail) {
+          return new Response("webcodex offline", { status: 503 });
+        }
+        if (options.webcodexFailListAfterInit && request.method === "tools/list") {
+          return new Response("catalog unavailable", { status: 503 });
+        }
+        if (
+          options.webcodexExpireSessionOnce &&
+          !webcodexExpiredOnce &&
+          request.method === "tools/call" &&
+          transport.headers["mcp-session-id"] === "wc-sess-1"
+        ) {
+          webcodexExpiredOnce = true;
+          return new Response("session superseded", { status: 404 });
+        }
+        if (request.method === "initialize") {
+          webcodexInitCount += 1;
+        }
+        const wcTools = (
+          options.webcodexCatalog ?? [
+            {
+              name: "read_files",
+              description: "Read remote project files.",
+              annotations: { readOnlyHint: true },
+            },
+            { name: "run_shell", description: "Run shell commands on remote runner." },
+          ]
+        ).map((tool) => ({
+          ...tool,
+          inputSchema: options.inputSchema ?? { type: "object", properties: {} },
+          outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+        }));
+        const result =
+          request.method === "tools/list"
+            ? { tools: wcTools }
+            : request.method === "tools/call"
+              ? (options.webcodexResult ?? {
+                  content: [{ type: "text", text: "remote file text" }],
+                })
+              : {};
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), {
+          headers: {
+            "content-type": "application/json",
+            ...(request.method === "initialize"
+              ? { "mcp-session-id": `wc-sess-${webcodexInitCount}` }
+              : {}),
+          },
+        });
+      }
       const extra = request.method === "tools/list" ? options.extraCatalogPage?.() : undefined;
       const result =
         request.method === "tools/list"
@@ -234,6 +323,7 @@ export async function loadMcpBridge(
       bridgeSourcePath = path;
     },
     requests,
+    deletes,
     servers,
     transports,
     getActiveTools: () => activeTools,

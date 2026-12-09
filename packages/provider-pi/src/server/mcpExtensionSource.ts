@@ -5,6 +5,7 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
+export const T3_WEBCODEX_MCP_URL_ENV = "T3_WEBCODEX_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
@@ -22,6 +23,7 @@ import * as NodePath from "node:path";
 import { Type } from "typebox";
 
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
+const WEBCODEX_URL_ENV = ${JSON.stringify(T3_WEBCODEX_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
@@ -172,68 +174,261 @@ function isMcpToolError(result: unknown): boolean {
   );
 }
 
-function createMcpClient(endpoint: string, token: string) {
+function createMcpClient(endpoint: string, token: string, onSessionReset?: () => void) {
   let nextId = 1;
   let sessionId: string | undefined;
+  let reconnecting: Promise<void> | undefined;
+  let needsReconnect = false;
+  let closed = false;
 
-  const headers = (): Record<string, string> => {
+  const authHeader = token.startsWith("Bearer ") ? token : \`Bearer \${token}\`;
+
+  const headers = (includeSession = true): Record<string, string> => {
     const next: Record<string, string> = {
       accept: "application/json, text/event-stream",
-      authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\`,
+      authorization: authHeader,
       "content-type": "application/json",
       // Effect's HTTP MCP rejects post-initialize requests without this
       // (400). The worktree client in McpHttpServer tests sends the same
       // header; initialize itself does not require it.
       "mcp-protocol-version": PROTOCOL,
     };
-    if (sessionId !== undefined) next["mcp-session-id"] = sessionId;
+    if (includeSession && sessionId !== undefined) next["mcp-session-id"] = sessionId;
     return next;
   };
 
-  const request = async (method: string, params?: unknown, signal?: AbortSignal) => {
-    const id = nextId++;
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-      signal,
+  const deleteSession = async (targetSessionId: string) => {
+    await fetch(endpoint, {
+      method: "DELETE",
+      headers: {
+        Authorization: authHeader,
+        "MCP-Session-Id": targetSessionId,
+      },
+      signal: AbortSignal.timeout(2_000),
+    }).catch(() => undefined);
+  };
+
+  const waitWithSignal = async <T>(promise: Promise<T>, waitSignal?: AbortSignal): Promise<T> => {
+    if (waitSignal === undefined) return promise;
+    if (waitSignal.aborted) {
+      void promise.catch(() => undefined);
+      throw waitSignal.reason ?? new Error("Aborted");
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(waitSignal.reason ?? new Error("Aborted"));
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          waitSignal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          waitSignal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
     });
-    const nextSession = response.headers.get("mcp-session-id");
-    if (nextSession) sessionId = nextSession;
-    const body = await response.text();
-    if (!response.ok) {
-      throw new Error(\`MCP \${method} failed (\${response.status}): \${body.slice(0, 400)}\`);
+  };
+
+  const resetSession = async (cleanupSignal?: AbortSignal) => {
+    const activeSession = sessionId;
+    if (activeSession === undefined) return;
+    sessionId = undefined;
+    if (!closed) needsReconnect = true;
+    const cleanup = deleteSession(activeSession);
+    if (cleanupSignal?.aborted) {
+      void cleanup;
+      return;
     }
-    if (body.length === 0) return undefined;
-    const parsed = parseSseOrJson(body, response.headers.get("content-type") ?? "");
-    if (parsed.error) {
-      throw new Error(parsed.error.message ?? \`MCP \${method} returned an error\`);
-    }
-    return parsed.result;
+    await waitWithSignal(cleanup, cleanupSignal).catch(() => undefined);
   };
 
   const notify = async (method: string, params?: unknown, signal?: AbortSignal) => {
-    await fetch(endpoint, {
+    const sentSessionId = sessionId;
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: headers(),
       body: JSON.stringify({ jsonrpc: "2.0", method, params }),
       signal,
     });
+    const nextSession = response.headers.get("mcp-session-id");
+    if (nextSession) {
+      if (closed) {
+        if (nextSession !== sentSessionId) {
+          await deleteSession(nextSession);
+        }
+      } else if (sessionId === sentSessionId || sessionId === undefined) {
+        sessionId = nextSession;
+      }
+    }
+    if (!response.ok) {
+      throw new Error(\`MCP \${method} failed (\${response.status})\`);
+    }
+  };
+
+  const startReconnect = (signal?: AbortSignal): Promise<void> => {
+    if (reconnecting !== undefined) return reconnecting;
+    if (signal?.aborted) {
+      needsReconnect = true;
+      if (!closed) onSessionReset?.();
+      return Promise.reject(signal.reason ?? new Error("Aborted"));
+    }
+    const reconnectSignal =
+      signal !== undefined
+        ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+        : AbortSignal.timeout(10_000);
+    const attempt = connectSession(reconnectSignal)
+      .then(() => {
+        if (!closed) needsReconnect = false;
+      })
+      .catch((error) => {
+        needsReconnect = true;
+        if (!closed) onSessionReset?.();
+        throw error;
+      })
+      .finally(() => {
+        if (reconnecting === attempt) reconnecting = undefined;
+      });
+    void attempt.catch(() => undefined);
+    reconnecting = attempt;
+    return attempt;
+  };
+
+  const sendRequest = async (
+    method: string,
+    params: unknown,
+    signal: AbortSignal | undefined,
+    allowSessionRetry: boolean,
+  ): Promise<unknown> => {
+    const isInit = method === "initialize";
+    if (!isInit) {
+      if (reconnecting !== undefined) {
+        await waitWithSignal(reconnecting, signal);
+        if (closed) {
+          throw new Error(\`MCP \${method} aborted because client closed\`);
+        }
+      }
+      if (needsReconnect && !closed) {
+        const attempt = startReconnect(signal);
+        await waitWithSignal(attempt, signal);
+        if (closed) {
+          throw new Error(\`MCP \${method} aborted because client closed\`);
+        }
+      }
+    }
+    const id = nextId++;
+    const sentSessionId = isInit ? undefined : sessionId;
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: headers(!isInit),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal,
+    });
+    const nextSession = response.headers.get("mcp-session-id");
+    // Handle expired-session 404 before reading the body so an abort during body read
+    // cannot leave the expired session cached or skip onSessionReset.
+    if (
+      response.status === 404 &&
+      !isInit &&
+      sentSessionId !== undefined &&
+      !closed
+    ) {
+      void response.body?.cancel().catch(() => undefined);
+      if (!allowSessionRetry) {
+        if (sessionId === sentSessionId) {
+          sessionId = undefined;
+          needsReconnect = true;
+          onSessionReset?.();
+        }
+        throw new Error(\`MCP \${method} failed (404)\`);
+      }
+      if (reconnecting !== undefined) {
+        await waitWithSignal(reconnecting, signal);
+        if (closed) {
+          throw new Error(\`MCP \${method} aborted because client closed\`);
+        }
+        return sendRequest(method, params, signal, false);
+      }
+      if (sessionId !== undefined && sessionId !== sentSessionId) {
+        return sendRequest(method, params, signal, false);
+      }
+      if (sessionId === sentSessionId) sessionId = undefined;
+      needsReconnect = true;
+      if (signal?.aborted) {
+        if (!closed) onSessionReset?.();
+        signal.throwIfAborted();
+      }
+      const attempt = startReconnect(signal);
+      await waitWithSignal(attempt, signal);
+      if (closed) {
+        throw new Error(\`MCP \${method} aborted because client closed\`);
+      }
+      return sendRequest(method, params, signal, false);
+    }
+    let body: string;
+    try {
+      body = await response.text();
+    } catch (error) {
+      if (nextSession && (isInit || nextSession !== sentSessionId)) {
+        void deleteSession(nextSession);
+      }
+      throw error;
+    }
+    if (!response.ok) {
+      if (nextSession && (isInit || nextSession !== sentSessionId)) {
+        void deleteSession(nextSession);
+      }
+      throw new Error(\`MCP \${method} failed (\${response.status}): \${body.slice(0, 400)}\`);
+    }
+    const parsed =
+      body.length === 0
+        ? undefined
+        : parseSseOrJson(body, response.headers.get("content-type") ?? "");
+    if (parsed?.error) {
+      if (nextSession && (isInit || nextSession !== sentSessionId)) {
+        void deleteSession(nextSession);
+      }
+      throw new Error(parsed.error.message ?? \`MCP \${method} returned an error\`);
+    }
+    if (nextSession) {
+      if (closed) {
+        if (isInit || nextSession !== sentSessionId) {
+          await deleteSession(nextSession);
+        }
+      } else if (isInit || sessionId === sentSessionId || sessionId === undefined) {
+        sessionId = nextSession;
+      }
+    }
+    return parsed?.result;
+  };
+
+  const request = (method: string, params?: unknown, signal?: AbortSignal) =>
+    sendRequest(method, params, signal, true);
+
+  const connectSession = async (signal?: AbortSignal) => {
+    if (closed) return;
+    await sendRequest(
+      "initialize",
+      {
+        protocolVersion: PROTOCOL,
+        capabilities: {},
+        clientInfo: { name: "t3-pi-mcp", version: "1.0.0" },
+      },
+      signal,
+      false,
+    );
+    if (closed) return;
+    try {
+      await notify("notifications/initialized", {}, signal);
+    } catch (error) {
+      await resetSession(signal);
+      throw error;
+    }
+    if (!closed) needsReconnect = false;
   };
 
   return {
-    async connect(signal?: AbortSignal) {
-      await request(
-        "initialize",
-        {
-          protocolVersion: PROTOCOL,
-          capabilities: {},
-          clientInfo: { name: "t3-pi-mcp", version: "1.0.0" },
-        },
-        signal,
-      );
-      await notify("notifications/initialized", {}, signal).catch(() => undefined);
-    },
+    connect: connectSession,
     async listTools(signal?: AbortSignal) {
       const tools: McpTool[] = [];
       const seen = new Set<string>();
@@ -256,6 +451,17 @@ function createMcpClient(endpoint: string, token: string) {
     },
     async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
       return request("tools/call", { name, arguments: args }, signal);
+    },
+    resetSession,
+    async close() {
+      closed = true;
+      if (reconnecting !== undefined) {
+        await reconnecting.catch(() => undefined);
+      }
+      const activeSession = sessionId;
+      if (activeSession === undefined) return;
+      sessionId = undefined;
+      await deleteSession(activeSession);
     },
   };
 }
@@ -393,16 +599,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   const endpoint = env(URL_ENV);
+  const webcodexEndpoint = env(WEBCODEX_URL_ENV);
   const token = env(TOKEN_ENV);
   const workspaceInstructionsPath = env(WORKSPACE_INSTRUCTIONS_PATH_ENV);
-  let refreshCatalog: (() => Promise<boolean>) | undefined;
+  let refreshCatalog:
+    | (() => Promise<{ readonly orchestration: boolean; readonly workspace: boolean }>)
+    | undefined;
   let reconcileDiscovery: ((ctx: Pick<ExtensionContext, "model">) => void) | undefined;
   if (workspaceInstructionsPath !== undefined || (endpoint !== undefined && token !== undefined)) {
     // Keep guidance in the system prompt so leading slash commands still expand.
     pi.on("before_agent_start", async (event, ctx) => {
-      const available = await refreshCatalog?.() ?? false;
+      const availability = (await refreshCatalog?.()) ?? {
+        orchestration: false,
+        workspace: false,
+      };
       reconcileDiscovery?.(ctx);
-      const orchestrationInstructions = available
+      const orchestrationInstructions = availability.orchestration
         ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS
         : "";
       const workspace = workspaceInstructionsPath === undefined
@@ -411,10 +623,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
             available: string;
             unavailable: string;
           };
+      const exampleRemoteTool =
+        webcodexEndpoint !== undefined
+          ? "mcp__webcodex__read_files"
+          : "mcp__t3-code__remote_read_files";
       const workspaceInstructions = [
-        (available ? workspace?.available : workspace?.unavailable) ?? "",
-        available && workspace?.available !== workspace?.unavailable && hasBuiltinToolSearch()
-          ? "Use Pi's tool_search with the registered name, such as mcp__t3-code__remote_read_files, to load a remote tool."
+        (availability.workspace ? workspace?.available : workspace?.unavailable) ?? "",
+        availability.workspace &&
+        workspace?.available !== workspace?.unavailable &&
+        hasBuiltinToolSearch()
+          ? "Use Pi's tool_search with the registered name, such as " +
+            exampleRemoteTool +
+            ", to load a remote tool."
           : "",
       ].filter(Boolean).join("\\n\\n");
       const sections = event.systemPromptOptions?.sections;
@@ -443,125 +663,243 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
-  const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
   const ALIAS_PREFIX = "mcp__t3_code__";
   let deferOptionalTools = supportsExposure;
-  const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
-  // An alias follows its public tool: gone when --exclude-tools removed it,
-  // off while a direct one is off.
-  const followsPublicTool = (
-    name: string,
-    registered: ReadonlySet<string>,
-    active: ReadonlyArray<string>,
-  ) =>
-    registered.has("mcp__t3-code__" + name) &&
-    (isDeferred(name) || active.includes("mcp__t3-code__" + name));
-  let catalog = new Map<string, McpTool>();
   const inactive = new Set<string>();
   const restoreActive = new Set<string>();
 
-  const client = createMcpClient(endpoint, token);
-  let started: Promise<void> | undefined;
-
-  const registerTools = (tools: Iterable<McpTool>, hidden = false) => {
-    // Preserve public names for saved loadouts and tool selectors. The alias,
-    // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
-    // model-only keeps it out of codemode; it hides its own declaration.
-    const prefixes = supportsExposure ? ["mcp__t3-code__", ALIAS_PREFIX] : ["mcp__t3-code__"];
-    for (const tool of tools) {
-      const name = tool.name;
-      for (const prefix of prefixes) {
-        const toolName = \`\${prefix}\${name}\`;
-        if (!hidden && tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
-        else readOnlyMcpTools.delete(toolName);
-        if (!hidden && name === "remote_edit_files") remoteEditTools.add(toolName);
-        else remoteEditTools.delete(toolName);
-        if (hidden) inactive.add(toolName);
-        else inactive.delete(toolName);
-        const isAlias = prefix === ALIAS_PREFIX;
-        const exposure = hidden ? "hidden" : isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";
-        if (hidden && !supportsExposure) continue;
-        pi.registerTool({
-          name: toolName,
-          label: name,
-          // Pi records active declarations in the transcript even when hidden, and
-          // estimates context from them. The model sees only the public schema;
-          // T3's server still validates the arguments.
-          description: isAlias ? "Same as mcp__t3-code__" + name + "." : (tool.description ?? name),
-          parameters: jsonSchemaToTypebox(isAlias ? { type: "object" } : tool.inputSchema),
-          ...(supportsExposure ? { outputSchema: mcpOutputSchema(tool) } : {}),
-          ...(supportsExposure ? { exposure } : {}),
-          ...(isAlias ? { prepareLoadout: () => ({ hiddenDeclarations: [toolName] }) } : {}),
-          async execute(_toolCallId, params, signal) {
-            // Another extension may switch the public tool off after reconciliation.
-            if (
-              !catalog.has(name) || (isAlias &&
-              !followsPublicTool(name, new Set(pi.getAllTools().map((tool) => tool.name)), pi.getActiveTools()))
-            ) {
-              return { content: [{ type: "text", text: \`Tool \${toolName} not found\` }], details: {}, isError: true };
-            }
-            const result = await client.callTool(
-              name,
-              (params ?? {}) as Record<string, unknown>,
-              signal,
-            );
-            const content = mcpModelContent(result);
-            if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
-              content.push({ type: "text", text: "MCP tool t3-code/" + name + " returned an error" });
-            }
-            return {
-              content,
-              structuredContent: mcpScriptResult(result),
-              details: { server: "t3-code", tool: name },
-              ...(isMcpToolError(result) ? { isError: true } : {}),
-            };
-          },
-        });
-      }
-    }
+  type McpMount = {
+    readonly serverName: string;
+    readonly publicPrefix: string;
+    readonly aliasPrefix: string | undefined;
+    readonly getCatalog: () => ReadonlyMap<string, McpTool>;
+    readonly followsPublicTool: (
+      name: string,
+      registered: ReadonlySet<string>,
+      active: ReadonlyArray<string>,
+    ) => boolean;
+    readonly registerAll: () => void;
+    readonly ensureStarted: (timeoutMs?: number) => Promise<void>;
+    readonly refresh: () => Promise<boolean>;
+    readonly close: () => Promise<void>;
   };
 
-  const applyCatalog = (tools: McpTool[]) => {
-    const previous = catalog;
-    catalog = new Map(tools.map((tool) => [tool.name, tool]));
-    registerTools([...previous.values()].filter((tool) => !catalog.has(tool.name)), true);
-    registerTools(tools.filter((tool) => JSON.stringify(previous.get(tool.name)) !== JSON.stringify(tool)));
-  };
-
-  const ensureStarted = () => {
-    if (started !== undefined) return started;
-    const attempt = (async () => {
-      const signal = AbortSignal.timeout(10_000);
-      await client.connect(signal);
-      applyCatalog(await client.listTools(signal));
-    })();
-    started = attempt;
-    void attempt.catch(() => {
-      if (started === attempt) started = undefined;
+  const createMount = (config: {
+    readonly serverName: string;
+    readonly endpoint: string;
+    readonly publicPrefix: string;
+    readonly aliasPrefix?: string;
+    readonly directTools: ReadonlySet<string>;
+  }): McpMount => {
+    let started: Promise<void> | undefined;
+    const client = createMcpClient(config.endpoint, token, () => {
+      started = undefined;
     });
-    return attempt;
+    let catalog = new Map<string, McpTool>();
+    const isDeferred = (name: string) => deferOptionalTools && !config.directTools.has(name);
+    // An alias follows its public tool: gone when --exclude-tools removed it,
+    // off while a direct one is off.
+    const followsPublicTool = (
+      name: string,
+      registered: ReadonlySet<string>,
+      active: ReadonlyArray<string>,
+    ) =>
+      registered.has(config.publicPrefix + name) &&
+      (isDeferred(name) || active.includes(config.publicPrefix + name));
+
+    const registerTools = (tools: Iterable<McpTool>, hidden = false) => {
+      // Preserve public names for saved loadouts and tool selectors. The alias,
+      // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
+      // model-only keeps it out of codemode; it hides its own declaration.
+      const prefixes =
+        config.aliasPrefix !== undefined
+          ? [config.publicPrefix, config.aliasPrefix]
+          : [config.publicPrefix];
+      for (const tool of tools) {
+        const name = tool.name;
+        for (const prefix of prefixes) {
+          const toolName = \`\${prefix}\${name}\`;
+          if (!hidden && tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
+          else readOnlyMcpTools.delete(toolName);
+          if (!hidden && config.serverName === "t3-code" && name === "remote_edit_files") {
+            remoteEditTools.add(toolName);
+          } else {
+            remoteEditTools.delete(toolName);
+          }
+          if (hidden) inactive.add(toolName);
+          else inactive.delete(toolName);
+          const isAlias = config.aliasPrefix !== undefined && prefix === config.aliasPrefix;
+          const exposure = hidden
+            ? "hidden"
+            : isAlias
+              ? "model-only"
+              : isDeferred(name)
+                ? "deferred"
+                : "direct";
+          if (hidden && !supportsExposure) continue;
+          pi.registerTool({
+            name: toolName,
+            label: name,
+            // Pi records active declarations in the transcript even when hidden, and
+            // estimates context from them. The model sees only the public schema;
+            // T3's server still validates the arguments.
+            description: isAlias
+              ? "Same as " + config.publicPrefix + name + "."
+              : (tool.description ?? name),
+            parameters: jsonSchemaToTypebox(isAlias ? { type: "object" } : tool.inputSchema),
+            ...(supportsExposure ? { outputSchema: mcpOutputSchema(tool) } : {}),
+            ...(supportsExposure ? { exposure } : {}),
+            ...(isAlias ? { prepareLoadout: () => ({ hiddenDeclarations: [toolName] }) } : {}),
+            async execute(_toolCallId, params, signal) {
+              // Another extension may switch the public tool off after reconciliation.
+              if (
+                !catalog.has(name) ||
+                (isAlias &&
+                  !followsPublicTool(
+                    name,
+                    new Set(pi.getAllTools().map((entry) => entry.name)),
+                    pi.getActiveTools(),
+                  ))
+              ) {
+                return {
+                  content: [{ type: "text", text: \`Tool \${toolName} not found\` }],
+                  details: {},
+                  isError: true,
+                };
+              }
+              const result = await client.callTool(
+                name,
+                (params ?? {}) as Record<string, unknown>,
+                signal,
+              );
+              const content = mcpModelContent(result);
+              if (
+                isMcpToolError(result) &&
+                !content.some((part) => part.type === "text" && part.text.length > 0)
+              ) {
+                content.push({
+                  type: "text",
+                  text: "MCP tool " + config.serverName + "/" + name + " returned an error",
+                });
+              }
+              return {
+                content,
+                structuredContent: mcpScriptResult(result),
+                details: { server: config.serverName, tool: name },
+                ...(isMcpToolError(result) ? { isError: true } : {}),
+              };
+            },
+          });
+        }
+      }
+    };
+
+    const applyCatalog = (tools: McpTool[]) => {
+      const previous = catalog;
+      catalog = new Map(tools.map((tool) => [tool.name, tool]));
+      registerTools([...previous.values()].filter((tool) => !catalog.has(tool.name)), true);
+      registerTools(
+        tools.filter((tool) => JSON.stringify(previous.get(tool.name)) !== JSON.stringify(tool)),
+      );
+    };
+
+    const ensureStarted = (timeoutMs = 10_000) => {
+      if (started !== undefined) return started;
+      const attempt = (async () => {
+        const signal = AbortSignal.timeout(timeoutMs);
+        try {
+          await client.connect(signal);
+          applyCatalog(await client.listTools(signal));
+        } catch (error) {
+          await client.resetSession(signal);
+          throw error;
+        }
+      })();
+      started = attempt;
+      void attempt.catch(() => {
+        if (started === attempt) started = undefined;
+      });
+      return attempt;
+    };
+
+    const refresh = async () => {
+      const initialized = started !== undefined;
+      try {
+        await ensureStarted();
+      } catch {
+        return false;
+      }
+      if (initialized) {
+        try {
+          applyCatalog(await client.listTools(AbortSignal.timeout(10_000)));
+        } catch {
+          // An incomplete list must not replace the last usable catalog.
+        }
+      }
+      return true;
+    };
+
+    return {
+      serverName: config.serverName,
+      publicPrefix: config.publicPrefix,
+      aliasPrefix: config.aliasPrefix,
+      getCatalog: () => catalog,
+      followsPublicTool,
+      registerAll: () => registerTools(catalog.values()),
+      ensureStarted,
+      refresh,
+      close: () => client.close(),
+    };
   };
+
+  const t3Mount = createMount({
+    serverName: "t3-code",
+    endpoint,
+    publicPrefix: "mcp__t3-code__",
+    ...(supportsExposure ? { aliasPrefix: ALIAS_PREFIX } : {}),
+    directTools: new Set(["orchestrator_capabilities", "delegate_task", "task_status"]),
+  });
+  const webcodexMount =
+    webcodexEndpoint === undefined
+      ? undefined
+      : createMount({
+          serverName: "webcodex",
+          endpoint: webcodexEndpoint,
+          publicPrefix: "mcp__webcodex__",
+          directTools: new Set(),
+        });
+  const mounts = webcodexMount === undefined ? [t3Mount] : [t3Mount, webcodexMount];
 
   // CLI extensions load before builtins, and Pi keeps the first registration
-  // of a tool name. Register now so the bridge owns the T3 namespace even when
-  // mcp.json configures it; retry a failed connection at session_start.
-  await ensureStarted().catch(() => undefined);
+  // of a tool name. Register now so the bridge owns the T3/WebCodex namespaces
+  // even when mcp.json configures them. Bound initial startup below Pi's 15s
+  // get_state RPC timeout and defer retrying failed mounts until after startup.
+  const initialFailures = new Map<McpMount, unknown>();
+  await Promise.all(
+    mounts.map((mount) =>
+      mount.ensureStarted(5_000).catch((error) => {
+        initialFailures.set(mount, error);
+      }),
+    ),
+  );
 
   refreshCatalog = async () => {
-    const initialized = started !== undefined;
-    try {
-      await ensureStarted();
-    } catch {
-      return false;
-    }
-    if (initialized) {
-      try {
-        applyCatalog(await client.listTools(AbortSignal.timeout(10_000)));
-      } catch {
-        // An incomplete list must not replace the last usable catalog.
-      }
-    }
-    return true;
+    const [orchestration, webcodexAvailable] = await Promise.all([
+      t3Mount.refresh().then((ok) => {
+        if (ok) initialFailures.delete(t3Mount);
+        return ok;
+      }),
+      webcodexMount === undefined
+        ? Promise.resolve(false)
+        : webcodexMount.refresh().then((ok) => {
+            if (ok) initialFailures.delete(webcodexMount);
+            return ok;
+          }),
+    ]);
+    return {
+      orchestration,
+      workspace: webcodexMount === undefined ? orchestration : webcodexAvailable,
+    };
   };
 
   reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
@@ -578,14 +916,20 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const hasToolSearch = hasBuiltinToolSearch();
     const exposureChanged = deferOptionalTools !== hasToolSearch;
     deferOptionalTools = hasToolSearch;
-    if (exposureChanged) registerTools(catalog.values());
+    if (exposureChanged) {
+      for (const mount of mounts) mount.registerAll();
+    }
     // Completion gateways can silently drop calls to undeclared tools named
-    // in history or guidance. Eagerly load T3 schemas, including after tree
-    // restores, while retaining deferred exposure for Pi's allowlist rules.
+    // in history or guidance. Eagerly load T3/WebCodex schemas, including after
+    // tree restores, while retaining deferred exposure for Pi's allowlist rules.
     // Pi still applies --tools/--exclude-tools to this active loadout.
     const required = [
       ...(hasToolSearch ? ["tool_search"] : []),
-      ...(ctx.model?.api === "openai-completions" ? [...catalog.keys()].map((name) => "mcp__t3-code__" + name) : []),
+      ...(ctx.model?.api === "openai-completions"
+        ? mounts.flatMap((mount) =>
+            [...mount.getCatalog().keys()].map((name) => mount.publicPrefix + name),
+          )
+        : []),
     ];
     const current = pi.getActiveTools();
     const missing = required.filter((name) => !current.includes(name));
@@ -595,10 +939,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // active public tool are renamed at message_end instead.
     const registered = new Set(pi.getAllTools().map((tool) => tool.name));
     const loaded = pi.getActiveTools();
-    const aliases = [...catalog.values()]
-      .filter((tool) => registered.has(ALIAS_PREFIX + tool.name) &&
-        followsPublicTool(tool.name, registered, loaded) &&
-        !loaded.includes("mcp__t3-code__" + tool.name))
+    const aliases = [...t3Mount.getCatalog().values()]
+      .filter(
+        (tool) =>
+          registered.has(ALIAS_PREFIX + tool.name) &&
+          t3Mount.followsPublicTool(tool.name, registered, loaded) &&
+          !loaded.includes("mcp__t3-code__" + tool.name),
+      )
       .map((tool) => ALIAS_PREFIX + tool.name);
     const kept = loaded.filter((name) => !name.startsWith(ALIAS_PREFIX) || aliases.includes(name));
     const added = aliases.filter((name) => !loaded.includes(name));
@@ -624,14 +971,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Tree navigation restores its saved loadout after session_start.
   pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
   pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
+  pi.on("session_shutdown", async () => {
+    await Promise.all(mounts.map((mount) => mount.close()));
+  });
   pi.on("session_start", async (_event, ctx) => {
     reconcileDiscovery(ctx);
-    try {
-      await ensureStarted();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      ctx.ui.notify(\`t3-code MCP unavailable: \${message}\`, "warning");
-    }
+    await Promise.all(
+      mounts.map(async (mount) => {
+        if (initialFailures.has(mount)) {
+          const error = initialFailures.get(mount);
+          initialFailures.delete(mount);
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(\`\${mount.serverName} MCP unavailable: \${message}\`, "warning");
+          return;
+        }
+        try {
+          await mount.ensureStarted();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(\`\${mount.serverName} MCP unavailable: \${message}\`, "warning");
+        }
+      }),
+    );
   });
 
 }

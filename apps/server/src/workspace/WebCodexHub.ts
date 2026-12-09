@@ -21,6 +21,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseChecksums } from "@t3tools/shared/cliRelease";
 import { WEBCODEX_PAIR_TOKEN_RE, WEBCODEX_PAT_TOKEN_RE } from "@t3tools/shared/secretScrubber";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -48,6 +49,7 @@ class HubSubprocessError extends Schema.TaggedError<
 const isWebCodexHubRpcError = Schema.is(WebCodexHubRpcError);
 
 import { ServerConfig } from "../config.ts";
+import { directRequestInitForOrigin } from "../outboundHttp.ts";
 import * as RemoteWorkspace from "./RemoteWorkspace.ts";
 
 const WEBCODEX_GITHUB_REPO = "yyjeqhc/webcodex";
@@ -158,6 +160,8 @@ export interface WebCodexHubOptions {
   readonly readyPollMs?: number | undefined;
   readonly stopGraceMs?: number | undefined;
   readonly autoStartOnBoot?: boolean | undefined;
+  readonly healthyResetMs?: number | undefined;
+  readonly backoffStepsMs?: ReadonlyArray<number> | undefined;
 }
 
 export class WebCodexHub extends Context.Service<
@@ -620,7 +624,10 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   const { baseDir, stateDir } = yield* ServerConfig;
   const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const serviceScope = yield* Effect.scope;
-  const restartQueue = yield* Queue.unbounded<string>();
+  const restartQueue = yield* Queue.unbounded<{
+    readonly reason: string;
+    readonly readyAtMs?: number;
+  }>();
 
   const toolsDir = path.join(baseDir, "tools", "webcodex");
   const versionsDir = path.join(toolsDir, "versions");
@@ -637,6 +644,11 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
   const readyPollMs = options.readyPollMs ?? READY_POLL_MS;
   const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+  const healthyResetMs = options.healthyResetMs ?? HEALTHY_RESET_MS;
+  const backoffStepsMs =
+    options.backoffStepsMs && options.backoffStepsMs.length > 0
+      ? options.backoffStepsMs
+      : BACKOFF_STEPS_MS;
 
   const lifecycleLock = yield* Semaphore.make(1);
   const exeSuffix = platform === "win32" ? ".exe" : "";
@@ -788,7 +800,10 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
           .execute(req)
           .pipe(Effect.map((response) => response.status >= 200 && response.status < 300)),
       ).pipe(
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(
+          FetchHttpClient.RequestInit,
+          directRequestInitForOrigin(endpoint, { redirect: "error" }),
+        ),
         Effect.timeoutOption("2 seconds"),
         Effect.map((opt) => Option.getOrElse(opt, () => false)),
         Effect.orElseSucceed(() => false),
@@ -1041,7 +1056,14 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     cliBin: string,
   ) {
     if (!hubConfig.useManagedHub || Option.isNone(remoteWorkspace)) return;
-    const endpoint = loopbackEndpointOf();
+    const rawEndpoint = loopbackEndpointOf();
+    const endpoint = RemoteWorkspace.parseManagedHubInternalOrigin(rawEndpoint);
+    if (endpoint === undefined) {
+      return yield* new WebCodexHubRpcError({
+        reason: "pat_provision_failed",
+        detail: `Managed WebCodex Hub internal endpoint '${rawEndpoint}' is not a supported loopback or IP HTTP origin.`,
+      });
+    }
     const expectedSignature = `${endpoint}::${hubConfig.username}::${MANAGED_PAT_SCOPES_SIGNATURE}`;
     const currentStatus = yield* remoteWorkspace.value.getStatus();
     if (
@@ -1053,6 +1075,21 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       return;
     }
     const env = yield* adminCommandEnv();
+    const revokeManagedToken = (tokenId: string) =>
+      runSubprocess(
+        cliBin,
+        [
+          "tokens",
+          "revoke",
+          "--server-url",
+          endpoint,
+          "--username",
+          hubConfig.username,
+          "--token-id",
+          tokenId,
+        ],
+        { env, cwd: hubRootDir, timeoutMs: 10_000 },
+      ).pipe(Effect.ignore);
     // Best-effort ensure user exists (idempotent when already created).
     yield* runSubprocess(
       cliBin,
@@ -1130,48 +1167,48 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       (typeof parsed?.token === "string" ? parsed.token.trim() : undefined) ??
       (typeof parsed?.pat === "string" ? parsed.pat.trim() : undefined) ??
       WEBCODEX_PAT_TOKEN_RE.exec(tokenRes.stdout)?.[0];
+    const nextTokenIdRaw =
+      typeof parsed?.token_id === "string"
+        ? parsed.token_id
+        : typeof parsed?.id === "string"
+          ? parsed.id
+          : undefined;
     const nextTokenId =
-      typeof parsed?.token_id === "string" && parsed.token_id.trim().length > 0
-        ? parsed.token_id.trim()
+      nextTokenIdRaw !== undefined && nextTokenIdRaw.trim().length > 0
+        ? nextTokenIdRaw.trim()
         : undefined;
     if (!extractedPat) {
+      if (nextTokenId !== undefined) {
+        yield* revokeManagedToken(nextTokenId);
+      }
       return yield* new WebCodexHubRpcError({
         reason: "pat_provision_failed",
         detail: "WebCodex did not return a valid wc_pat_ token.",
       });
     }
     const previousTokenId = hubConfig.managedPatTokenId;
-    yield* remoteWorkspace.value
-      .configure({
-        action: "update",
-        endpoint,
-        pat: Redacted.make(extractedPat),
-      })
-      .pipe(
-        Effect.mapError(
-          (err) =>
-            new WebCodexHubRpcError({
-              reason: "pat_provision_failed",
-              detail: err.message,
-            }),
-        ),
-      );
+    const bindResult = yield* remoteWorkspace.value
+      .configure(
+        {
+          action: "update",
+          endpoint,
+          pat: Redacted.make(extractedPat),
+        },
+        { allowInternalOrigin: endpoint },
+      )
+      .pipe(Effect.result);
+    if (bindResult._tag === "Failure") {
+      if (nextTokenId !== undefined) {
+        yield* revokeManagedToken(nextTokenId);
+      }
+      return yield* new WebCodexHubRpcError({
+        reason: "pat_provision_failed",
+        detail: bindResult.failure.message,
+      });
+    }
     // Best-effort revoke superseded managed token so upgrades do not accumulate active credentials.
     if (previousTokenId !== undefined && previousTokenId !== nextTokenId) {
-      yield* runSubprocess(
-        cliBin,
-        [
-          "tokens",
-          "revoke",
-          "--server-url",
-          endpoint,
-          "--username",
-          hubConfig.username,
-          "--token-id",
-          previousTokenId,
-        ],
-        { env, cwd: hubRootDir, timeoutMs: 10_000 },
-      ).pipe(Effect.ignore);
+      yield* revokeManagedToken(previousTokenId);
     }
     const nextConfig: PersistedHubConfig = {
       ...hubConfig,
@@ -1194,6 +1231,20 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     patProvisioned = true;
     appendLog("hub", `provisioned managed PAT and bound RemoteWorkspace to ${endpoint}`);
   });
+
+  const provisionInternalPatBestEffort = Effect.fn("WebCodexHub.provisionInternalPatBestEffort")(
+    function* (cliBin: string) {
+      if (!hubConfig.useManagedHub || Option.isNone(remoteWorkspace)) return;
+      const res = yield* provisionInternalPat(cliBin).pipe(Effect.result);
+      if (res._tag === "Success") {
+        lastError = null;
+      } else {
+        patProvisioned = false;
+        lastError = res.failure.message;
+        appendLog("hub", `PAT provisioning warning: ${res.failure.message}`);
+      }
+    },
+  );
 
   const cancelPendingRestart = Effect.gen(function* () {
     if (restartFiber !== null) {
@@ -1240,23 +1291,33 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     yield* removePidFile;
   });
 
-  const scheduleCrashRestart = (reason: string) => {
+  const scheduleCrashRestart = (reason: string, readyAtMs?: number) => {
     if (!desiredRunning) return;
-    Queue.offerUnsafe(restartQueue, reason);
+    Queue.offerUnsafe(restartQueue, readyAtMs === undefined ? { reason } : { reason, readyAtMs });
   };
 
-  const startLocked = Effect.fn("WebCodexHub.startLocked")(function* () {
+  const startLocked = Effect.fn("WebCodexHub.startLocked")(function* (startOptions?: {
+    readonly resetBackoff?: boolean;
+  }) {
+    const resetBackoff = startOptions?.resetBackoff ?? true;
     yield* cancelPendingRestart;
     const bins = yield* resolveInstalledBinaries();
     if (bins === null) {
+      desiredRunning = false;
       hubState = "not_installed";
       return yield* new WebCodexHubRpcError({ reason: "not_installed" });
     }
     if (childProcess !== null && childProcess.exitCode === null && hubState === "running") {
-      yield* provisionInternalPat(bins.cliBin).pipe(Effect.ignore);
+      if (resetBackoff) {
+        restartAttempts = 0;
+      }
+      yield* provisionInternalPatBestEffort(bins.cliBin);
       return yield* buildStatus();
     }
     yield* terminateChild();
+    if (resetBackoff) {
+      restartAttempts = 0;
+    }
     hubState = "starting";
     lastError = null;
     desiredRunning = true;
@@ -1267,7 +1328,9 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     if (yield* probeHealthy(endpoint)) {
       const reclaimed = yield* reclaimStaleRecordedHub(endpoint);
       if (!reclaimed && (yield* probeHealthy(endpoint))) {
-        desiredRunning = false;
+        if (resetBackoff) {
+          desiredRunning = false;
+        }
         hubState = "error";
         const detail = `Port ${hubConfig.port} is already in use by another process at ${endpoint}. Stop that process or configure a different WebCodex Hub port.`;
         lastError = detail;
@@ -1292,6 +1355,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
     let spawnExitCode: number | null = null;
     let spawnSignal: NodeJS.Signals | null = null;
     let spawnFailure: string | null = null;
+    let childReadyAtMs: number | undefined;
     const launchedAtMs = yield* Clock.currentTimeMillis;
     const launchedAtIso = DateTime.formatIso(yield* DateTime.now);
     const child = NodeChildProcess.spawn(command, args, {
@@ -1316,7 +1380,8 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
         startedAt = null;
         if (desiredRunning && hubState === "running") {
           scheduleCrashRestart(
-            `webcodex-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})|${launchedAtMs}`,
+            `webcodex-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})`,
+            childReadyAtMs ?? launchedAtMs,
           );
         } else if (!desiredRunning) {
           hubState = "stopped";
@@ -1365,7 +1430,6 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       const earlySpawnFailure = spawnFailure;
       const earlyExitCode = spawnExitCode;
       const earlySignal = spawnSignal;
-      desiredRunning = false;
       yield* terminateChild();
       yield* removePidFile;
       hubState = "error";
@@ -1402,25 +1466,39 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       }
     }
 
+    if (
+      childProcess !== child ||
+      spawnFailure !== null ||
+      spawnExitCode !== null ||
+      spawnSignal !== null
+    ) {
+      yield* removePidFile;
+      hubState = "error";
+      const detail =
+        spawnFailure ??
+        (spawnExitCode !== null
+          ? `exited with code ${spawnExitCode}`
+          : spawnSignal !== null
+            ? `terminated by signal ${spawnSignal}`
+            : "webcodex-server exited before startup completed");
+      lastError = detail;
+      appendLog("hub", `start failed: ${detail}`);
+      return yield* new WebCodexHubRpcError({ reason: "start_failed", detail });
+    }
+
+    childReadyAtMs = yield* Clock.currentTimeMillis;
     hubState = "running";
     startedAt = DateTime.formatIso(yield* DateTime.now);
-    restartAttempts = 0;
     lastError = null;
     appendLog("hub", `webcodex-server running on ${listenAddressOf()} (pid ${child.pid ?? "?"})`);
 
-    yield* provisionInternalPat(bins.cliBin).pipe(
-      Effect.catch((err) =>
-        Effect.sync(() => {
-          lastError = err.message;
-          appendLog("hub", `PAT provisioning warning: ${err.message}`);
-        }),
-      ),
-    );
+    yield* provisionInternalPatBestEffort(bins.cliBin);
     return yield* buildStatus();
   });
 
   const stopLocked = Effect.fn("WebCodexHub.stopLocked")(function* () {
     desiredRunning = false;
+    restartAttempts = 0;
     yield* cancelPendingRestart;
     hubState = "stopping";
     yield* terminateChild();
@@ -1492,6 +1570,12 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
         detail: `Release v${version} has no asset '${archiveName}'`,
       });
     }
+    if (!checksumAsset) {
+      return yield* new WebCodexHubRpcError({
+        reason: "install_failed",
+        detail: `Release v${version} is missing required SHA256SUMS asset`,
+      });
+    }
 
     yield* fs
       .makeDirectory(versionsDir, { recursive: true })
@@ -1524,30 +1608,31 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
         }),
       ).pipe(Effect.timeout("5 minutes"));
 
-      if (checksumAsset) {
-        const checksumText = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const res = yield* httpClient.execute(
-              HttpClientRequest.get(checksumAsset.browser_download_url),
-            );
-            if (res.status < 200 || res.status >= 300) {
-              return yield* new HubSubprocessError({
-                message: `SHA256SUMS HTTP ${res.status}`,
-              });
-            }
-            return yield* res.text;
-          }),
-        ).pipe(Effect.timeout("30 seconds"));
-        const checksums = parseChecksums(checksumText);
-        const expectedHash = checksums.get(archiveName);
-        if (expectedHash !== undefined) {
-          const actualHash = yield* digest.digestHex(Digest.sha256, archiveBytes);
-          if (actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+      const checksumText = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const res = yield* httpClient.execute(
+            HttpClientRequest.get(checksumAsset.browser_download_url),
+          );
+          if (res.status < 200 || res.status >= 300) {
             return yield* new HubSubprocessError({
-              message: `SHA256 mismatch for ${archiveName}: expected ${expectedHash}, got ${actualHash}`,
+              message: `SHA256SUMS HTTP ${res.status}`,
             });
           }
-        }
+          return yield* res.text;
+        }),
+      ).pipe(Effect.timeout("30 seconds"));
+      const checksums = parseChecksums(checksumText);
+      const expectedHash = checksums.get(archiveName);
+      if (expectedHash === undefined) {
+        return yield* new HubSubprocessError({
+          message: `SHA256SUMS has no entry for ${archiveName}`,
+        });
+      }
+      const actualHash = yield* digest.digestHex(Digest.sha256, archiveBytes);
+      if (actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+        return yield* new HubSubprocessError({
+          message: `SHA256 mismatch for ${archiveName}: expected ${expectedHash}, got ${actualHash}`,
+        });
       }
 
       yield* Effect.tryPromise({
@@ -1612,14 +1697,13 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
       installedMeta = meta;
       appendLog("hub", `installed WebCodex v${version} (${platformKey})`);
 
-      // Keep current + 1 prior version for rollback safety.
+      // Keep current + 1 newest prior version by semver order for rollback safety.
       const existingVersions = yield* fs
         .readDirectory(versionsDir)
         .pipe(Effect.orElseSucceed(() => []));
       const others = existingVersions
         .filter((entry) => entry !== version)
-        .sort()
-        .reverse();
+        .toSorted((a, b) => compareSemverVersions(b, a) || b.localeCompare(a));
       for (const stale of others.slice(1)) {
         yield* fs.remove(path.join(versionsDir, stale), { recursive: true }).pipe(Effect.ignore);
       }
@@ -1644,29 +1728,50 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
 
   yield* loadPersistedConfig();
 
+  const formatBackoffDelay = (delayMs: number): string =>
+    delayMs >= 1_000 && delayMs % 1_000 === 0 ? `${delayMs / 1_000}s` : `${delayMs}ms`;
+
   yield* Effect.forkIn(
     Effect.forever(
       Effect.gen(function* () {
-        const rawReason = yield* Queue.take(restartQueue);
+        const { reason, readyAtMs } = yield* Queue.take(restartQueue);
         if (!desiredRunning) return;
-        const [reason, launchedText] = rawReason.split("|");
-        const launchedAtMs = launchedText ? Number.parseInt(launchedText, 10) : 0;
+        yield* cancelPendingRestart;
         const nowMs = yield* Clock.currentTimeMillis;
-        if (launchedAtMs > 0 && nowMs - launchedAtMs >= HEALTHY_RESET_MS) {
+        if (readyAtMs !== undefined && readyAtMs > 0 && nowMs - readyAtMs >= healthyResetMs) {
           restartAttempts = 0;
         }
         const delayMs =
-          BACKOFF_STEPS_MS[Math.min(restartAttempts, BACKOFF_STEPS_MS.length - 1)] ?? 30_000;
+          backoffStepsMs[Math.min(restartAttempts, backoffStepsMs.length - 1)] ??
+          backoffStepsMs[backoffStepsMs.length - 1] ??
+          30_000;
         restartAttempts += 1;
-        lastError = reason ?? rawReason;
+        lastError = reason;
         hubState = "error";
-        appendLog("hub", `${lastError}; restarting in ${Math.round(delayMs / 1000)}s`);
+        appendLog("hub", `${lastError}; restarting in ${formatBackoffDelay(delayMs)}`);
         const fiber = yield* Effect.forkIn(
           Effect.gen(function* () {
             yield* Effect.sleep(Duration.millis(delayMs));
             restartFiber = null;
             if (!desiredRunning) return;
-            yield* lifecycleLock.withPermits(1)(startLocked()).pipe(Effect.ignore);
+            yield* lifecycleLock
+              .withPermits(1)(
+                Effect.gen(function* () {
+                  if (!desiredRunning) return;
+                  yield* startLocked({ resetBackoff: false });
+                }),
+              )
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.sync(() => {
+                    lastError = err.message;
+                    hubState = "error";
+                    if (desiredRunning) {
+                      scheduleCrashRestart(err.message);
+                    }
+                  }),
+                ),
+              );
           }),
           serviceScope,
         );
@@ -1687,12 +1792,15 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
   if (options.autoStartOnBoot !== false && hubConfig.enabled && installedMeta !== null) {
     yield* Effect.forkIn(
       lifecycleLock
-        .withPermits(1)(startLocked())
+        .withPermits(1)(startLocked({ resetBackoff: false }))
         .pipe(
           Effect.catch((err) =>
             Effect.sync(() => {
               lastError = err.message;
               hubState = "error";
+              if (desiredRunning) {
+                scheduleCrashRestart(err.message);
+              }
             }),
           ),
         ),
@@ -1778,7 +1886,12 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
 
           const bins = yield* resolveInstalledBinaries();
           if (!hubConfig.enabled) {
-            if (hubState === "running" || hubState === "starting") {
+            if (
+              hubState === "running" ||
+              hubState === "starting" ||
+              desiredRunning ||
+              restartFiber !== null
+            ) {
               return yield* stopLocked();
             }
             return yield* buildStatus();
@@ -1792,7 +1905,7 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
               return yield* startLocked();
             }
             if (hubConfig.useManagedHub) {
-              yield* provisionInternalPat(bins.cliBin).pipe(Effect.ignore);
+              yield* provisionInternalPatBestEffort(bins.cliBin);
             }
           }
           return yield* buildStatus();
@@ -1946,6 +2059,10 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
                     ),
                   ),
               ).pipe(
+                Effect.provideService(
+                  FetchHttpClient.RequestInit,
+                  directRequestInitForOrigin(active.origin, { redirect: "error" }),
+                ),
                 Effect.timeoutOption("10 seconds"),
                 Effect.map((opt) => Option.getOrUndefined(opt)),
                 Effect.orElseSucceed(() => undefined),
@@ -1964,6 +2081,10 @@ export const make = Effect.fn("WebCodexHub.make")(function* (options: WebCodexHu
                     ),
                   ),
               ).pipe(
+                Effect.provideService(
+                  FetchHttpClient.RequestInit,
+                  directRequestInitForOrigin(active.origin, { redirect: "error" }),
+                ),
                 Effect.timeoutOption("10 seconds"),
                 Effect.map((opt) => Option.getOrUndefined(opt)),
                 Effect.orElseSucceed(() => undefined),

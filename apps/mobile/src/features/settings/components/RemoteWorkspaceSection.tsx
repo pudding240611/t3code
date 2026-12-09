@@ -49,7 +49,7 @@ const isRemoteWorkspaceRpcError = Schema.is(RemoteWorkspaceRpcError);
 const isWebCodexHubRpcError = Schema.is(WebCodexHubRpcError);
 
 export function RemoteWorkspaceSection(props: {
-  readonly environment: SettingsTarget;
+  readonly environment: Pick<SettingsTarget, "environmentId" | "label">;
   readonly projects: readonly EnvironmentProject[];
   readonly showProjectHint: boolean;
 }) {
@@ -436,13 +436,26 @@ function MobileWebCodexHubControls(props: {
         </View>
       ) : null}
       {pairing ? (
-        <View className="gap-1 rounded-md border border-input-border p-2.5">
+        <View className="gap-2 rounded-md border border-input-border p-2.5">
           <Text selectable className="font-t3-medium">
             {gt("Pairing code · {code}", { code: pairing.pairingCode })}
           </Text>
-          <Text selectable className="text-foreground-muted" textRole="footnote">
-            {pairing.macCommand}
-          </Text>
+          <View className="gap-1">
+            <Text className="font-t3-medium" textRole="footnote">
+              {gt("macOS runner enroll")}
+            </Text>
+            <Text selectable className="text-foreground-muted" textRole="footnote">
+              {pairing.macCommand}
+            </Text>
+          </View>
+          <View className="gap-1">
+            <Text className="font-t3-medium" textRole="footnote">
+              {gt("Linux VPS runner enroll")}
+            </Text>
+            <Text selectable className="text-foreground-muted" textRole="footnote">
+              {pairing.linuxCommand}
+            </Text>
+          </View>
         </View>
       ) : null}
     </View>

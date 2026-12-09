@@ -7665,4 +7665,1755 @@ describe("RedactingWebCodexMcpProxy", () => {
         }).pipe(Effect.provide(proxyLayer));
       }),
   );
+
+  it.effect(
+    "ignores stale MCP-Session-Id DELETE requests so cleanup never terminates a replacement session",
+    () =>
+      Effect.gen(function* () {
+        let nextInit = 0;
+        let fullMode = true;
+        const deletedSessions: string[] = [];
+        const stubHttpClient = HttpClient.make((req) => {
+          if (req.method === "DELETE") {
+            deletedSessions.push(String(req.headers["mcp-session-id"] ?? ""));
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(req, new Response(null, { status: 204 })),
+            );
+          }
+          nextInit += 1;
+          const sid = `session-${nextInit}`;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              req,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "init",
+                  result: { protocolVersion: "2025-06-18", capabilities: {} },
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json", "mcp-session-id": sid },
+                },
+              ),
+            ),
+          );
+        });
+
+        const origin = "http://127.0.0.1:18420";
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-del" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(!fullMode),
+            isThreadFullBound: () => Effect.succeed(fullMode),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              fullMode
+                ? Effect.succeed({
+                    origin,
+                    token: TEST_PAT,
+                    project: BOUND_PROJECT,
+                    bindingId: ProjectId.make("binding-del"),
+                    privateTerms: [],
+                  })
+                : Effect.fail(new RemoteWorkspaceError({ reason: "unbound" })),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-del"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-del",
+          thread: {
+            threadId: ThreadId.make("thread-del"),
+            providerSessionId: "psess-del",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const postInit = () =>
+            proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: "init",
+                    method: "initialize",
+                    params: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                }),
+              ),
+            );
+          yield* postInit(); // session-1
+          yield* postInit(); // session-2 (proactively closes superseded session-1 upstream)
+          expect(deletedSessions).toEqual(["session-1"]);
+
+          // Downgrade binding out of full mode; stale DELETE for session-1 must NOT delete session-2.
+          fullMode = false;
+          const staleDel = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "DELETE",
+                headers: { "mcp-session-id": "session-1" },
+              }),
+            ),
+          );
+          expect(staleDel.status).toBe(204);
+          expect(deletedSessions).toEqual(["session-1"]);
+
+          // Matching DELETE for session-2 cleans up and forwards to upstream.
+          const matchingDel = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "DELETE",
+                headers: { "mcp-session-id": "session-2" },
+              }),
+            ),
+          );
+          expect(matchingDel.status).toBe(204);
+          expect(deletedSessions).toEqual(["session-1", "session-2"]);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
+
+  it.effect(
+    "returns the renewed MCP-Session-Id after transparent 404 recovery so client DELETE cleans it up",
+    () =>
+      Effect.gen(function* () {
+        let nextInit = 0;
+        let pingAttempt = 0;
+        const deletedSessions: string[] = [];
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.sync(() => {
+            if (req.method === "DELETE") {
+              deletedSessions.push(String(req.headers["mcp-session-id"] ?? ""));
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 204 }));
+            }
+            const bodyText =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+            const parsed = bodyText
+              ? (JSON.parse(bodyText) as {
+                  method?: string;
+                  id?: unknown;
+                  params?: { name?: string };
+                })
+              : {};
+            if (parsed.method === "initialize") {
+              nextInit += 1;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "init",
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": `session-${nextInit}`,
+                    },
+                  },
+                ),
+              );
+            }
+            if (parsed.method === "notifications/initialized") {
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+            }
+            if (parsed.method === "ping") {
+              pingAttempt += 1;
+              if (pingAttempt === 1) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              // Upstream returns 200 without re-sending mcp-session-id on the retried call.
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? "ping", result: {} }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            return HttpClientResponse.fromWeb(req, new Response("unexpected", { status: 500 }));
+          }),
+        );
+
+        const origin = "http://127.0.0.1:18420";
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-renew" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+                bindingId: ProjectId.make("binding-renew"),
+                privateTerms: [],
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-renew"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-renew",
+          thread: {
+            threadId: ThreadId.make("thread-renew"),
+            providerSessionId: "psess-renew",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const initRes = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "init-1",
+                  method: "initialize",
+                  params: { protocolVersion: "2025-06-18", capabilities: {} },
+                }),
+              }),
+            ),
+          );
+          expect(initRes.headers["mcp-session-id"]).toBe("session-1");
+
+          const pingRes = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "mcp-session-id": "session-1",
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: "ping-1", method: "ping" }),
+              }),
+            ),
+          );
+          expect(pingRes.status).toBe(200);
+          expect(pingRes.headers["mcp-session-id"]).toBe("session-2");
+
+          const delRes = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "DELETE",
+                headers: { "mcp-session-id": pingRes.headers["mcp-session-id"]! },
+              }),
+            ),
+          );
+          expect(delRes.status).toBe(204);
+          expect(deletedSessions).toEqual(["session-2"]);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
+
+  it.effect(
+    "emits renewed MCP-Session-Id even when the retried POST returns 429 and rejects older-client POSTs after a newer client initializes",
+    () =>
+      Effect.gen(function* () {
+        let nextInit = 0;
+        let pingAttempt = 0;
+        let holdNextPingStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldPing: Deferred.Deferred<void> | undefined;
+        const deletedSessions: string[] = [];
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            if (req.method === "DELETE") {
+              deletedSessions.push(String(req.headers["mcp-session-id"] ?? ""));
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 204 }));
+            }
+            if (req.method === "GET") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response("", {
+                  status: 200,
+                  headers: { "content-type": "text/event-stream" },
+                }),
+              );
+            }
+            const bodyText =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+            const parsed = bodyText
+              ? (JSON.parse(bodyText) as {
+                  method?: string;
+                  id?: unknown;
+                  params?: { name?: string };
+                })
+              : {};
+            if (parsed.method === "initialize") {
+              nextInit += 1;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "init",
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": `session-${nextInit}`,
+                    },
+                  },
+                ),
+              );
+            }
+            if (parsed.method === "notifications/initialized") {
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+            }
+            if (parsed.method === "ping") {
+              if (holdNextPingStarted !== undefined && releaseHeldPing !== undefined) {
+                const s = holdNextPingStarted;
+                const r = releaseHeldPing;
+                holdNextPingStarted = undefined;
+                releaseHeldPing = undefined;
+                yield* Deferred.succeed(s, undefined);
+                yield* Deferred.await(r);
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              pingAttempt += 1;
+              if (pingAttempt === 1) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              if (pingAttempt === 2) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("rate limited", { status: 429 }),
+                );
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? "ping", result: {} }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            return HttpClientResponse.fromWeb(req, new Response("unexpected", { status: 500 }));
+          }),
+        );
+
+        const origin = "http://127.0.0.1:18420";
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-own" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+                bindingId: ProjectId.make("binding-own"),
+                privateTerms: [],
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-own"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-own",
+          thread: {
+            threadId: ThreadId.make("thread-own"),
+            providerSessionId: "psess-own",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const init = (id: string) =>
+            proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    method: "initialize",
+                    params: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                }),
+              ),
+            );
+
+          // 1. 404 recovery followed by 429 on retry still emits session-2 so Pi can clean it up.
+          const init1 = yield* init("init-1");
+          expect(init1.headers["mcp-session-id"]).toBe("session-1");
+          const rateLimitedPing = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "mcp-session-id": "session-1",
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: "ping-1", method: "ping" }),
+              }),
+            ),
+          );
+          expect(rateLimitedPing.status).toBe(200);
+          expect(rateLimitedPing.headers["mcp-session-id"]).toBe("session-2");
+
+          // 2. Hold an in-flight POST on session-2 while a newer client initializes session-3.
+          //    Re-init proactively closes superseded session-2 upstream; releasing the held POST's
+          //    404 must NOT replace session-3, and stale POST/GET/DELETE with session-2 must leave session-3 intact.
+          const heldStarted = yield* Deferred.make<void>();
+          const heldRelease = yield* Deferred.make<void>();
+          holdNextPingStarted = heldStarted;
+          releaseHeldPing = heldRelease;
+          const heldOldPostFiber = yield* Effect.forkChild(
+            proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": "session-2",
+                  },
+                  body: JSON.stringify({ jsonrpc: "2.0", id: "ping-held", method: "ping" }),
+                }),
+              ),
+            ),
+          );
+          yield* Deferred.await(heldStarted);
+
+          const init2 = yield* init("init-2");
+          expect(init2.headers["mcp-session-id"]).toBe("session-3");
+          expect(deletedSessions).toEqual(["session-2"]);
+
+          yield* Deferred.succeed(heldRelease, undefined);
+          const heldOldPostRes = yield* Fiber.join(heldOldPostFiber);
+          expect(heldOldPostRes.status).toBe(404);
+          expect(heldOldPostRes.headers["mcp-session-id"]).toBeUndefined();
+
+          const oldClientPost = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "mcp-session-id": "session-2",
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: "ping-old", method: "ping" }),
+              }),
+            ),
+          );
+          expect(oldClientPost.status).toBe(404);
+          expect(oldClientPost.headers["mcp-session-id"]).toBeUndefined();
+
+          const oldClientGet = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "GET",
+                headers: { "mcp-session-id": "session-2" },
+              }),
+            ),
+          );
+          expect(oldClientGet.status).toBe(404);
+
+          const newClientPing = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "mcp-session-id": "session-3",
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: "ping-new", method: "ping" }),
+              }),
+            ),
+          );
+          expect(newClientPing.status).toBe(200);
+          expect(newClientPing.headers["mcp-session-id"]).toBe("session-3");
+
+          const oldClientDel = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "DELETE",
+                headers: { "mcp-session-id": "session-2" },
+              }),
+            ),
+          );
+          expect(oldClientDel.status).toBe(204);
+          expect(deletedSessions).toEqual(["session-2"]);
+
+          const newClientDel = yield* proxy.handleHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/mcp/webcodex", {
+                method: "DELETE",
+                headers: { "mcp-session-id": "session-3" },
+              }),
+            ),
+          );
+          expect(newClientDel.status).toBe(204);
+          expect(deletedSessions).toEqual(["session-2", "session-3"]);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
+
+  it.effect(
+    "coalesces concurrent 404 recoveries, preserves MCP-Session-Id on plain-JSON 429 errors, and omits superseded rotation headers",
+    () =>
+      Effect.gen(function* () {
+        let nextInit = 0;
+        let holdInitStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldInit: Deferred.Deferred<void> | undefined;
+        let holdDeleteStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldDelete: Deferred.Deferred<void> | undefined;
+        let holdManifestStarted: Deferred.Deferred<void> | undefined;
+        let releaseHeldManifest: Deferred.Deferred<void> | undefined;
+        let nextInitAckStatus = 202;
+        const pingSessionsSeen: Array<string | undefined> = [];
+        let expiredSessions = new Set<string>();
+        let nextPing429Json = false;
+        let nextPingRotateTo: string | undefined;
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            if (req.method === "DELETE") {
+              if (holdDeleteStarted !== undefined && releaseHeldDelete !== undefined) {
+                const s = holdDeleteStarted;
+                const r = releaseHeldDelete;
+                holdDeleteStarted = undefined;
+                releaseHeldDelete = undefined;
+                yield* Deferred.succeed(s, undefined);
+                yield* Deferred.await(r);
+              }
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 204 }));
+            }
+            const bodyText =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+            const parsed = bodyText
+              ? (JSON.parse(bodyText) as {
+                  method?: string;
+                  id?: unknown;
+                  params?: { name?: string };
+                })
+              : {};
+            if (parsed.method === "initialize") {
+              nextInit += 1;
+              const issued = `session-${nextInit}`;
+              if (holdInitStarted !== undefined && releaseHeldInit !== undefined) {
+                const s = holdInitStarted;
+                const r = releaseHeldInit;
+                holdInitStarted = undefined;
+                releaseHeldInit = undefined;
+                yield* Deferred.succeed(s, undefined);
+                yield* Deferred.await(r);
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "init",
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": issued,
+                    },
+                  },
+                ),
+              );
+            }
+            if (parsed.method === "notifications/initialized") {
+              const status = nextInitAckStatus;
+              nextInitAckStatus = 202;
+              return HttpClientResponse.fromWeb(req, new Response(null, { status }));
+            }
+            if (parsed.method === "tools/list") {
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "list",
+                    result: {
+                      tools: [
+                        {
+                          name: "call_runtime_tool",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                        {
+                          name: "read_tool_manifest",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                      ],
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            if (parsed.method === "tools/call") {
+              const callName = parsed.params?.name;
+              if (
+                callName === "read_tool_manifest" &&
+                holdManifestStarted !== undefined &&
+                releaseHeldManifest !== undefined
+              ) {
+                const s = holdManifestStarted;
+                const r = releaseHeldManifest;
+                holdManifestStarted = undefined;
+                releaseHeldManifest = undefined;
+                yield* Deferred.succeed(s, undefined);
+                yield* Deferred.await(r);
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "manifest",
+                    result: { content: [] },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            if (parsed.method === "ping") {
+              const reqSession = req.headers["mcp-session-id"];
+              pingSessionsSeen.push(typeof reqSession === "string" ? reqSession : undefined);
+              if (typeof reqSession === "string" && expiredSessions.has(reqSession)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              if (nextPing429Json) {
+                nextPing429Json = false;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(JSON.stringify({ error: "rate limited" }), {
+                    status: 429,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+              }
+              const rotated = nextPingRotateTo;
+              nextPingRotateTo = undefined;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? "ping", result: {} }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      ...(rotated === undefined ? {} : { "mcp-session-id": rotated }),
+                    },
+                  },
+                ),
+              );
+            }
+            return HttpClientResponse.fromWeb(req, new Response("unexpected", { status: 500 }));
+          }),
+        );
+
+        const origin = "http://127.0.0.1:18421";
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({ origin, token: TEST_PAT, originFingerprint: "fp-r10" }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin,
+                token: TEST_PAT,
+                project: BOUND_PROJECT,
+                bindingId: ProjectId.make("binding-r10"),
+                privateTerms: [],
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(
+          RedactingWebCodexMcpProxy,
+          makeProxy({ serverTimeZone: "Etc/UTC" }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-r10"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-r10",
+          thread: {
+            threadId: ThreadId.make("thread-r10"),
+            providerSessionId: "psess-r10",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const proxy = yield* RedactingWebCodexMcpProxy;
+          const post = (body: unknown, sessionId?: string) =>
+            proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+                  },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+
+          // 1. Concurrent 404 recoveries coalesce onto a single handshake so neither request 404s.
+          const init1 = yield* post({
+            jsonrpc: "2.0",
+            id: "init-1",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init1.headers["mcp-session-id"]).toBe("session-1");
+
+          expiredSessions.add("session-1");
+          const initStarted = yield* Deferred.make<void>();
+          const initRelease = yield* Deferred.make<void>();
+          holdInitStarted = initStarted;
+          releaseHeldInit = initRelease;
+
+          const pingA = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "ping-a", method: "ping" }, "session-1"),
+          );
+          yield* Deferred.await(initStarted);
+          const pingB = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "ping-b", method: "ping" }, "session-1"),
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(initRelease, undefined);
+          const [resA, resB] = yield* Effect.all([Fiber.join(pingA), Fiber.join(pingB)]);
+          expect(resA.status).toBe(200);
+          expect(resB.status).toBe(200);
+          expect(resA.headers["mcp-session-id"]).toBe("session-2");
+          expect(resB.headers["mcp-session-id"]).toBe("session-2");
+          expect(nextInit).toBe(2);
+
+          // 2. Plain JSON 429 error on a recovered ping still emits the renewed mcp-session-id.
+          expiredSessions.add("session-2");
+          nextPing429Json = true;
+          const rateLimitedJsonPing = yield* post(
+            { jsonrpc: "2.0", id: "ping-429-json", method: "ping" },
+            "session-2",
+          );
+          expect(rateLimitedJsonPing.status).toBe(200);
+          expect(rateLimitedJsonPing.headers["mcp-session-id"]).toBe("session-3");
+
+          // 3. Rotation superseded by a concurrent initialize while DELETE cleanup is pending
+          //    must NOT emit the superseded rotated session ID.
+          nextPingRotateTo = "session-rotated";
+          const delStarted = yield* Deferred.make<void>();
+          const delRelease = yield* Deferred.make<void>();
+          holdDeleteStarted = delStarted;
+          releaseHeldDelete = delRelease;
+          const rotatingPingFiber = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "ping-rotate", method: "ping" }, "session-3"),
+          );
+          yield* Deferred.await(delStarted);
+          const newerInit = yield* post({
+            jsonrpc: "2.0",
+            id: "init-newer",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(newerInit.headers["mcp-session-id"]).toBe("session-4");
+          yield* Deferred.succeed(delRelease, undefined);
+          const rotatingPingRes = yield* Fiber.join(rotatingPingFiber);
+          expect(rotatingPingRes.status).toBe(200);
+          expect(rotatingPingRes.headers["mcp-session-id"]).toBeUndefined();
+
+          const followUpNewer = yield* post(
+            { jsonrpc: "2.0", id: "ping-after-newer", method: "ping" },
+            "session-4",
+          );
+          expect(followUpNewer.status).toBe(200);
+          expect(followUpNewer.headers["mcp-session-id"]).toBe("session-4");
+
+          // 4. tools/list superseded by a newer initialize while awaiting manifest lookups
+          //    must NOT emit the superseded session-4 header.
+          const manifestStarted = yield* Deferred.make<void>();
+          const manifestRelease = yield* Deferred.make<void>();
+          holdManifestStarted = manifestStarted;
+          releaseHeldManifest = manifestRelease;
+          const listFiber = yield* Effect.forkChild(
+            post(
+              { jsonrpc: "2.0", id: "list-superseded", method: "tools/list", params: {} },
+              "session-4",
+            ),
+          );
+          yield* Deferred.await(manifestStarted);
+          const newestInit = yield* post({
+            jsonrpc: "2.0",
+            id: "init-newest",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(newestInit.headers["mcp-session-id"]).toBe("session-5");
+          yield* Deferred.succeed(manifestRelease, undefined);
+          const listRes = yield* Fiber.join(listFiber);
+          expect(listRes.status).toBe(200);
+          expect(listRes.headers["mcp-session-id"]).toBeUndefined();
+
+          // 5. Delayed initialize must not supersede a newer initialize completed while it was in flight.
+          const delayedInitStarted = yield* Deferred.make<void>();
+          const delayedInitRelease = yield* Deferred.make<void>();
+          holdInitStarted = delayedInitStarted;
+          releaseHeldInit = delayedInitRelease;
+          const delayedInitFiber = yield* Effect.forkChild(
+            post({
+              jsonrpc: "2.0",
+              id: "init-delayed",
+              method: "initialize",
+              params: { protocolVersion: "2025-06-18", capabilities: {} },
+            }),
+          );
+          yield* Deferred.await(delayedInitStarted);
+          const winningInit = yield* post({
+            jsonrpc: "2.0",
+            id: "init-winner",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(winningInit.headers["mcp-session-id"]).toBe("session-7");
+          yield* Deferred.succeed(delayedInitRelease, undefined);
+          const delayedInitRes = yield* Fiber.join(delayedInitFiber);
+          expect(delayedInitRes.status).toBe(409);
+          expect(delayedInitRes.headers["mcp-session-id"]).toBeUndefined();
+          const winnerFollowUp = yield* post(
+            { jsonrpc: "2.0", id: "ping-winner", method: "ping" },
+            "session-7",
+          );
+          expect(winnerFollowUp.status).toBe(200);
+          expect(winnerFollowUp.headers["mcp-session-id"]).toBe("session-7");
+
+          // 6. Client notifications/initialized error status propagates instead of returning 202,
+          //    and internal 404 recovery does not publish an unacknowledged replacement session
+          //    or replay the request without a session.
+          nextInitAckStatus = 503;
+          const failedClientAck = yield* post(
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            "session-7",
+          );
+          expect(failedClientAck.status).toBe(503);
+
+          pingSessionsSeen.length = 0;
+          expiredSessions.add("session-7");
+          nextInitAckStatus = 503;
+          const failedRecoveryPing = yield* post(
+            { jsonrpc: "2.0", id: "ping-failed-ack-recovery", method: "ping" },
+            "session-7",
+          );
+          expect(failedRecoveryPing.status).toBe(502);
+          expect(failedRecoveryPing.headers["mcp-session-id"]).toBeUndefined();
+          expect(pingSessionsSeen).toEqual(["session-7"]);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
+
+  it.effect(
+    "rejects JSON-RPC init errors on recovery, fences post-identity recovery retries, deletes interrupted recovery sessions, and preserves/deduplicates client notifications/initialized",
+    () =>
+      Effect.gen(function* () {
+        let nextInit = 0;
+        let bindingActive = true;
+        let nextInitJsonRpcError = false;
+        let allowDuplicateAck = true;
+        const expiredSessions = new Set<string>();
+        const ackedSessions = new Set<string>();
+        const deletedSessions: string[] = [];
+        const toolSessionsSeen: Array<string | undefined> = [];
+        const ackSessionsSeen: Array<string | undefined> = [];
+        let holdProbeStarted: Deferred.Deferred<void> | undefined;
+        let holdProbeRelease: Deferred.Deferred<void> | undefined;
+        let holdAckStarted: Deferred.Deferred<void> | undefined;
+        let holdAckRelease: Deferred.Deferred<void> | undefined;
+
+        const stubHttpClient = HttpClient.make((req) =>
+          Effect.gen(function* () {
+            if (req.method === "DELETE") {
+              deletedSessions.push(String(req.headers["mcp-session-id"] ?? ""));
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 405 }));
+            }
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "{}";
+            const parsed = JSON.parse(rawBody) as {
+              id?: string;
+              method?: string;
+              params?: { name?: string; arguments?: { command?: unknown } };
+            };
+            const sid = req.headers["mcp-session-id"];
+
+            if (parsed.method === "initialize") {
+              if (nextInitJsonRpcError) {
+                nextInitJsonRpcError = false;
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: parsed.id ?? "init",
+                      error: { code: -32603, message: "init failed" },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+              nextInit += 1;
+              const newSid = `r13-session-${nextInit}`;
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id ?? "init",
+                    result: { protocolVersion: "2025-06-18", capabilities: {} },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": newSid,
+                    },
+                  },
+                ),
+              );
+            }
+
+            if (parsed.method === "notifications/initialized") {
+              ackSessionsSeen.push(sid);
+              if (sid !== undefined && expiredSessions.has(sid)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              if (holdAckStarted !== undefined && holdAckRelease !== undefined) {
+                const started = holdAckStarted;
+                const release = holdAckRelease;
+                holdAckStarted = undefined;
+                holdAckRelease = undefined;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              if (!allowDuplicateAck && sid !== undefined && ackedSessions.has(sid)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("duplicate initialized notification", { status: 400 }),
+                );
+              }
+              if (sid !== undefined) ackedSessions.add(sid);
+              return HttpClientResponse.fromWeb(req, new Response(null, { status: 202 }));
+            }
+
+            if (parsed.id === IDENTITY_PROBE_ID || parsed.params?.name === "list_projects") {
+              if (sid !== undefined && expiredSessions.has(sid)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              if (
+                parsed.id === IDENTITY_PROBE_ID &&
+                sid === "r13-session-3" &&
+                holdProbeStarted !== undefined &&
+                holdProbeRelease !== undefined
+              ) {
+                const started = holdProbeStarted;
+                const release = holdProbeRelease;
+                holdProbeStarted = undefined;
+                holdProbeRelease = undefined;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result:
+                      parsed.id === IDENTITY_PROBE_ID
+                        ? {
+                            content: [
+                              {
+                                type: "text",
+                                text: probeOutput(String(parsed.params?.arguments?.command ?? ""), [
+                                  ["host", "r13-host"],
+                                  ["user", "r13-user"],
+                                ]),
+                              },
+                            ],
+                          }
+                        : { structuredContent: { output: { projects: [] } } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (parsed.method === "tools/call") {
+              if (sid !== undefined && expiredSessions.has(sid)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              toolSessionsSeen.push(sid);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: parsed.id,
+                    result: { structuredContent: { ok: true } },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+
+            if (parsed.method === "ping") {
+              if (sid !== undefined && expiredSessions.has(sid)) {
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response("session expired", { status: 404 }),
+                );
+              }
+              toolSessionsSeen.push(sid);
+              return HttpClientResponse.fromWeb(
+                req,
+                new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+            }
+
+            return HttpClientResponse.fromWeb(
+              req,
+              new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () => Effect.die("unused"),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(bindingActive),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(bindingActive),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              bindingActive
+                ? Effect.succeed({
+                    origin: "http://127.0.0.1:41239",
+                    token: TEST_PAT,
+                    project: "agent:runner-r13:repo",
+                    bindingId: ProjectId.make("binding-r13"),
+                  })
+                : Effect.fail(
+                    new RemoteWorkspaceError({
+                      reason: "full_access_required",
+                      detail: "Binding revoked.",
+                    }),
+                  ),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(RedactingWebCodexMcpProxy, makeProxy()).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-r13"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-r13",
+          thread: {
+            threadId: ThreadId.make("thread-r13"),
+            providerSessionId: "psess-r13",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        const post = (body: unknown, sessionId?: string) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            return yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+                  },
+                  body: JSON.stringify(body),
+                }),
+              ),
+            );
+          });
+
+        yield* Effect.gen(function* () {
+          // 1. JSON-RPC error inside HTTP 200 initialize during 404 recovery must NOT send
+          //    notifications/initialized or replay the request headerless.
+          const init1 = yield* post({
+            jsonrpc: "2.0",
+            id: "i1",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init1.headers["mcp-session-id"]).toBe("r13-session-1");
+          expiredSessions.add("r13-session-1");
+          nextInitJsonRpcError = true;
+          toolSessionsSeen.length = 0;
+          ackSessionsSeen.length = 0;
+          const errRecovery = yield* post(
+            { jsonrpc: "2.0", id: "p-err", method: "ping" },
+            "r13-session-1",
+          );
+          expect(errRecovery.status).toBe(502);
+          expect(ackSessionsSeen).toEqual([]);
+          expect(toolSessionsSeen).toEqual([]);
+
+          // 2. Recovery retry must NOT dispatch on session B if a newer client initialize
+          //    published session C while recovery's identity lookup was paused.
+          const init2 = yield* post({
+            jsonrpc: "2.0",
+            id: "i2",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init2.headers["mcp-session-id"]).toBe("r13-session-2");
+          // Warm identity probe on r13-session-2 so run_shell dispatches directly, receives 404,
+          // recovers onto r13-session-3, and pauses in the recovery identity probe before replay.
+          yield* post(
+            { jsonrpc: "2.0", id: "tl-warm", method: "tools/list", params: {} },
+            "r13-session-2",
+          );
+          expiredSessions.add("r13-session-2");
+          const probeStart = yield* Deferred.make<void>();
+          const probeRelease = yield* Deferred.make<void>();
+          holdProbeStarted = probeStart;
+          holdProbeRelease = probeRelease;
+          toolSessionsSeen.length = 0;
+          const retryFiber = yield* Effect.forkChild(
+            post(
+              {
+                jsonrpc: "2.0",
+                id: "call-fence",
+                method: "tools/call",
+                params: { name: "run_shell", arguments: { command: "echo hi" } },
+              },
+              "r13-session-2",
+            ),
+          );
+          yield* Deferred.await(probeStart);
+          // Complete a newer client initialize -> publishes r13-session-4 (r13-session-3 was recovery).
+          const initNewer = yield* post({
+            jsonrpc: "2.0",
+            id: "i-newer",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(initNewer.headers["mcp-session-id"]).toBe("r13-session-4");
+          yield* Deferred.succeed(probeRelease, undefined);
+          const fencedRes = yield* Fiber.join(retryFiber);
+          expect(fencedRes.status).toBe(404);
+          expect(toolSessionsSeen).toEqual([]);
+
+          // 3. Interrupting 404 recovery while notifications/initialized is pending must DELETE
+          //    the unacknowledged replacement session.
+          expiredSessions.add("r13-session-4");
+          deletedSessions.length = 0;
+          const ackStart = yield* Deferred.make<void>();
+          const ackRelease = yield* Deferred.make<void>();
+          holdAckStarted = ackStart;
+          holdAckRelease = ackRelease;
+          const interruptedFiber = yield* Effect.forkChild(
+            post({ jsonrpc: "2.0", id: "p-int", method: "ping" }, "r13-session-4"),
+          );
+          yield* Deferred.await(ackStart);
+          yield* Fiber.interrupt(interruptedFiber);
+          expect(deletedSessions).toContain("r13-session-5");
+
+          // 4. Revoking the binding before notifications/initialized must return 403, not 202.
+          const initFresh = yield* post({
+            jsonrpc: "2.0",
+            id: "i-fresh",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(initFresh.headers["mcp-session-id"]).toBe("r13-session-6");
+          bindingActive = false;
+          const revokedAck = yield* post(
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            "r13-session-6",
+          );
+          expect(revokedAck.status).toBe(403);
+          bindingActive = true;
+
+          // 5. When notifications/initialized hits an upstream 404, recovery acknowledges the
+          //    replacement session once and must NOT replay a duplicate notifications/initialized.
+          allowDuplicateAck = false;
+          expiredSessions.add("r13-session-6");
+          ackSessionsSeen.length = 0;
+          const recoveredAck = yield* post(
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            "r13-session-6",
+          );
+          expect(recoveredAck.status).toBe(202);
+          expect(recoveredAck.headers["mcp-session-id"]).toBe("r13-session-7");
+          expect(ackSessionsSeen.filter((s) => s === "r13-session-7")).toHaveLength(1);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
+
+  it.effect(
+    "fences ordinary POST after loadIdentity, deletes interrupted init-body replacements, closes replacement on pre-recovery DELETE, and preserves working session on client init JSON-RPC error",
+    () =>
+      Effect.gen(function* () {
+        let nextSessionNum = 0;
+        const expiredSessions = new Set<string>();
+        const deletedSessions: Array<string> = [];
+        const toolSessionsSeen: Array<string | undefined> = [];
+        let holdProbeStarted: Deferred.Deferred<void> | undefined;
+        let holdProbeRelease: Deferred.Deferred<void> | undefined;
+        let holdInitBodyStarted: (() => void) | undefined;
+        let holdInitBodyRelease: Promise<void> | undefined;
+        let holdReplayStarted: Deferred.Deferred<void> | undefined;
+        let holdReplayRelease: Deferred.Deferred<void> | undefined;
+        let nextClientInitJsonRpcError = false;
+        let supportDelete = true;
+
+        const makeJsonResponse = (
+          req: Parameters<typeof HttpClientResponse.fromWeb>[0],
+          status: number,
+          body: unknown,
+          headers: Record<string, string> = {},
+        ) =>
+          HttpClientResponse.fromWeb(
+            req,
+            new Response(body === undefined ? null : JSON.stringify(body), {
+              status,
+              headers: {
+                ...(body === undefined ? {} : { "content-type": "application/json" }),
+                ...headers,
+              },
+            }),
+          );
+
+        const stubHttpClient = HttpClient.make(
+          Effect.fnUntraced(function* (req) {
+            const sid = req.headers["mcp-session-id"];
+            if (req.method === "DELETE") {
+              if (!supportDelete) {
+                return makeJsonResponse(req, 405, undefined);
+              }
+              if (typeof sid === "string") deletedSessions.push(sid);
+              return makeJsonResponse(req, 204, undefined);
+            }
+            const rawBody =
+              req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+            const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+            const method = parsed.method;
+            const id = parsed.id ?? null;
+
+            if (method === "initialize") {
+              nextSessionNum += 1;
+              const newSid = `r14-session-${nextSessionNum}`;
+              if (nextClientInitJsonRpcError) {
+                nextClientInitJsonRpcError = false;
+                return makeJsonResponse(
+                  req,
+                  200,
+                  {
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: -32000, message: "client init rejected" },
+                  },
+                  { "mcp-session-id": newSid },
+                );
+              }
+              if (holdInitBodyStarted !== undefined && holdInitBodyRelease !== undefined) {
+                const started = holdInitBodyStarted;
+                const release = holdInitBodyRelease;
+                holdInitBodyStarted = undefined;
+                holdInitBodyRelease = undefined;
+                const encoder = new TextEncoder();
+                let cancelled = false;
+                const stream = new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    started();
+                    void release.then(() => {
+                      if (cancelled) return;
+                      controller.enqueue(
+                        encoder.encode(
+                          JSON.stringify({
+                            jsonrpc: "2.0",
+                            id,
+                            result: { protocolVersion: "2025-06-18", capabilities: {} },
+                          }),
+                        ),
+                      );
+                      controller.close();
+                    });
+                  },
+                  cancel() {
+                    cancelled = true;
+                  },
+                });
+                return HttpClientResponse.fromWeb(
+                  req,
+                  new Response(stream, {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "mcp-session-id": newSid,
+                    },
+                  }),
+                );
+              }
+              return makeJsonResponse(
+                req,
+                200,
+                {
+                  jsonrpc: "2.0",
+                  id,
+                  result: { protocolVersion: "2025-06-18", capabilities: {} },
+                },
+                { "mcp-session-id": newSid },
+              );
+            }
+
+            if (typeof sid === "string" && expiredSessions.has(sid)) {
+              return makeJsonResponse(req, 404, {
+                jsonrpc: "2.0",
+                id,
+                error: { code: -32001, message: "session expired" },
+              });
+            }
+
+            if (method === "notifications/initialized") {
+              return makeJsonResponse(req, 202, undefined);
+            }
+
+            if (method === "tools/call") {
+              const params = parsed.params as { name?: string } | undefined;
+              if (params?.name === "list_projects" || id === IDENTITY_PROBE_ID) {
+                if (
+                  id === IDENTITY_PROBE_ID &&
+                  holdProbeStarted !== undefined &&
+                  holdProbeRelease !== undefined
+                ) {
+                  const started = holdProbeStarted;
+                  const release = holdProbeRelease;
+                  holdProbeStarted = undefined;
+                  holdProbeRelease = undefined;
+                  yield* Deferred.succeed(started, undefined);
+                  yield* Deferred.await(release);
+                }
+                return makeJsonResponse(req, 200, {
+                  jsonrpc: "2.0",
+                  id,
+                  result:
+                    id === IDENTITY_PROBE_ID
+                      ? {
+                          structuredContent: {
+                            stdout: "H=r14-host\nU=r14-user\nHOME=/home/r14-user\n",
+                          },
+                        }
+                      : { content: [{ type: "text", text: "ok" }] },
+                });
+              }
+              toolSessionsSeen.push(typeof sid === "string" ? sid : undefined);
+              if (holdReplayStarted !== undefined && holdReplayRelease !== undefined) {
+                const started = holdReplayStarted;
+                const release = holdReplayRelease;
+                holdReplayStarted = undefined;
+                holdReplayRelease = undefined;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              return makeJsonResponse(req, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: { content: [{ type: "text", text: "tool-ok" }] },
+              });
+            }
+
+            return makeJsonResponse(req, 200, { jsonrpc: "2.0", id, result: {} });
+          }),
+        );
+
+        const stubRemoteWorkspace = Layer.succeed(
+          RemoteWorkspace,
+          RemoteWorkspace.of({
+            getStatus: () => Effect.die("unused"),
+            configure: () => Effect.die("unused"),
+            setProjectBinding: () => Effect.die("unused"),
+            listProjectJobs: () => Effect.die("unused"),
+            resolveActiveProjectForCwd: () => Effect.undefined,
+            callReadOnlyForProject: () => Effect.die("unused"),
+            getActiveConnection: () =>
+              Effect.succeed({
+                origin: "http://127.0.0.1:19998",
+                token: "test-token-r14",
+                originFingerprint: "fp-r14",
+              }),
+            bindingStateForProject: () => Effect.die("unused"),
+            isThreadBound: () => Effect.succeed(true),
+            isThreadRestrictedBound: () => Effect.succeed(false),
+            isThreadFullBound: () => Effect.succeed(true),
+            checkMutationAccess: () => Effect.void,
+            call: () => Effect.die("unused"),
+            resolveFullProxyAccess: () =>
+              Effect.succeed({
+                origin: "http://127.0.0.1:19998",
+                token: "test-token-r14",
+                project: "demo-project",
+                trustedSubpaths: [],
+                bindingId: ProjectId.make("binding-r14"),
+                privateTerms: [],
+              }),
+          }),
+        );
+
+        const proxyLayer = Layer.effect(RedactingWebCodexMcpProxy, makeProxy()).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              stubRemoteWorkspace,
+              Layer.succeed(HttpClient.HttpClient, stubHttpClient),
+            ),
+          ),
+        );
+
+        const invocation: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-r14"),
+          capabilities: new Set(),
+          issuedAt: 1_700_000_000_000,
+          requestNamespace: "req-r14",
+          thread: {
+            threadId: ThreadId.make("thread-r14"),
+            providerSessionId: "psess-r14",
+            providerInstanceId: PROVIDER_INSTANCE_ID,
+            attemptId: ATTEMPT_ID,
+          },
+          client: undefined,
+        };
+
+        const send = (method: "POST" | "DELETE", body?: unknown, sessionId?: string) =>
+          Effect.gen(function* () {
+            const proxy = yield* RedactingWebCodexMcpProxy;
+            return yield* proxy.handleHttpRequest(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp/webcodex", {
+                  method,
+                  headers: {
+                    ...(body === undefined ? {} : { "content-type": "application/json" }),
+                    ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+                  },
+                  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+                }),
+              ),
+            );
+          });
+
+        yield* Effect.gen(function* () {
+          // 1. Ordinary POST paused in loadIdentity must NOT execute on old session after a newer
+          //    client initialize supersedes it (even when upstream returns 405 for DELETE).
+          supportDelete = false;
+          const init1 = yield* send("POST", {
+            jsonrpc: "2.0",
+            id: "i1",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init1.headers["mcp-session-id"]).toBe("r14-session-1");
+          const probeStart = yield* Deferred.make<void>();
+          const probeRelease = yield* Deferred.make<void>();
+          holdProbeStarted = probeStart;
+          holdProbeRelease = probeRelease;
+          toolSessionsSeen.length = 0;
+          const ordinaryPostFiber = yield* Effect.forkChild(
+            send(
+              "POST",
+              {
+                jsonrpc: "2.0",
+                id: "ordinary-call",
+                method: "tools/call",
+                params: { name: "run_shell", arguments: { command: "echo ok" } },
+              },
+              "r14-session-1",
+            ),
+          );
+          yield* Deferred.await(probeStart);
+          const init2 = yield* send("POST", {
+            jsonrpc: "2.0",
+            id: "i2",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init2.headers["mcp-session-id"]).toBe("r14-session-2");
+          yield* Deferred.succeed(probeRelease, undefined);
+          const fencedOrdinary = yield* Fiber.join(ordinaryPostFiber);
+          expect(fencedOrdinary.status).toBe(404);
+          expect(toolSessionsSeen).toEqual([]);
+          supportDelete = true;
+
+          // 2. Interrupting recovery while reading the initialize response body AFTER headers
+          //    arrived must still DELETE the replacement session ID.
+          expiredSessions.add("r14-session-2");
+          deletedSessions.length = 0;
+          let markInitBodyStarted!: () => void;
+          const initBodyStart = new Promise<void>((resolve) => {
+            markInitBodyStarted = resolve;
+          });
+          let releaseInitBody!: () => void;
+          const initBodyRelease = new Promise<void>((resolve) => {
+            releaseInitBody = resolve;
+          });
+          holdInitBodyStarted = markInitBodyStarted;
+          holdInitBodyRelease = initBodyRelease;
+          const bodyIntFiber = yield* Effect.forkChild(
+            send("POST", { jsonrpc: "2.0", id: "p-body-int", method: "ping" }, "r14-session-2"),
+          );
+          yield* Effect.promise(() => initBodyStart);
+          yield* Fiber.interrupt(bodyIntFiber);
+          releaseInitBody();
+          expect(deletedSessions).toContain("r14-session-3");
+
+          // 3. Recovery publishes replacement session (r14-session-5) for r14-session-4, then replay
+          //    is interrupted before client receives r14-session-5; client shutdown DELETE with old
+          //    r14-session-4 must still close r14-session-5 upstream.
+          const init4 = yield* send("POST", {
+            jsonrpc: "2.0",
+            id: "i4",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(init4.headers["mcp-session-id"]).toBe("r14-session-4");
+          expiredSessions.add("r14-session-4");
+          const replayStart = yield* Deferred.make<void>();
+          const replayRelease = yield* Deferred.make<void>();
+          holdReplayStarted = replayStart;
+          holdReplayRelease = replayRelease;
+          const replayFiber = yield* Effect.forkChild(
+            send(
+              "POST",
+              {
+                jsonrpc: "2.0",
+                id: "call-replay-int",
+                method: "tools/call",
+                params: { name: "read_files", arguments: { paths: ["a.ts"] } },
+              },
+              "r14-session-4",
+            ),
+          );
+          yield* Deferred.await(replayStart);
+          yield* Fiber.interrupt(replayFiber);
+          deletedSessions.length = 0;
+          const delRes = yield* send("DELETE", undefined, "r14-session-4");
+          expect(delRes.status).toBe(204);
+          expect(deletedSessions).toContain("r14-session-5");
+
+          // 4. Client-issued initialize returning HTTP 200 JSON-RPC error with a session header
+          //    must NOT publish that ID or close the existing working session.
+          const initWorking = yield* send("POST", {
+            jsonrpc: "2.0",
+            id: "i-work",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          const workingSid = initWorking.headers["mcp-session-id"];
+          expect(workingSid).toBe("r14-session-6");
+          deletedSessions.length = 0;
+          nextClientInitJsonRpcError = true;
+          const failedClientInit = yield* send("POST", {
+            jsonrpc: "2.0",
+            id: "i-fail",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          expect(failedClientInit.status).toBe(200);
+          expect(failedClientInit.headers["mcp-session-id"]).toBeUndefined();
+          expect(deletedSessions).not.toContain(workingSid);
+          expect(deletedSessions).toContain("r14-session-7");
+          // Existing client session continues working without 404.
+          const stillWorking = yield* send(
+            "POST",
+            { jsonrpc: "2.0", id: "p-still-ok", method: "ping" },
+            workingSid,
+          );
+          expect(stillWorking.status).toBe(200);
+        }).pipe(
+          Effect.provide(proxyLayer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+        );
+      }),
+  );
 });

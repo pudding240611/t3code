@@ -331,6 +331,7 @@ interface LiveSessionEntry {
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** null marks an unknown catalog; undefined means MCP refresh is not configured. */
   readonly openedWithLinkedEnvironments: boolean | null | undefined;
+  readonly openedWithWebCodexFullMode: boolean | undefined;
   readonly linkedEnvironmentsByThread: ReadonlyMap<ThreadId, boolean | null>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
@@ -593,6 +594,7 @@ export const layerWithOptions = (
       interface PreparedMcpCredential {
         readonly mcpCredentialId: string | undefined;
         readonly issued: boolean;
+        readonly webcodexFullMode: boolean | undefined;
       }
       /** ACP and OpenCode consume credentials during openSession; reserve them against revocation until publication. */
       const mcpCredentialReservations = new Map<string, number>();
@@ -620,9 +622,13 @@ export const layerWithOptions = (
         providerInstanceId: ProviderInstanceId,
       ): Effect.Effect<PreparedMcpCredential> =>
         options.configureMcp === false
-          ? mcpSessions
-              .clear(threadId)
-              .pipe(Effect.as<PreparedMcpCredential>({ mcpCredentialId: undefined, issued: false }))
+          ? mcpSessions.clear(threadId).pipe(
+              Effect.as<PreparedMcpCredential>({
+                mcpCredentialId: undefined,
+                issued: false,
+                webcodexFullMode: undefined,
+              }),
+            )
           : mcpPrepareLock.withLock(
               threadId,
               Effect.gen(function* () {
@@ -679,7 +685,13 @@ export const layerWithOptions = (
                     // A credential issued while the lineage read failed is replaced once it works.
                     (resolved.thread.subagent === true) === subagent
                   ) {
-                    return { mcpCredentialId: existing.providerSessionId, issued: false };
+                    return {
+                      mcpCredentialId: existing.providerSessionId,
+                      issued: false,
+                      webcodexFullMode: Option.isSome(remoteWorkspace)
+                        ? webcodexFullMode
+                        : undefined,
+                    };
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
                 }
@@ -709,7 +721,11 @@ export const layerWithOptions = (
                     ),
                 });
                 reserveMcpCredential(threadId, credential.config.providerSessionId);
-                return { mcpCredentialId: credential.config.providerSessionId, issued: true };
+                return {
+                  mcpCredentialId: credential.config.providerSessionId,
+                  issued: true,
+                  webcodexFullMode: Option.isSome(remoteWorkspace) ? webcodexFullMode : undefined,
+                };
               }),
             );
       const clearMcpSession = (threadId: ThreadId, mcpCredentialId?: string) =>
@@ -2413,20 +2429,33 @@ export const layerWithOptions = (
       /** An exclusive runtime configures MCP at open, so it reopens once nothing would be lost. */
       const releaseForLinkedEnvironments = Effect.fn(
         "ProviderSessionManager.releaseForLinkedEnvironments",
-      )(function* (entry: LiveSessionEntry) {
+      )(function* (entry: LiveSessionEntry, threadId: ThreadId) {
         if (
           entry.supportsMultipleProviderThreads ||
           entry.runtime.canResumeAfterRestart === false ||
-          entry.openedWithLinkedEnvironments === undefined ||
           entry.busyTurns.size > 0
         ) {
           return;
         }
-        const linkedEnvironments = yield* readLinkedEnvironments;
-        if (
-          typeof linkedEnvironments !== "boolean" ||
-          linkedEnvironments === entry.openedWithLinkedEnvironments
-        ) {
+        const linkedEnvironments =
+          entry.openedWithLinkedEnvironments === undefined
+            ? undefined
+            : yield* readLinkedEnvironments;
+        const linkedChanged =
+          entry.openedWithLinkedEnvironments !== undefined &&
+          typeof linkedEnvironments === "boolean" &&
+          linkedEnvironments !== entry.openedWithLinkedEnvironments;
+        const webcodexFullMode =
+          entry.openedWithWebCodexFullMode !== undefined && Option.isSome(remoteWorkspace)
+            ? yield* remoteWorkspace.value
+                .isThreadFullBound(threadId, entry.runtime.instanceId)
+                .pipe(Effect.option)
+            : Option.none<boolean>();
+        const webcodexChanged =
+          entry.openedWithWebCodexFullMode !== undefined &&
+          Option.isSome(webcodexFullMode) &&
+          webcodexFullMode.value !== entry.openedWithWebCodexFullMode;
+        if (!linkedChanged && !webcodexChanged) {
           return;
         }
         const providerSessionId = entry.runtime.providerSessionId;
@@ -3273,7 +3302,7 @@ export const layerWithOptions = (
               }
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
-              if (live !== undefined) yield* releaseForLinkedEnvironments(live);
+              if (live !== undefined) yield* releaseForLinkedEnvironments(live, input.threadId);
               const existing = (yield* Ref.get(sessions)).get(key);
               if (existing !== undefined) {
                 const attached = existing.attachedThreadIds.has(input.threadId);
@@ -3384,6 +3413,7 @@ export const layerWithOptions = (
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 openedWithLinkedEnvironments,
+                openedWithWebCodexFullMode: prepared.webcodexFullMode,
                 linkedEnvironmentsByThread: new Map(),
                 mcpCredentialIdByThread:
                   mcpCredentialId === undefined

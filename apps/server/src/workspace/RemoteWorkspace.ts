@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
 import {
   canonicalizeTrustedSubpaths,
   DEFAULT_REMOTE_WORKSPACE_CAPABILITIES,
@@ -26,6 +27,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { directRequestInitForOrigin } from "../outboundHttp.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
@@ -123,19 +125,50 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const isTarget = Schema.is(RemoteWorkspaceTarget);
 
-const parseOrigin = (value: string): string | undefined => {
+const parseExactHttpIpOrigin = (value: string): string | undefined => {
   const url = URL.parse(value);
   if (
     url === null ||
-    (url.protocol !== "https:" &&
-      !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
-    !/^https?:\/\/[^/?#\\\s@]+\/?$/i.test(value) ||
+    url.protocol !== "http:" ||
+    !/^http:\/\/[^/?#\\\s@]+\/?$/i.test(value) ||
     url.pathname !== "/"
   ) {
     return undefined;
   }
+  const rawHost =
+    url.hostname.startsWith("[") && url.hostname.endsWith("]")
+      ? url.hostname.slice(1, -1)
+      : url.hostname;
+  if (NodeNet.isIP(rawHost) === 0) return undefined;
   return url.origin;
 };
+
+const parseOrigin = (value: string, allowedInternalOrigin?: string): string | undefined => {
+  const url = URL.parse(value);
+  if (url === null || !/^https?:\/\/[^/?#\\\s@]+\/?$/i.test(value) || url.pathname !== "/") {
+    return undefined;
+  }
+  if (
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+  ) {
+    return url.origin;
+  }
+  if (allowedInternalOrigin !== undefined) {
+    const allowed = parseExactHttpIpOrigin(allowedInternalOrigin);
+    if (allowed !== undefined && parseExactHttpIpOrigin(value) === allowed) {
+      return url.origin;
+    }
+  }
+  return undefined;
+};
+
+export const parseManagedHubInternalOrigin = (value: string): string | undefined =>
+  parseOrigin(value) ?? parseExactHttpIpOrigin(value);
+
+export interface RemoteWorkspaceConfigureOptions {
+  readonly allowInternalOrigin?: string;
+}
 
 const isMissing = (error: PlatformError.PlatformError) => error.reason._tag === "NotFound";
 const isMissingFile = (error: unknown) =>
@@ -282,6 +315,7 @@ export class RemoteWorkspace extends Context.Service<
     readonly getStatus: () => Effect.Effect<RemoteWorkspaceStatus>;
     readonly configure: (
       input: RemoteWorkspaceConfigureInput,
+      options?: RemoteWorkspaceConfigureOptions,
     ) => Effect.Effect<RemoteWorkspaceStatus, RemoteWorkspaceRpcError>;
     readonly setProjectBinding: (
       input: RemoteWorkspaceSetProjectBindingInput,
@@ -948,6 +982,18 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const bindingFile = path.join(stateDir, remoteWorkspaceBindingFile);
   const patFile = path.join(secretsDir, `${tokenSecretName}.bin`);
+  const hubConfigFile = path.join(stateDir, "webcodex", "hub-config.json");
+  const decodeManagedHubConfig = Schema.decodeUnknownEffect(
+    Schema.fromJsonString(
+      Schema.Struct({
+        useManagedHub: Schema.Boolean,
+        listenHost: Schema.String,
+        port: Schema.Int,
+      }),
+    ),
+  );
+  let managedInternalOrigin: string | undefined;
+  let managedInternalOriginBackedByHubConfig = false;
   const stateLock = yield* Semaphore.make(1);
   const bindingError = new RemoteWorkspaceRpcError({ reason: "binding_file" });
   const bindingFileIssue = "The WebCodex binding file is invalid or cannot be read safely.";
@@ -1002,13 +1048,66 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+  const fileStamp = (file: string) =>
+    Effect.tryPromise({
+      try: async () => fileStampOf(await NodeFSP.lstat(file, { bigint: true })),
+      catch: (error) => (isMissingFile(error) ? "missing" : undefined),
+    }).pipe(Effect.catch(Effect.succeed));
+  const readManagedHubInternalOrigin = Effect.fn("RemoteWorkspace.readManagedHubInternalOrigin")(
+    function* (hubStamp?: string) {
+      const stamp = hubStamp ?? (yield* fileStamp(hubConfigFile));
+      if (stamp === undefined || stamp === "missing") {
+        return { hasConfig: false, origin: undefined } as const;
+      }
+      const raw = yield* readPrivateFile(hubConfigFile, bindingError, stamp).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (raw === undefined) return { hasConfig: true, origin: undefined } as const;
+      const parsed = yield* decodeManagedHubConfig(raw).pipe(Effect.option);
+      if (
+        Option.isNone(parsed) ||
+        !parsed.value.useManagedHub ||
+        parsed.value.port < 1024 ||
+        parsed.value.port > 65535
+      ) {
+        return { hasConfig: true, origin: undefined } as const;
+      }
+      const trimmedHost = parsed.value.listenHost.trim();
+      if (trimmedHost.length === 0) return { hasConfig: true, origin: undefined } as const;
+      const connectHost =
+        trimmedHost === "0.0.0.0" || trimmedHost === "::" || trimmedHost === "[::]"
+          ? "127.0.0.1"
+          : trimmedHost.includes(":") && !trimmedHost.startsWith("[")
+            ? `[${trimmedHost}]`
+            : trimmedHost;
+      return {
+        hasConfig: true,
+        origin: parseExactHttpIpOrigin(`http://${connectHost}:${parsed.value.port}`),
+      } as const;
+    },
+  );
   const loadBinding = Effect.fn("RemoteWorkspace.loadBinding")(function* (
     stamp: string | undefined,
+    hubStamp?: string | undefined,
   ) {
     const contents = yield* readPrivateFile(bindingFile, bindingError, stamp);
     if (contents === undefined) return undefined;
     const config = yield* decodeConfig(contents).pipe(Effect.mapError(() => bindingError));
-    const origin = typeof config.url === "string" ? parseOrigin(config.url) : undefined;
+    const hub = yield* readManagedHubInternalOrigin(hubStamp);
+    // Persisted hub-config.json is authoritative once present; disabling useManagedHub or
+    // deleting hub-config.json revokes any cached managed IP origin without needing a restart.
+    if (hub.hasConfig) {
+      managedInternalOriginBackedByHubConfig = true;
+      if (hub.origin === undefined) {
+        managedInternalOrigin = undefined;
+      }
+    } else if (managedInternalOriginBackedByHubConfig) {
+      managedInternalOrigin = undefined;
+      managedInternalOriginBackedByHubConfig = false;
+    }
+    const allowedInternalOrigin = hub.hasConfig ? hub.origin : managedInternalOrigin;
+    const origin =
+      typeof config.url === "string" ? parseOrigin(config.url, allowedInternalOrigin) : undefined;
     const trustedSubpaths = normalizeTrustedSubpathsMap(config.projects, config.trustedSubpaths);
     const modes = normalizeModesMap(config.projects, config.modes);
     const capabilities = normalizeCapabilitiesMap(config.projects, config.capabilities);
@@ -1045,25 +1144,26 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const fileStamp = (file: string) =>
-    Effect.tryPromise({
-      try: async () => fileStampOf(await NodeFSP.lstat(file, { bigint: true })),
-      catch: (error) => (isMissingFile(error) ? "missing" : undefined),
-    }).pipe(Effect.catch(Effect.succeed));
   const readStamp = Effect.all(
-    { binding: fileStamp(bindingFile), pat: fileStamp(patFile) },
-    { concurrency: 2 },
+    {
+      binding: fileStamp(bindingFile),
+      pat: fileStamp(patFile),
+      hubConfig: fileStamp(hubConfigFile),
+    },
+    { concurrency: 3 },
   );
   type Stamp = Effect.Success<typeof readStamp>;
   const sameStamp = (left: Stamp, right: Stamp | undefined) =>
     left.binding !== undefined &&
     left.pat !== undefined &&
+    left.hubConfig !== undefined &&
     left.binding === right?.binding &&
-    left.pat === right?.pat;
+    left.pat === right?.pat &&
+    left.hubConfig === right?.hubConfig;
 
   let identity: Effect.Success<ReturnType<typeof loadIdentity>> | undefined;
   const loadState = Effect.fn("RemoteWorkspace.loadState")(function* (before: Stamp) {
-    const binding = yield* loadBinding(before.binding).pipe(Effect.result);
+    const binding = yield* loadBinding(before.binding, before.hubConfig).pipe(Effect.result);
     const pat = yield* loadPat(before.pat).pipe(Effect.result);
     const after = yield* readStamp;
     const stamp = sameStamp(before, after) ? before : undefined;
@@ -1224,6 +1324,7 @@ const make = Effect.gen(function* () {
 
   const configure = Effect.fn("RemoteWorkspace.configure")(function* (
     input: RemoteWorkspaceConfigureInput,
+    options?: RemoteWorkspaceConfigureOptions,
   ) {
     yield* requireRegularFile(bindingFile, bindingError);
     yield* requireRegularFile(patFile, patError);
@@ -1234,11 +1335,20 @@ const make = Effect.gen(function* () {
         Effect.andThen(syncDirectory(stateDir)),
         Effect.mapError(() => bindingError),
       );
+      managedInternalOrigin = undefined;
+      managedInternalOriginBackedByHubConfig = false;
       return;
     }
     const { status, stamp } = yield* refresh(true);
     if (stamp === undefined) return yield* bindingError;
-    const endpoint = input.endpoint === undefined ? undefined : parseOrigin(input.endpoint);
+    const requestedInternalOrigin =
+      options?.allowInternalOrigin === undefined
+        ? undefined
+        : parseExactHttpIpOrigin(options.allowInternalOrigin);
+    const endpoint =
+      input.endpoint === undefined
+        ? undefined
+        : parseOrigin(input.endpoint, requestedInternalOrigin);
     if (input.endpoint !== undefined && endpoint === undefined) {
       return yield* new RemoteWorkspaceRpcError({ reason: "invalid_endpoint" });
     }
@@ -1258,7 +1368,17 @@ const make = Effect.gen(function* () {
     }
     const changeOrigin = endpoint !== undefined && endpoint !== status.endpoint;
     if (token === null || changeOrigin) yield* removePat;
-    if (endpoint !== undefined)
+    if (endpoint !== undefined) {
+      const previousManagedInternalOrigin = managedInternalOrigin;
+      const previousManagedInternalOriginBackedByHubConfig = managedInternalOriginBackedByHubConfig;
+      managedInternalOrigin =
+        requestedInternalOrigin !== undefined &&
+        endpoint === requestedInternalOrigin &&
+        parseOrigin(endpoint) === undefined
+          ? endpoint
+          : undefined;
+      managedInternalOriginBackedByHubConfig =
+        managedInternalOrigin !== undefined && stamp.hubConfig !== "missing";
       yield* writeBinding(
         endpoint,
         status.bindings,
@@ -1266,7 +1386,15 @@ const make = Effect.gen(function* () {
         status.modes,
         status.capabilities,
         status.privateTerms,
+      ).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            managedInternalOrigin = previousManagedInternalOrigin;
+            managedInternalOriginBackedByHubConfig = previousManagedInternalOriginBackedByHubConfig;
+          }),
+        ),
       );
+    }
     if (typeof token === "string" && origin !== null) {
       const contents = yield* encodeBoundPat({ origin, token }).pipe(
         Effect.mapError(() => patError),
@@ -1416,7 +1544,10 @@ const make = Effect.gen(function* () {
       return { body, status };
     }).pipe(
       Effect.scoped,
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+      Effect.provideService(
+        FetchHttpClient.RequestInit,
+        directRequestInitForOrigin(config.origin, { redirect: "error" }),
+      ),
       Effect.withTracerEnabled(false),
       Effect.timeoutOrElse({
         duration: "140 seconds",
@@ -1604,7 +1735,17 @@ const make = Effect.gen(function* () {
               try: () => {
                 const binding = fileStampOf(NodeFS.lstatSync(bindingFile, { bigint: true }));
                 const pat = fileStampOf(NodeFS.lstatSync(patFile, { bigint: true }));
-                return { binding, pat };
+                let hubConfig: string;
+                try {
+                  hubConfig = fileStampOf(NodeFS.lstatSync(hubConfigFile, { bigint: true }));
+                } catch (error) {
+                  if (isMissingFile(error)) {
+                    hubConfig = "missing";
+                  } else {
+                    throw error;
+                  }
+                }
+                return { binding, pat, hubConfig };
               },
               catch: () => changed,
             }).pipe(

@@ -5879,6 +5879,8 @@
   "bcb0e4d1467fcfd6": "Generate pairing code",
   "487ea1da79e3e3aa": "Start Hub",
   "9be100f6f1b28ffe": "Pairing code · {code}",
+  "161cd10b5ccdc3fb": "macOS runner enroll",
+  "679e55e8ba245b05": "Linux VPS runner enroll",
   "7261ae9b4a36667c": "WebCodex target",
   "91b0eb6e8e74bc4e": "Trusted subdirectories (optional)",
   "e43e24463c826e04": "Local directory · {path}",

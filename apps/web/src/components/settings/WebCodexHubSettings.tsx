@@ -31,6 +31,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
+import { parseWebCodexHubPort } from "./WebCodexHubSettings.logic";
 
 const isWebCodexHubRpcError = Schema.is(WebCodexHubRpcError);
 
@@ -146,11 +147,11 @@ export function WebCodexHubSettings({
   const advertiseUrl = advertiseDraft ?? hubStatus.runnerAdvertiseUrl ?? "";
   const autoStart = autoStartDraft ?? hubStatus.enabled;
 
-  const parsedPort = Number.parseInt(listenPortText.trim(), 10);
-  const portValid = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
+  const parsedPort = parseWebCodexHubPort(listenPortText);
+  const portValid = parsedPort !== null;
   const configDirty =
     listenHost.trim() !== hubStatus.listenHost ||
-    (portValid && parsedPort !== hubStatus.port) ||
+    (parsedPort !== null && parsedPort !== hubStatus.port) ||
     (advertiseUrl.trim() || null) !== (hubStatus.runnerAdvertiseUrl ?? null) ||
     autoStart !== hubStatus.enabled;
 
@@ -203,7 +204,7 @@ export function WebCodexHubSettings({
   }
 
   async function handleSaveHubConfig() {
-    if (!canRun || !portValid) return;
+    if (!canRun || parsedPort === null) return;
     setBusyAction("configure");
     setErrorMessage(null);
     const result = await configureHub({

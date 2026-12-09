@@ -14,6 +14,7 @@ import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import {
   FetchHttpClient,
@@ -25,6 +26,7 @@ import {
 import { isObject } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { directRequestInitForOrigin } from "../outboundHttp.ts";
 import {
   compileWebCodexIdentity,
   getIdentityProbeCommand,
@@ -173,10 +175,16 @@ const jsonRpcErrorObject = (
   error: { code, message },
 });
 
-const jsonRpcErrorResponse = (id: unknown, code: number, message: string, status = 200) =>
+const jsonRpcErrorResponse = (
+  id: unknown,
+  code: number,
+  message: string,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+) =>
   HttpServerResponse.jsonUnsafe(jsonRpcErrorObject(id, code, message), {
     status,
-    headers: { "cache-control": "no-store" },
+    headers: { "cache-control": "no-store", ...extraHeaders },
   });
 
 const parseJsonRpcPayloadsFromText = (rawText: string, contentType: string): Array<unknown> => {
@@ -602,11 +610,60 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
   }
 
   let nextSessionGeneration = 1;
+  const initSequences = new Map<string, number>();
+  const bumpInitSequence = (key: string): number => {
+    const next = (initSequences.get(key) ?? 0) + 1;
+    initSequences.set(key, next);
+    return next;
+  };
+  type SessionRecoveryOutcome =
+    | {
+        readonly ok: true;
+        readonly sessionId: string | undefined;
+        readonly publishedGeneration: number;
+      }
+    | { readonly ok: false };
+  const pendingSessionInits = new Map<
+    string,
+    {
+      readonly deferred: Deferred.Deferred<SessionRecoveryOutcome>;
+      readonly expiredGeneration: number;
+      readonly expiredSessionId: string | undefined;
+      readonly recoveryGeneration: number;
+    }
+  >();
+  const lastRecoveryByKey = new Map<
+    string,
+    {
+      readonly fromGeneration: number;
+      readonly fromSessionId: string | undefined;
+      readonly toGeneration: number;
+      readonly toSessionId: string;
+    }
+  >();
+  // Tracks pre-recovery session IDs that a client may still hold if its replay was interrupted
+  // before it received the replacement header, so client shutdown DELETE still closes upstream.
+  const recoveredSessionAliasesByKey = new Map<string, Set<string>>();
+  const recordRecoveredSessionAlias = (key: string, oldSessionId: string | undefined): void => {
+    if (oldSessionId === undefined) return;
+    let aliases = recoveredSessionAliasesByKey.get(key);
+    if (aliases === undefined) {
+      aliases = new Set();
+      recoveredSessionAliasesByKey.set(key, aliases);
+    }
+    aliases.add(oldSessionId);
+  };
   const sessionIds = makeBoundedIdleMap<TrackedSessionEntry>({
     maxSize: maxTrackedSessions,
     idleTtlMs,
     isActive: (key) => isSessionActive(key),
-    onEvict: (key) => clearSessionJobTrackers(key),
+    onEvict: (key) => {
+      clearSessionJobTrackers(key);
+      pendingSessionInits.delete(key);
+      lastRecoveryByKey.delete(key);
+      recoveredSessionAliasesByKey.delete(key);
+      initSequences.delete(key);
+    },
   });
   const getTrackedSession = (key: string, now: number): string | undefined =>
     sessionIds.get(key, now)?.sessionId;
@@ -622,7 +679,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     sessionId: string,
     now: number,
     bumpGen = false,
-  ): void => {
+  ): number => {
     const prev = sessionIds.get(key, now);
     const generation = bumpGen || prev === undefined ? nextSessionGeneration++ : prev.generation;
     sessionIds.set(
@@ -636,33 +693,47 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       },
       now,
     );
+    return generation;
   };
-  const pendingSessionInits = new Map<
-    string,
-    {
-      readonly deferred: Deferred.Deferred<string | undefined>;
-      readonly generation: number;
-    }
-  >();
+  const clearTrackedSessionId = (key: string, now: number): void => {
+    const prev = sessionIds.get(key, now);
+    if (prev === undefined) return;
+    sessionIds.set(
+      key,
+      {
+        sessionId: undefined,
+        generation: prev.generation,
+        ...(prev.lastDeleteGeneration === undefined
+          ? {}
+          : { lastDeleteGeneration: prev.lastDeleteGeneration }),
+      },
+      now,
+    );
+  };
 
   const markSessionDeleted = (key: string, now: number): number => {
     const generation = nextSessionGeneration++;
+    bumpInitSequence(key);
     sessionIds.set(
       key,
       { sessionId: undefined, generation, deleted: true, lastDeleteGeneration: generation },
       now,
     );
     pendingSessionInits.delete(key);
+    lastRecoveryByKey.delete(key);
+    recoveredSessionAliasesByKey.delete(key);
     clearSessionJobTrackers(key);
     return generation;
   };
   const beginSessionRecoveryState = (key: string, now: number): number => {
     const prev = sessionIds.get(key, now);
     const generation = nextSessionGeneration++;
+    // Keep the recovering session ID registered during the handshake so concurrent
+    // stale POST/GET/DELETE requests with an older ID are still rejected cleanly.
     sessionIds.set(
       key,
       {
-        sessionId: undefined,
+        sessionId: prev?.sessionId,
         generation,
         ...(prev?.lastDeleteGeneration === undefined
           ? {}
@@ -670,6 +741,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       },
       now,
     );
+    lastRecoveryByKey.delete(key);
     clearSessionJobTrackers(key);
     return generation;
   };
@@ -891,6 +963,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     readonly sessionId?: string | undefined;
     readonly protocolVersion?: string | undefined;
     readonly timeout?: Duration.Input | undefined;
+    readonly onUpstreamSessionId?: ((sessionId: string) => void) | undefined;
   }) {
     const endpoint = new URL("/mcp", input.origin).href;
     let req =
@@ -916,24 +989,31 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       const response = yield* httpClient
         .execute(req)
         .pipe(Effect.mapError(() => "upstream_unreachable" as const));
+      const rawSessionId = response.headers["mcp-session-id"];
+      const upstreamSessionId =
+        typeof rawSessionId === "string" && rawSessionId.trim().length > 0
+          ? rawSessionId.trim()
+          : undefined;
+      if (upstreamSessionId !== undefined) {
+        input.onUpstreamSessionId?.(upstreamSessionId);
+      }
       const text =
         response.status === 204 || response.status === 304
           ? ""
           : yield* readBoundedBodyText(response.stream);
-      const upstreamSessionId = response.headers["mcp-session-id"];
       const contentType = response.headers["content-type"] ?? "application/json";
       return {
         status: response.status,
         text,
         contentType,
-        upstreamSessionId:
-          typeof upstreamSessionId === "string" && upstreamSessionId.trim().length > 0
-            ? upstreamSessionId.trim()
-            : undefined,
+        upstreamSessionId,
       };
     }).pipe(
       Effect.scoped,
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+      Effect.provideService(
+        FetchHttpClient.RequestInit,
+        directRequestInitForOrigin(input.origin, { redirect: "error" }),
+      ),
       Effect.withTracerEnabled(false),
       Effect.timeoutOrElse({
         duration: input.timeout ?? PROXY_TIMEOUT,
@@ -1323,10 +1403,20 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     return fetched.filter((entry): entry is Record<string, unknown> => entry !== null);
   });
 
-  const hasActivePendingInit = (key: string, now: number): boolean => {
-    const existing = pendingSessionInits.get(key);
-    return existing !== undefined && existing.generation === getSessionGeneration(key, now);
-  };
+  const closeSupersededSession = (
+    origin: string,
+    token: string,
+    sessionId: string,
+    protocolVersion: string | undefined,
+  ) =>
+    forwardUpstream({
+      origin,
+      token,
+      method: "DELETE",
+      sessionId,
+      protocolVersion,
+      timeout: "2 seconds",
+    }).pipe(Effect.ignore);
 
   const initializeUpstreamSession = Effect.fn(
     "RedactingWebCodexMcpProxy.initializeUpstreamSession",
@@ -1335,24 +1425,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
     origin: string,
     token: string,
     protocolVersion: string | undefined,
-  ) {
+    expectedGeneration: number,
+    expiredSessionId: string | undefined,
+  ): Effect.fn.Return<SessionRecoveryOutcome> {
     const key = sessionKey(threadId, origin);
-    const initStartNow = yield* Clock.currentTimeMillis;
-    const initStartGen = getSessionGeneration(key, initStartNow);
-    const existingInit = pendingSessionInits.get(key);
-    if (existingInit !== undefined && existingInit.generation === initStartGen) {
-      return yield* Deferred.await(existingInit.deferred);
-    }
-    const initDeferred = Deferred.makeUnsafe<string | undefined>();
-    const pendingEntry = { deferred: initDeferred, generation: initStartGen };
-    pendingSessionInits.set(key, pendingEntry);
-    let resolvedSession: string | undefined;
+    let unackedSessionId: string | undefined;
+    let published = false;
     return yield* Effect.gen(function* () {
       const initResult = yield* forwardUpstream({
         origin,
         token,
         method: "POST",
         protocolVersion,
+        onUpstreamSessionId: (sid) => {
+          unackedSessionId = sid;
+        },
         body: {
           jsonrpc: "2.0",
           id: "t3-proxy-init",
@@ -1365,18 +1452,46 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         },
       }).pipe(Effect.result);
       if (initResult._tag === "Failure" || initResult.success.status >= 400) {
-        return undefined;
+        if (unackedSessionId !== undefined) {
+          yield* closeSupersededSession(origin, token, unackedSessionId, protocolVersion);
+          unackedSessionId = undefined;
+        }
+        const failNow = yield* Clock.currentTimeMillis;
+        if (getSessionGeneration(key, failNow) === expectedGeneration) {
+          clearTrackedSessionId(key, failNow);
+        }
+        return { ok: false as const };
       }
-      recordServerVersionFromPayloads(
-        origin,
-        parseJsonRpcPayloadsFromText(initResult.success.text, initResult.success.contentType),
+      const initPayloads = parseJsonRpcPayloadsFromText(
+        initResult.success.text,
+        initResult.success.contentType,
       );
+      const initSucceeded =
+        initPayloads.some(
+          (payload) => isRecord(payload) && "result" in payload && !("error" in payload),
+        ) && !initPayloads.some((payload) => isRecord(payload) && "error" in payload);
+      if (!initSucceeded) {
+        const failedSessionId = initResult.success.upstreamSessionId ?? unackedSessionId;
+        if (failedSessionId !== undefined) {
+          yield* closeSupersededSession(origin, token, failedSessionId, protocolVersion);
+          unackedSessionId = undefined;
+        }
+        const failNow = yield* Clock.currentTimeMillis;
+        if (getSessionGeneration(key, failNow) === expectedGeneration) {
+          clearTrackedSessionId(key, failNow);
+        }
+        return { ok: false as const };
+      }
+      recordServerVersionFromPayloads(origin, initPayloads);
       let nextSessionId = initResult.success.upstreamSessionId;
+      unackedSessionId = nextSessionId;
       const preAckNow = yield* Clock.currentTimeMillis;
-      if (getSessionGeneration(key, preAckNow) !== initStartGen) {
-        // A concurrent DELETE or explicit initialize invalidated this recovery before ack.
-        resolvedSession = getTrackedSession(key, preAckNow);
-        return resolvedSession;
+      if (getSessionGeneration(key, preAckNow) !== expectedGeneration) {
+        if (nextSessionId !== undefined) {
+          yield* closeSupersededSession(origin, token, nextSessionId, protocolVersion);
+          unackedSessionId = undefined;
+        }
+        return { ok: false as const };
       }
       const initAckResult = yield* forwardUpstream({
         origin,
@@ -1384,35 +1499,60 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         method: "POST",
         sessionId: nextSessionId,
         protocolVersion,
+        onUpstreamSessionId: (sid) => {
+          unackedSessionId = sid;
+        },
         body: {
           jsonrpc: "2.0",
           method: "notifications/initialized",
         },
       }).pipe(Effect.result);
       if (initAckResult._tag === "Failure" || initAckResult.success.status >= 400) {
-        return undefined;
+        if (nextSessionId !== undefined) {
+          yield* closeSupersededSession(origin, token, nextSessionId, protocolVersion);
+          unackedSessionId = undefined;
+        }
+        const failNow = yield* Clock.currentTimeMillis;
+        if (getSessionGeneration(key, failNow) === expectedGeneration) {
+          clearTrackedSessionId(key, failNow);
+        }
+        return { ok: false as const };
       }
       if (initAckResult.success.upstreamSessionId !== undefined) {
         nextSessionId = initAckResult.success.upstreamSessionId;
+        unackedSessionId = nextSessionId;
       }
       const ackNow = yield* Clock.currentTimeMillis;
-      if (getSessionGeneration(key, ackNow) === initStartGen) {
+      if (getSessionGeneration(key, ackNow) !== expectedGeneration) {
         if (nextSessionId !== undefined) {
-          setTrackedSession(key, nextSessionId, ackNow, true);
+          yield* closeSupersededSession(origin, token, nextSessionId, protocolVersion);
+          unackedSessionId = undefined;
         }
-        resolvedSession = nextSessionId;
-      } else {
-        // A concurrent DELETE, explicit initialize, or response-header publication invalidated this recovery.
-        resolvedSession = getTrackedSession(key, ackNow);
+        return { ok: false as const };
       }
-      return resolvedSession;
+      let publishedGeneration = expectedGeneration;
+      if (nextSessionId !== undefined) {
+        publishedGeneration = setTrackedSession(key, nextSessionId, ackNow, true);
+        if (expiredSessionId !== nextSessionId) {
+          recordRecoveredSessionAlias(key, expiredSessionId);
+        }
+      } else {
+        clearTrackedSessionId(key, ackNow);
+      }
+      published = true;
+      unackedSessionId = undefined;
+      return { ok: true as const, sessionId: nextSessionId, publishedGeneration };
     }).pipe(
-      Effect.ensuring(
+      Effect.onInterrupt(() =>
         Effect.gen(function* () {
-          if (pendingSessionInits.get(key) === pendingEntry) {
-            pendingSessionInits.delete(key);
+          if (!published && unackedSessionId !== undefined) {
+            yield* closeSupersededSession(origin, token, unackedSessionId, protocolVersion);
+            unackedSessionId = undefined;
           }
-          yield* Deferred.succeed(initDeferred, resolvedSession);
+          const intNow = yield* Clock.currentTimeMillis;
+          if (!published && getSessionGeneration(key, intNow) === expectedGeneration) {
+            clearTrackedSessionId(key, intNow);
+          }
         }),
       ),
     );
@@ -1780,27 +1920,92 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           : undefined;
 
       if (request.method === "GET" || request.method === "DELETE") {
+        const requestedSessionId =
+          typeof request.headers["mcp-session-id"] === "string" &&
+          request.headers["mcp-session-id"].trim().length > 0
+            ? request.headers["mcp-session-id"].trim()
+            : undefined;
         const access = yield* remoteWorkspace
           .resolveFullProxyAccess(threadId, authority, "read")
           .pipe(Effect.result);
         if (access._tag === "Failure") {
+          if (request.method === "DELETE") {
+            const active = yield* remoteWorkspace
+              .getActiveConnection()
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (active !== undefined) {
+              const delNow = yield* Clock.currentTimeMillis;
+              const key = sessionKey(threadId, active.origin);
+              const trackedSession = getTrackedSession(key, delNow);
+              if (trackedSession !== undefined) {
+                const isRecoveredAlias =
+                  requestedSessionId !== undefined &&
+                  recoveredSessionAliasesByKey.get(key)?.has(requestedSessionId) === true;
+                if (
+                  requestedSessionId !== undefined &&
+                  requestedSessionId !== trackedSession &&
+                  !isRecoveredAlias
+                ) {
+                  return HttpServerResponse.empty({ status: 204 });
+                }
+                markSessionDeleted(key, delNow);
+                const forwarded = yield* forwardUpstream({
+                  origin: active.origin,
+                  token: active.token,
+                  method: "DELETE",
+                  sessionId: trackedSession,
+                  protocolVersion,
+                }).pipe(Effect.result);
+                return HttpServerResponse.empty({
+                  status: forwarded._tag === "Success" ? forwarded.success.status : 204,
+                });
+              }
+            }
+          }
           return jsonRpcErrorResponse(null, -32001, access.failure.message, 403);
         }
         const now = yield* Clock.currentTimeMillis;
         const key = sessionKey(threadId, access.success.origin);
         let upstreamSession = getTrackedSession(key, now);
         if (request.method === "DELETE") {
+          const isRecoveredAlias =
+            requestedSessionId !== undefined &&
+            recoveredSessionAliasesByKey.get(key)?.has(requestedSessionId) === true;
+          if (
+            requestedSessionId !== undefined &&
+            upstreamSession !== undefined &&
+            requestedSessionId !== upstreamSession &&
+            !isRecoveredAlias
+          ) {
+            return HttpServerResponse.empty({ status: 204 });
+          }
           markSessionDeleted(key, now);
           rotateScopeIdentity(getScopeMemory(threadId, access.success, now, pinScope));
         } else {
+          if (
+            requestedSessionId !== undefined &&
+            upstreamSession !== undefined &&
+            requestedSessionId !== upstreamSession
+          ) {
+            return jsonRpcErrorResponse(
+              null,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              404,
+            );
+          }
+          if (requestedSessionId !== undefined && requestedSessionId === upstreamSession) {
+            recoveredSessionAliasesByKey.delete(key);
+          }
           pinSession(key);
         }
+        const getStartGen = getSessionGeneration(key, now);
         if (request.method === "GET")
           yield* loadIdentity(
             threadId,
             access.success,
             upstreamSession,
-            getSessionGeneration(key, now),
+            getStartGen,
             protocolVersion,
             pinScope,
           );
@@ -1808,6 +2013,17 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         // pre-dispatch yields cannot pair an older session with a replacement runner's dictionary.
         const dispatchNow = yield* Clock.currentTimeMillis;
         if (request.method === "GET") {
+          if (
+            requestedSessionId !== undefined &&
+            getSessionGeneration(key, dispatchNow) !== getStartGen
+          ) {
+            return jsonRpcErrorResponse(
+              null,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              404,
+            );
+          }
           upstreamSession = getTrackedSession(key, dispatchNow);
         }
         const dispatchedSessionId = upstreamSession;
@@ -1855,10 +2071,21 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           if (!staleConcurrentGet) {
             const changed = currentSession !== forwarded.success.upstreamSessionId;
             if (changed) {
+              pendingSessionInits.delete(key);
+              lastRecoveryByKey.delete(key);
+              recoveredSessionAliasesByKey.delete(key);
               clearSessionJobTrackers(key);
               rotateScopeIdentity(scopeMemory);
             }
             setTrackedSession(key, forwarded.success.upstreamSessionId, getResponseNow, changed);
+            if (changed && currentSession !== undefined) {
+              yield* closeSupersededSession(
+                access.success.origin,
+                access.success.token,
+                currentSession,
+                protocolVersion,
+              );
+            }
           }
         }
         if (forwarded.success.text.trim().length === 0) {
@@ -1974,6 +2201,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       const preparedEntries: PreparedRpcMessageEntry[] = [];
       const immediateErrors: Record<string, Schema.Json>[] = [];
+      let failedInitializedNotificationError: string | undefined;
       let resolvedAccess: ProxyAccess | undefined;
       let isToolsList = false;
       let isInitialize = false;
@@ -1999,6 +2227,14 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!prepared.ok) {
           if (!isRecord(msg) || expectsJsonRpcResponse(msg)) {
             immediateErrors.push(prepared.errorPayload);
+          } else if (msg.method === "notifications/initialized") {
+            const errObj = isRecord(prepared.errorPayload.error)
+              ? prepared.errorPayload.error
+              : undefined;
+            failedInitializedNotificationError =
+              typeof errObj?.message === "string"
+                ? errObj.message
+                : "No active WebCodex full-mode binding.";
           }
         } else {
           if (
@@ -2067,6 +2303,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
 
       if (preparedEntries.length === 0) {
         if (immediateErrors.length === 0) {
+          if (failedInitializedNotificationError !== undefined) {
+            return jsonRpcErrorResponse(null, -32001, failedInitializedNotificationError, 403);
+          }
           return HttpServerResponse.empty({
             status: 202,
             headers: { "cache-control": "no-store" },
@@ -2095,14 +2334,97 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return jsonRpcErrorResponse(null, -32001, "No active WebCodex full-mode binding.", 403);
       }
 
+      const isInitializedNotification = preparedEntries.some(
+        (entry) => isRecord(entry.message) && entry.message.method === "notifications/initialized",
+      );
+      const hasRequestExpectingResponseInitial = preparedEntries.some((entry) =>
+        expectsJsonRpcResponse(entry.message),
+      );
+      const requestedSessionId =
+        typeof request.headers["mcp-session-id"] === "string" &&
+        request.headers["mcp-session-id"].trim().length > 0
+          ? request.headers["mcp-session-id"].trim()
+          : undefined;
+
       const now = yield* Clock.currentTimeMillis;
       const key = sessionKey(threadId, resolvedAccess.origin);
-      const requestEntryGen = getSessionGeneration(key, now);
-      let upstreamSession = isInitialize ? undefined : getTrackedSession(key, now);
+      const trackedSession = getTrackedSession(key, now);
+      if (
+        !isInitialize &&
+        requestedSessionId !== undefined &&
+        trackedSession !== undefined &&
+        requestedSessionId !== trackedSession
+      ) {
+        return jsonRpcErrorResponse(
+          null,
+          -32001,
+          "WebCodex MCP session was superseded by a newer client session.",
+          404,
+        );
+      }
+      if (
+        !isInitialize &&
+        requestedSessionId !== undefined &&
+        requestedSessionId === trackedSession
+      ) {
+        recoveredSessionAliasesByKey.delete(key);
+      }
+      let requestEntryGen = getSessionGeneration(key, now);
+      let upstreamSession = isInitialize ? undefined : trackedSession;
+      const dispatchedInitSequence = isInitialize ? bumpInitSequence(key) : undefined;
+      let joinedRecoveryAcked = false;
       pinSession(key);
 
+      if (!isInitialize && requestedSessionId !== undefined) {
+        const activePendingRecovery = pendingSessionInits.get(key);
+        if (
+          activePendingRecovery !== undefined &&
+          activePendingRecovery.expiredSessionId === requestedSessionId &&
+          requestEntryGen === activePendingRecovery.recoveryGeneration
+        ) {
+          const joined = yield* Deferred.await(activePendingRecovery.deferred);
+          const joinedNow = yield* Clock.currentTimeMillis;
+          if (!joined.ok) {
+            if (getSessionGeneration(key, joinedNow) !== activePendingRecovery.recoveryGeneration) {
+              return jsonRpcErrorResponse(
+                null,
+                -32001,
+                "WebCodex MCP session was superseded by a newer client session.",
+                404,
+              );
+            }
+            const fallbackId = isRecord(preparedEntries[0]?.message)
+              ? preparedEntries[0].message.id
+              : null;
+            if (!hasRequestExpectingResponseInitial) {
+              return HttpServerResponse.empty({
+                status: isInitializedNotification ? 502 : 202,
+                headers: { "cache-control": "no-store" },
+              });
+            }
+            return jsonRpcErrorResponse(
+              fallbackId,
+              -32002,
+              "Failed to re-establish WebCodex MCP session.",
+              502,
+            );
+          }
+          if (getSessionGeneration(key, joinedNow) !== joined.publishedGeneration) {
+            return jsonRpcErrorResponse(
+              null,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              404,
+            );
+          }
+          upstreamSession = joined.sessionId;
+          requestEntryGen = joined.publishedGeneration;
+          joinedRecoveryAcked = true;
+        }
+      }
+
       const scopeMemory = getScopeMemory(threadId, resolvedAccess, now, pinScope);
-      if (needsIdentity && !isInitialize)
+      if (needsIdentity && !isInitialize) {
         yield* loadIdentity(
           threadId,
           resolvedAccess,
@@ -2111,6 +2433,182 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           protocolVersion,
           pinScope,
         );
+        const postIdentityNow = yield* Clock.currentTimeMillis;
+        if (
+          requestedSessionId !== undefined &&
+          getSessionGeneration(key, postIdentityNow) !== requestEntryGen
+        ) {
+          const pendingAfterIdentity = pendingSessionInits.get(key);
+          const recentAfterIdentity = lastRecoveryByKey.get(key);
+          const currentTrackedAfterIdentity = getTrackedSession(key, postIdentityNow);
+          if (
+            !joinedRecoveryAcked &&
+            pendingAfterIdentity !== undefined &&
+            (pendingAfterIdentity.expiredGeneration === requestEntryGen ||
+              pendingAfterIdentity.recoveryGeneration === requestEntryGen) &&
+            pendingAfterIdentity.expiredSessionId === upstreamSession &&
+            getSessionGeneration(key, postIdentityNow) === pendingAfterIdentity.recoveryGeneration
+          ) {
+            const joined = yield* Deferred.await(pendingAfterIdentity.deferred);
+            const joinedNow = yield* Clock.currentTimeMillis;
+            if (!joined.ok) {
+              if (
+                getSessionGeneration(key, joinedNow) !== pendingAfterIdentity.recoveryGeneration
+              ) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
+                );
+              }
+              const fallbackId = isRecord(preparedEntries[0]?.message)
+                ? preparedEntries[0].message.id
+                : null;
+              if (!hasRequestExpectingResponseInitial) {
+                return HttpServerResponse.empty({
+                  status: isInitializedNotification ? 502 : 202,
+                  headers: { "cache-control": "no-store" },
+                });
+              }
+              return jsonRpcErrorResponse(
+                fallbackId,
+                -32002,
+                "Failed to re-establish WebCodex MCP session.",
+                502,
+              );
+            }
+            if (getSessionGeneration(key, joinedNow) !== joined.publishedGeneration) {
+              return jsonRpcErrorResponse(
+                null,
+                -32001,
+                "WebCodex MCP session was superseded by a newer client session.",
+                404,
+              );
+            }
+            upstreamSession = joined.sessionId;
+            requestEntryGen = joined.publishedGeneration;
+            joinedRecoveryAcked = true;
+          } else if (
+            !joinedRecoveryAcked &&
+            recentAfterIdentity !== undefined &&
+            (recentAfterIdentity.fromGeneration === requestEntryGen ||
+              recentAfterIdentity.toGeneration === requestEntryGen) &&
+            recentAfterIdentity.fromSessionId === upstreamSession &&
+            getSessionGeneration(key, postIdentityNow) === recentAfterIdentity.toGeneration &&
+            currentTrackedAfterIdentity === recentAfterIdentity.toSessionId
+          ) {
+            upstreamSession = recentAfterIdentity.toSessionId;
+            requestEntryGen = recentAfterIdentity.toGeneration;
+            joinedRecoveryAcked = true;
+          } else {
+            return jsonRpcErrorResponse(
+              null,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              404,
+            );
+          }
+        }
+      }
+
+      const runCoalescedSessionRecovery = Effect.fnUntraced(function* (
+        expiredGen: number,
+        expiredSid: string | undefined,
+      ) {
+        const recoverNow = yield* Clock.currentTimeMillis;
+        const currentTracked = getTrackedSession(key, recoverNow);
+        const existingPendingRecovery = pendingSessionInits.get(key);
+        const recentRecovery = lastRecoveryByKey.get(key);
+        if (
+          existingPendingRecovery !== undefined &&
+          (existingPendingRecovery.expiredGeneration === expiredGen ||
+            existingPendingRecovery.recoveryGeneration === expiredGen) &&
+          existingPendingRecovery.expiredSessionId === expiredSid &&
+          getSessionGeneration(key, recoverNow) === existingPendingRecovery.recoveryGeneration
+        ) {
+          const outcome = yield* Deferred.await(existingPendingRecovery.deferred);
+          return {
+            superseded: false as const,
+            outcome,
+            recoveryGeneration: existingPendingRecovery.recoveryGeneration,
+          };
+        }
+        if (
+          recentRecovery !== undefined &&
+          (recentRecovery.fromGeneration === expiredGen ||
+            recentRecovery.toGeneration === expiredGen) &&
+          recentRecovery.fromSessionId === expiredSid &&
+          getSessionGeneration(key, recoverNow) === recentRecovery.toGeneration &&
+          currentTracked === recentRecovery.toSessionId
+        ) {
+          return {
+            superseded: false as const,
+            outcome: {
+              ok: true as const,
+              sessionId: recentRecovery.toSessionId,
+              publishedGeneration: recentRecovery.toGeneration,
+            },
+            recoveryGeneration: recentRecovery.toGeneration,
+          };
+        }
+        if (
+          wasDeletedSince(key, expiredGen, recoverNow) ||
+          getSessionGeneration(key, recoverNow) !== expiredGen ||
+          (currentTracked !== undefined && currentTracked !== expiredSid)
+        ) {
+          return { superseded: true as const };
+        }
+        const recoveryGeneration = beginSessionRecoveryState(key, recoverNow);
+        // Rotate cached identity and project root BEFORE publishing the replacement
+        // session ID so concurrent requests cannot dispatch against stale identity state.
+        rotateScopeIdentity(scopeMemory);
+        const initDeferred = Deferred.makeUnsafe<SessionRecoveryOutcome>();
+        const pendingEntry = {
+          deferred: initDeferred,
+          expiredGeneration: expiredGen,
+          expiredSessionId: expiredSid,
+          recoveryGeneration,
+        };
+        pendingSessionInits.set(key, pendingEntry);
+        let recoveredOutcome: SessionRecoveryOutcome = { ok: false };
+        const outcome = yield* initializeUpstreamSession(
+          threadId,
+          resolvedAccess.origin,
+          resolvedAccess.token,
+          protocolVersion,
+          recoveryGeneration,
+          expiredSid,
+        ).pipe(
+          Effect.tap((res) =>
+            Effect.gen(function* () {
+              recoveredOutcome = res;
+              const tapNow = yield* Clock.currentTimeMillis;
+              if (
+                res.ok &&
+                res.sessionId !== undefined &&
+                getSessionGeneration(key, tapNow) === res.publishedGeneration
+              ) {
+                lastRecoveryByKey.set(key, {
+                  fromGeneration: expiredGen,
+                  fromSessionId: expiredSid,
+                  toGeneration: res.publishedGeneration,
+                  toSessionId: res.sessionId,
+                });
+              }
+            }),
+          ),
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (pendingSessionInits.get(key) === pendingEntry) {
+                pendingSessionInits.delete(key);
+              }
+              yield* Deferred.succeed(initDeferred, recoveredOutcome);
+            }),
+          ),
+        );
+        return { superseded: false as const, outcome, recoveryGeneration };
+      });
 
       const gateUnprobedIdentityRequiredDispatch = Effect.fnUntraced(function* (
         allowSessionRecovery: boolean,
@@ -2136,8 +2634,82 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         }
         yield* awaitPendingIdentityForResponse(scopeMemory);
         const postAwaitNow = yield* Clock.currentTimeMillis;
-        const postAwaitSession = isInitialize ? undefined : getTrackedSession(key, postAwaitNow);
-        const postAwaitSessionGen = getSessionGeneration(key, postAwaitNow);
+        if (
+          !isInitialize &&
+          requestedSessionId !== undefined &&
+          getSessionGeneration(key, postAwaitNow) !== requestEntryGen
+        ) {
+          const pendingAfterAwait = pendingSessionInits.get(key);
+          const recentAfterAwait = lastRecoveryByKey.get(key);
+          const currentTrackedAfterAwait = getTrackedSession(key, postAwaitNow);
+          if (
+            allowSessionRecovery &&
+            !joinedRecoveryAcked &&
+            pendingAfterAwait !== undefined &&
+            (pendingAfterAwait.expiredGeneration === requestEntryGen ||
+              pendingAfterAwait.recoveryGeneration === requestEntryGen) &&
+            pendingAfterAwait.expiredSessionId === upstreamSession &&
+            getSessionGeneration(key, postAwaitNow) === pendingAfterAwait.recoveryGeneration
+          ) {
+            const joined = yield* Deferred.await(pendingAfterAwait.deferred);
+            const joinedNow = yield* Clock.currentTimeMillis;
+            if (!joined.ok) {
+              if (getSessionGeneration(key, joinedNow) !== pendingAfterAwait.recoveryGeneration) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
+                );
+              }
+              const fallbackId = isRecord(preparedEntries[0]?.message)
+                ? preparedEntries[0].message.id
+                : null;
+              return jsonRpcErrorResponse(
+                fallbackId,
+                -32002,
+                "Failed to re-establish WebCodex MCP session.",
+                502,
+              );
+            }
+            if (getSessionGeneration(key, joinedNow) !== joined.publishedGeneration) {
+              return jsonRpcErrorResponse(
+                null,
+                -32001,
+                "WebCodex MCP session was superseded by a newer client session.",
+                404,
+              );
+            }
+            upstreamSession = joined.sessionId;
+            requestEntryGen = joined.publishedGeneration;
+            joinedRecoveryAcked = true;
+          } else if (
+            allowSessionRecovery &&
+            !joinedRecoveryAcked &&
+            recentAfterAwait !== undefined &&
+            (recentAfterAwait.fromGeneration === requestEntryGen ||
+              recentAfterAwait.toGeneration === requestEntryGen) &&
+            recentAfterAwait.fromSessionId === upstreamSession &&
+            getSessionGeneration(key, postAwaitNow) === recentAfterAwait.toGeneration &&
+            currentTrackedAfterAwait === recentAfterAwait.toSessionId
+          ) {
+            upstreamSession = recentAfterAwait.toSessionId;
+            requestEntryGen = recentAfterAwait.toGeneration;
+            joinedRecoveryAcked = true;
+          } else {
+            return jsonRpcErrorResponse(
+              null,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              404,
+            );
+          }
+        }
+        const postAwaitSessionNow = yield* Clock.currentTimeMillis;
+        const postAwaitSession = isInitialize
+          ? undefined
+          : getTrackedSession(key, postAwaitSessionNow);
+        const postAwaitSessionGen = getSessionGeneration(key, postAwaitSessionNow);
         let probed = isIdentityProbedForSession(
           compileScopeIdentity(scopeMemory, resolvedAccess),
           scopeMemory.identity,
@@ -2147,49 +2719,65 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!probed && allowSessionRecovery && scopeMemory.identity.sessionRejected === true) {
           const probeRecoverNow = yield* Clock.currentTimeMillis;
           if (!wasDeletedSince(key, requestEntryGen, probeRecoverNow)) {
-            if (hasActivePendingInit(key, probeRecoverNow)) {
-              upstreamSession = yield* initializeUpstreamSession(
-                threadId,
-                resolvedAccess.origin,
-                resolvedAccess.token,
-                protocolVersion,
-              );
-            } else {
-              const currentSession = getTrackedSession(key, probeRecoverNow);
-              if (currentSession !== undefined && currentSession !== upstreamSession) {
-                upstreamSession = currentSession;
-              } else {
-                beginSessionRecoveryState(key, probeRecoverNow);
-                rotateScopeIdentity(scopeMemory);
-                upstreamSession = yield* initializeUpstreamSession(
-                  threadId,
-                  resolvedAccess.origin,
-                  resolvedAccess.token,
-                  protocolVersion,
+            const probeRecovery = yield* runCoalescedSessionRecovery(
+              postAwaitSessionGen,
+              postAwaitSession,
+            );
+            if (probeRecovery.superseded) {
+              if (requestedSessionId !== undefined) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
                 );
               }
-            }
-            const postRecoverNow = yield* Clock.currentTimeMillis;
-            if (!wasDeletedSince(key, requestEntryGen, postRecoverNow)) {
-              const postRecoverSession = getTrackedSession(key, postRecoverNow);
-              const postRecoverSessionGen = getSessionGeneration(key, postRecoverNow);
-              upstreamSession = postRecoverSession;
-              yield* loadIdentity(
-                threadId,
-                resolvedAccess,
-                postRecoverSession,
-                postRecoverSessionGen,
-                protocolVersion,
-                pinScope,
-              );
-              yield* awaitPendingIdentityForResponse(scopeMemory);
-              const afterRecoverAwaitNow = yield* Clock.currentTimeMillis;
-              probed = isIdentityProbedForSession(
-                compileScopeIdentity(scopeMemory, resolvedAccess),
-                scopeMemory.identity,
-                getTrackedSession(key, afterRecoverAwaitNow),
-                getSessionGeneration(key, afterRecoverAwaitNow),
-              );
+            } else if (probeRecovery.outcome.ok) {
+              const postRecoverNow = yield* Clock.currentTimeMillis;
+              if (
+                !wasDeletedSince(key, requestEntryGen, postRecoverNow) &&
+                getSessionGeneration(key, postRecoverNow) ===
+                  probeRecovery.outcome.publishedGeneration
+              ) {
+                upstreamSession = probeRecovery.outcome.sessionId;
+                requestEntryGen = probeRecovery.outcome.publishedGeneration;
+                joinedRecoveryAcked = true;
+                yield* loadIdentity(
+                  threadId,
+                  resolvedAccess,
+                  upstreamSession,
+                  requestEntryGen,
+                  protocolVersion,
+                  pinScope,
+                );
+                yield* awaitPendingIdentityForResponse(scopeMemory);
+                const afterRecoverAwaitNow = yield* Clock.currentTimeMillis;
+                if (
+                  !isInitialize &&
+                  requestedSessionId !== undefined &&
+                  getSessionGeneration(key, afterRecoverAwaitNow) !== requestEntryGen
+                ) {
+                  return jsonRpcErrorResponse(
+                    null,
+                    -32001,
+                    "WebCodex MCP session was superseded by a newer client session.",
+                    404,
+                  );
+                }
+                probed = isIdentityProbedForSession(
+                  compileScopeIdentity(scopeMemory, resolvedAccess),
+                  scopeMemory.identity,
+                  getTrackedSession(key, afterRecoverAwaitNow),
+                  getSessionGeneration(key, afterRecoverAwaitNow),
+                );
+              } else if (requestedSessionId !== undefined) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
+                );
+              }
             }
           }
         }
@@ -2431,20 +3019,49 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       );
       if (preDispatchPlatformGateResponse !== undefined) return preDispatchPlatformGateResponse;
 
-      let sendPayload = isBatch
-        ? preparedEntries.map((entry) => entry.message)
-        : preparedEntries[0]?.message;
-      let upstream = yield* forwardUpstream({
-        origin: resolvedAccess.origin,
-        token: resolvedAccess.token,
-        method: "POST",
-        body: sendPayload,
-        sessionId: upstreamSession,
-        protocolVersion,
-      }).pipe(Effect.result);
+      if (
+        !isInitialize &&
+        requestedSessionId !== undefined &&
+        dispatchedSessionGen !== requestEntryGen
+      ) {
+        return jsonRpcErrorResponse(
+          null,
+          -32001,
+          "WebCodex MCP session was superseded by a newer client session.",
+          404,
+        );
+      }
+
+      const initialMessages = joinedRecoveryAcked
+        ? preparedEntries
+            .map((entry) => entry.message)
+            .filter((msg) => !(isRecord(msg) && msg.method === "notifications/initialized"))
+        : preparedEntries.map((entry) => entry.message);
+      let sendPayload = isBatch ? initialMessages : initialMessages[0];
+      let upstream =
+        initialMessages.length === 0
+          ? Result.succeed({
+              status: 202,
+              text: "",
+              contentType: "application/json",
+              upstreamSessionId: upstreamSession,
+            })
+          : yield* forwardUpstream({
+              origin: resolvedAccess.origin,
+              token: resolvedAccess.token,
+              method: "POST",
+              body: sendPayload,
+              sessionId: upstreamSession,
+              protocolVersion,
+            }).pipe(Effect.result);
+
+      const hasRequestExpectingResponse = preparedEntries.some((entry) =>
+        expectsJsonRpcResponse(entry.message),
+      );
 
       // Retry once with a fresh upstream MCP session if upstream rejected a missing/stale session.
-      // Fence recovery against a concurrent DELETE so a late 404 never reopens a deleted session.
+      // Fence recovery against a concurrent DELETE or newer initialize so a late 404 never reopens
+      // a closed or superseded session.
       if (
         !isInitialize &&
         upstream._tag === "Success" &&
@@ -2454,121 +3071,187 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         const recoverNow = yield* Clock.currentTimeMillis;
         const deletedAfterDispatch = wasDeletedSince(key, dispatchedSessionGen, recoverNow);
         if (!deletedAfterDispatch) {
-          if (hasActivePendingInit(key, recoverNow)) {
-            // Always await an in-flight recovery initialization (including notifications/initialized).
-            upstreamSession = yield* initializeUpstreamSession(
-              threadId,
-              resolvedAccess.origin,
-              resolvedAccess.token,
-              protocolVersion,
-            );
-          } else {
-            const currentSession = getTrackedSession(key, recoverNow);
-            if (currentSession !== undefined && currentSession !== dispatchedSessionId) {
-              // A concurrent request already replaced the expired session; reuse it instead of evicting it.
-              upstreamSession = currentSession;
-            } else {
-              beginSessionRecoveryState(key, recoverNow);
-              // Rotate cached identity and project root BEFORE publishing the replacement
-              // session ID so concurrent requests cannot dispatch against stale identity state.
-              rotateScopeIdentity(scopeMemory);
-              upstreamSession = yield* initializeUpstreamSession(
-                threadId,
-                resolvedAccess.origin,
-                resolvedAccess.token,
-                protocolVersion,
+          const recovery = yield* runCoalescedSessionRecovery(
+            dispatchedSessionGen,
+            dispatchedSessionId,
+          );
+          if (recovery.superseded) {
+            if (requestedSessionId !== undefined) {
+              return jsonRpcErrorResponse(
+                null,
+                -32001,
+                "WebCodex MCP session was superseded by a newer client session.",
+                404,
               );
             }
-          }
-          const recoveredNow = yield* Clock.currentTimeMillis;
-          const recoveredSessionGen = getSessionGeneration(key, recoveredNow);
-          upstreamSession = getTrackedSession(key, recoveredNow);
-          if (!wasDeletedSince(key, dispatchedSessionGen, recoveredNow)) {
-            if (needsIdentity) {
-              yield* loadIdentity(
-                threadId,
-                resolvedAccess,
-                upstreamSession,
-                recoveredSessionGen,
-                protocolVersion,
-                pinScope,
-              );
-              const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
-              if (retryGateResponse !== undefined) return retryGateResponse;
-              for (let attempt = 0; attempt < 3; attempt += 1) {
-                const retryReprepResponse = yield* refreshPlatformSensitiveEntries();
-                if (retryReprepResponse !== undefined) return retryReprepResponse;
-                const retrySnapshotPlatform = resolvePlatformFromSnapshot(
-                  scopeMemory.identity.platform,
-                  scopeMemory.projectRoot,
+          } else if (!recovery.outcome.ok) {
+            const recoveredNow = yield* Clock.currentTimeMillis;
+            if (getSessionGeneration(key, recoveredNow) !== recovery.recoveryGeneration) {
+              if (requestedSessionId !== undefined) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
                 );
+              }
+            } else {
+              const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
+              if (!hasRequestExpectingResponse) {
+                return HttpServerResponse.empty({
+                  status: isInitializedNotification ? 502 : 202,
+                  headers: { "cache-control": "no-store" },
+                });
+              }
+              return jsonRpcErrorResponse(
+                fallbackId,
+                -32002,
+                "Failed to re-establish WebCodex MCP session.",
+                502,
+              );
+            }
+          } else {
+            const recoveredNow = yield* Clock.currentTimeMillis;
+            const recoveredSessionGen = recovery.outcome.publishedGeneration;
+            if (
+              wasDeletedSince(key, dispatchedSessionGen, recoveredNow) ||
+              getSessionGeneration(key, recoveredNow) !== recoveredSessionGen
+            ) {
+              if (requestedSessionId !== undefined) {
+                return jsonRpcErrorResponse(
+                  null,
+                  -32001,
+                  "WebCodex MCP session was superseded by a newer client session.",
+                  404,
+                );
+              }
+            } else {
+              upstreamSession = recovery.outcome.sessionId;
+              requestEntryGen = recoveredSessionGen;
+              let retrySuperseded = false;
+              if (needsIdentity) {
+                yield* loadIdentity(
+                  threadId,
+                  resolvedAccess,
+                  upstreamSession,
+                  recoveredSessionGen,
+                  protocolVersion,
+                  pinScope,
+                );
+                const postRecoveryIdentityNow = yield* Clock.currentTimeMillis;
                 if (
-                  !preparedEntries.some(
-                    (entry) =>
-                      entry.originalMessage !== undefined &&
-                      entry.preparedPlatform !== retrySnapshotPlatform,
-                  )
+                  wasDeletedSince(key, dispatchedSessionGen, postRecoveryIdentityNow) ||
+                  getSessionGeneration(key, postRecoveryIdentityNow) !== recoveredSessionGen
                 ) {
-                  break;
+                  if (requestedSessionId !== undefined) {
+                    return jsonRpcErrorResponse(
+                      null,
+                      -32001,
+                      "WebCodex MCP session was superseded by a newer client session.",
+                      404,
+                    );
+                  }
+                  retrySuperseded = true;
+                }
+                if (!retrySuperseded) {
+                  const retryGateResponse = yield* gateUnprobedIdentityRequiredDispatch(false);
+                  if (retryGateResponse !== undefined) return retryGateResponse;
+                  for (let attempt = 0; attempt < 3; attempt += 1) {
+                    const retryReprepResponse = yield* refreshPlatformSensitiveEntries();
+                    if (retryReprepResponse !== undefined) return retryReprepResponse;
+                    const retrySnapshotPlatform = resolvePlatformFromSnapshot(
+                      scopeMemory.identity.platform,
+                      scopeMemory.projectRoot,
+                    );
+                    if (
+                      !preparedEntries.some(
+                        (entry) =>
+                          entry.originalMessage !== undefined &&
+                          entry.preparedPlatform !== retrySnapshotPlatform,
+                      )
+                    ) {
+                      break;
+                    }
+                  }
                 }
               }
-            }
-            // Re-check DELETE and rotation fences right before dispatching the retry after all waits.
-            dispatchNow = yield* Clock.currentTimeMillis;
-            if (
-              !wasDeletedSince(key, dispatchedSessionGen, dispatchNow) &&
-              getSessionGeneration(key, dispatchNow) === recoveredSessionGen
-            ) {
-              const liveRetrySession = getTrackedSession(key, dispatchNow);
-              if (liveRetrySession !== undefined || upstreamSession === undefined) {
-                upstreamSession = liveRetrySession;
-                dispatchedIdentityCache = scopeMemory.identity;
-                dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
-                dispatchedProjectRoot = scopeMemory.projectRoot;
-                dispatchedProjectRoots = [...scopeMemory.projectRoots];
-                dispatchedIdentity = compileScopeIdentity(
-                  scopeMemory,
-                  resolvedAccess,
-                  dispatchedIdentityCache,
-                );
-                dispatchedSessionId = upstreamSession;
-                dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
-                const retrySnapshotGateResponse = blockUnprobedSnapshotEntries(
-                  dispatchedIdentity,
-                  dispatchedIdentityCache,
-                  dispatchedSessionId,
-                  dispatchedSessionGen,
-                  dispatchNow,
-                );
-                if (retrySnapshotGateResponse !== undefined) return retrySnapshotGateResponse;
-                const retryPlatformGateResponse = blockMismatchedPlatformEntries(
-                  resolvePlatformFromSnapshot(
-                    dispatchedIdentityCache.platform,
-                    dispatchedProjectRoot,
-                  ),
-                  dispatchNow,
-                );
-                if (retryPlatformGateResponse !== undefined) return retryPlatformGateResponse;
-                sendPayload = isBatch
-                  ? preparedEntries.map((entry) => entry.message)
-                  : preparedEntries[0]?.message;
-                upstream = yield* forwardUpstream({
-                  origin: resolvedAccess.origin,
-                  token: resolvedAccess.token,
-                  method: "POST",
-                  body: sendPayload,
-                  sessionId: upstreamSession,
-                  protocolVersion,
-                }).pipe(Effect.result);
+              // Re-check DELETE and rotation fences right before dispatching the retry after all waits.
+              dispatchNow = yield* Clock.currentTimeMillis;
+              if (
+                retrySuperseded ||
+                wasDeletedSince(key, dispatchedSessionGen, dispatchNow) ||
+                getSessionGeneration(key, dispatchNow) !== recoveredSessionGen
+              ) {
+                if (requestedSessionId !== undefined) {
+                  return jsonRpcErrorResponse(
+                    null,
+                    -32001,
+                    "WebCodex MCP session was superseded by a newer client session.",
+                    404,
+                  );
+                }
+              } else {
+                const liveRetrySession = getTrackedSession(key, dispatchNow);
+                if (liveRetrySession !== undefined || upstreamSession === undefined) {
+                  upstreamSession = liveRetrySession;
+                  dispatchedIdentityCache = scopeMemory.identity;
+                  dispatchedProjectLookupGen = scopeMemory.projectLookupGeneration;
+                  dispatchedProjectRoot = scopeMemory.projectRoot;
+                  dispatchedProjectRoots = [...scopeMemory.projectRoots];
+                  dispatchedIdentity = compileScopeIdentity(
+                    scopeMemory,
+                    resolvedAccess,
+                    dispatchedIdentityCache,
+                  );
+                  dispatchedSessionId = upstreamSession;
+                  dispatchedSessionGen = recoveredSessionGen;
+                  const retrySnapshotGateResponse = blockUnprobedSnapshotEntries(
+                    dispatchedIdentity,
+                    dispatchedIdentityCache,
+                    dispatchedSessionId,
+                    dispatchedSessionGen,
+                    dispatchNow,
+                  );
+                  if (retrySnapshotGateResponse !== undefined) return retrySnapshotGateResponse;
+                  const retryPlatformGateResponse = blockMismatchedPlatformEntries(
+                    resolvePlatformFromSnapshot(
+                      dispatchedIdentityCache.platform,
+                      dispatchedProjectRoot,
+                    ),
+                    dispatchNow,
+                  );
+                  if (retryPlatformGateResponse !== undefined) return retryPlatformGateResponse;
+                  // Recovery already sent `notifications/initialized` on the replacement session; strip it
+                  // from the replay payload so strict servers do not reject a duplicate acknowledgement.
+                  const retryMessages = preparedEntries
+                    .map((entry) => entry.message)
+                    .filter(
+                      (msg) => !(isRecord(msg) && msg.method === "notifications/initialized"),
+                    );
+                  if (retryMessages.length === 0) {
+                    upstream = Result.succeed({
+                      status: 202,
+                      text: "",
+                      contentType: "application/json",
+                      upstreamSessionId: upstreamSession,
+                    });
+                  } else {
+                    sendPayload = isBatch ? retryMessages : retryMessages[0];
+                    upstream = yield* forwardUpstream({
+                      origin: resolvedAccess.origin,
+                      token: resolvedAccess.token,
+                      method: "POST",
+                      body: sendPayload,
+                      sessionId: upstreamSession,
+                      protocolVersion,
+                    }).pipe(Effect.result);
+                  }
+                }
               }
             }
           }
         }
       }
-
-      const hasRequestExpectingResponse = preparedEntries.some((entry) =>
-        expectsJsonRpcResponse(entry.message),
-      );
 
       const sanitizedErrors =
         immediateErrors.length === 0
@@ -2581,16 +3264,25 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               pinScope,
             );
       if (upstream._tag === "Failure") {
+        const failureNow = yield* Clock.currentTimeMillis;
+        const failureHeaders: Record<string, string> = {
+          "cache-control": "no-store",
+          ...(getSessionGeneration(key, failureNow) === dispatchedSessionGen &&
+          upstreamSession !== undefined &&
+          getTrackedSession(key, failureNow) === upstreamSession
+            ? { "mcp-session-id": upstreamSession }
+            : {}),
+        };
         if (!hasRequestExpectingResponse) {
           if (immediateErrors.length > 0) {
             return HttpServerResponse.jsonUnsafe(isBatch ? sanitizedErrors : sanitizedErrors[0], {
               status: 200,
-              headers: { "cache-control": "no-store" },
+              headers: failureHeaders,
             });
           }
           return HttpServerResponse.empty({
-            status: 202,
-            headers: { "cache-control": "no-store" },
+            status: isInitializedNotification ? 502 : 202,
+            headers: failureHeaders,
           });
         }
         const errMsg =
@@ -2600,79 +3292,197 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               ? "WebCodex upstream response exceeded the 8 MiB limit."
               : "WebCodex upstream server is unreachable.";
         const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
-        return jsonRpcErrorResponse(fallbackId, -32002, errMsg, 502);
+        return jsonRpcErrorResponse(fallbackId, -32002, errMsg, 502, failureHeaders);
       }
 
       const responseNow = yield* Clock.currentTimeMillis;
       let acceptedSessionId: string | undefined;
-      if (upstream.success.status < 400) {
-        const currentSession = getTrackedSession(key, responseNow);
-        const generationChanged = getSessionGeneration(key, responseNow) !== dispatchedSessionGen;
-        if (isInitialize) {
-          if (!generationChanged && upstream.success.upstreamSessionId !== undefined) {
-            if (currentSession !== upstream.success.upstreamSessionId) {
+      let acceptedSessionGen: number | undefined;
+      if (isInitialize) {
+        if (upstream.success.status < 400) {
+          const initPayloads = parseJsonRpcPayloadsFromText(
+            upstream.success.text,
+            upstream.success.contentType,
+          );
+          const initSucceeded =
+            initPayloads.some(
+              (payload) => isRecord(payload) && "result" in payload && !("error" in payload),
+            ) && !initPayloads.some((payload) => isRecord(payload) && "error" in payload);
+          if (!initSucceeded) {
+            if (
+              upstream.success.upstreamSessionId !== undefined &&
+              upstream.success.upstreamSessionId !== getTrackedSession(key, responseNow)
+            ) {
+              yield* closeSupersededSession(
+                resolvedAccess.origin,
+                resolvedAccess.token,
+                upstream.success.upstreamSessionId,
+                protocolVersion,
+              );
+            }
+          } else if (initSequences.get(key) !== dispatchedInitSequence) {
+            // A newer initialize or DELETE superseded this initialize while it was in flight.
+            if (upstream.success.upstreamSessionId !== undefined) {
+              yield* closeSupersededSession(
+                resolvedAccess.origin,
+                resolvedAccess.token,
+                upstream.success.upstreamSessionId,
+                protocolVersion,
+              );
+            }
+            const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
+            return jsonRpcErrorResponse(
+              fallbackId,
+              -32001,
+              "WebCodex MCP session was superseded by a newer client session.",
+              409,
+            );
+          } else if (upstream.success.upstreamSessionId !== undefined) {
+            const previousSession = getTrackedSession(key, responseNow);
+            pendingSessionInits.delete(key);
+            lastRecoveryByKey.delete(key);
+            recoveredSessionAliasesByKey.delete(key);
+            if (previousSession !== upstream.success.upstreamSessionId) {
               clearSessionJobTrackers(key);
               rotateScopeIdentity(scopeMemory);
             }
-            setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, true);
-            acceptedSessionId = upstream.success.upstreamSessionId;
-          }
-        } else {
-          const staleConcurrentResponse =
-            generationChanged ||
-            (currentSession !== undefined &&
-              currentSession !== dispatchedSessionId &&
-              currentSession !== upstream.success.upstreamSessionId);
-          if (!staleConcurrentResponse) {
-            if (upstream.success.upstreamSessionId !== undefined) {
-              const changed = currentSession !== upstream.success.upstreamSessionId;
-              if (changed) {
-                // Rotate cached identity/projectRoot and advance generation BEFORE publishing a new
-                // or replacement session ID so concurrent recovery cannot overwrite it. This reply
-                // keeps its dispatch-time identity snapshot so completed commands never turn into retries.
-                clearSessionJobTrackers(key);
-                rotateScopeIdentity(scopeMemory);
-              }
-              setTrackedSession(key, upstream.success.upstreamSessionId, responseNow, changed);
-              acceptedSessionId = upstream.success.upstreamSessionId;
-            } else {
-              acceptedSessionId = upstreamSession;
+            const initGeneration = setTrackedSession(
+              key,
+              upstream.success.upstreamSessionId,
+              responseNow,
+              true,
+            );
+            if (
+              previousSession !== undefined &&
+              previousSession !== upstream.success.upstreamSessionId
+            ) {
+              yield* closeSupersededSession(
+                resolvedAccess.origin,
+                resolvedAccess.token,
+                previousSession,
+                protocolVersion,
+              );
             }
+            const postInitCloseNow = yield* Clock.currentTimeMillis;
+            if (
+              getSessionGeneration(key, postInitCloseNow) !== initGeneration ||
+              getTrackedSession(key, postInitCloseNow) !== upstream.success.upstreamSessionId
+            ) {
+              const fallbackId = isRecord(sendPayload) ? sendPayload.id : null;
+              return jsonRpcErrorResponse(
+                fallbackId,
+                -32001,
+                "WebCodex MCP session was superseded by a newer client session.",
+                409,
+              );
+            }
+            acceptedSessionId = upstream.success.upstreamSessionId;
+            acceptedSessionGen = initGeneration;
+          }
+        }
+      } else {
+        const currentSession = getTrackedSession(key, responseNow);
+        const generationChanged = getSessionGeneration(key, responseNow) !== dispatchedSessionGen;
+        const staleConcurrentResponse =
+          generationChanged ||
+          (currentSession !== undefined &&
+            currentSession !== dispatchedSessionId &&
+            currentSession !== upstream.success.upstreamSessionId);
+        if (!staleConcurrentResponse) {
+          if (upstream.success.status < 400 && upstream.success.upstreamSessionId !== undefined) {
+            const changed = currentSession !== upstream.success.upstreamSessionId;
+            const previousToClose =
+              currentSession !== undefined && currentSession !== upstream.success.upstreamSessionId
+                ? currentSession
+                : undefined;
+            if (changed) {
+              // Rotate cached identity/projectRoot and advance generation BEFORE publishing a new
+              // or replacement session ID so concurrent recovery cannot overwrite it. This reply
+              // keeps its dispatch-time identity snapshot so completed commands never turn into retries.
+              pendingSessionInits.delete(key);
+              lastRecoveryByKey.delete(key);
+              recoveredSessionAliasesByKey.delete(key);
+              clearSessionJobTrackers(key);
+              rotateScopeIdentity(scopeMemory);
+            }
+            const publishedGeneration = setTrackedSession(
+              key,
+              upstream.success.upstreamSessionId,
+              responseNow,
+              changed,
+            );
+            if (previousToClose !== undefined) {
+              yield* closeSupersededSession(
+                resolvedAccess.origin,
+                resolvedAccess.token,
+                previousToClose,
+                protocolVersion,
+              );
+            }
+            const postCloseNow = yield* Clock.currentTimeMillis;
+            if (
+              getSessionGeneration(key, postCloseNow) === publishedGeneration &&
+              getTrackedSession(key, postCloseNow) === upstream.success.upstreamSessionId
+            ) {
+              acceptedSessionId = upstream.success.upstreamSessionId;
+              acceptedSessionGen = publishedGeneration;
+            }
+          } else if (
+            upstreamSession !== undefined &&
+            getTrackedSession(key, responseNow) === upstreamSession
+          ) {
+            acceptedSessionId = upstreamSession;
+            acceptedSessionGen = dispatchedSessionGen;
           }
         }
       }
       const activeUpstreamSession = acceptedSessionId ?? upstreamSession;
 
-      const responseHeaders: Record<string, string> = {
-        "cache-control": "no-store",
-        ...(acceptedSessionId === undefined ? {} : { "mcp-session-id": acceptedSessionId }),
-      };
+      const buildResponseHeaders = Effect.fnUntraced(function* (): Effect.fn.Return<
+        Record<string, string>
+      > {
+        const headerNow = yield* Clock.currentTimeMillis;
+        return {
+          "cache-control": "no-store",
+          ...(acceptedSessionId !== undefined &&
+          acceptedSessionGen !== undefined &&
+          getSessionGeneration(key, headerNow) === acceptedSessionGen &&
+          getTrackedSession(key, headerNow) === acceptedSessionId
+            ? { "mcp-session-id": acceptedSessionId }
+            : {}),
+        };
+      });
 
       // JSON-RPC 2.0 notifications and client responses MUST NOT receive a JSON-RPC reply
       // (returning `{ id: null, error }` causes strict MCP stdio clients to close the transport).
       if (!hasRequestExpectingResponse) {
+        const headers = yield* buildResponseHeaders();
         if (immediateErrors.length > 0) {
           return HttpServerResponse.jsonUnsafe(isBatch ? sanitizedErrors : sanitizedErrors[0], {
             status: 200,
-            headers: responseHeaders,
+            headers,
           });
         }
         return HttpServerResponse.empty({
-          status: 202,
-          headers: responseHeaders,
+          status:
+            isInitializedNotification && upstream.success.status >= 400
+              ? upstream.success.status
+              : 202,
+          headers,
         });
       }
 
       if (upstream.success.text.trim().length === 0) {
+        const headers = yield* buildResponseHeaders();
         if (immediateErrors.length > 0) {
           return HttpServerResponse.jsonUnsafe(isBatch ? sanitizedErrors : sanitizedErrors[0], {
             status: 200,
-            headers: responseHeaders,
+            headers,
           });
         }
         return HttpServerResponse.empty({
           status: upstream.success.status === 200 ? 202 : upstream.success.status,
-          headers: responseHeaders,
+          headers,
         });
       }
 
@@ -2832,7 +3642,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           return HttpServerResponse.text(body, {
             status: 200,
             contentType: "text/event-stream",
-            headers: responseHeaders,
+            headers: yield* buildResponseHeaders(),
           });
         }
         const ssePayloads = parseJsonRpcPayloadsFromText(
@@ -2868,7 +3678,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
               {
                 status: 200,
                 contentType: "text/event-stream",
-                headers: responseHeaders,
+                headers: yield* buildResponseHeaders(),
               },
             );
           }
@@ -2931,7 +3741,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         return HttpServerResponse.text(body, {
           status: upstream.success.status >= 400 ? 200 : upstream.success.status,
           contentType: "text/event-stream",
-          headers: responseHeaders,
+          headers: yield* buildResponseHeaders(),
         });
       }
 
@@ -2940,7 +3750,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!isIdentityProbed && isIdentityRequiredTool(singleToolName)) {
           return HttpServerResponse.jsonUnsafe(identityPendingToolErrorPayload(fallbackId), {
             status: 200,
-            headers: responseHeaders,
+            headers: yield* buildResponseHeaders(),
           });
         }
         recordHintsIntoMemory(scopeMemory, upstream.success.text, hintModeOptions);
@@ -2970,7 +3780,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 ],
               },
             },
-            { status: 200, headers: responseHeaders },
+            { status: 200, headers: yield* buildResponseHeaders() },
           );
         }
         return jsonRpcErrorResponse(
@@ -2978,6 +3788,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           -32002,
           `WebCodex returned a non-JSON response (HTTP ${upstream.success.status}): ${safeText}`,
           200,
+          yield* buildResponseHeaders(),
         );
       }
 
@@ -3045,7 +3856,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         });
         return HttpServerResponse.jsonUnsafe([...sanitizedList, ...sanitizedErrors], {
           status: 200,
-          headers: responseHeaders,
+          headers: yield* buildResponseHeaders(),
         });
       }
 
@@ -3076,7 +3887,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (!isIdentityProbed && isIdentityRequiredTool(singleToolName)) {
           return HttpServerResponse.jsonUnsafe(
             identityPendingToolErrorPayload(isRecord(parsed) ? parsed.id : fallbackId),
-            { status: 200, headers: responseHeaders },
+            { status: 200, headers: yield* buildResponseHeaders() },
           );
         }
         if (singleRunProcessAutoWait && isMatchedRunProcessResponsePayload(parsed)) {
@@ -3122,7 +3933,7 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           };
           return HttpServerResponse.jsonUnsafe(normalizedEnvelope, {
             status: 200,
-            headers: responseHeaders,
+            headers: yield* buildResponseHeaders(),
           });
         }
         const errorText =
@@ -3148,21 +3959,27 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
                 content: [{ type: "text", text: errorText }],
               },
             },
-            { status: 200, headers: responseHeaders },
+            { status: 200, headers: yield* buildResponseHeaders() },
           );
         }
-        return jsonRpcErrorResponse(fallbackId, -32602, errorText, 200);
+        return jsonRpcErrorResponse(
+          fallbackId,
+          -32602,
+          errorText,
+          200,
+          yield* buildResponseHeaders(),
+        );
       }
 
       if (isBatch && immediateErrors.length > 0) {
         return HttpServerResponse.jsonUnsafe([redacted, ...sanitizedErrors], {
           status: 200,
-          headers: responseHeaders,
+          headers: yield* buildResponseHeaders(),
         });
       }
       return HttpServerResponse.jsonUnsafe(redacted, {
         status: 200,
-        headers: responseHeaders,
+        headers: yield* buildResponseHeaders(),
       });
     }).pipe(
       Effect.ensuring(
