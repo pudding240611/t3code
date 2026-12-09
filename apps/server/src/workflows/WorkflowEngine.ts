@@ -30,6 +30,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { DurableDeferred, WorkflowEngine } from "effect/workflow";
@@ -183,6 +184,20 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       ),
     );
   const byTag = new Map(registered.map(([, engine]) => [engine._tag, engine] as const));
+  const dispatchRecordedStart = (row: WorkflowStore.RunRow) => {
+    const engine = byTag.get(row.engine_tag);
+    if (row.ended_at !== null || engine === undefined || row.input_json === null)
+      return Effect.void;
+    return withEngine(
+      engine.execute(
+        {
+          idempotencyKey: row.idempotency_key,
+          input: WorkflowStore.jsonValue(row.input_json),
+        },
+        { discard: true },
+      ),
+    );
+  };
   const definitionByTag = new Map(
     registered.map(([definition]) => [engineTag(definition), definition] as const),
   );
@@ -331,18 +346,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         // A start cut off between its row and the engine left a run nothing executes. Executing
         // one the engine has is a no-op.
-        const its = byTag.get(earlier.engine_tag);
-        if (earlier.ended_at === null && its !== undefined && earlier.input_json !== null) {
-          yield* withEngine(
-            its.execute(
-              {
-                idempotencyKey: earlier.idempotency_key,
-                input: WorkflowStore.jsonValue(earlier.input_json),
-              },
-              { discard: true },
-            ),
-          );
-        }
+        yield* dispatchRecordedStart(earlier);
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
@@ -885,6 +889,36 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* store.pruneSkipped(kept, SKIPPED_PRUNE_BATCH);
   });
 
+  // Do not race a live start between writing its row and saving its subject.
+  const startsAtBoot = new Map(
+    (registered.length === 0 ? [] : yield* store.everyRun("running"))
+      .filter((row) => row.input_json !== null && byTag.has(row.engine_tag))
+      .map((row) => [row.run_id, row.engine_tag] as const),
+  );
+  const startRecovery = yield* Semaphore.make(1);
+  const recoverStart = Effect.fn("WorkflowEngine.recoverStart")(function* (
+    runId: string,
+    tag: string,
+  ) {
+    if (Option.isNone(messages) || Option.isNone(sharding)) return;
+    const entityId = EntityId.make(runId);
+    // Poll has no result for an executing run either. Look for its durable request, not its reply.
+    const receipt = yield* messages.value
+      .requestIdForPrimaryKey({
+        address: EntityAddress.make({
+          entityId,
+          entityType: EntityType.make(`Workflow/${tag}`),
+          shardId: sharding.value.getShardId(entityId, "default"),
+        }),
+        tag: "run",
+        id: "",
+      })
+      .pipe(Effect.orDie);
+    if (Option.isSome(receipt)) return;
+    const row = yield* store.run(runId);
+    if (row?.status === "running" && row.engine_tag === tag) yield* dispatchRecordedStart(row);
+  });
+
   const sweep: Workflows["Service"]["sweep"] = Effect.gen(function* () {
     for (const due of yield* store.waitsPastDeadline) {
       const wait = yield* store.waitTimedOut(due.run_id, due.name);
@@ -903,6 +937,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // A cancel that was cut short before it reached what the run had invoked.
     for (const child of yield* store.orphans) {
       yield* Effect.ignore(cancel(child.run_id, "the run that invoked it was cancelled"));
+    }
+    for (const [runId, tag] of startsAtBoot) {
+      yield* startRecovery
+        .withPermit(
+          Effect.gen(function* () {
+            if (!startsAtBoot.has(runId)) return;
+            yield* recoverStart(runId, tag);
+            startsAtBoot.delete(runId);
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not recover a workflow start", { runId, cause }),
+          ),
+        );
     }
     // A cancel cut short after the run was ended: what it had not stopped yet is stopped here.
     for (const row of yield* store.cancelsCutShort(END_STEP)) {
@@ -939,16 +988,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     yield* prune(at);
   }).pipe(Effect.withSpan("Workflows.sweep"));
-
-  // With nothing registered there is nothing to resume, end or start: only history to read.
-  if (registered.length > 0) {
-    yield* withUpdateAdmission(sweep).pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Workflow sweep failed", cause)),
-      Effect.andThen(Effect.sleep(SWEEP_EVERY)),
-      Effect.forever,
-      Effect.forkScoped,
-    );
-  }
 
   const questions = Effect.gen(function* () {
     const waits = (yield* store.requests).filter((wait) => wait.request_json !== null);
@@ -1294,7 +1333,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         // midway: the engine would go on with a cancelled run, or its parent wait forever.
         const cancelled = yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
+            const end = store.runEnded(runId, "cancelled", reason ?? null, null);
+            // A cancel before recovery must not be followed by the first dispatch of the cancelled run.
+            if (!(yield* startsAtBoot.has(runId) ? startRecovery.withPermit(end) : end))
+              return false;
             if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
             yield* ended(runId);
             yield* placesFreed;
@@ -1355,6 +1397,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }));
     }),
   };
+
+  // A recovered run's first step can already call back into this engine.
+  if (registered.length > 0) {
+    yield* withUpdateAdmission(sweep).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("Workflow sweep failed", cause)),
+      Effect.andThen(Effect.sleep(SWEEP_EVERY)),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+  }
 
   return Workflows.of({
     start: Effect.fn("Workflows.admitStart")((...args) => withUpdateAdmission(start(...args))),
