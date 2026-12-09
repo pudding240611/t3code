@@ -45,3 +45,9 @@ jobs:
           app=dist/zxczCode.app
           lipo "$app/Contents/MacOS/ZxczMac" -verify_arch arm64
           codesign --verify --strict "$app"
+
+      - name: Test native command palette navigation
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/PaletteSearchField.swift Tests/PaletteNavigation/main.swift -o "$RUNNER_TEMP/zxcz-palette-keys"
+          "$RUNNER_TEMP/zxcz-palette-keys"

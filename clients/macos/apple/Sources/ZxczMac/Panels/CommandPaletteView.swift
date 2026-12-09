@@ -5,6 +5,7 @@ struct CommandPaletteView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String = ""
+    @State private var selection: PaletteResultID?
 
     private struct ActionItem: Identifiable {
         let id: String
@@ -80,14 +81,40 @@ struct CommandPaletteView: View {
         }.prefix(12))
     }
 
+    private func resultIDs(_ commands: [ActionItem], _ threads: [FfiThreadRow]) -> [PaletteResultID] {
+        commands.map { .command($0.id) } + threads.map { .thread($0.id) }
+    }
+
+    private func moveSelection(_ step: Int) {
+        selection = PaletteResultID.selection(
+            in: resultIDs(actions, matchingThreads), keeping: selection, movingBy: step
+        )
+    }
+
+    private func openThread(_ id: String) {
+        dismiss()
+        store.selectThread(id)
+    }
+
+    private func runSelection() {
+        let commands = actions
+        let threads = matchingThreads
+        guard let selected = PaletteResultID.selection(in: resultIDs(commands, threads), keeping: selection) else { return }
+        switch selected {
+        case .command(let id): commands.first { $0.id == id }?.run()
+        case .thread(let id): openThread(id)
+        }
+    }
+
     var body: some View {
+        let commands = actions
+        let threads = matchingThreads
+        let ids = resultIDs(commands, threads)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Jump to thread or run command...", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.title3)
+                PaletteSearchField(text: $query, move: moveSelection, submit: runSelection)
                 Button("Esc") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.plain)
@@ -98,56 +125,67 @@ struct CommandPaletteView: View {
 
             Divider()
 
-            List {
-                if !actions.isEmpty {
-                    Section("Commands") {
-                        ForEach(actions) { item in
-                            Button {
-                                item.run()
-                            } label: {
-                                HStack {
-                                    Image(systemName: item.icon)
-                                        .frame(width: 20)
-                                        .foregroundStyle(.secondary)
-                                    Text(item.title)
-                                    Spacer()
-                                    Text(item.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                if !matchingThreads.isEmpty {
-                    Section("Threads") {
-                        ForEach(matchingThreads, id: \.id) { thread in
-                            Button {
-                                dismiss()
-                                store.selectThread(thread.id)
-                            } label: {
-                                HStack {
-                                    Image(systemName: thread.isLiveRun ? "bolt.fill" : "bubble.left")
-                                        .frame(width: 20)
-                                        .foregroundStyle(thread.isLiveRun ? .green : .secondary)
-                                    Text(thread.title)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if let branch = thread.branch {
-                                        Text(branch)
-                                            .font(.caption2.monospaced())
+            ScrollViewReader { reader in
+                List(selection: $selection) {
+                    if !commands.isEmpty {
+                        Section("Commands") {
+                            ForEach(commands) { item in
+                                Button {
+                                    item.run()
+                                } label: {
+                                    HStack {
+                                        Image(systemName: item.icon)
+                                            .frame(width: 20)
+                                            .foregroundStyle(.secondary)
+                                        Text(item.title)
+                                        Spacer()
+                                        Text(item.subtitle)
+                                            .font(.caption)
                                             .foregroundStyle(.tertiary)
                                     }
                                 }
+                                .buttonStyle(.plain)
+                                .tag(PaletteResultID.command(item.id))
+                                .id(PaletteResultID.command(item.id))
                             }
-                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !threads.isEmpty {
+                        Section("Threads") {
+                            ForEach(threads, id: \.id) { thread in
+                                Button {
+                                    openThread(thread.id)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: thread.isLiveRun ? "bolt.fill" : "bubble.left")
+                                            .frame(width: 20)
+                                            .foregroundStyle(thread.isLiveRun ? .green : .secondary)
+                                        Text(thread.title)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if let branch = thread.branch {
+                                            Text(branch)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .tag(PaletteResultID.thread(thread.id))
+                                .id(PaletteResultID.thread(thread.id))
+                            }
                         }
                     }
                 }
+                .listStyle(.inset)
+                .onChange(of: ids, initial: true) { _, visible in
+                    selection = PaletteResultID.selection(in: visible, keeping: selection)
+                }
+                .onChange(of: selection) { _, selected in
+                    if let selected { reader.scrollTo(selected) }
+                }
             }
-            .listStyle(.inset)
         }
         .frame(width: 560, height: 420)
     }
