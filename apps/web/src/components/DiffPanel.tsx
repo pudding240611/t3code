@@ -614,6 +614,7 @@ export default function DiffPanel({
   const hasNoNetChanges =
     hasResolvedPatch &&
     selectedPatch.trim().length === 0 &&
+    !isSelectedPatchTruncated &&
     !preview?.incomplete &&
     (!selectedGitSource?.patchesDeferred || selectedGitSource.files?.length === 0);
   const lazySource =
