@@ -3084,6 +3084,10 @@ it.effect("an invoked run reports how it ended, and cancelling the parent cancel
         const child = yield* heldKid;
         yield* workflows.cancel(held.runId, "not needed");
         assert.equal((yield* workflows.get(child.runId)).run.status, "cancelled");
+        assert.deepStrictEqual(
+          (yield* workflows.get(held.runId)).children.map((run) => run.runId),
+          [child.runId],
+        );
 
         // A kid cancelled by itself is an outcome its parent hears, not a failure.
         const second = yield* workflows.start("parent", { mode: "hold" }, { idempotencyKey: "h2" });
@@ -3102,10 +3106,8 @@ it.effect("an invoked run reports how it ended, and cancelling the parent cancel
         for (const runId of spawned) {
           assert.equal((yield* workflows.waitFor(runId, status("completed"))).result, "grown");
         }
-        assert.sameMembers(
-          ((yield* workflows.get(spawner.runId)).children ?? []).map((run) => run.runId),
-          [...spawned],
-        );
+        // Unlike invoke, start launches independent runs.
+        assert.deepStrictEqual((yield* workflows.get(spawner.runId)).children, []);
 
         // A name taken twice pauses the run before the kid it names is started.
         const clash = yield* workflows.start("clash", {}, { idempotencyKey: "c" });
