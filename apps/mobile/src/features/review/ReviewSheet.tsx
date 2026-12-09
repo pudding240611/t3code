@@ -917,6 +917,10 @@ export function ReviewSheet(props: ReviewSheetProps) {
               ) : error && selectedSection.diff === null ? null : selectedSection.isLoading &&
                 selectedSection.diff === null ? (
                 <ContentStatus loading detail={gt("Loading diff…")} />
+              ) : parsedDiff.kind === "empty" && selectedSection.truncated ? (
+                <ReviewNotice
+                  notice={gt("This preview exceeds the size limit. Changes shown are incomplete.")}
+                />
               ) : parsedDiff.kind === "empty" ? (
                 <ContentStatus
                   title={gt("No changes")}

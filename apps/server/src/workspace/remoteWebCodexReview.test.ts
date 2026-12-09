@@ -244,13 +244,21 @@ describe("remoteWebCodexReview", () => {
     expect(redacted).not.toContain("super_secret_token");
   });
 
-  it("marks truncated when continuation or next_call is returned", () => {
-    const parsed = parseRemoteReviewChanges({
-      ...SAMPLE_REVIEW_OUTPUT,
-      continuation: "wcrc1.page2",
-    });
-    expect(parsed).not.toBeNull();
-    expect(parsed!.truncated).toBe(true);
+  it("keeps a truncated empty review page distinct from a clean working tree", () => {
+    const preview = (output: unknown) =>
+      toRemoteReviewDiffPreviewResult({
+        cwd: "/tmp/placeholder-remote",
+        generatedAt: DateTime.makeUnsafe(0),
+        output,
+      });
+
+    expect(preview({ files: [] })?.sources).toEqual([]);
+    for (const marker of [{ has_more: true }, { continuation: "wcrc1.page2" }, { next_call: {} }]) {
+      const partial = preview({ files: [], ...marker });
+      expect(partial?.sources).toMatchObject([{ kind: "working-tree", diff: "", truncated: true }]);
+      expect(partial?.sources[0]?.files).toBeUndefined();
+      expect(partial?.incomplete).not.toBe(true);
+    }
   });
 });
 

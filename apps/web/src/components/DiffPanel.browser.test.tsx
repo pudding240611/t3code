@@ -352,6 +352,33 @@ it.each([false, true])(
   },
 );
 
+it("does not report a clean working tree when an empty preview is truncated", async () => {
+  using context = setup("origin/orphan");
+  const source: ReviewDiffPreviewSource = {
+    id: "remote-working-tree",
+    kind: "working-tree",
+    title: "Working Tree",
+    baseRef: null,
+    headRef: null,
+    diff: "",
+    diffHash: "partial",
+    truncated: true,
+  };
+  state.previews.set(null, Atom.make(AsyncResult.success({ ...preview(), sources: [source] })));
+  useDiffPanelStore.getState().selectGitScope(context.threadRef, "unstaged");
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext.Provider>,
+  );
+  await expect
+    .element(screen.getByText("This preview exceeds the size limit. Changes shown are incomplete."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("No net changes in this selection."))
+    .not.toBeInTheDocument();
+});
+
 it("says a turn diff cut off at the server's size limit is incomplete", async () => {
   using context = setup("origin/orphan");
   state.checkpoints = [

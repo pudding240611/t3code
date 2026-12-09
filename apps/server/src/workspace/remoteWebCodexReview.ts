@@ -247,15 +247,8 @@ export const toRemoteReviewDiffPreviewResult = (input: {
 }): ReviewDiffPreviewResult | null => {
   const parsed = parseRemoteReviewChanges(input.output, input.trustedSubpaths);
   if (parsed === null) return null;
-  if (input.sourceKind === "branch-range") {
-    return {
-      cwd: input.cwd,
-      generatedAt: input.generatedAt,
-      sources: [],
-    };
-  }
   const hasChanges = parsed.files.length > 0 || parsed.unifiedDiff.length > 0;
-  if (!hasChanges) {
+  if (input.sourceKind === "branch-range" || (!hasChanges && !parsed.truncated)) {
     return {
       cwd: input.cwd,
       generatedAt: input.generatedAt,
@@ -281,7 +274,8 @@ export const toRemoteReviewDiffPreviewResult = (input: {
     diffHash,
     truncated: parsed.truncated,
     patchesDeferred: false,
-    files: [...parsed.files],
+    // An empty partial page has no authoritative file list or totals.
+    ...(hasChanges ? { files: [...parsed.files] } : {}),
   };
 
   return {
