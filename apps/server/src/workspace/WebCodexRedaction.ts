@@ -428,7 +428,14 @@ const CODE_MODE_CONTENT_KEYS = new Set([
 
 const SCHEMA_HUMAN_TEXT_KEYS = new Set(["description", "title"]);
 const SCHEMA_LITERAL_VALUE_KEYS = new Set(["default", "const", "enum", "examples"]);
-const SCHEMA_MAP_KEYS = new Set(["properties", "patternProperties", "$defs", "definitions"]);
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+  "dependencies",
+]);
 
 export const redactSecretAndOrigin = (
   text: string,
@@ -1763,17 +1770,30 @@ const redactValueRecursive = (
       continue;
     }
     const normalized = normalizedKey(key);
+    const literalSafeKey = insideSchemaLiteral
+      ? scrubSecrets(
+          redactSecretAndOrigin(
+            key,
+            context.token,
+            context.origin,
+            context.boundProject,
+            false,
+            true,
+          ),
+        )
+      : key;
     const outputKey =
       insideSchemaLiteral && context.redactIdentity !== undefined
-        ? context.redactIdentity(key, { privateTermsOnly: true })
-        : envelope ||
-            insidePropertiesMap ||
-            insideSchemaLiteral ||
-            context.mode === "schema" ||
-            parentKey === "mcpContent" ||
-            parentKey === "mcpContentMirror"
-          ? key
-          : (context.redactIdentity?.(key) ?? key);
+        ? context.redactIdentity(literalSafeKey, { privateTermsOnly: true })
+        : insideSchemaLiteral
+          ? literalSafeKey
+          : envelope ||
+              insidePropertiesMap ||
+              context.mode === "schema" ||
+              parentKey === "mcpContent" ||
+              parentKey === "mcpContentMirror"
+            ? key
+            : (context.redactIdentity?.(key) ?? key);
     if (envelope && key === "id") {
       next[key] = child;
       continue;

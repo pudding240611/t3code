@@ -7361,7 +7361,15 @@ describe("RedactingWebCodexMcpProxy", () => {
                     id: parsed.id,
                     result: { structuredContent: { output: { stdout_tail: stdout } } },
                   }),
-                  { status: 200, headers: { "content-type": "application/json" } },
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      ...(sid === "sess-probe-mismatch"
+                        ? { "mcp-session-id": "sess-foreign-runner" }
+                        : {}),
+                    },
+                  },
                 ),
               );
             }
@@ -7634,6 +7642,26 @@ describe("RedactingWebCodexMcpProxy", () => {
             toolCall("sh-after", "run_shell", { command: "echo after" }),
           );
           expect(shellSessions).toEqual(["sess-post-winner"]);
+
+          // 4. An identity probe reply carrying a different mcp-session-id header must be rejected
+          //    instead of warming the probed session's identity cache with a foreign runner's values.
+          nextInitSession = "sess-probe-mismatch";
+          yield* send("thread-probe-mismatch", {
+            jsonrpc: "2.0",
+            id: "init-mismatch",
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {} },
+          });
+          shellSessions.length = 0;
+          const mismatchRes = yield* send(
+            "thread-probe-mismatch",
+            toolCall("sh-mismatch", "run_shell", { command: "echo mismatch" }),
+          );
+          expect(shellSessions).toEqual([]);
+          expect(JSON.parse(mismatchRes.text)).toMatchObject({
+            id: "sh-mismatch",
+            result: { isError: true },
+          });
         }).pipe(Effect.provide(proxyLayer));
       }),
   );

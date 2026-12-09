@@ -976,7 +976,12 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
       },
     }).pipe(
       Effect.tap((response) => {
-        if (response.status >= 400) return Effect.void;
+        if (
+          response.status >= 400 ||
+          (response.upstreamSessionId !== undefined && response.upstreamSessionId !== sessionId)
+        ) {
+          return Effect.void;
+        }
         return Effect.sync(() => {
           if (memory.projectLookupGeneration !== generation) return;
           for (const payload of parseJsonRpcPayloadsFromText(response.text, response.contentType)) {
@@ -1059,7 +1064,9 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
             Effect.map((response) => {
               if (
                 response.status === 404 ||
-                (response.status === 400 && /session/i.test(response.text))
+                (response.status === 400 && /session/i.test(response.text)) ||
+                (response.upstreamSessionId !== undefined &&
+                  response.upstreamSessionId !== sessionId)
               ) {
                 targetIdentity.sessionRejected = true;
                 return [];
@@ -1803,7 +1810,16 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
         if (request.method === "GET") {
           upstreamSession = getTrackedSession(key, dispatchNow);
         }
+        const dispatchedSessionId = upstreamSession;
+        const dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
         const initialScopeMemory = getScopeMemory(threadId, access.success, dispatchNow, pinScope);
+        if (request.method === "GET") {
+          ensureScopeIdentityForSession(
+            initialScopeMemory,
+            dispatchedSessionId,
+            dispatchedSessionGen,
+          );
+        }
         const dispatchedIdentityCache = initialScopeMemory.identity;
         const dispatchedProjectLookupGen = initialScopeMemory.projectLookupGeneration;
         const dispatchedProjectRoot = initialScopeMemory.projectRoot;
@@ -1813,8 +1829,6 @@ export const make = Effect.fn("RedactingWebCodexMcpProxy.make")(function* (
           access.success,
           dispatchedIdentityCache,
         );
-        const dispatchedSessionId = upstreamSession;
-        const dispatchedSessionGen = getSessionGeneration(key, dispatchNow);
         const forwarded = yield* forwardUpstream({
           origin: access.success.origin,
           token: access.success.token,

@@ -1246,5 +1246,80 @@ describe("WebCodex identity fallback", () => {
     ]);
     expect(tool.inputSchema.properties.mode.examples[1]).toBe("test");
     expect(tool.inputSchema.properties.test.default).toBe("test");
+
+    // Nested schema examples redact configured origins, bound projects, and private terms in object keys,
+    // while `dependentSchemas` and `dependencies` keep property names named "examples" as subschemas.
+    const nestedOrigin = "https://hub.internal.example:8443";
+    const nestedBoundProject = "agent:runner-alpha:demo-repo";
+    const nestedResponse = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: "list-nested-examples",
+        result: {
+          tools: [
+            {
+              name: "run_nested",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  payload: {
+                    type: "object",
+                    examples: [
+                      {
+                        [nestedOrigin]: "value",
+                        [nestedBoundProject]: "value",
+                        "acme-internal": "secret-corp.example",
+                      },
+                    ],
+                  },
+                },
+                dependentSchemas: {
+                  examples: {
+                    type: "object",
+                    description: "Dependent schema running on test runner",
+                  },
+                },
+                dependencies: {
+                  default: {
+                    type: "object",
+                    description: "Draft-07 dependency running on test runner",
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+      {
+        mode: "schema",
+        origin: nestedOrigin,
+        boundProject: nestedBoundProject,
+        redactIdentity,
+      },
+      { isToolsList: true },
+    );
+    const nestedSerialized = JSON.stringify(nestedResponse);
+    expect(nestedSerialized).not.toContain(nestedOrigin);
+    expect(nestedSerialized).not.toContain(nestedBoundProject);
+    expect(nestedSerialized).not.toContain("acme-internal");
+    expect(nestedSerialized).not.toContain("secret-corp.example");
+    const nestedTool = (
+      nestedResponse as {
+        result: {
+          tools: Array<{
+            inputSchema: {
+              dependentSchemas: { examples: { description: string } };
+              dependencies: { default: { description: string } };
+            };
+          }>;
+        };
+      }
+    ).result.tools[0]!;
+    expect(nestedTool.inputSchema.dependentSchemas.examples.description).toMatch(
+      /^Dependent schema running on \[redacted-host-\d+-[0-9a-z]{6}\] runner$/,
+    );
+    expect(nestedTool.inputSchema.dependencies.default.description).toMatch(
+      /^Draft-07 dependency running on \[redacted-host-\d+-[0-9a-z]{6}\] runner$/,
+    );
   });
 });
