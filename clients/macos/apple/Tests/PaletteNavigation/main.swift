@@ -16,6 +16,7 @@ precondition(PaletteResultID.selection(in: [], keeping: last) == nil)
 
 @MainActor
 func checkFieldEditorCommands() {
+    _ = NSApplication.shared
     var moves: [Int] = []
     var opened = 0
     let search = PaletteSearchField(text: .constant(""), move: { moves.append($0) }, submit: { opened += 1 })

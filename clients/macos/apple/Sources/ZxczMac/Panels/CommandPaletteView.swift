@@ -97,12 +97,12 @@ struct CommandPaletteView: View {
     }
 
     private func runSelection() {
-        let commands = actions
-        let threads = matchingThreads
-        guard let selected = PaletteResultID.selection(in: resultIDs(commands, threads), keeping: selection) else { return }
-        switch selected {
-        case .command(let id): commands.first { $0.id == id }?.run()
-        case .thread(let id): openThread(id)
+        guard let selection else { return }
+        switch selection {
+        case .command(let id):
+            actions.first { $0.id == id }?.run()
+        case .thread(let id):
+            if matchingThreads.contains(where: { $0.id == id }) { openThread(id) }
         }
     }
 
