@@ -67,11 +67,7 @@ struct SidebarView: View {
             Divider()
 
             HStack(spacing: 8) {
-                ConnectionDotView(state: store.connectionState)
-                Text(connectionLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                connectionStatus
                 Spacer()
                 Toggle("Settled", isOn: $bindable.showSettledThreads)
                     .toggleStyle(.checkbox)
@@ -83,23 +79,47 @@ struct SidebarView: View {
         }
     }
 
+    private var connectionStatus: some View {
+        let status = connectionLabel
+        return HStack(spacing: 8) {
+            ConnectionDotView(state: store.connectionState)
+            Text(verbatim: status)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        // Speak the state once, without treating the dot or the neighbouring toggle as part of it.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: connectionText("Server connection")))
+        .accessibilityValue(Text(verbatim: status))
+        .accessibilityAddTraits(.isStaticText)
+    }
+
     private var connectionLabel: String {
         switch store.connectionState {
         case .live(_, let version):
-            return "Live · v\(version)"
+            return connectionText("Live · v%@", value: version)
         case .connecting:
-            return "Connecting..."
+            return connectionText("Connecting…")
         case .handshaking:
-            return "Handshaking..."
+            return connectionText("Handshaking…")
         case .reconnecting(let attempt, _, _):
-            return "Reconnecting (#\(attempt))..."
+            return connectionText("Reconnecting (attempt %@)…", value: String(attempt))
         case .cfAccessBlocked(let status):
-            return "CF Access Blocked (\(status))"
+            return connectionText("Cloudflare Access blocked (HTTP %@)", value: String(status))
         case .authRequired:
-            return "Sign-in Required"
+            return connectionText("Sign-in required")
         case .disconnected:
-            return "Offline"
+            return connectionText("Offline")
         }
+    }
+
+    private func connectionText(_ english: String, value: String? = nil) -> String {
+        // A bare SwiftPM executable has no app resources; its readable fallback is English.
+        let format = Bundle.main.localizedString(forKey: english, value: english, table: "ConnectionStatus")
+        guard let value else { return format }
+        return String.localizedStringWithFormat(format, value)
     }
 }
 

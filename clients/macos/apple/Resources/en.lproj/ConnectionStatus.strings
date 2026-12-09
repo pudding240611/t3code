@@ -1,0 +1,9 @@
+/* Sidebar connection indicator. %@ is a server version, retry number, or HTTP status. */
+"Server connection" = "Server connection";
+"Live · v%@" = "Live · v%@";
+"Connecting…" = "Connecting…";
+"Handshaking…" = "Handshaking…";
+"Reconnecting (attempt %@)…" = "Reconnecting (attempt %@)…";
+"Cloudflare Access blocked (HTTP %@)" = "Cloudflare Access blocked (HTTP %@)";
+"Sign-in required" = "Sign-in required";
+"Offline" = "Offline";

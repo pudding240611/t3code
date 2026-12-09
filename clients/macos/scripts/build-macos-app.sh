@@ -48,6 +48,13 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
 
+# The standalone bundle owns this table, not the SwiftPM executable's build directory.
+for language in en zh-Hans; do
+  table="$language.lproj/ConnectionStatus.strings"
+  mkdir -p "$APP_BUNDLE/Contents/Resources/$language.lproj"
+  /usr/bin/plutil -convert binary1 -o "$APP_BUNDLE/Contents/Resources/$table" "$APPLE_DIR/Resources/$table"
+done
+
 cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -76,6 +83,9 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Exercise the packaged language tables, including format arguments, on the build host.
+swift "$APPLE_DIR/Tests/ConnectionStatus/main.swift" "$APP_BUNDLE"
 
 echo "==> 5. Ad-hoc signing $APP_BUNDLE (Login Keychain compatible, no Apple Developer account required)"
 codesign --force --deep --sign - "$APP_BUNDLE"
