@@ -11,7 +11,7 @@ use t3_wire::{
     SubscribeShellInput, SubscribeThreadInput, ThreadStreamItem,
 };
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 use crate::shell::{ShellStore, SidebarViewModel};
 use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore};
@@ -106,6 +106,7 @@ enum ControlMsg {
 #[derive(Clone)]
 pub struct SupervisorHandle {
     tx: mpsc::Sender<ControlMsg>,
+    shutdown_tx: watch::Sender<bool>,
     state: Arc<RwLock<ConnectionState>>,
     shell: Arc<RwLock<ShellStore>>,
     active_thread: Arc<RwLock<Option<ThreadStore>>>,
@@ -167,6 +168,7 @@ impl SupervisorHandle {
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(ControlMsg::Shutdown).await;
     }
 }
@@ -177,6 +179,7 @@ pub fn spawn_supervisor(
 ) -> (SupervisorHandle, mpsc::Receiver<SupervisorEvent>) {
     let (ctrl_tx, ctrl_rx) = mpsc::channel(64);
     let (ev_tx, ev_rx) = mpsc::channel(128);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let initial_shell = match cached_shell {
         Some(snap) => ShellStore::from_cached(snap),
@@ -189,6 +192,7 @@ pub fn spawn_supervisor(
 
     let handle = SupervisorHandle {
         tx: ctrl_tx,
+        shutdown_tx,
         state: Arc::clone(&state),
         shell: Arc::clone(&shell),
         active_thread: Arc::clone(&active_thread),
@@ -197,6 +201,7 @@ pub fn spawn_supervisor(
     tokio::spawn(run_supervisor(
         creds,
         ctrl_rx,
+        shutdown_rx,
         ev_tx,
         state,
         shell,
@@ -330,6 +335,7 @@ async fn establish_connection(
 async fn run_supervisor(
     mut creds: SessionCredentials,
     mut ctrl_rx: mpsc::Receiver<ControlMsg>,
+    mut shutdown_rx: watch::Receiver<bool>,
     ev_tx: mpsc::Sender<SupervisorEvent>,
     state: Arc<RwLock<ConnectionState>>,
     shell: Arc<RwLock<ShellStore>>,
@@ -351,7 +357,18 @@ async fn run_supervisor(
     let mut attempt: u32 = 0;
 
     'outer: loop {
-        match establish_connection(&mut creds, &ev_tx, &state).await {
+        if *shutdown_rx.borrow() {
+            set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
+            break 'outer;
+        }
+        let connect_result = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
+                break 'outer;
+            }
+            res = establish_connection(&mut creds, &ev_tx, &state) => res,
+        };
+        match connect_result {
             Ok((conn, mut cfg_stream, env_id, server_version)) => {
                 set_conn_state(
                     &state,
@@ -410,7 +427,8 @@ async fn run_supervisor(
                     }
                 }
             }
-            Err(SyncError::Auth(AuthError::CfAccessBlocked { status })) => {
+            Err(SyncError::Auth(AuthError::CfAccessBlocked { status }))
+            | Err(SyncError::Proto(ProtoError::CfAccessBlocked { status })) => {
                 set_conn_state(&state, &ev_tx, ConnectionState::CfAccessBlocked { status }).await;
                 if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &active_thread, &ev_tx).await {
                     break 'outer;

@@ -58,6 +58,9 @@ impl From<SyncError> for CoreError {
         match err {
             SyncError::NotConnected => CoreError::NotConnected,
             SyncError::Auth(a) => a.into(),
+            SyncError::Proto(t3_proto::ProtoError::CfAccessBlocked { status }) => {
+                CoreError::CfAccessBlocked { status }
+            }
             other => CoreError::Sync {
                 message: other.to_string(),
             },
@@ -404,7 +407,7 @@ pub trait ClientObserver: Send + Sync {
 struct ActiveSession {
     environment_id: String,
     handle: SupervisorHandle,
-    event_task: tokio::task::JoinHandle<()>,
+    observer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(uniffi::Object)]
@@ -575,80 +578,93 @@ impl T3ClientCore {
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
 
-        let event_task = self.runtime.spawn(async move {
-            let mut last_server_version = String::new();
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    SupervisorEvent::ConnectionChanged(state) => {
-                        if let ConnectionState::Live {
-                            ref server_version, ..
-                        } = state
-                        {
-                            last_server_version = server_version.clone();
+        // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
+        // so Swift can safely call back into T3ClientCore from inside any observer callback
+        // without triggering `block_on` re-entrancy panics or starving network I/O workers.
+        let observer_thread = std::thread::Builder::new()
+            .name("t3-observer".to_string())
+            .spawn(move || {
+                let mut last_server_version = String::new();
+                while let Some(ev) = ev_rx.blocking_recv() {
+                    match ev {
+                        SupervisorEvent::ConnectionChanged(state) => {
+                            if let ConnectionState::Live {
+                                ref server_version, ..
+                            } = state
+                            {
+                                last_server_version = server_version.clone();
+                            }
+                            observer.on_connection_changed(state.into());
                         }
-                        observer.on_connection_changed(state.into());
-                    }
-                    SupervisorEvent::TokenRenewed {
-                        access_token,
-                        expires_at_epoch_secs,
-                    } => {
-                        observer.on_token_renewed(
-                            env_for_task.clone(),
+                        SupervisorEvent::TokenRenewed {
                             access_token,
                             expires_at_epoch_secs,
-                        );
-                    }
-                    SupervisorEvent::ShellUpdated { view, snapshot } => {
-                        if let Some(snap) = snapshot
-                            && let Ok(mut guard) = cache.lock()
-                        {
-                            let _ = guard.save_shell(
-                                &env_for_task,
-                                &snap,
-                                &last_server_version,
-                                None,
+                        } => {
+                            observer.on_token_renewed(
+                                env_for_task.clone(),
+                                access_token,
+                                expires_at_epoch_secs,
                             );
                         }
-                        observer.on_sidebar_updated(view.into());
-                    }
-                    SupervisorEvent::ThreadUpdated {
-                        thread_id,
-                        view,
-                        persist,
-                    } => {
-                        if let Some(seed) = persist
-                            && let Ok(mut guard) = cache.lock()
-                        {
-                            let _ = guard.save_thread(
-                                &env_for_task,
-                                &thread_id,
-                                seed.sequence,
-                                &seed.projection,
-                                seed.has_more_history,
-                                seed.history_cursor.as_deref(),
-                                seed.latest_local_turn_ordinal,
-                            );
+                        SupervisorEvent::ShellUpdated { view, snapshot } => {
+                            if let Some(snap) = snapshot
+                                && let Ok(mut guard) = cache.lock()
+                            {
+                                let _ = guard.save_shell(
+                                    &env_for_task,
+                                    &snap,
+                                    &last_server_version,
+                                    None,
+                                );
+                            }
+                            observer.on_sidebar_updated(view.into());
                         }
-                        observer.on_thread_updated(view.into());
+                        SupervisorEvent::ThreadUpdated {
+                            thread_id,
+                            view,
+                            persist,
+                        } => {
+                            if let Some(seed) = persist
+                                && let Ok(mut guard) = cache.lock()
+                            {
+                                let _ = guard.save_thread(
+                                    &env_for_task,
+                                    &thread_id,
+                                    seed.sequence,
+                                    &seed.projection,
+                                    seed.has_more_history,
+                                    seed.history_cursor.as_deref(),
+                                    seed.latest_local_turn_ordinal,
+                                );
+                            }
+                            observer.on_thread_updated(view.into());
+                        }
                     }
                 }
-            }
-        });
+            })
+            .map_err(|e| CoreError::Internal {
+                message: format!("failed to spawn observer thread: {e}"),
+            })?;
 
         let mut sess = self.session.lock().map_err(lock_err)?;
         *sess = Some(ActiveSession {
             environment_id,
             handle,
-            event_task,
+            observer_thread: Some(observer_thread),
         });
         Ok(())
     }
 
     pub fn disconnect(&self) {
         let old = self.session.lock().ok().and_then(|mut g| g.take());
-        if let Some(active) = old {
+        if let Some(mut active) = old {
             self.runtime.block_on(active.handle.shutdown());
-            active.event_task.abort();
+            if let Some(join) = active.observer_thread.take() {
+                // Guard against self-join if disconnect() is invoked from an observer callback.
+                if join.thread().id() != std::thread::current().id() {
+                    let _ = join.join();
+                }
+            }
         }
     }
 
@@ -889,5 +905,62 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn reentrant_observer_callback_does_not_panic_or_deadlock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct ReentrantObserver {
+            core: Arc<T3ClientCore>,
+            called: Arc<AtomicBool>,
+        }
+
+        impl ClientObserver for ReentrantObserver {
+            fn on_connection_changed(&self, _state: FfiConnectionState) {
+                if !self.called.swap(true, Ordering::SeqCst) {
+                    // Must not panic (`block_on` inside runtime) or self-join deadlock!
+                    self.core
+                        .save_draft("env-1".into(), "t-re".into(), "from-observer".into())
+                        .unwrap();
+                    self.core.disconnect();
+                }
+            }
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
+            fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let obs = ReentrantObserver {
+            core: Arc::clone(&core),
+            called: Arc::clone(&called),
+        };
+        core.connect(
+            "env-1".into(),
+            "http://127.0.0.1:1".into(),
+            "tok".into(),
+            None,
+            None,
+            None,
+            None,
+            Box::new(obs),
+        )
+        .unwrap();
+
+        for _ in 0..50 {
+            if called.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(
+            core.load_draft("env-1".into(), "t-re".into()).unwrap(),
+            Some("from-observer".to_string())
+        );
+        core.disconnect();
     }
 }

@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Prefix marking non-final parts of a split WebSocket text frame (`frameParts=1`).
 pub const FRAME_PART_PREFIX: char = '\u{001e}';
+pub const MAX_REASSEMBLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -101,26 +102,60 @@ impl RequestIdWire {
     }
 }
 
-/// Reassembles `\u001e`-prefixed split WebSocket text frames (`frameParts=1`).
-#[derive(Default)]
+/// Reassembles `\u001e`-prefixed split WebSocket text frames (`frameParts=1`) with a hard byte cap.
 pub struct FramePartJoiner {
     pending: String,
+    max_bytes: usize,
+}
+
+impl Default for FramePartJoiner {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_REASSEMBLED_FRAME_BYTES)
+    }
 }
 
 impl FramePartJoiner {
-    /// Returns `Some(complete_json_frame)` when a whole message is ready,
-    /// or `None` when a non-final part was buffered (still counts as socket liveness).
-    pub fn push(&mut self, frame: &str) -> Option<String> {
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            pending: String::new(),
+            max_bytes,
+        }
+    }
+
+    /// Returns `Ok(Some(complete_json_frame))` when a whole message is ready,
+    /// `Ok(None)` when a non-final part was buffered (still counts as socket liveness),
+    /// or `Err` if reassembled size would exceed `max_bytes`.
+    pub fn push(&mut self, frame: &str) -> Result<Option<String>, ProtoError> {
         if let Some(rest) = frame.strip_prefix(FRAME_PART_PREFIX) {
+            if self.pending.len().saturating_add(rest.len()) > self.max_bytes {
+                self.pending.clear();
+                return Err(ProtoError::Transport(format!(
+                    "split frame exceeded max size ({} bytes)",
+                    self.max_bytes
+                )));
+            }
             self.pending.push_str(rest);
-            return None;
+            return Ok(None);
         }
         if self.pending.is_empty() {
-            return Some(frame.to_string());
+            if frame.len() > self.max_bytes {
+                return Err(ProtoError::Transport(format!(
+                    "frame exceeded max size ({} bytes)",
+                    self.max_bytes
+                )));
+            }
+            return Ok(Some(frame.to_string()));
+        }
+        if self.pending.len().saturating_add(frame.len()) > self.max_bytes {
+            self.pending.clear();
+            return Err(ProtoError::Transport(format!(
+                "split frame exceeded max size ({} bytes)",
+                self.max_bytes
+            )));
         }
         let mut complete = std::mem::take(&mut self.pending);
         complete.push_str(frame);
-        Some(complete)
+        Ok(Some(complete))
     }
 }
 
@@ -255,14 +290,40 @@ impl RpcConnection {
             })?;
 
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(256);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
+        let (text_tx, mut text_rx) = mpsc::channel::<String>(256);
         let pending: Arc<Mutex<HashMap<String, PendingRequest>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let inbound_frames = Arc::new(AtomicU64::new(0));
 
+        // Dedicated writer task so reader Ack/Pong sends can never self-deadlock on outbound_tx.
+        let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<ProtoError>();
+        let writer_outbound = outbound_tx.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Some(text) = text_rx.recv().await {
+                if writer_outbound.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let writer_task = tokio::spawn(async move {
+            let reason = loop {
+                match outbound_rx.recv().await {
+                    Some(msg) => {
+                        if let Err(err) = ws_sink.send(msg).await {
+                            break ProtoError::Transport(err.to_string());
+                        }
+                    }
+                    None => break ProtoError::Closed,
+                }
+            };
+            let _ = writer_done_tx.send(reason);
+        });
+
         let pending_reader = Arc::clone(&pending);
         let inbound_reader = Arc::clone(&inbound_frames);
-        let ack_tx = outbound_tx.clone();
+        let ack_tx = text_tx.clone();
+        let pong_tx = outbound_tx.clone();
         let tap = cfg.raw_frame_tap;
         let liveness_timeout = cfg.liveness_timeout;
         let ping_interval = cfg.ping_interval;
@@ -276,23 +337,16 @@ impl RpcConnection {
 
             let close_reason: ProtoError = loop {
                 tokio::select! {
-                    maybe_out = outbound_rx.recv() => {
-                        match maybe_out {
-                            Some(text) => {
-                                if let Err(err) = ws_sink.send(Message::Text(text.into())).await {
-                                    break ProtoError::Transport(err.to_string());
-                                }
-                            }
-                            None => break ProtoError::Closed,
-                        }
+                    res = &mut writer_done_rx => {
+                        break res.unwrap_or(ProtoError::Closed);
                     }
                     _ = ping_tick.tick() => {
                         if last_frame.elapsed() >= liveness_timeout {
                             break ProtoError::LivenessTimeout(liveness_timeout);
                         }
                         if let Ok(ping_json) = serde_json::to_string(&ClientMessage::Ping) {
-                            if let Err(err) = ws_sink.send(Message::Text(ping_json.into())).await {
-                                break ProtoError::Transport(err.to_string());
+                            if pong_tx.send(Message::Text(ping_json.into())).await.is_err() {
+                                break ProtoError::Closed;
                             }
                         }
                     }
@@ -301,8 +355,10 @@ impl RpcConnection {
                             Some(Ok(Message::Text(text))) => {
                                 last_frame = Instant::now();
                                 inbound_reader.fetch_add(1, Ordering::Relaxed);
-                                let Some(whole) = joiner.push(text.as_str()) else {
-                                    continue;
+                                let whole = match joiner.push(text.as_str()) {
+                                    Ok(Some(whole)) => whole,
+                                    Ok(None) => continue,
+                                    Err(err) => break err,
                                 };
                                 if let Some(ref tap_tx) = tap {
                                     let _ = tap_tx.send(whole.clone());
@@ -313,7 +369,7 @@ impl RpcConnection {
                             }
                             Some(Ok(Message::Ping(payload))) => {
                                 last_frame = Instant::now();
-                                let _ = ws_sink.send(Message::Pong(payload)).await;
+                                let _ = pong_tx.try_send(Message::Pong(payload));
                             }
                             Some(Ok(Message::Pong(_))) => {
                                 last_frame = Instant::now();
@@ -331,6 +387,9 @@ impl RpcConnection {
                     }
                 }
             };
+
+            forward_task.abort();
+            writer_task.abort();
 
             let mut guard = pending_reader.lock().await;
             for (_, req) in guard.drain() {
@@ -351,7 +410,7 @@ impl RpcConnection {
 
         Ok(Self {
             next_id: Arc::new(AtomicU64::new(1)),
-            outbound: outbound_tx,
+            outbound: text_tx,
             pending,
             inbound_frames,
         })
@@ -535,10 +594,25 @@ mod tests {
     #[test]
     fn reassembles_split_frame_parts() {
         let mut joiner = FramePartJoiner::default();
-        assert_eq!(joiner.push("\u{001e}{\"_tag\":"), None);
-        assert_eq!(joiner.push("\u{001e}\"Pong\""), None);
-        assert_eq!(joiner.push("}"), Some("{\"_tag\":\"Pong\"}".to_string()));
-        assert_eq!(joiner.push("{\"_tag\":\"Pong\"}"), Some("{\"_tag\":\"Pong\"}".to_string()));
+        assert_eq!(joiner.push("\u{001e}{\"_tag\":").unwrap(), None);
+        assert_eq!(joiner.push("\u{001e}\"Pong\"").unwrap(), None);
+        assert_eq!(
+            joiner.push("}").unwrap(),
+            Some("{\"_tag\":\"Pong\"}".to_string())
+        );
+        assert_eq!(
+            joiner.push("{\"_tag\":\"Pong\"}").unwrap(),
+            Some("{\"_tag\":\"Pong\"}".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_split_frame_and_resets_buffer() {
+        let mut joiner = FramePartJoiner::with_max_bytes(10);
+        assert_eq!(joiner.push("\u{001e}123456").unwrap(), None);
+        assert!(joiner.push("\u{001e}78901").is_err());
+        // Buffer was cleared on overflow so subsequent small frame succeeds
+        assert_eq!(joiner.push("ok").unwrap(), Some("ok".to_string()));
     }
 
     #[test]
