@@ -24,10 +24,7 @@ Standalone Rust core + native SwiftUI/AppKit client for zxcz Code, kept strictly
 # 2. Rust tests (unit + TS-vs-Rust golden parity)
 cargo test --workspace
 
-# 3. Generate Swift UniFFI bindings
-cargo build -p t3-client-core --lib
-cargo run -p t3-client-core --bin uniffi-bindgen -- generate \
-  --library target/debug/libt3_client_core.dylib \
-  --language swift \
-  --out-dir apple/Generated
+# 3. Build standalone native macOS app bundle (on Apple Silicon macOS 15+)
+./scripts/build-macos-app.sh
+open dist/zxczCode.app
 ```
