@@ -1,0 +1,47 @@
+name: Native macOS PR checks
+
+on:
+  pull_request:
+    branches: [feat/macos-native-client]
+    paths:
+      - clients/macos/**
+      - .cargo/config.toml
+      - .github/workflows/fork-macos-native-pr.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-macos-native-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Test and build on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: clients/macos
+    steps:
+      # Fetch anonymously without submodule processing: .repos contains unmapped gitlinks.
+      - name: Check out the PR merge commit
+        working-directory: .
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --cone .cargo clients/macos
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - name: Test the Rust workspace
+        run: cargo test --workspace --locked
+
+      - name: Build and verify the native app
+        run: |
+          ./scripts/build-macos-app.sh
+          app=dist/zxczCode.app
+          lipo "$app/Contents/MacOS/ZxczMac" -verify_arch arm64
+          codesign --verify --strict "$app"
