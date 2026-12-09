@@ -34,6 +34,7 @@ const calls = vi.hoisted(() => ({
 function makeProvider(
   driver: string,
   modelSlugs: ReadonlyArray<string> = ["default"],
+  options?: { readonly supportsPlanInteractionMode?: boolean },
 ): ServerProvider {
   return {
     driver: ProviderDriverKind.make(driver),
@@ -44,6 +45,12 @@ function makeProvider(
     status: "ready",
     checkedAt: "2026-12-01T00:00:00.000Z",
     auth: { status: "authenticated" },
+    ...(options?.supportsPlanInteractionMode === undefined
+      ? {}
+      : {
+          supportsPlanInteractionMode: options.supportsPlanInteractionMode,
+          showInteractionModeToggle: options.supportsPlanInteractionMode,
+        }),
     models: modelSlugs.map((slug) => ({
       slug,
       name: slug,
@@ -214,9 +221,11 @@ vi.mock("../../state/memory", () => {
 
 it("triages the selected project and hands off a ready proposal", async () => {
   setup([
-    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"]),
-    makeProvider("claude", ["claude-1"]),
-    makeProvider("antigravity", ["gemini-1"]),
+    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"], {
+      supportsPlanInteractionMode: true,
+    }),
+    makeProvider("claude", ["claude-1"], { supportsPlanInteractionMode: true }),
+    makeProvider("antigravity", ["gemini-1"], { supportsPlanInteractionMode: false }),
   ]);
   calls.triage.mockResolvedValue(AsyncResult.success(pending));
   calls.handoff.mockResolvedValue(AsyncResult.success({ targetReference: "started-run" }));
@@ -275,22 +284,20 @@ it("triages the selected project and hands off a ready proposal", async () => {
           planner: [
             { instanceId: "codex", model: "gpt-1" },
             { instanceId: "claude", model: "claude-1" },
-            { instanceId: "antigravity", model: "gemini-1" },
             { instanceId: "codex", model: "gpt-2" },
             { instanceId: "codex", model: "gpt-3" },
             { instanceId: "codex", model: "gpt-4" },
           ],
           writer: [
+            { instanceId: "antigravity", model: "gemini-1" },
             { instanceId: "codex", model: "gpt-1" },
             { instanceId: "claude", model: "claude-1" },
-            { instanceId: "antigravity", model: "gemini-1" },
             { instanceId: "codex", model: "gpt-2" },
             { instanceId: "codex", model: "gpt-3" },
             { instanceId: "codex", model: "gpt-4" },
           ],
           auditor: [
             { instanceId: "claude", model: "claude-1" },
-            { instanceId: "antigravity", model: "gemini-1" },
             { instanceId: "codex", model: "gpt-1" },
             { instanceId: "codex", model: "gpt-2" },
             { instanceId: "codex", model: "gpt-3" },
@@ -307,8 +314,10 @@ it("triages the selected project and hands off a ready proposal", async () => {
 
 it("explains and blocks autonomous iteration before submitting when fewer than three instances are eligible", async () => {
   setup([
-    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"]),
-    makeProvider("claude", ["claude-1"]),
+    makeProvider("codex", ["gpt-1", "gpt-2", "gpt-3", "gpt-4"], {
+      supportsPlanInteractionMode: true,
+    }),
+    makeProvider("claude", ["claude-1"], { supportsPlanInteractionMode: true }),
   ]);
   const registry = AtomRegistry.make();
   using _cleanup = { [Symbol.dispose]: () => registry.dispose() };

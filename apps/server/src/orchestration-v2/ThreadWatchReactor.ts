@@ -571,6 +571,7 @@ const make = Effect.gen(function* () {
       freshRunsById = new Map(wakeRuns.map((candidate) => [candidate.id, candidate]));
     }
 
+    let wakesDispatched = 0;
     for (const run of readyRuns) {
       let wakeRun = run;
       if (freshRunsById !== undefined && CONTINUATION_ELIGIBLE_STATUSES.has(run.status)) {
@@ -584,6 +585,25 @@ const make = Effect.gen(function* () {
           continue;
         }
         wakeRun = freshRun ?? run;
+        if (wakesDispatched > 0) {
+          // Re-check this single run via O(1) primary-key lookup after earlier wakes so a run
+          // reopened during an earlier wake dispatch is never sent as a stale failure.
+          const latestRunOption = yield* projections.getRun(watch.targetThreadId, wakeRun.id).pipe(
+            Effect.option,
+            Effect.catchDefect(() => Effect.succeedNone),
+          );
+          if (latestRunOption._tag === "Some") {
+            const latestRun = latestRunOption.value;
+            if (
+              latestRun === undefined ||
+              !TERMINAL_STATUSES.has(latestRun.status) ||
+              (latestRun.preparationRetryCount ?? 0) > (run.preparationRetryCount ?? 0)
+            ) {
+              continue;
+            }
+            wakeRun = latestRun;
+          }
+        }
         if (wakeRun.status === "failed" && wakeRun.restartContinuationOfRunId !== undefined) {
           const retryPendingAfterRefresh = yield* engine
             .restartContinuationPending(wakeRun)
@@ -600,6 +620,7 @@ const make = Effect.gen(function* () {
         supersededRunIds: wakeSupersededRunIds,
         skipContinuousBaselineCheck: true,
       });
+      wakesDispatched += 1;
     }
     if (pendingRun !== undefined) {
       yield* scheduleContinuationRecheck(watcherThreadId, watch, pendingRun);
@@ -684,28 +705,67 @@ const make = Effect.gen(function* () {
         if (watchers.length === 0) {
           return;
         }
+        const scheduleAllWatchers = Effect.forEach(watchers, (watcher) => {
+          const watch = watcher.threadWatches.find(
+            (entry) => entry.targetThreadId === event.threadId,
+          );
+          return watch === undefined
+            ? Effect.void
+            : scheduleContinuationRecheck(watcher.id, watch, event.payload);
+        });
         const restartPending = yield* engine
           .restartContinuationPending(event.payload)
           .pipe(Effect.orElseSucceed(() => false));
         if (restartPending) {
-          for (const watcher of watchers) {
-            const watch = watcher.threadWatches.find(
-              (entry) => entry.targetThreadId === event.threadId,
-            );
-            if (watch !== undefined) {
-              yield* scheduleContinuationRecheck(watcher.id, watch, event.payload);
-            }
-          }
+          yield* scheduleAllWatchers;
           return;
         }
         const target = yield* projections.getThread(event.threadId).pipe(Effect.option);
         const targetTitle = target._tag === "Some" ? target.value.title : "";
+        const runsOption = yield* projections
+          .getThreadRecords(event.threadId, ["runs"])
+          .pipe(Effect.option);
+        const allRuns =
+          runsOption._tag === "Some"
+            ? [...runsOption.value.runs].sort((a, b) => a.ordinal - b.ordinal)
+            : [];
+        const currentRun = allRuns.find((candidate) => candidate.id === event.payload.id);
+        if (
+          currentRun !== undefined &&
+          (currentRun.preparationRetryCount ?? 0) > (event.payload.preparationRetryCount ?? 0)
+        ) {
+          return;
+        }
+        const supersededRunIds = new Set<RunId>(
+          allRuns.flatMap((candidate) =>
+            candidate.restartContinuationOfRunId === undefined
+              ? []
+              : [candidate.restartContinuationOfRunId],
+          ),
+        );
+        if (supersededRunIds.has(event.payload.id)) {
+          return;
+        }
+        if (CONTINUATION_ELIGIBLE_STATUSES.has(event.payload.status)) {
+          // Re-check the outbox after reading runs so a failed continuation's retry enqueued
+          // during the run refresh suppresses the stale failure wake on the live path too.
+          const retryPendingAfterRefresh = yield* engine
+            .restartContinuationPending(event.payload)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (retryPendingAfterRefresh) {
+            yield* scheduleAllWatchers;
+            return;
+          }
+        }
         for (const watcher of watchers) {
           const watch = watcher.threadWatches.find(
             (entry) => entry.targetThreadId === event.threadId,
           );
           if (watch === undefined) continue;
-          yield* wakeWatcherForRun(watcher.id, watch, targetTitle, event.payload);
+          yield* wakeWatcherForRun(watcher.id, watch, targetTitle, event.payload, {
+            allRuns,
+            supersededRunIds,
+          });
         }
         return;
       }

@@ -1528,6 +1528,164 @@ describe("ThreadWatchReactor", () => {
         yield* bulkReactor.reconcileAll();
         expect(yield* Ref.get(bulkDispatched)).toHaveLength(500);
         expect(yield* Ref.get(runQueryCount)).toBe(2);
+
+        // 4. Live run.updated path: if a failed continuation's retry enters the outbox during the
+        //    runs refresh, the live handler must suppress the failure wake and keep the one-shot watch.
+        const liveTarget = ThreadId.make("thread-live-failed-cont-retry");
+        const liveSrc = {
+          ...makeRun("run-live-src", "interrupted", 1),
+          threadId: liveTarget,
+        };
+        const liveFailedCont = {
+          ...makeRun("run-live-failed-cont", "failed", 2, liveSrc.id),
+          threadId: liveTarget,
+        };
+        const liveOnceWatch: ThreadWatchEntry = {
+          targetThreadId: liveTarget,
+          targetTitle: "Live Failed Cont Retry",
+          mode: "once",
+          runId: liveSrc.id,
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const liveOutboxCalls = yield* Ref.make(0);
+        const liveDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const liveReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(liveDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () =>
+                    Ref.updateAndGet(liveOutboxCalls, (n) => n + 1).pipe(Effect.map((n) => n >= 2)),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [liveOnceWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Effect.succeed({
+                        runs: [liveSrc, liveFailedCont],
+                        runtimeRequests: [],
+                      } as never);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* liveReactor.handle({
+          id: EventId.make("evt-live-failed-cont"),
+          threadId: liveTarget,
+          occurredAt: NOW,
+          type: "run.updated",
+          payload: liveFailedCont,
+        } satisfies OrchestrationV2DomainEvent);
+        expect(yield* Ref.get(liveOutboxCalls)).toBe(2);
+        expect(yield* Ref.get(liveDispatched)).toHaveLength(0);
+
+        // 5. Continuous catch-up: if a second missed failure reopens while the first wake is being
+        //    dispatched, the batch must skip the stale failure instead of waking on it.
+        const reopenTarget = ThreadId.make("thread-reopen-during-catchup");
+        const fail1 = {
+          ...makeRun("run-reopen-1", "failed", 1),
+          threadId: reopenTarget,
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"),
+        };
+        const fail2 = {
+          ...makeRun("run-reopen-2", "failed", 2),
+          threadId: reopenTarget,
+          completedAt: DateTime.makeUnsafe("2026-12-05T06:00:06.000Z"),
+        };
+        const fail2Reopened: OrchestrationV2Run = {
+          ...fail2,
+          status: "preparing",
+          completedAt: null,
+          preparationRetryCount: 1,
+        };
+        const reopenWatch: ThreadWatchEntry = {
+          targetThreadId: reopenTarget,
+          targetTitle: "Reopen Catch-up",
+          mode: "continuous",
+          createdAt: "2026-12-05T06:00:00.000Z",
+          baselineMaxRunOrdinal: 0,
+        };
+        const reopenRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([fail1, fail2]);
+        const reopenDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const reopenReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(reopenDispatched, (list) => [...list, command]).pipe(
+                      Effect.andThen(
+                        command.type === "thread.watch.wake" && command.terminalRunId === fail1.id
+                          ? Ref.set(reopenRunsRef, [fail1, fail2Reopened])
+                          : Effect.void,
+                      ),
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [reopenWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getRun: (_threadId, runId) =>
+                    Ref.get(reopenRunsRef).pipe(
+                      Effect.map((runs) => runs.find((candidate) => candidate.id === runId)),
+                    ),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(reopenRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* reopenReactor.reconcileAll();
+        expect(yield* Ref.get(reopenDispatched)).toMatchObject([{ terminalRunId: fail1.id }]);
       }),
   );
 });
