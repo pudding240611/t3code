@@ -302,7 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             while let Some(raw) = stream.next().await {
                 match ShellStreamItem::from_raw(raw?)? {
-                    ShellStreamItem::Snapshot { snapshot } => {
+                    ShellStreamItem::Snapshot { snapshot, .. } => {
                         println!(
                             "snapshot seq={} projects={} threads={}",
                             snapshot.snapshot_sequence,
@@ -316,7 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!(
                                 "  thread  {}  [{}]  {}",
                                 t.id,
-                                t.active_run_status.as_deref().unwrap_or("idle"),
+                                if t.status.is_empty() { "idle" } else { &t.status },
                                 t.title
                             );
                         }
@@ -351,7 +351,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "seq={sequence} thread.updated ({location}) {} [{}] {}",
                             thread.id,
-                            thread.active_run_status.as_deref().unwrap_or("idle"),
+                            if thread.status.is_empty() { "idle" } else { &thread.status },
                             thread.title
                         );
                     }
@@ -383,6 +383,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         thread_id,
                         after_sequence,
                         request_completion_marker: Some(true),
+                        accept_bounded_snapshot: Some(true),
+                        accept_deferred_work: Some(true),
+                        accept_compact_turn_items: Some(true),
+                        accept_deduped_bodies: Some(true),
                     })?,
                 )
                 .await?;
@@ -391,11 +395,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ThreadStreamItem::Snapshot {
                         snapshot_sequence,
                         projection,
+                        has_more_history,
+                        ..
                     } => {
                         println!(
-                            "snapshot seq={} bytes={}",
+                            "snapshot seq={} bytes={} has_more_history={}",
                             snapshot_sequence,
-                            projection.get().len()
+                            projection.get().len(),
+                            has_more_history
                         );
                     }
                     ThreadStreamItem::Synchronized => {
