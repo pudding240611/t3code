@@ -420,8 +420,8 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current_file: Option<DiffFile> = None;
     let mut current_hunk: Option<DiffHunk> = None;
-    let mut old_ln: u32 = 0;
-    let mut new_ln: u32 = 0;
+    let (mut old, mut new) = (HunkRange::default(), HunkRange::default());
+    let mut awaiting_git_paths = false;
 
     let finish_hunk = |file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
         if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
@@ -439,6 +439,7 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             finish_file(&mut files, &mut current_file, &mut current_hunk);
+            awaiting_git_paths = true;
             let (old_p, new_p) = parse_diff_git_header(rest);
             current_file = Some(DiffFile {
                 path: new_p.clone(),
@@ -451,15 +452,21 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
             continue;
         }
         if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            awaiting_git_paths = false;
             if let Some(f) = current_file.as_mut() {
                 f.is_binary = true;
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("--- ") {
-            if current_file.is_none() {
+        // "--- " and "+++ " can also be ordinary removed/added lines.
+        let in_hunk = current_hunk.is_some() && (old.remaining != 0 || new.remaining != 0);
+        if !in_hunk
+            && let Some(rest) = line.strip_prefix("--- ")
+        {
+            if !awaiting_git_paths {
+                finish_file(&mut files, &mut current_file, &mut current_hunk);
                 current_file = Some(DiffFile {
-                    path: strip_ab_prefix(rest).to_string(),
+                    path: file_header_path(rest).to_string(),
                     old_path: None,
                     additions: 0,
                     deletions: 0,
@@ -467,10 +474,13 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
                     hunks: Vec::new(),
                 });
             }
+            awaiting_git_paths = false;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let p = strip_ab_prefix(rest);
+        if !in_hunk
+            && let Some(rest) = line.strip_prefix("+++ ")
+        {
+            let p = file_header_path(rest);
             if p != "/dev/null"
                 && let Some(f) = current_file.as_mut()
             {
@@ -478,51 +488,53 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
             }
             continue;
         }
-        if line.starts_with("@@ ") {
+        if let Some((old_range, new_range)) = parse_hunk_ranges(line) {
             finish_hunk(&mut current_file, &mut current_hunk);
-            let (o, n) = parse_hunk_starts(line);
-            old_ln = o;
-            new_ln = n;
+            awaiting_git_paths = false;
+            (old, new) = (old_range, new_range);
             current_hunk = Some(DiffHunk {
                 header: line.to_string(),
-                old_start: o,
-                new_start: n,
+                old_start: old.next,
+                new_start: new.next,
                 lines: Vec::new(),
             });
             continue;
         }
         if let Some(hunk) = current_hunk.as_mut() {
-            if let Some(text) = line.strip_prefix('+') {
+            if new.remaining != 0
+                && let Some(text) = line.strip_prefix('+')
+            {
                 if let Some(f) = current_file.as_mut() {
                     f.additions += 1;
                 }
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Added,
                     old_line: None,
-                    new_line: Some(new_ln),
+                    new_line: Some(new.take_line()),
                     text: text.to_string(),
                 });
-                new_ln += 1;
-            } else if let Some(text) = line.strip_prefix('-') {
+            } else if old.remaining != 0
+                && let Some(text) = line.strip_prefix('-')
+            {
                 if let Some(f) = current_file.as_mut() {
                     f.deletions += 1;
                 }
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Removed,
-                    old_line: Some(old_ln),
+                    old_line: Some(old.take_line()),
                     new_line: None,
                     text: text.to_string(),
                 });
-                old_ln += 1;
-            } else if let Some(text) = line.strip_prefix(' ') {
+            } else if old.remaining != 0
+                && new.remaining != 0
+                && let Some(text) = line.strip_prefix(' ')
+            {
                 hunk.lines.push(DiffLine {
                     kind: DiffLineKind::Context,
-                    old_line: Some(old_ln),
-                    new_line: Some(new_ln),
+                    old_line: Some(old.take_line()),
+                    new_line: Some(new.take_line()),
                     text: text.to_string(),
                 });
-                old_ln += 1;
-                new_ln += 1;
             }
         }
     }
@@ -537,6 +549,11 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
         total_deletions,
         truncated,
     }
+}
+
+fn file_header_path(rest: &str) -> &str {
+    // Bare unified diffs may have a tab-separated timestamp after the path.
+    strip_ab_prefix(rest.split_once('\t').map_or(rest, |(path, _)| path))
 }
 
 fn strip_ab_prefix(p: &str) -> &str {
@@ -557,21 +574,34 @@ fn parse_diff_git_header(rest: &str) -> (String, String) {
     }
 }
 
-fn parse_hunk_starts(header: &str) -> (u32, u32) {
-    let mut old_start = 1;
-    let mut new_start = 1;
-    for tok in header.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix('-') {
-            if let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok()) {
-                old_start = num;
-            }
-        } else if let Some(rest) = tok.strip_prefix('+')
-            && let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok())
-        {
-            new_start = num;
-        }
+#[derive(Default)]
+struct HunkRange {
+    next: u32,
+    remaining: u32,
+}
+
+impl HunkRange {
+    fn parse(field: &str) -> Option<Self> {
+        let (start, count) = field.split_once(',').unwrap_or((field, "1"));
+        Some(Self {
+            next: start.parse().ok()?,
+            remaining: count.parse().ok()?,
+        })
     }
-    (old_start, new_start)
+
+    fn take_line(&mut self) -> u32 {
+        let line = self.next;
+        self.next = line.saturating_add(1);
+        self.remaining -= 1;
+        line
+    }
+}
+
+fn parse_hunk_ranges(header: &str) -> Option<(HunkRange, HunkRange)> {
+    let mut fields = header.strip_prefix("@@ ")?.split_ascii_whitespace();
+    let old = HunkRange::parse(fields.next()?.strip_prefix('-')?)?;
+    let new = HunkRange::parse(fields.next()?.strip_prefix('+')?)?;
+    (fields.next() == Some("@@")).then_some((old, new))
 }
 
 /// Content-hashed cache for rendered Markdown blocks so 30Hz streaming only re-parses active rows.
@@ -680,6 +710,93 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(lines[2].kind, DiffLineKind::Added);
         assert_eq!(lines[2].new_line, Some(11));
         assert_eq!(lines[3].new_line, Some(12));
+    }
+
+    #[test]
+    fn keeps_header_like_content_in_git_hunks() {
+        // git diff --no-index old/notes.md new/notes.md
+        let patch = "\
+diff --git a/old/notes.md b/new/notes.md
+index 759d3da..d720670 100644
+--- a/old/notes.md
++++ b/new/notes.md
+@@ -1,3 +1,3 @@
+ before
+--- previous label
++++ revised label
+ after
+";
+        let parsed = parse_unified_diff(patch);
+        assert_eq!(parsed.files.len(), 1);
+        let file = &parsed.files[0];
+        assert_eq!(file.path, "new/notes.md");
+        assert_eq!((parsed.total_additions, parsed.total_deletions), (1, 1));
+        assert_eq!(file.hunks.len(), 1);
+        let lines: Vec<_> = file.hunks[0]
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.old_line, l.new_line, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (DiffLineKind::Context, Some(1), Some(1), "before"),
+                (DiffLineKind::Removed, Some(2), None, "-- previous label"),
+                (DiffLineKind::Added, None, Some(2), "++ revised label"),
+                (DiffLineKind::Context, Some(3), Some(3), "after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn separates_bare_files_after_zero_and_omitted_hunk_counts() {
+        let patch = "\
+--- /dev/null
++++ b/added.txt\t2026-01-01 00:00:00 +0000
+@@ -0,0 +1 @@
++++ first label
+\\ No newline at end of file
+--- a/removed.txt\t2026-01-01 00:00:00 +0000
++++ /dev/null
+@@ -1 +0,0 @@
+--- last label
+\\ No newline at end of file
+";
+        let parsed = parse_unified_diff(patch);
+        assert_eq!(parsed.files.len(), 2);
+        let (added, removed) = (&parsed.files[0], &parsed.files[1]);
+        assert_eq!(
+            (added.path.as_str(), added.additions, added.deletions),
+            ("added.txt", 1, 0)
+        );
+        assert_eq!(
+            (removed.path.as_str(), removed.additions, removed.deletions),
+            ("removed.txt", 0, 1)
+        );
+        assert_eq!((added.hunks.len(), removed.hunks.len()), (1, 1));
+        assert_eq!(added.hunks[0].lines.len(), 1);
+        assert_eq!(removed.hunks[0].lines.len(), 1);
+        assert_eq!(added.hunks[0].lines[0].text, "++ first label");
+        assert_eq!(removed.hunks[0].lines[0].text, "-- last label");
+    }
+
+    #[test]
+    fn parses_hunk_ranges_without_reading_the_optional_section_as_a_range() {
+        let patch = "\
+--- a/notes.txt
++++ b/notes.txt
+@@ -2 +2 @@ Section -8 +9
+-old
++new
+@@ -6 +6 @@
+-old end
++new end
+";
+        let parsed = parse_unified_diff(patch);
+        let hunks = &parsed.files[0].hunks;
+        assert_eq!(hunks.len(), 2);
+        assert_eq!((hunks[0].old_start, hunks[0].new_start), (2, 2));
+        assert_eq!((hunks[1].old_start, hunks[1].new_start), (6, 6));
     }
 
     #[test]
