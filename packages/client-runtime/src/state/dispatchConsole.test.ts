@@ -372,5 +372,48 @@ describe("dispatchConsole", () => {
     expect(legacyOverrides?.planner.map((e) => e.instanceId)).toEqual(["codex", "opencode-v1"]);
     expect(legacyOverrides?.auditor.map((e) => e.instanceId)).toEqual(["opencode-v1", "codex"]);
     expect(legacyOverrides?.writer[0]?.instanceId).toBe("pi");
+
+    // Older servers omit both supportsPlanInteractionMode and showInteractionModeToggle on
+    // acpRegistry; it must fail closed so Dispatch does not assign ACP Registry to Plan stages.
+    const legacyAcpRegistryModels = proposalHandoffModels(
+      [
+        {
+          ...baseProvider,
+          instanceId: "codex" as never,
+          driver: "codex" as never,
+          showInteractionModeToggle: true,
+          models: [
+            { slug: "codex-model", name: "Codex Model", isCustom: false, capabilities: null },
+          ],
+        },
+        {
+          ...baseProvider,
+          instanceId: "acp-registry-agent" as never,
+          driver: "acpRegistry" as never,
+          models: [{ slug: "acp-model", name: "ACP Model", isCustom: false, capabilities: null }],
+        },
+        {
+          ...baseProvider,
+          instanceId: "pi" as never,
+          driver: "pi" as never,
+          showInteractionModeToggle: false,
+          models: [{ slug: "pi-model", name: "Pi Model", isCustom: false, capabilities: null }],
+        },
+      ],
+      undefined,
+      ProjectId.make("project-1"),
+    );
+    expect(
+      legacyAcpRegistryModels.find((entry) => entry.model.instanceId === "acp-registry-agent")
+        ?.supportsPlanMode,
+    ).toBe(false);
+    expect(
+      autonomousIterationInputOverrides(
+        legacyAcpRegistryModels.map((entry) => ({
+          ...entry.model,
+          supportsPlanMode: entry.supportsPlanMode,
+        })),
+      ),
+    ).toBeUndefined();
   });
 });

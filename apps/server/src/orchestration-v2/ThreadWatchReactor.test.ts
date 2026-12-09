@@ -1323,4 +1323,211 @@ describe("ThreadWatchReactor", () => {
         expect(yield* Ref.get(raceDispatched)).toHaveLength(0);
       }),
   );
+
+  it.effect(
+    "suppresses one-shot wakes for cancelled continuations and late-enqueued continuation retries, and bounds run queries on continuous failure catch-up",
+    () =>
+      Effect.gen(function* () {
+        // 1. Cancelled source gaining a running continuation during outbox check must not wake.
+        const cancelledTarget = ThreadId.make("thread-cancelled-cont-race");
+        const cancelledSrc = {
+          ...makeRun("run-cancelled-src", "cancelled", 1),
+          threadId: cancelledTarget,
+        };
+        const cancelledCont = {
+          ...makeRun("run-cancelled-cont", "running", 2, cancelledSrc.id),
+          threadId: cancelledTarget,
+        };
+        const cancelledWatch: ThreadWatchEntry = {
+          targetThreadId: cancelledTarget,
+          targetTitle: "Cancelled Cont Race",
+          mode: "once",
+          runId: cancelledSrc.id,
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const cancelledRunsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([cancelledSrc]);
+        const cancelledDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const cancelledReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(cancelledDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () =>
+                    Ref.set(cancelledRunsRef, [cancelledSrc, cancelledCont]).pipe(Effect.as(false)),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [cancelledWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.get(cancelledRunsRef).pipe(
+                        Effect.map((runs) => ({ runs, runtimeRequests: [] }) as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* cancelledReactor.reconcileAll();
+        expect(yield* Ref.get(cancelledDispatched)).toHaveLength(0);
+
+        // 2. Failed continuation whose retry enters the outbox after the first outbox check while
+        //    the runs refresh still sees the same failed run ID must not consume the one-shot watch.
+        const retryTarget = ThreadId.make("thread-failed-cont-retry-race");
+        const retrySrc = {
+          ...makeRun("run-retry-src", "interrupted", 1),
+          threadId: retryTarget,
+        };
+        const failedCont = {
+          ...makeRun("run-failed-cont", "failed", 2, retrySrc.id),
+          threadId: retryTarget,
+        };
+        const retryWatch: ThreadWatchEntry = {
+          targetThreadId: retryTarget,
+          targetTitle: "Failed Cont Retry Race",
+          mode: "once",
+          runId: retrySrc.id,
+          createdAt: "2026-12-05T06:00:01.000Z",
+        };
+        const outboxCalls = yield* Ref.make(0);
+        const retryDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const retryReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(retryDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () =>
+                    Ref.updateAndGet(outboxCalls, (n) => n + 1).pipe(Effect.map((n) => n >= 2)),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [retryWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Effect.succeed({
+                        runs: [retrySrc, failedCont],
+                        runtimeRequests: [],
+                      } as never);
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* retryReactor.reconcileAll();
+        expect(yield* Ref.get(outboxCalls)).toBe(2);
+        expect(yield* Ref.get(retryDispatched)).toHaveLength(0);
+
+        // 3. Continuous catch-up over 500 missed failed runs must issue O(1) run-history queries
+        //    (initial read + single post-outbox revalidation), not N+1.
+        const bulkTarget = ThreadId.make("thread-bulk-failed-catchup");
+        const bulkRuns = Array.from({ length: 500 }, (_, index) => ({
+          ...makeRun(`run-bulk-fail-${index + 1}`, "failed", index + 1),
+          threadId: bulkTarget,
+          completedAt: DateTime.add(DateTime.makeUnsafe("2026-12-05T06:00:05.000Z"), {
+            seconds: index,
+          }),
+        }));
+        const bulkWatch: ThreadWatchEntry = {
+          targetThreadId: bulkTarget,
+          targetTitle: "Bulk Failed Catch-up",
+          mode: "continuous",
+          createdAt: "2026-12-05T06:00:00.000Z",
+          baselineMaxRunOrdinal: 0,
+        };
+        const runQueryCount = yield* Ref.make(0);
+        const bulkDispatched = yield* Ref.make<Array<OrchestrationV2ServerCommand>>([]);
+        const bulkReactor = yield* ThreadWatchReactor.ThreadWatchReactor.pipe(
+          Effect.provide(
+            ThreadWatchReactor.layer.pipe(
+              Layer.provide(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  dispatch: (command) =>
+                    Ref.update(bulkDispatched, (list) => [...list, command]).pipe(
+                      Effect.as({} as never),
+                    ),
+                  restartContinuationPending: () => Effect.succeed(false),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadsWithThreadWatches: () =>
+                    Effect.succeed([
+                      {
+                        id: WATCHER_THREAD_ID,
+                        projectId: PROJECT_ID,
+                        threadWatches: [bulkWatch],
+                      } as never,
+                    ]),
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      title: id,
+                      deletedAt: null,
+                      archivedAt: null,
+                    } as never),
+                  getThreadRecords: (_threadId, fields) => {
+                    const requested: ReadonlyArray<string> = fields;
+                    if (requested.includes("runs")) {
+                      return Ref.update(runQueryCount, (n) => n + 1).pipe(
+                        Effect.as({ runs: bulkRuns, runtimeRequests: [] } as never),
+                      );
+                    }
+                    return Effect.succeed({ messages: [], turnItems: [] } as never);
+                  },
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* bulkReactor.reconcileAll();
+        expect(yield* Ref.get(bulkDispatched)).toHaveLength(500);
+        expect(yield* Ref.get(runQueryCount)).toBe(2);
+      }),
+  );
 });

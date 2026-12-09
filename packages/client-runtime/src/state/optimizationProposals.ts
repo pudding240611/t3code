@@ -272,7 +272,7 @@ export function proposalHandoffModels(
           model: { instanceId: provider.instanceId, model: model.slug },
           supportsPlanMode:
             provider.supportsPlanInteractionMode ??
-            (provider.driver === "opencode" ? true : provider.showInteractionModeToggle !== false),
+            (provider.driver === "opencode" ? true : provider.showInteractionModeToggle === true),
         },
       ];
     });
