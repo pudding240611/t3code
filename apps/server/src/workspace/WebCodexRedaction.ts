@@ -1632,12 +1632,16 @@ const isValidGifStructure = (bytes: Buffer): boolean => {
   return false;
 };
 
-// Only admit structurally valid formats that stripImageMetadata actually strips (JPEG/PNG/WebP/GIF).
+const isLikelyIsobmffBytes = (bytes: Buffer): boolean =>
+  bytes.length >= 12 && bytes.subarray(4, 8).toString("latin1") === "ftyp";
+
+// Only admit structurally valid formats that stripImageMetadata strips (JPEG/PNG/WebP/GIF/ISOBMFF).
 const isRecognizedImageBytes = (bytes: Buffer): boolean =>
   isValidJpegStructure(bytes) ||
   isValidPngStructure(bytes) ||
   isValidWebpStructure(bytes) ||
-  isValidGifStructure(bytes);
+  isValidGifStructure(bytes) ||
+  isLikelyIsobmffBytes(bytes);
 
 const isLikelyBase64AudioPayload = (raw: string, token: string | undefined): boolean => {
   if (PLAINTEXT_BEARER_RE.test(raw) || scrubSecrets(raw) !== raw) return false;
@@ -1657,7 +1661,9 @@ const sanitizeImageBase64 = (raw: string): string | undefined => {
   const body = prefixMatch ? raw.slice(prefix.length) : raw;
   const bytes = decodeStrictCanonicalBase64(body);
   if (bytes === undefined || !isRecognizedImageBytes(bytes)) return undefined;
-  const stripped = Effect.runSync(stripImageMetadata(bytes));
+  const strippedOption = Effect.runSync(Effect.option(stripImageMetadata(bytes)));
+  if (strippedOption._tag === "None") return undefined;
+  const stripped = strippedOption.value;
   if (stripped.equals(bytes)) return raw;
   return `${prefix}${Buffer.from(stripped).toString("base64")}`;
 };

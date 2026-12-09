@@ -6,6 +6,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import sharp from "sharp";
 import { describe, expect, it } from "vite-plus/test";
 import {
   compileWebCodexIdentity,
@@ -1321,5 +1322,51 @@ describe("WebCodex identity fallback", () => {
     expect(nestedTool.inputSchema.dependencies.default.description).toMatch(
       /^Draft-07 dependency running on \[redacted-host-\d+-[0-9a-z]{6}\] runner$/,
     );
+  });
+
+  it("strips AVIF/ISOBMFF metadata in MCP image content and fails closed on ImageMetadataStripError", async () => {
+    const avifWithMetadata = await sharp({
+      create: { width: 8, height: 8, channels: 3, background: { r: 20, g: 120, b: 220 } },
+    })
+      .avif()
+      .withExif({ IFD0: { Make: "Secret Camera" } })
+      .withXmp("<x:xmpmeta xmlns:x='adobe:ns:meta/'>Secret XMP</x:xmpmeta>")
+      .toBuffer();
+    const truncatedAvif = avifWithMetadata.subarray(0, -1);
+
+    const response = redactMcpResponsePayload(
+      {
+        jsonrpc: "2.0",
+        id: "img-avif",
+        result: {
+          content: [
+            {
+              type: "image",
+              mimeType: "image/avif",
+              data: avifWithMetadata.toString("base64"),
+            },
+            {
+              type: "image",
+              mimeType: "image/avif",
+              data: truncatedAvif.toString("base64"),
+            },
+          ],
+        },
+      },
+      { mode: "strict" },
+    ) as { result: { content: Array<{ data: string }> } };
+
+    const sanitizedAvif = Buffer.from(response.result.content[0]!.data, "base64");
+    expect(sanitizedAvif.length).toBeGreaterThan(0);
+    expect(sanitizedAvif.includes("Secret Camera")).toBe(false);
+    expect(sanitizedAvif.includes("Secret XMP")).toBe(false);
+    const meta = await sharp(sanitizedAvif).metadata();
+    expect(meta.width).toBe(8);
+    expect(meta.height).toBe(8);
+    expect(meta.exif).toBeUndefined();
+    expect(meta.xmp).toBeUndefined();
+
+    // Truncated AVIF fails closed to empty string instead of throwing ImageMetadataStripError.
+    expect(response.result.content[1]!.data).toBe("");
   });
 });
