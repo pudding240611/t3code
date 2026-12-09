@@ -411,11 +411,14 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Holds while only streamed assistant text moves, so the timeline re-renders on structure;
   // each streaming message reads its text through assistantMessageTextAtom.
   const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
-    let previous = EMPTY_VISIBLE_TURN_ITEMS;
+    let lastObserved = EMPTY_VISIBLE_TURN_ITEMS;
+    let published = lastObserved;
     return Atom.make((get) => {
       const next = get(visibleTurnItemsAtomFamily(key));
-      if (!sameApartFromStreamedAssistantText(previous, next)) previous = next;
-      return previous;
+      // Single-row replacement hints link consecutive inputs, not consecutive published values.
+      if (!sameApartFromStreamedAssistantText(lastObserved, next)) published = next;
+      lastObserved = next;
+      return published;
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-timeline-visible-turn-items:${key}`),

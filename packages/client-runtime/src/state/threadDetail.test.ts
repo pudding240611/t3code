@@ -19,7 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
-import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
+import { v2MessageRow, v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import type { ThreadStructureVisibleTurnItem } from "./models.ts";
 import {
@@ -238,11 +238,24 @@ describe("quietThreadAtom", () => {
 describe("timelineVisibleTurnItemsAtom", () => {
   const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
 
-  it("holds through streamed assistant text while the message reads its own text", () => {
+  it("holds through consecutive text updates without rereading older rows", () => {
+    const initial = mergeOlderHistoryIntoProjection(withItem(assistant), [
+      v2MessageRow("older", 0),
+    ]);
+    let olderRowReads = 0;
+    let projection: OrchestrationV2ThreadProjection = {
+      ...initial,
+      visibleTurnItems: new Proxy(initial.visibleTurnItems, {
+        get(target, key, receiver) {
+          if (key === "0") olderRowReads++;
+          return Reflect.get(target, key, receiver);
+        },
+      }),
+    };
     const stateAtom = Atom.make(
       AsyncResult.success({
         ...EMPTY_ENVIRONMENT_THREAD_STATE,
-        data: Option.some<OrchestrationV2ThreadProjection>(withItem(assistant)),
+        data: Option.some(projection),
       }),
     );
     const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
@@ -251,22 +264,40 @@ describe("timelineVisibleTurnItemsAtom", () => {
     const registry = AtomRegistry.make();
     registry.mount(timelineAtom);
     registry.mount(textAtom);
-    const push = (item: OrchestrationV2TurnItem) =>
+    const push = (next: OrchestrationV2ThreadProjection) => {
+      projection = next;
       registry.set(
         stateAtom,
         AsyncResult.success({
           ...EMPTY_ENVIRONMENT_THREAD_STATE,
-          data: Option.some(withItem(item, later)),
+          data: Option.some(next),
         }),
       );
+    };
     const first = registry.get(timelineAtom);
 
-    push({ ...assistant, text: "Hello", updatedAt: later });
-    expect(registry.get(timelineAtom)).toBe(first);
-    expect(registry.get(textAtom)).toBe("Hello");
+    for (const text of ["Hello", "Hello there", "Hello there!"]) {
+      const next = replaceItem(projection, { ...assistant, text, updatedAt: later });
+      // The reducer copies the old rows; count reads in the subscriptions only.
+      olderRowReads = 0;
+      push(next);
+      expect(registry.get(timelineAtom)).toBe(first);
+      expect(registry.get(textAtom)).toBe(text);
+      expect(olderRowReads).toBe(0);
+    }
 
-    push({ ...assistant, text: "Hello", streaming: false, status: "completed" });
-    expect(registry.get(timelineAtom)[0]?.item).toMatchObject({ text: "Hello", streaming: false });
+    // A replacement snapshot carries no single-index hint; still publish real changes.
+    const finished = replaceItem(projection, {
+      ...assistant,
+      text: "Done",
+      streaming: false,
+      status: "completed",
+    });
+    push({ ...finished, visibleTurnItems: [...finished.visibleTurnItems] });
+    expect(registry.get(timelineAtom).at(-1)?.item).toMatchObject({
+      text: "Done",
+      streaming: false,
+    });
     registry.dispose();
   });
 
