@@ -2,13 +2,14 @@ import AppKit
 import SwiftUI
 
 /// High-performance AppKit `NSTableView` + TextKit 2 `NSTextView` transcript renderer.
-/// Uses `usesAutomaticRowHeights = true` and targeted row reloads so 30Hz streaming updates
-/// only invalidate the actively streaming row at 120Hz with full native text selection & copy.
+/// Uses `t3-render` Markdown blocks to style headings, bold/italic, inline code, links,
+/// quotes, lists, and fenced code blocks inside native selectable `NSAttributedString`s.
 struct TranscriptTableView: NSViewRepresentable {
     let rows: [FfiTranscriptRow]
+    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(renderMarkdown: renderMarkdown)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -39,13 +40,19 @@ struct TranscriptTableView: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.renderMarkdown = renderMarkdown
         context.coordinator.apply(rows: rows)
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
+        var renderMarkdown: (String, String) -> [FfiRenderedBlock]
         private var rows: [FfiTranscriptRow] = []
+
+        init(renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock]) {
+            self.renderMarkdown = renderMarkdown
+        }
 
         private func isPinnedNearBottom() -> Bool {
             guard let scrollView, let docView = scrollView.documentView else { return true }
@@ -66,7 +73,6 @@ struct TranscriptTableView: NSViewRepresentable {
             let wasPinned = isPinnedNearBottom()
             let prev = self.rows
 
-            // Fast path: streaming update touching only the trailing row.
             if prev.count == next.count, !prev.isEmpty {
                 var changedIndexes = IndexSet()
                 for i in 0..<prev.count where prev[i] != next[i] {
@@ -96,7 +102,7 @@ struct TranscriptTableView: NSViewRepresentable {
             let cellId = NSUserInterfaceItemIdentifier("TranscriptCell")
             let cell = (tableView.makeView(withIdentifier: cellId, owner: self) as? TranscriptCellView)
                 ?? TranscriptCellView(identifier: cellId)
-            cell.configure(with: item)
+            cell.configure(with: item, renderMarkdown: renderMarkdown)
             return cell
         }
     }
@@ -155,9 +161,13 @@ private final class TranscriptCellView: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(with row: FfiTranscriptRow) {
+    func configure(
+        with row: FfiTranscriptRow,
+        renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    ) {
         let isUser = row.itemType == "user_message"
         let isCodeLike = row.itemType == "command_execution" || row.itemType == "file_change"
+        let isMarkdown = row.itemType == "assistant_message" || row.itemType == "proposed_plan"
         let isError = row.itemType == "error"
 
         let badge: String
@@ -193,18 +203,102 @@ private final class TranscriptCellView: NSTableCellView {
             combined = row.status ?? ""
         }
 
-        let font: NSFont = isCodeLike
-            ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            : (row.itemType == "reasoning"
-                ? NSFont.systemFont(ofSize: 12.5, weight: .regular)
-                : NSFont.systemFont(ofSize: 13.5, weight: .regular))
-        let color: NSColor = row.itemType == "reasoning" ? .secondaryLabelColor : .labelColor
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-        ]
-        bodyTextView.textStorage?.setAttributedString(NSAttributedString(string: combined, attributes: attrs))
+        if isMarkdown, !combined.isEmpty {
+            let blocks = renderMarkdown(row.itemId, combined)
+            bodyTextView.textStorage?.setAttributedString(buildAttributedMarkdown(blocks))
+        } else {
+            let font: NSFont = isCodeLike
+                ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+                : (row.itemType == "reasoning"
+                    ? NSFont.systemFont(ofSize: 12.5, weight: .regular)
+                    : NSFont.systemFont(ofSize: 13.5, weight: .regular))
+            let color: NSColor = row.itemType == "reasoning" ? .secondaryLabelColor : .labelColor
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+            ]
+            bodyTextView.textStorage?.setAttributedString(NSAttributedString(string: combined, attributes: attrs))
+        }
         bodyTextView.invalidateIntrinsicContentSize()
+    }
+
+    private func buildAttributedMarkdown(_ blocks: [FfiRenderedBlock]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for (idx, block) in blocks.enumerated() {
+            if idx > 0 {
+                out.append(NSAttributedString(string: "\n\n"))
+            }
+            switch block {
+            case .heading(let level, let spans):
+                let size: CGFloat = level <= 1 ? 18 : (level == 2 ? 15.5 : 14)
+                appendSpans(spans, to: out, baseSize: size, forceBold: true, baseColor: .labelColor)
+            case .paragraph(let spans):
+                appendSpans(spans, to: out, baseSize: 13.5, forceBold: false, baseColor: .labelColor)
+            case .quote(let spans):
+                out.append(NSAttributedString(string: "▎ ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 13.5),
+                    .foregroundColor: NSColor.tertiaryLabelColor,
+                ]))
+                appendSpans(spans, to: out, baseSize: 13, forceBold: false, baseColor: .secondaryLabelColor)
+            case .listItem(let orderedIndex, let spans):
+                let prefix = orderedIndex.map { "\($0). " } ?? "• "
+                out.append(NSAttributedString(string: prefix, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13.5, weight: .medium),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]))
+                appendSpans(spans, to: out, baseSize: 13.5, forceBold: false, baseColor: .labelColor)
+            case .codeBlock(let language, let code):
+                if let lang = language, !lang.isEmpty {
+                    out.append(NSAttributedString(string: "\(lang)\n", attributes: [
+                        .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                    ]))
+                }
+                out.append(NSAttributedString(string: code, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+                    .foregroundColor: NSColor.labelColor,
+                    .backgroundColor: NSColor.textBackgroundColor.withAlphaComponent(0.85),
+                ]))
+            case .thematicBreak:
+                out.append(NSAttributedString(string: "──────────", attributes: [
+                    .font: NSFont.systemFont(ofSize: 11),
+                    .foregroundColor: NSColor.separatorColor,
+                ]))
+            }
+        }
+        return out
+    }
+
+    private func appendSpans(
+        _ spans: [FfiStyledSpan],
+        to out: NSMutableAttributedString,
+        baseSize: CGFloat,
+        forceBold: Bool,
+        baseColor: NSColor
+    ) {
+        for span in spans {
+            var attrs: [NSAttributedString.Key: Any] = [
+                .foregroundColor: baseColor,
+            ]
+            if span.code {
+                attrs[.font] = NSFont.monospacedSystemFont(ofSize: max(11.5, baseSize - 1), weight: .regular)
+                attrs[.backgroundColor] = NSColor.quaternaryLabelColor.withAlphaComponent(0.35)
+            } else {
+                let weight: NSFont.Weight = (forceBold || span.bold) ? .semibold : .regular
+                var font = NSFont.systemFont(ofSize: baseSize, weight: weight)
+                if span.italic {
+                    font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                }
+                attrs[.font] = font
+            }
+            if span.strikethrough {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if let urlStr = span.linkUrl, let url = URL(string: urlStr) {
+                attrs[.link] = url
+                attrs[.foregroundColor] = NSColor.linkColor
+            }
+            out.append(NSAttributedString(string: span.text, attributes: attrs))
+        }
     }
 }

@@ -13,6 +13,10 @@ use t3_wire::{
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
+use crate::config::{
+    HostResourceTelemetryView, ProviderCatalogEntry, QuotaAccountView, ServerConfigStore,
+    parse_resource_telemetry,
+};
 use crate::shell::{ShellStore, SidebarViewModel};
 use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore};
 
@@ -84,6 +88,11 @@ pub enum SupervisorEvent {
         view: ThreadDetailViewModel,
         persist: Option<CachedThreadSeed>,
     },
+    ConfigUpdated {
+        providers: Vec<ProviderCatalogEntry>,
+        quota_accounts: Vec<QuotaAccountView>,
+    },
+    TelemetryUpdated(HostResourceTelemetryView),
 }
 
 enum ControlMsg {
@@ -266,7 +275,7 @@ async fn establish_connection(
     creds: &mut SessionCredentials,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     state: &Arc<RwLock<ConnectionState>>,
-) -> Result<(RpcConnection, RpcStream, String, String), SyncError> {
+) -> Result<(RpcConnection, RpcStream, ServerConfigStore, String, String), SyncError> {
     set_conn_state(state, ev_tx, ConnectionState::Connecting).await;
     let auth = AuthClient::new(&creds.url, creds.cf_access.clone())?;
 
@@ -308,11 +317,13 @@ async fn establish_connection(
         )
         .await?;
 
+    let mut config_store = ServerConfigStore::default();
     let (env_id, server_version) = loop {
         let Some(item) = cfg_stream.next().await else {
             return Err(SyncError::Proto(ProtoError::Closed));
         };
         let ev = ServerConfigStreamEvent::from_raw(item?)?;
+        config_store.apply_event(&ev);
         if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
             if !creds.expected_environment_id.is_empty()
                 && config.environment.environment_id != creds.expected_environment_id
@@ -329,7 +340,7 @@ async fn establish_connection(
         }
     };
 
-    Ok((conn, cfg_stream, env_id, server_version))
+    Ok((conn, cfg_stream, config_store, env_id, server_version))
 }
 
 async fn run_supervisor(
@@ -369,7 +380,7 @@ async fn run_supervisor(
             res = establish_connection(&mut creds, &ev_tx, &state) => res,
         };
         match connect_result {
-            Ok((conn, mut cfg_stream, env_id, server_version)) => {
+            Ok((conn, mut cfg_stream, mut config_store, env_id, server_version)) => {
                 set_conn_state(
                     &state,
                     &ev_tx,
@@ -380,11 +391,57 @@ async fn run_supervisor(
                 )
                 .await;
 
-                // Keep serverConfig stream drained in background so its backpressure window never blocks.
+                let _ = ev_tx
+                    .send(SupervisorEvent::ConfigUpdated {
+                        providers: config_store.providers(),
+                        quota_accounts: config_store.quota_accounts(),
+                    })
+                    .await;
+
+                // Keep serverConfig stream drained and emit live provider/quota updates.
+                let cfg_ev_tx = ev_tx.clone();
                 let cfg_task = tokio::spawn(async move {
                     while let Some(res) = cfg_stream.next().await {
-                        if res.is_err() {
-                            break;
+                        match res {
+                            Ok(raw) => {
+                                if let Ok(ev) = ServerConfigStreamEvent::from_raw(raw)
+                                    && config_store.apply_event(&ev)
+                                {
+                                    let _ = cfg_ev_tx
+                                        .send(SupervisorEvent::ConfigUpdated {
+                                            providers: config_store.providers(),
+                                            quota_accounts: config_store.quota_accounts(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                // Optional host resource telemetry stream (silently stops if unsupported/denied).
+                let tel_conn = conn.clone();
+                let tel_ev_tx = ev_tx.clone();
+                let telemetry_task = tokio::spawn(async move {
+                    let Ok(mut stream) = tel_conn
+                        .subscribe_raw(methods::SUBSCRIBE_RESOURCE_TELEMETRY, serde_json::json!({}))
+                        .await
+                    else {
+                        return;
+                    };
+                    while let Some(res) = stream.next().await {
+                        match res {
+                            Ok(raw) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(raw.get())
+                                    && let Some(view) = parse_resource_telemetry(&val)
+                                {
+                                    let _ = tel_ev_tx
+                                        .send(SupervisorEvent::TelemetryUpdated(view))
+                                        .await;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                 });
@@ -400,6 +457,7 @@ async fn run_supervisor(
                 .await;
 
                 cfg_task.abort();
+                telemetry_task.abort();
                 {
                     shell.write().await.mark_disconnected();
                     if let Some(t) = active_thread.write().await.as_mut() {

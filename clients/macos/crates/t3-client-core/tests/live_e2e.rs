@@ -2,8 +2,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use t3_client_core::{
-    ClientObserver, FfiConnectionState, FfiSidebarViewModel, FfiSyncStatus,
-    FfiThreadDetailViewModel, T3ClientCore,
+    ClientObserver, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry, FfiQuotaAccount,
+    FfiSidebarViewModel, FfiSyncStatus, FfiThreadDetailViewModel, T3ClientCore,
 };
 
 #[derive(Default)]
@@ -11,6 +11,9 @@ struct ObserverState {
     connection: Option<FfiConnectionState>,
     sidebar_updates: Vec<FfiSidebarViewModel>,
     thread_updates: Vec<FfiThreadDetailViewModel>,
+    providers: Vec<FfiProviderEntry>,
+    quota_accounts: Vec<FfiQuotaAccount>,
+    telemetry: Option<FfiHostTelemetry>,
     renewed_tokens: Vec<String>,
 }
 
@@ -61,6 +64,25 @@ impl ClientObserver for RecordingObserver {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
         guard.thread_updates.push(view);
+        cv.notify_all();
+    }
+
+    fn on_config_updated(
+        &self,
+        providers: Vec<FfiProviderEntry>,
+        quota_accounts: Vec<FfiQuotaAccount>,
+    ) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.providers = providers;
+        guard.quota_accounts = quota_accounts;
+        cv.notify_all();
+    }
+
+    fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.telemetry = Some(telemetry);
         cv.notify_all();
     }
 }
@@ -203,7 +225,29 @@ fn live_client_core_pair_sync_cache_and_resume() {
             live_t.pending_requests.len()
         );
         assert!(!live_t.rows.is_empty(), "expected transcript rows");
+        // Verify Phase 2 Rust Markdown renderer + WebCodex + Dispatch RPCs against real server!
+        if let Some(first_text) = live_t.rows.iter().find_map(|r| r.text.clone()) {
+            let blocks = core.render_markdown("e2e-row".to_string(), first_text);
+            assert!(!blocks.is_empty(), "expected rendered markdown blocks");
+        }
+        assert!(
+            !guard.providers.is_empty(),
+            "expected providers catalog from subscribeServerConfig"
+        );
+        eprintln!(
+            "LIVE config: providers={}, quota_accounts={}",
+            guard.providers.len(),
+            guard.quota_accounts.len()
+        );
     }
+
+    let wc = core.get_webcodex_overview().expect("get_webcodex_overview");
+    eprintln!(
+        "LIVE WebCodex: configured={}, hub_state={}, runners={}",
+        wc.configured,
+        wc.hub_state,
+        wc.runners.len()
+    );
 
     core.disconnect();
     drop(core);

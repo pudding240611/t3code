@@ -2,6 +2,13 @@ import AppKit
 import Foundation
 import Observation
 
+enum ControlCenterTab: String, CaseIterable, Identifiable {
+    case quota = "Quota & Host"
+    case dispatch = "Dispatch"
+    case webcodex = "WebCodex"
+    var id: String { rawValue }
+}
+
 @Observable
 @MainActor
 final class ClientStore {
@@ -24,10 +31,31 @@ final class ClientStore {
             unreadThreadCount: 0
         )
     )
+    var providers: [FfiProviderEntry] = []
+    var quotaAccounts: [FfiQuotaAccount] = []
+    var hostTelemetry: FfiHostTelemetry?
+
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
     var composerText: String = ""
+
     var showPairingSheet: Bool = false
+    var showNewThreadSheet: Bool = false
+    var showCommandPalette: Bool = false
+    var showDiffInspector: Bool = false
+    var showControlCenter: Bool = false
+    var controlCenterTab: ControlCenterTab = .quota
+
+    var activeDiff: FfiParsedDiff?
+    var isLoadingDiff: Bool = false
+
+    var proposals: [FfiOptimizationProposal] = []
+    var proposalsProjectId: String?
+    var isLoadingProposals: Bool = false
+
+    var webCodex: FfiWebCodexOverview?
+    var isLoadingWebCodex: Bool = false
+
     var showSettledThreads: Bool = false
     var searchQuery: String = ""
     var errorBanner: String?
@@ -51,6 +79,10 @@ final class ClientStore {
 
     func refreshProfiles() {
         profiles = (try? core.listProfiles()) ?? []
+    }
+
+    func renderMarkdown(itemId: String, text: String) -> [FfiRenderedBlock] {
+        core.renderMarkdown(itemId: itemId, markdown: text)
     }
 
     func inspectServer(
@@ -149,6 +181,7 @@ final class ClientStore {
             try? core.saveDraft(environmentId: envId, threadId: prevId, text: composerText)
         }
         selectedThreadId = threadId
+        activeDiff = nil
         guard let threadId else {
             activeThread = nil
             composerText = ""
@@ -167,6 +200,167 @@ final class ClientStore {
                     self.errorBanner = error.localizedDescription
                 }
             }
+        }
+    }
+
+    func launchNewThread(
+        projectId: String,
+        title: String,
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        runtimeMode: String,
+        interactionMode: String,
+        initialMessage: String?
+    ) async throws {
+        let coreRef = self.core
+        let newThreadId = try await Task.detached(priority: .userInitiated) {
+            try coreRef.launchThread(
+                projectId: projectId,
+                title: title,
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                runtimeMode: runtimeMode,
+                interactionMode: interactionMode,
+                initialMessage: initialMessage
+            )
+        }.value
+        selectThread(newThreadId)
+    }
+
+    func setActiveThreadModel(providerInstanceId: String, driver: String, model: String) {
+        guard let threadId = selectedThreadId else { return }
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                try coreRef.setThreadModel(
+                    threadId: threadId,
+                    providerInstanceId: providerInstanceId,
+                    driver: driver,
+                    model: model
+                )
+            } catch {
+                await MainActor.run { self.errorBanner = error.localizedDescription }
+            }
+        }
+    }
+
+    func setActiveThreadInteractionMode(_ mode: String) {
+        guard let threadId = selectedThreadId else { return }
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                try coreRef.setThreadInteractionMode(threadId: threadId, interactionMode: mode)
+            } catch {
+                await MainActor.run { self.errorBanner = error.localizedDescription }
+            }
+        }
+    }
+
+    func setActiveThreadRuntimeMode(_ mode: String) {
+        guard let threadId = selectedThreadId else { return }
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                try coreRef.setThreadRuntimeMode(threadId: threadId, runtimeMode: mode)
+            } catch {
+                await MainActor.run { self.errorBanner = error.localizedDescription }
+            }
+        }
+    }
+
+    func refreshActiveDiff() {
+        guard let threadId = selectedThreadId else { return }
+        let turnCount = UInt64(max(1, activeThread?.rows.count ?? 1))
+        isLoadingDiff = true
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let parsed = try coreRef.getFullThreadDiff(threadId: threadId, toTurnCount: turnCount)
+                await MainActor.run {
+                    self.activeDiff = parsed
+                    self.isLoadingDiff = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoadingDiff = false
+                    self.errorBanner = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func refreshProposals(projectId: String? = nil, disposition: String? = nil) {
+        let targetProject = projectId ?? proposalsProjectId ?? sidebar.projects.first?.id
+        guard let targetProject else { return }
+        proposalsProjectId = targetProject
+        isLoadingProposals = true
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let items = try coreRef.listOptimizationProposals(
+                    projectId: targetProject,
+                    disposition: disposition
+                )
+                await MainActor.run {
+                    self.proposals = items
+                    self.isLoadingProposals = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoadingProposals = false
+                    self.errorBanner = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func triageProposal(_ proposal: FfiOptimizationProposal, disposition: String) {
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                try coreRef.triageOptimizationProposal(
+                    projectId: proposal.projectId,
+                    proposalId: proposal.id,
+                    expectedRevision: proposal.revision,
+                    disposition: disposition
+                )
+                await MainActor.run {
+                    self.refreshProposals(projectId: proposal.projectId)
+                }
+            } catch {
+                await MainActor.run { self.errorBanner = error.localizedDescription }
+            }
+        }
+    }
+
+    func refreshWebCodex() {
+        isLoadingWebCodex = true
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let overview = try coreRef.getWebcodexOverview()
+                await MainActor.run {
+                    self.webCodex = overview
+                    self.isLoadingWebCodex = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoadingWebCodex = false
+                    self.errorBanner = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func openControlCenter(_ tab: ControlCenterTab) {
+        controlCenterTab = tab
+        showControlCenter = true
+        switch tab {
+        case .dispatch: refreshProposals()
+        case .webcodex: refreshWebCodex()
+        case .quota: break
         }
     }
 
@@ -294,6 +488,15 @@ final class ClientStore {
             activeThread = view
         }
     }
+
+    fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
+        self.providers = providers
+        self.quotaAccounts = quotaAccounts
+    }
+
+    fileprivate func handleTelemetryUpdated(_ telemetry: FfiHostTelemetry) {
+        self.hostTelemetry = telemetry
+    }
 }
 
 private final class ObserverBridge: ClientObserver, @unchecked Sendable {
@@ -328,6 +531,18 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
         Task { @MainActor [weak store] in
             store?.handleThreadUpdated(view)
+        }
+    }
+
+    func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
+        Task { @MainActor [weak store] in
+            store?.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts)
+        }
+    }
+
+    func onTelemetryUpdated(telemetry: FfiHostTelemetry) {
+        Task { @MainActor [weak store] in
+            store?.handleTelemetryUpdated(telemetry)
         }
     }
 }

@@ -18,6 +18,7 @@ serde_json.workspace = true
 t3-auth = { path = "../t3-auth" }
 t3-cache = { path = "../t3-cache" }
 t3-proto = { path = "../t3-proto" }
+t3-render = { path = "../t3-render" }
 t3-sync = { path = "../t3-sync" }
 t3-wire = { path = "../t3-wire" }
 thiserror.workspace = true

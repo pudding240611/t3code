@@ -1,7 +1,12 @@
+pub mod config;
 pub mod shell;
 pub mod supervisor;
 pub mod thread;
 
+pub use config::{
+    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelView, QuotaAccountView,
+    QuotaWindowView, ServerConfigStore, parse_resource_telemetry,
+};
 pub use shell::{
     HudSummary, ShellApplyOutcome, ShellStore, SidebarProjectRow, SidebarThreadRow,
     SidebarViewModel, SyncStatus, merge_shell_snapshot_projects,

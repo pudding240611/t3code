@@ -8,10 +8,34 @@ struct ZxczMacApp: App {
         WindowGroup("zxcz Code") {
             MainContentView()
                 .environment(store)
-                .frame(minWidth: 860, minHeight: 560)
+                .frame(minWidth: 920, minHeight: 600)
         }
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Thread...") {
+                    store.showNewThreadSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
             CommandGroup(after: .appSettings) {
+                Button("Command Palette...") {
+                    store.showCommandPalette = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("Inspect Thread Diff") {
+                    store.showDiffInspector = true
+                }
+                .keyboardShortcut("d", modifiers: .command)
+                .disabled(store.selectedThreadId == nil)
+
+                Button("Personal Command Center (Quota / Dispatch / WebCodex)") {
+                    store.openControlCenter(.quota)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button("Connect / Pair Server...") {
                     store.showPairingSheet = true
                 }
@@ -53,17 +77,41 @@ private struct MainContentView: View {
         @Bindable var bindable = store
         NavigationSplitView {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 265, max: 360)
         } detail: {
             ThreadDetailView()
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if let profile = store.activeProfile {
-                    Text(profile.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Button {
+                    store.showNewThreadSheet = true
+                } label: {
+                    Label("New Thread", systemImage: "square.and.pencil")
                 }
+                .help("New Thread (⌘N)")
+
+                Button {
+                    store.showCommandPalette = true
+                } label: {
+                    Label("Command Palette", systemImage: "command")
+                }
+                .help("Command Palette (⌘K)")
+
+                Button {
+                    store.openControlCenter(.quota)
+                } label: {
+                    Label("Command Center", systemImage: "gauge.with.dots.needle.50percent")
+                }
+                .help("Quota, Dispatch & WebCodex (⌘⇧D)")
+
+                Button {
+                    store.showDiffInspector = true
+                } label: {
+                    Label("Diff", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(store.selectedThreadId == nil)
+                .help("Inspect Thread Diff (⌘D)")
+
                 Button {
                     store.openSelectedThreadInBrowser()
                 } label: {
@@ -79,8 +127,19 @@ private struct MainContentView: View {
             }
         }
         .sheet(isPresented: $bindable.showPairingSheet) {
-            PairingSheet()
-                .environment(store)
+            PairingSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showNewThreadSheet) {
+            NewThreadSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showCommandPalette) {
+            CommandPaletteView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showDiffInspector) {
+            DiffInspectorView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showControlCenter) {
+            ControlCenterSheet().environment(store)
         }
     }
 }
@@ -99,14 +158,10 @@ private struct ThreadDetailView: View {
                         .font(.callout)
                         .lineLimit(2)
                     Spacer()
-                    Button("Reconnect") {
-                        store.reconnectNow()
-                    }
-                    .controlSize(.small)
-                    Button("Re-pair") {
-                        store.showPairingSheet = true
-                    }
-                    .controlSize(.small)
+                    Button("Reconnect") { store.reconnectNow() }
+                        .controlSize(.small)
+                    Button("Re-pair") { store.showPairingSheet = true }
+                        .controlSize(.small)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -114,37 +169,79 @@ private struct ThreadDetailView: View {
             }
 
             if let thread = store.activeThread {
-                // Header strip
                 HStack(spacing: 10) {
                     Text(thread.title.isEmpty ? "Thread" : thread.title)
                         .font(.headline)
                         .lineLimit(1)
-                    if let model = thread.modelLabel {
-                        Text(model)
+
+                    Menu {
+                        ForEach(store.providers.filter { $0.enabled && !$0.models.isEmpty }, id: \.instanceId) { provider in
+                            Section(provider.displayName) {
+                                ForEach(provider.models, id: \.slug) { model in
+                                    Button(model.name) {
+                                        store.setActiveThreadModel(
+                                            providerInstanceId: provider.instanceId,
+                                            driver: provider.driver,
+                                            model: model.slug
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(thread.modelLabel ?? "Select Model")
                             .font(.caption.monospaced())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
                             .background(.quaternary, in: Capsule())
                     }
-                    if let mode = thread.interactionMode {
-                        Text(mode)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Button {
+                        let next = thread.interactionMode == "plan" ? "default" : "plan"
+                        store.setActiveThreadInteractionMode(next)
+                    } label: {
+                        Text(thread.interactionMode == "plan" ? "Plan" : "Default")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                thread.interactionMode == "plan" ? Color.purple.opacity(0.22) : Color.secondary.opacity(0.14),
+                                in: Capsule()
+                            )
                     }
+                    .buttonStyle(.plain)
+                    .help("Toggle Plan / Default interaction mode")
+
                     Spacer()
+
                     if thread.hasMoreHistory {
                         Text("Bounded window")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+
+                    Button {
+                        store.showDiffInspector = true
+                    } label: {
+                        Label("Diff", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption)
+                    }
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
 
                 Divider()
 
-                TranscriptTableView(rows: thread.rows)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                TranscriptTableView(
+                    rows: thread.rows,
+                    renderMarkdown: { id, text in
+                        store.renderMarkdown(itemId: id, text: text)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if !thread.pendingRequests.isEmpty {
                     VStack(spacing: 8) {
@@ -158,7 +255,6 @@ private struct ThreadDetailView: View {
 
                 Divider()
 
-                // Composer bar
                 HStack(alignment: .bottom, spacing: 10) {
                     ComposerTextView(
                         text: $bindable.composerText,
@@ -198,7 +294,7 @@ private struct ThreadDetailView: View {
                 ContentUnavailableView(
                     "Select a Thread",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Choose a conversation from the sidebar or pair a server.")
+                    description: Text("Choose a conversation from the sidebar, press ⌘N to start one, or ⌘K for commands.")
                 )
             }
         }
@@ -213,13 +309,23 @@ private struct MenuBarHudView: View {
         Text("Active runs: \(hud.activeRunCount)")
         Text("Pending approvals: \(hud.pendingApprovalCount)")
         Text("Unread threads: \(hud.unreadThreadCount)")
+
+        if let tel = store.hostTelemetry {
+            Divider()
+            let mb = Double(tel.rssBytes) / (1024.0 * 1024.0)
+            Text(String(format: "Server: %.1f%% CPU · %.0f MB RSS (%d procs)", tel.cpuPercent, mb, tel.processCount))
+        }
+
+        if let firstQuota = store.quotaAccounts.first, let w = firstQuota.windows.first {
+            Text(String(format: "Quota (%@ · %@): %.0f%%", firstQuota.sourceLabel, w.label, w.usedPercent))
+        }
+
         Divider()
-        Button("Reconnect Now") {
-            store.reconnectNow()
+        Button("Command Center (Quota / Dispatch / WebCodex)") {
+            store.openControlCenter(.quota)
         }
-        Button("Open in Browser") {
-            store.openSelectedThreadInBrowser()
-        }
+        Button("Reconnect Now") { store.reconnectNow() }
+        Button("Open in Browser") { store.openSelectedThreadInBrowser() }
         Divider()
         Button("Quit zxcz Code") {
             store.disconnect()

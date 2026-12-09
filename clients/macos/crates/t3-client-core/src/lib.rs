@@ -1,16 +1,29 @@
+pub mod phase2;
+
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use phase2::{
+    FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiHostTelemetry,
+    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
+    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan, FfiWebCodexOverview, FfiWebCodexRunner,
+};
+use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
 use t3_cache::{CacheError, CacheStore, ServerProfile};
+use t3_render::{RenderCache, parse_unified_diff};
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
     SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
     SyncError, SyncStatus, ThreadDetailViewModel, TranscriptRow, spawn_supervisor,
 };
+use t3_wire::methods;
 use t3_wire::{
     DispatchMessageCommand, DispatchMode, InterruptRunCommand, RespondRuntimeRequestCommand,
-    thread_simple_command, thread_snooze_command,
+    get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
+    optimization_proposals_triage_payload, thread_interaction_mode_command,
+    thread_model_selection_command, thread_runtime_mode_command, thread_simple_command,
+    thread_snooze_command,
 };
 use thiserror::Error;
 
@@ -402,6 +415,12 @@ pub trait ClientObserver: Send + Sync {
     );
     fn on_sidebar_updated(&self, view: FfiSidebarViewModel);
     fn on_thread_updated(&self, view: FfiThreadDetailViewModel);
+    fn on_config_updated(
+        &self,
+        providers: Vec<FfiProviderEntry>,
+        quota_accounts: Vec<FfiQuotaAccount>,
+    );
+    fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry);
 }
 
 struct ActiveSession {
@@ -414,6 +433,7 @@ struct ActiveSession {
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
     cache: Arc<Mutex<CacheStore>>,
+    render_cache: Mutex<RenderCache>,
     session: Mutex<Option<ActiveSession>>,
 }
 
@@ -639,6 +659,18 @@ impl T3ClientCore {
                             }
                             observer.on_thread_updated(view.into());
                         }
+                        SupervisorEvent::ConfigUpdated {
+                            providers,
+                            quota_accounts,
+                        } => {
+                            observer.on_config_updated(
+                                providers.into_iter().map(Into::into).collect(),
+                                quota_accounts.into_iter().map(Into::into).collect(),
+                            );
+                        }
+                        SupervisorEvent::TelemetryUpdated(telemetry) => {
+                            observer.on_telemetry_updated(telemetry.into());
+                        }
                     }
                 }
             })
@@ -801,6 +833,269 @@ impl T3ClientCore {
     pub fn mark_thread_visited(&self, thread_id: String) -> Result<(), CoreError> {
         self.dispatch_simple_thread_cmd("thread.visit", &thread_id)
     }
+
+    pub fn render_markdown(&self, item_id: String, markdown: String) -> Vec<FfiRenderedBlock> {
+        let Ok(mut guard) = self.render_cache.lock() else {
+            return Vec::new();
+        };
+        guard
+            .get_or_parse(&item_id, &markdown)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_thread(
+        &self,
+        project_id: String,
+        title: String,
+        provider_instance_id: String,
+        driver: String,
+        model: String,
+        runtime_mode: String,
+        interaction_mode: String,
+        initial_message: Option<String>,
+    ) -> Result<String, CoreError> {
+        let handle = self.active_handle()?;
+        let payload = launch_thread_payload(
+            &project_id,
+            &title,
+            &provider_instance_id,
+            &driver,
+            &model,
+            &runtime_mode,
+            &interaction_mode,
+            initial_message.as_deref(),
+        );
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::LAUNCH_THREAD, payload))?;
+        let thread_id = res
+            .get("threadId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Sync {
+                message: "launchThread response missing threadId".to_string(),
+            })?;
+        Ok(thread_id.to_string())
+    }
+
+    pub fn set_thread_model(
+        &self,
+        thread_id: String,
+        provider_instance_id: String,
+        driver: String,
+        model: String,
+    ) -> Result<(), CoreError> {
+        let handle = self.active_handle()?;
+        let payload =
+            thread_model_selection_command(&thread_id, &provider_instance_id, &driver, &model);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn set_thread_interaction_mode(
+        &self,
+        thread_id: String,
+        interaction_mode: String,
+    ) -> Result<(), CoreError> {
+        let handle = self.active_handle()?;
+        let payload = thread_interaction_mode_command(&thread_id, &interaction_mode);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn set_thread_runtime_mode(
+        &self,
+        thread_id: String,
+        runtime_mode: String,
+    ) -> Result<(), CoreError> {
+        let handle = self.active_handle()?;
+        let payload = thread_runtime_mode_command(&thread_id, &runtime_mode);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn get_full_thread_diff(
+        &self,
+        thread_id: String,
+        to_turn_count: u64,
+    ) -> Result<FfiParsedDiff, CoreError> {
+        let handle = self.active_handle()?;
+        let payload = get_full_thread_diff_payload(&thread_id, to_turn_count);
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::GET_FULL_THREAD_DIFF, payload))?;
+        let mut combined = res
+            .get("diff")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(repos) = res.get("repositories").and_then(Value::as_array) {
+            for repo in repos {
+                if let Some(rd) = repo.get("diff").and_then(Value::as_str)
+                    && !rd.trim().is_empty()
+                {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(rd);
+                }
+            }
+        }
+        Ok(parse_unified_diff(&combined).into())
+    }
+
+    pub fn list_optimization_proposals(
+        &self,
+        project_id: String,
+        disposition: Option<String>,
+    ) -> Result<Vec<FfiOptimizationProposal>, CoreError> {
+        let handle = self.active_handle()?;
+        let payload =
+            optimization_proposals_list_payload(&project_id, disposition.as_deref(), Some(50));
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::OPTIMIZATION_PROPOSALS_LIST, payload))?;
+        let proposals = res
+            .get("proposals")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        Some(FfiOptimizationProposal {
+                            id: p.get("id")?.as_str()?.to_string(),
+                            project_id: p.get("projectId")?.as_str()?.to_string(),
+                            title: p.get("title")?.as_str()?.to_string(),
+                            disposition: p
+                                .get("disposition")
+                                .and_then(Value::as_str)
+                                .unwrap_or("new")
+                                .to_string(),
+                            priority: p
+                                .get("priority")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok()),
+                            revision: p.get("revision").and_then(Value::as_u64).unwrap_or(1),
+                            updated_at: p
+                                .get("updatedAt")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            latest_source_kind: p
+                                .get("latestSourceKind")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(proposals)
+    }
+
+    pub fn triage_optimization_proposal(
+        &self,
+        project_id: String,
+        proposal_id: String,
+        expected_revision: u64,
+        disposition: String,
+    ) -> Result<(), CoreError> {
+        let handle = self.active_handle()?;
+        let payload = optimization_proposals_triage_payload(
+            &project_id,
+            &proposal_id,
+            expected_revision,
+            &disposition,
+        );
+        self.runtime
+            .block_on(handle.call_rpc(methods::OPTIMIZATION_PROPOSALS_TRIAGE, payload))?;
+        Ok(())
+    }
+
+    pub fn get_webcodex_overview(&self) -> Result<FfiWebCodexOverview, CoreError> {
+        let handle = self.active_handle()?;
+        let status = self
+            .runtime
+            .block_on(handle.call_rpc(methods::REMOTE_WORKSPACE_GET_STATUS, serde_json::json!({})))?;
+        let hub = self
+            .runtime
+            .block_on(handle.call_rpc(methods::REMOTE_WORKSPACE_HUB_STATUS, serde_json::json!({})))
+            .ok();
+        let runners_val = self
+            .runtime
+            .block_on(handle.call_rpc(
+                methods::REMOTE_WORKSPACE_HUB_LIST_RUNNERS,
+                serde_json::json!({}),
+            ))
+            .ok();
+
+        let runners = runners_val
+            .as_ref()
+            .and_then(|v| v.get("runners"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        Some(FfiWebCodexRunner {
+                            runner_id: r.get("runnerId")?.as_str()?.to_string(),
+                            online: r.get("online").and_then(Value::as_bool).unwrap_or(false),
+                            platform: r
+                                .get("platform")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            version: r
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            last_seen_at: r
+                                .get("lastSeenAt")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            project_count: r
+                                .get("projects")
+                                .and_then(Value::as_array)
+                                .map_or(0, |p| p.len() as u32),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(FfiWebCodexOverview {
+            configured: status
+                .get("configured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            endpoint: status
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            pat_configured: status
+                .get("patConfigured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hub_state: hub
+                .as_ref()
+                .and_then(|h| h.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            hub_version: hub
+                .as_ref()
+                .and_then(|h| h.get("installedVersion"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            hub_pid: hub.as_ref().and_then(|h| h.get("pid")).and_then(Value::as_i64),
+            last_error: hub
+                .as_ref()
+                .and_then(|h| h.get("lastError"))
+                .and_then(Value::as_str)
+                .or_else(|| status.get("configIssue").and_then(Value::as_str))
+                .map(ToString::to_string),
+            runners,
+        })
+    }
 }
 
 impl T3ClientCore {
@@ -815,6 +1110,7 @@ impl T3ClientCore {
         Ok(Arc::new(Self {
             runtime,
             cache: Arc::new(Mutex::new(cache)),
+            render_cache: Mutex::new(RenderCache::default()),
             session: Mutex::new(None),
         }))
     }
@@ -930,6 +1226,8 @@ mod tests {
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();

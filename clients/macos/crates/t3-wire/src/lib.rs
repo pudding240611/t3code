@@ -29,13 +29,16 @@ pub mod methods {
     pub const GET_TURN_DIFF: &str = "orchestration.getTurnDiff";
     pub const GET_FULL_THREAD_DIFF: &str = "orchestration.getFullThreadDiff";
     pub const SUBSCRIBE_COMMAND_OUTPUT: &str = "orchestration.subscribeCommandOutput";
-    pub const SUBSCRIBE_VCS_STATUS: &str = "vcs.subscribeStatus";
+    pub const SUBSCRIBE_VCS_STATUS: &str = "subscribeVcsStatus";
     pub const ATTACHMENTS_CREATE_UPLOAD_URL: &str = "attachments.createUploadUrl";
     pub const ASSETS_CREATE_URL: &str = "assets.createUrl";
     pub const REMOTE_WORKSPACE_GET_STATUS: &str = "remoteWorkspace.getStatus";
     pub const REMOTE_WORKSPACE_HUB_STATUS: &str = "remoteWorkspace.hubStatus";
+    pub const REMOTE_WORKSPACE_HUB_LIST_RUNNERS: &str =
+        "remoteWorkspace.hubListRunnersAndProjects";
     pub const OPTIMIZATION_PROPOSALS_LIST: &str = "optimizationProposals.list";
-    pub const SUBSCRIBE_RESOURCE_TELEMETRY: &str = "server.subscribeResourceTelemetry";
+    pub const OPTIMIZATION_PROPOSALS_TRIAGE: &str = "optimizationProposals.triage";
+    pub const SUBSCRIBE_RESOURCE_TELEMETRY: &str = "subscribeResourceTelemetry";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -786,6 +789,122 @@ pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
         "until": until_iso,
+    })
+}
+
+pub fn thread_model_selection_command(
+    thread_id: &str,
+    provider_instance_id: &str,
+    driver: &str,
+    model: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "thread.model-selection.set",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "modelSelection": {
+            "provider": driver,
+            "instanceId": provider_instance_id,
+            "model": model,
+        },
+    })
+}
+
+pub fn thread_interaction_mode_command(thread_id: &str, interaction_mode: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.interaction-mode.set",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "interactionMode": interaction_mode,
+    })
+}
+
+pub fn thread_runtime_mode_command(thread_id: &str, runtime_mode: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.runtime-mode.set",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runtimeMode": runtime_mode,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_thread_payload(
+    project_id: &str,
+    title: &str,
+    provider_instance_id: &str,
+    driver: &str,
+    model: &str,
+    runtime_mode: &str,
+    interaction_mode: &str,
+    initial_message: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::json!({
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "creationSource": "desktop",
+        "projectId": project_id,
+        "title": title,
+        "generateTitle": title == "New thread",
+        "modelSelection": {
+            "provider": driver,
+            "instanceId": provider_instance_id,
+            "model": model,
+        },
+        "runtimeMode": runtime_mode,
+        "interactionMode": interaction_mode,
+        "workspaceStrategy": { "type": "root" },
+    });
+    if let Some(text) = initial_message
+        && !text.trim().is_empty()
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "initialMessage".to_string(),
+            serde_json::json!({
+                "messageId": format!("msg:{}", uuid::Uuid::new_v4()),
+                "text": text,
+                "attachments": [],
+            }),
+        );
+    }
+    obj
+}
+
+pub fn get_full_thread_diff_payload(thread_id: &str, to_turn_count: u64) -> Value {
+    serde_json::json!({
+        "threadId": thread_id,
+        "toTurnCount": to_turn_count,
+    })
+}
+
+pub fn optimization_proposals_list_payload(
+    project_id: &str,
+    disposition: Option<&str>,
+    limit: Option<u32>,
+) -> Value {
+    let mut obj = serde_json::json!({ "projectId": project_id });
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(d) = disposition {
+            map.insert("disposition".to_string(), Value::String(d.to_string()));
+        }
+        if let Some(l) = limit {
+            map.insert("limit".to_string(), Value::from(l));
+        }
+    }
+    obj
+}
+
+pub fn optimization_proposals_triage_payload(
+    project_id: &str,
+    proposal_id: &str,
+    expected_revision: u64,
+    disposition: &str,
+) -> Value {
+    serde_json::json!({
+        "projectId": project_id,
+        "proposalId": proposal_id,
+        "expectedRevision": expected_revision,
+        "disposition": disposition,
     })
 }
 
