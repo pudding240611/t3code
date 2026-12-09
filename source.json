@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.4.3",
+          "buildVersion": "9",
+          "date": "2026-12-09T04:46:44Z",
+          "localizedDescription": "HEIF/AVIF transcoding & cache hardening, remote workspace settings & notification privacy sync, plus iOS navigation, composer, and review stability/performance fixes.",
+          "downloadURL": "https://github.com/pudding240611/t3code/releases/download/ios-v2.4.3-b9/zxcz-code-2.4.3-b9-ios-sidestore.ipa",
+          "size": 46662842,
+          "sha256": "c5e8067c7812964d355093f2cfd9ea9930d84b99a3090bf6338e2957462cf6f2",
+          "minOSVersion": "26.0"
+        },
+        {
           "version": "2.4.2",
           "buildVersion": "7",
           "date": "2026-12-08T03:21:59Z",
