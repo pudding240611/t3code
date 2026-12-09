@@ -1615,6 +1615,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
     readonly released: Deferred.Deferred<void> | undefined;
   }> = [];
+  const promptDispatchedCounts = yield* Queue.unbounded<number>();
   const steered = yield* Deferred.make<void>();
   const releaseSteer = yield* Deferred.make<void>();
   let terminate: AntigravityAdapterV2RuntimeInput["onTermination"];
@@ -1664,6 +1665,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               if (promptOptions?.dispatched !== undefined) {
                 yield* Deferred.succeed(promptOptions.dispatched, undefined);
               }
+              yield* Queue.offer(promptDispatchedCounts, prompts.length);
               if (prompts.length > 1) {
                 yield* Deferred.succeed(steered, undefined);
                 yield* Deferred.await(releaseSteer);
@@ -1822,6 +1824,13 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         : requestPermission(...args),
     cancels: () => cancels,
     prompts,
+    awaitPromptCount: (count: number) =>
+      Effect.gen(function* () {
+        while (prompts.length < count) {
+          const seen = yield* Queue.take(promptDispatchedCounts);
+          if (seen >= count) return;
+        }
+      }),
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
     runtimeDies: Effect.suspend(
       () =>
@@ -2533,13 +2542,17 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       assert.deepEqual(opened.prompts[1]!.prompt, [{ type: "text", text: "Skip the build" }]);
 
       yield* send({ sessionUpdate: "tool_call_update", ...followUp, status: "completed" });
-      yield* TestClock.adjust("16 minutes");
+      yield* TestClock.adjust("5 minutes");
+      yield* opened.awaitPromptCount(3);
+      yield* TestClock.adjust("5 minutes");
+      yield* opened.awaitPromptCount(4);
+      yield* TestClock.adjust("5 minutes");
       const silent = yield* until((event) => event.type === "turn.terminal");
       const terminal = silent.at(-1);
       assert.equal(
         terminal?.type === "turn.terminal" && terminal.status,
         "failed",
-        "a silent steer prompt must still hit the inactivity timeout",
+        "a silent steer prompt must still fail once automatic inactivity restarts are exhausted",
       );
     }).pipe(Effect.provide(layerSession)),
   );
