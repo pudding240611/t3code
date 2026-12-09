@@ -80,24 +80,24 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
   const maxAgeMs = options?.maxAgeMs ?? GATEWAY_CACHE_MAX_AGE_MS;
   const maxBytes = options?.maxBytes ?? GATEWAY_CACHE_MAX_BYTES;
   const maxCount = options?.maxCount ?? GATEWAY_CACHE_MAX_ASSETS;
-  const currentVersion = getEnvironmentGatewayHeadersVersion();
-
-  const liveUris = new Set<string>();
-  const accessTimeByUri = new Map<string, number>();
-  for (const [key, entry] of completedCache) {
-    if (entry.version !== currentVersion) {
-      completedCache.delete(key);
-    } else {
-      liveUris.add(entry.uri);
-      accessTimeByUri.set(entry.uri, entry.lastAccessedAt);
-    }
-  }
 
   try {
     const { Directory, File, Paths } = await import("expo-file-system");
     const directory = new Directory(Paths.cache, CACHE_DIR_NAME);
     if (!directory.exists) {
       return;
+    }
+
+    const currentVersion = getEnvironmentGatewayHeadersVersion();
+    const liveUris = new Set<string>();
+    const accessTimeByUri = new Map<string, number>();
+    for (const [key, entry] of completedCache) {
+      if (entry.version !== currentVersion) {
+        completedCache.delete(key);
+      } else {
+        liveUris.add(entry.uri);
+        accessTimeByUri.set(entry.uri, entry.lastAccessedAt);
+      }
     }
 
     const retained: Array<{
@@ -241,6 +241,7 @@ export async function downloadGatewayAssetToLocalUri(input: {
       const fileName = `gw-${hash}${ext}`;
       const file = new File(directory, fileName);
       retainActiveFile(file.uri);
+      let committed = false;
       try {
         const response = await expoFetch(input.url, {
           headers: { ...headers },
@@ -262,6 +263,7 @@ export async function downloadGatewayAssetToLocalUri(input: {
           sizeBytes: bytes.byteLength,
           lastAccessedAt: Date.now(),
         });
+        committed = true;
         let totalCachedBytes = 0;
         for (const entry of completedCache.values()) {
           totalCachedBytes += entry.sizeBytes;
@@ -290,6 +292,15 @@ export async function downloadGatewayAssetToLocalUri(input: {
           }
         }
         return file.uri;
+      } catch (error) {
+        if (!committed) {
+          try {
+            if (file.exists) file.delete();
+          } catch {
+            // Ignore partial cache cleanup errors.
+          }
+        }
+        throw error;
       } finally {
         releaseActiveFile(file.uri);
       }

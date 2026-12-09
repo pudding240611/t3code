@@ -445,9 +445,14 @@ function readIsoBox(bytes: Buffer, offset: number, limit: number): IsoBox | null
   return { type, start: offset, headerSize, bodyStart: offset + headerSize, end: offset + size };
 }
 
-function readIsoUInt(bytes: Buffer, offset: number, size: number): number | null {
+function readIsoUInt(
+  bytes: Buffer,
+  offset: number,
+  size: number,
+  limit = bytes.length,
+): number | null {
   if (size === 0) return 0;
-  if (offset + size > bytes.length) return null;
+  if (offset + size > limit) return null;
   if (size === 2) return bytes.readUInt16BE(offset);
   if (size === 4) return bytes.readUInt32BE(offset);
   if (size === 8) {
@@ -455,6 +460,66 @@ function readIsoUInt(bytes: Buffer, offset: number, size: number): number | null
     return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
   }
   return null;
+}
+
+interface ByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+function mergeSortedRanges(ranges: ReadonlyArray<ByteRange>): Array<ByteRange> {
+  if (ranges.length <= 1) return [...ranges];
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<ByteRange> = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (next.start <= prev.end) {
+      if (next.end > prev.end) {
+        merged[merged.length - 1] = { start: prev.start, end: next.end };
+      }
+    } else {
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+function rangesOverlap(
+  sortedA: ReadonlyArray<ByteRange>,
+  sortedB: ReadonlyArray<ByteRange>,
+): boolean {
+  let i = 0;
+  let j = 0;
+  while (i < sortedA.length && j < sortedB.length) {
+    const a = sortedA[i]!;
+    const b = sortedB[j]!;
+    if (a.start < b.end && b.start < a.end) return true;
+    if (a.end <= b.start) i += 1;
+    else j += 1;
+  }
+  return false;
+}
+
+function isWithinSortedRanges(
+  sortedRanges: ReadonlyArray<ByteRange>,
+  start: number,
+  end: number,
+): boolean {
+  let lo = 0;
+  let hi = sortedRanges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const range = sortedRanges[mid]!;
+    if (start < range.start) {
+      hi = mid - 1;
+    } else if (start >= range.end) {
+      lo = mid + 1;
+    } else {
+      return end <= range.end;
+    }
+  }
+  return false;
 }
 
 function isValidIsoFieldSize(size: number): boolean {
@@ -604,38 +669,48 @@ function stripIsobmff(bytes: Buffer) {
 
   let ilocPos = iloc.bodyStart + 6;
   const itemCountSize = ilocVersion < 2 ? 2 : 4;
-  const itemCount = readIsoUInt(bytes, ilocPos, itemCountSize);
+  const itemCount = readIsoUInt(bytes, ilocPos, itemCountSize, iloc.end);
   if (itemCount === null) return null;
   ilocPos += itemCountSize;
 
-  const metadataExtents: Array<{ readonly start: number; readonly end: number }> = [];
-  const nonMetadataExtents: Array<{ readonly start: number; readonly end: number }> = [];
+  const metadataExtents: Array<ByteRange> = [];
+  const nonMetadataExtents: Array<ByteRange> = [];
   const itemIdSize = ilocVersion < 2 ? 2 : 4;
+  const itemHeaderSize = itemIdSize + (ilocVersion >= 1 ? 2 : 0) + 2 + baseOffsetSize + 2;
+  const extentStride = (ilocVersion >= 1 ? indexSize : 0) + offsetSize + lengthSize;
+
+  if (itemCount * itemHeaderSize > iloc.end - ilocPos) return null;
 
   for (let i = 0; i < itemCount; i++) {
-    const itemId = readIsoUInt(bytes, ilocPos, itemIdSize);
+    const itemId = readIsoUInt(bytes, ilocPos, itemIdSize, iloc.end);
     if (itemId === null) return null;
     ilocPos += itemIdSize;
 
     let constructionMethod = 0;
     if (ilocVersion >= 1) {
-      const cmField = readIsoUInt(bytes, ilocPos, 2);
+      const cmField = readIsoUInt(bytes, ilocPos, 2, iloc.end);
       if (cmField === null) return null;
       constructionMethod = cmField & 0x0f;
       ilocPos += 2;
     }
 
-    const dataReferenceIndex = readIsoUInt(bytes, ilocPos, 2);
+    const dataReferenceIndex = readIsoUInt(bytes, ilocPos, 2, iloc.end);
     if (dataReferenceIndex === null) return null;
     ilocPos += 2;
 
-    const baseOffset = readIsoUInt(bytes, ilocPos, baseOffsetSize);
+    const baseOffset = readIsoUInt(bytes, ilocPos, baseOffsetSize, iloc.end);
     if (baseOffset === null) return null;
     ilocPos += baseOffsetSize;
 
-    const extentCount = readIsoUInt(bytes, ilocPos, 2);
+    const extentCount = readIsoUInt(bytes, ilocPos, 2, iloc.end);
     if (extentCount === null) return null;
     ilocPos += 2;
+
+    if (extentStride === 0) {
+      if (extentCount > 1) return null;
+    } else if (extentCount * extentStride > iloc.end - ilocPos) {
+      return null;
+    }
 
     const isMetadata = metadataIds.has(itemId);
     if (isMetadata && dataReferenceIndex !== 0) return null;
@@ -645,11 +720,11 @@ function stripIsobmff(bytes: Buffer) {
         if (ilocPos + indexSize > iloc.end) return null;
         ilocPos += indexSize;
       }
-      const extentOffset = readIsoUInt(bytes, ilocPos, offsetSize);
+      const extentOffset = readIsoUInt(bytes, ilocPos, offsetSize, iloc.end);
       if (extentOffset === null) return null;
       ilocPos += offsetSize;
 
-      const extentLength = readIsoUInt(bytes, ilocPos, lengthSize);
+      const extentLength = readIsoUInt(bytes, ilocPos, lengthSize, iloc.end);
       if (extentLength === null) return null;
       ilocPos += lengthSize;
 
@@ -659,11 +734,7 @@ function stripIsobmff(bytes: Buffer) {
         if (constructionMethod === 0) {
           const start = baseOffset + extentOffset;
           const end = start + extentLength;
-          if (
-            start < 0 ||
-            end > bytes.length ||
-            !mdatRanges.some((mdat) => start >= mdat.start && end <= mdat.end)
-          ) {
+          if (start < 0 || end > bytes.length || !isWithinSortedRanges(mdatRanges, start, end)) {
             return null;
           }
           metadataExtents.push({ start, end });
@@ -693,14 +764,10 @@ function stripIsobmff(bytes: Buffer) {
   }
   if (ilocPos !== iloc.end) return null;
 
-  for (const metaExtent of metadataExtents) {
-    if (
-      nonMetadataExtents.some(
-        (other) => metaExtent.start < other.end && other.start < metaExtent.end,
-      )
-    ) {
-      return null;
-    }
+  const mergedMetadataExtents = mergeSortedRanges(metadataExtents);
+  const mergedNonMetadataExtents = mergeSortedRanges(nonMetadataExtents);
+  if (rangesOverlap(mergedMetadataExtents, mergedNonMetadataExtents)) {
+    return null;
   }
 
   let irefDropped = false;
@@ -744,7 +811,7 @@ function stripIsobmff(bytes: Buffer) {
   let output: Buffer | undefined;
   const ensureOutput = () => (output ??= Buffer.from(bytes));
 
-  for (const range of [...metadataExtents, ...zeroRanges]) {
+  for (const range of mergeSortedRanges([...mergedMetadataExtents, ...zeroRanges])) {
     if (hasNonZeroByte(bytes, range.start, range.end)) {
       ensureOutput().fill(0, range.start, range.end);
     }

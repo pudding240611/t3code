@@ -279,4 +279,51 @@ describe("stripImageMetadata", () => {
       }
     }),
   );
+
+  it.effect(
+    "rejects zero-stride iloc extent amplification and handles dense extents in bounded time",
+    () =>
+      Effect.gen(function* () {
+        const makeBox = (type: string, body: Buffer) => {
+          const header = Buffer.alloc(8);
+          header.writeUInt32BE(8 + body.length, 0);
+          header.write(type, 4, "latin1");
+          return Buffer.concat([header, body]);
+        };
+        const makeFullBox = (type: string, version: number, body: Buffer) => {
+          const vf = Buffer.alloc(4);
+          vf[0] = version;
+          return makeBox(type, Buffer.concat([vf, body]));
+        };
+
+        const ftyp = makeBox("ftyp", Buffer.from("avif\0\0\0\0mif1avif", "latin1"));
+        const hdlr = makeFullBox(
+          "hdlr",
+          0,
+          Buffer.from("\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0", "latin1"),
+        );
+        const pitm = makeFullBox("pitm", 0, Buffer.from([0x00, 0x01]));
+        const iinf = makeFullBox("iinf", 0, Buffer.from([0x00, 0x00]));
+
+        // 4,000 zero-stride iloc items each claiming 0xFFFF extents (would loop 262M times unbounded).
+        const itemCount = 4_000;
+        const ilocBody = Buffer.alloc(4 + itemCount * 6);
+        ilocBody[0] = 0x00; // offset_size=0, length_size=0
+        ilocBody[1] = 0x00; // base_offset_size=0, reserved=0
+        ilocBody.writeUInt16BE(itemCount, 2);
+        for (let i = 0; i < itemCount; i++) {
+          const off = 4 + i * 6;
+          ilocBody.writeUInt16BE(i + 1, off);
+          ilocBody.writeUInt16BE(0, off + 2);
+          ilocBody.writeUInt16BE(0xffff, off + 4);
+        }
+        const iloc = makeFullBox("iloc", 0, ilocBody);
+        const meta = makeFullBox("meta", 0, Buffer.concat([hdlr, pitm, iinf, iloc]));
+        const crafted = Buffer.concat([ftyp, meta]);
+
+        const error = yield* Effect.flip(stripImageMetadata(crafted));
+        expect(error).toBeInstanceOf(ImageMetadataStripError);
+        expect(error.reason).toBe("invalid_image_structure");
+      }),
+  );
 });
