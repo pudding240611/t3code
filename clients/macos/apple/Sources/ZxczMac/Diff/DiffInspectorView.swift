@@ -5,14 +5,7 @@ struct DiffInspectorView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedFilePath: String?
-
-    private var activeFile: FfiDiffFile? {
-        guard let diff = store.activeDiff else { return nil }
-        if let path = selectedFilePath, let match = diff.files.first(where: { $0.path == path }) {
-            return match
-        }
-        return diff.files.first
-    }
+    @State private var fileFilter = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,31 +54,38 @@ struct DiffInspectorView: View {
                 ProgressView("Loading diff...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let diff = store.activeDiff, !diff.files.isEmpty {
+                let visible = FilteredDiffFiles(
+                    diff.files, path: \.path, query: fileFilter, selectedPath: selectedFilePath
+                )
                 HSplitView {
-                    List(diff.files, id: \.path, selection: $selectedFilePath) { file in
-                        HStack(spacing: 6) {
-                            Text(file.path)
-                                .font(.callout.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            if file.additions > 0 {
-                                Text("+\(file.additions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 0) {
+                        fileFilterBar(matches: visible.files.count, total: diff.files.count)
+                        Divider()
+                        List(visible.files, id: \.path, selection: $selectedFilePath) { file in
+                            HStack(spacing: 6) {
+                                Text(file.path)
+                                    .font(.callout.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                if file.additions > 0 {
+                                    Text("+\(file.additions)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.green)
+                                }
+                                if file.deletions > 0 {
+                                    Text("-\(file.deletions)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.red)
+                                }
                             }
-                            if file.deletions > 0 {
-                                Text("-\(file.deletions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.red)
-                            }
+                            .tag(file.path)
                         }
-                        .tag(file.path)
                     }
                     .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
 
-                    ScrollView([.vertical, .horizontal]) {
-                        if let file = activeFile {
+                    if let file = visible.selectedFile {
+                        ScrollView([.vertical, .horizontal]) {
                             LazyVStack(alignment: .leading, spacing: 0) {
                                 if file.isBinary {
                                     Text("Binary file changed (\(file.path))")
@@ -110,8 +110,20 @@ struct DiffInspectorView: View {
                             }
                             .textSelection(.enabled)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView {
+                            Label("No Matching Files", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("Try a different part of the file path.")
+                        } actions: {
+                            Button("Clear Filter") { fileFilter = "" }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .onChange(of: visible.selectedFile?.path, initial: true) { _, path in
+                    selectedFilePath = path
                 }
             } else {
                 ContentUnavailableView(
@@ -127,6 +139,32 @@ struct DiffInspectorView: View {
                 store.refreshActiveDiff()
             }
         }
+    }
+
+    private func fileFilterBar(matches: Int, total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                TextField("Filter files by path", text: $fileFilter)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Filter changed files by path")
+                if !fileFilter.isEmpty {
+                    Button {
+                        fileFilter = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Clear file filter")
+                    .accessibilityLabel("Clear file filter")
+                }
+            }
+            if !fileFilter.isEmpty {
+                Text("Showing \(matches) of \(total)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
     }
 }
 
