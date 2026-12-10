@@ -157,7 +157,6 @@ private struct ThreadDetailView: View {
     @Environment(ClientStore.self) private var store
 
     var body: some View {
-        @Bindable var bindable = store
         VStack(spacing: 0) {
             if let update = store.availableUpdate {
                 HStack(spacing: 8) {
@@ -195,7 +194,7 @@ private struct ThreadDetailView: View {
                 .background(.red.opacity(0.14))
             }
 
-            if let thread = store.activeThread {
+            if let thread = store.activeThread, let visit = store.displayedThreadVisit {
                 HStack(spacing: 10) {
                     Text(thread.title.isEmpty ? "Thread" : thread.title)
                         .font(.headline)
@@ -209,7 +208,8 @@ private struct ThreadDetailView: View {
                                         store.setActiveThreadModel(
                                             providerInstanceId: provider.instanceId,
                                             driver: provider.driver,
-                                            model: model.slug
+                                            model: model.slug,
+                                            for: visit
                                         )
                                     }
                                 }
@@ -227,7 +227,7 @@ private struct ThreadDetailView: View {
 
                     Button {
                         let next = thread.interactionMode == "plan" ? "default" : "plan"
-                        store.setActiveThreadInteractionMode(next)
+                        store.setActiveThreadInteractionMode(next, for: visit)
                     } label: {
                         Text(thread.interactionMode == "plan" ? "Plan" : "Default")
                             .font(.caption.weight(.medium))
@@ -250,6 +250,7 @@ private struct ThreadDetailView: View {
                     }
 
                     Button {
+                        guard store.displayedThreadVisit == visit else { return }
                         store.showDiffInspector = true
                     } label: {
                         Label("Diff", systemImage: "doc.text.magnifyingglass")
@@ -268,6 +269,7 @@ private struct ThreadDetailView: View {
                         store.renderMarkdown(itemId: id, text: text)
                     }
                 )
+                .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if !thread.pendingRequests.isEmpty {
@@ -284,9 +286,12 @@ private struct ThreadDetailView: View {
 
                 HStack(alignment: .bottom, spacing: 10) {
                     ComposerTextView(
-                        text: $bindable.composerText,
-                        onSubmit: { store.sendCurrentMessage() },
-                        onTextChanged: { store.persistCurrentDraft() }
+                        text: Binding(
+                            get: { store.displayedThreadVisit == visit ? store.composerText : "" },
+                            set: { if store.displayedThreadVisit == visit { store.composerText = $0 } }
+                        ),
+                        onSubmit: { store.sendCurrentMessage(for: visit) },
+                        onTextChanged: { store.persistCurrentDraft(for: visit) }
                     )
                     .frame(minHeight: 40, maxHeight: 140)
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
@@ -297,7 +302,7 @@ private struct ThreadDetailView: View {
 
                     if thread.activeRunId != nil {
                         Button(role: .destructive) {
-                            store.interruptActiveRun()
+                            store.interruptActiveRun(for: visit)
                         } label: {
                             Image(systemName: "stop.circle.fill")
                                 .font(.title2)
@@ -307,7 +312,7 @@ private struct ThreadDetailView: View {
                     }
 
                     Button {
-                        store.sendCurrentMessage()
+                        store.sendCurrentMessage(for: visit)
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
@@ -317,6 +322,9 @@ private struct ThreadDetailView: View {
                     .help(thread.activeRunId != nil ? "Steer active run (↩)" : "Send message (↩)")
                 }
                 .padding(12)
+            } else if store.selectedThreadId != nil {
+                ProgressView("Loading conversation…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView(
                     "Select a Thread",
