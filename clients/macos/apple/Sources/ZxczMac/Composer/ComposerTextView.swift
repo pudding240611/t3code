@@ -65,22 +65,33 @@ struct ComposerTextView: NSViewRepresentable {
     }
 }
 
+enum ComposerReturnAction: Equatable {
+    case submit, insertNewline, consumeRepeat, useTextSystem
+
+    static func resolve(
+        keyCode: UInt16, modifiers: NSEvent.ModifierFlags, hasMarkedText: Bool, isRepeat: Bool
+    ) -> Self {
+        guard (keyCode == 36 || keyCode == 76), !hasMarkedText else { return .useTextSystem }
+        // Caps Lock and the keypad Enter flag describe the keyboard state, not a shortcut.
+        let shortcut = modifiers.intersection([.shift, .control, .option, .command])
+        if shortcut == .shift { return .insertNewline }
+        if shortcut.isEmpty || shortcut == .command { return isRepeat ? .consumeRepeat : .submit }
+        return .useTextSystem
+    }
+}
+
 private final class IMEAwareTextView: NSTextView {
     var onSubmit: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
-        let isReturn = event.keyCode == 36 || event.keyCode == 76
-        if isReturn, !hasMarkedText() {
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags.contains(.shift) {
-                insertNewline(nil)
-                return
-            }
-            if flags.isEmpty || flags.contains(.command) {
-                onSubmit?()
-                return
-            }
+        switch ComposerReturnAction.resolve(
+            keyCode: event.keyCode, modifiers: event.modifierFlags,
+            hasMarkedText: hasMarkedText(), isRepeat: event.isARepeat
+        ) {
+        case .submit: onSubmit?()
+        case .insertNewline: insertNewline(nil)
+        case .consumeRepeat: break
+        case .useTextSystem: super.keyDown(with: event)
         }
-        super.keyDown(with: event)
     }
 }
