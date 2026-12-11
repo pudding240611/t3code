@@ -1,0 +1,9 @@
+/* 连接状态；%@ 保留服务器版本、重试次数或 HTTP 状态码。 */
+"Server connection" = "服务器连接";
+"Live · v%@" = "已连接 · v%@";
+"Connecting…" = "正在连接…";
+"Handshaking…" = "正在握手…";
+"Reconnecting (attempt %@)…" = "正在重连（第 %@ 次）…";
+"Cloudflare Access blocked (HTTP %@)" = "Cloudflare Access 已阻止连接（HTTP %@）";
+"Sign-in required" = "需要登录";
+"Offline" = "离线";
